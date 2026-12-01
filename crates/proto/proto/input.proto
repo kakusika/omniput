@@ -1,0 +1,77 @@
+syntax = "proto3";
+
+package omniput.input.v1;
+
+// Physical press/release transition for keys and pointer buttons.
+enum KeyState {
+  KEY_STATE_UNSPECIFIED = 0;
+  KEY_STATE_PRESS = 1;
+  KEY_STATE_RELEASE = 2;
+}
+
+// Keyboard key transition using Linux evdev KEY_* codes.
+message KeyEvent {
+  uint32 code = 1;
+  KeyState state = 2;
+}
+
+// Pointer button transition using Linux evdev BTN_* codes.
+message ButtonEvent {
+  uint32 code = 1;
+  KeyState state = 2;
+}
+
+// Unaccelerated relative pointer motion.
+message PointerMotion {
+  sint32 dx = 1;
+  sint32 dy = 2;
+}
+
+// High-resolution scroll delta in 1/120-detent units (120 = 1 detent).
+// Positive vertical is away from user (up); positive horizontal is right.
+message Scroll {
+  sint32 vertical = 1;
+  sint32 horizontal = 2;
+}
+
+// Single hot-path input event.
+message InputEvent {
+  oneof kind {
+    KeyEvent key = 1;
+    ButtonEvent button = 2;
+    PointerMotion pointer_motion = 3;
+    Scroll scroll = 4;
+  }
+}
+
+// Key or button transition carrying a sequence number for reliable delivery.
+message ReliableEvent {
+  uint64 seq = 1;
+  oneof kind {
+    KeyEvent key = 2;
+    ButtonEvent button = 3;
+  }
+}
+
+// Acknowledgement for a received ReliableEvent sequence number.
+message Ack {
+  uint64 seq = 1;
+}
+
+// Periodic snapshot of all currently held evdev key and button codes so
+// lost transitions or state drift heal naturally.
+message HeldStateSnapshot {
+  uint64 seq = 1;
+  repeated uint32 held_keys = 2;
+  repeated uint32 held_buttons = 3;
+}
+
+// Top-level datagram on the encrypted UDP input-event path.
+message InputPacket {
+  oneof payload {
+    InputEvent unreliable = 1;
+    ReliableEvent reliable = 2;
+    Ack ack = 3;
+    HeldStateSnapshot held_snapshot = 4;
+  }
+}

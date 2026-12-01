@@ -6,7 +6,16 @@ Share keyboard, mouse and sound between Linux and Windows PCs, and remap any inp
 
 ## Status
 
-Design phase. There is no code yet; the design lives in `tmtroot/architecture.tmt`.
+Early workspace skeleton: shared protocol, configuration types, remap engine, backend traits, and `omniput config check` CLI. The architecture design lives in `tmtroot/architecture.tmt`.
+
+## Repository layout
+
+- **`crates/proto`**: Shared hot-path input events, Linux evdev key/button names, and protobuf wire encoding (`prost`).
+- **`crates/config`**: Declarative `.ctmt` configuration types and validation via `cotomet` (`serde_cotomet`).
+- **`crates/remap-engine`**: Pure `Stage` trait, panic-isolating `StageChain` runner, and `remap`/`swap`/`map` stages.
+- **`crates/backend`**: Synchronous capture and emit traits with RAII grab release and pre-stage `RawGuard`.
+- **`apps/omniput`**: CLI binary (`omniput config check <files...>`).
+- **`tmtroot`**: Documentation sources exported to Markdown via `just docs`.
 
 ## Principles
 
