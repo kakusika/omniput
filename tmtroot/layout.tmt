@@ -12,5 +12,5 @@
 
 -@file(default.nix)   | このリポジトリのflake出力（まだパッケージは無い）
 -@file(base.nix)      | 共通（catasto）
--@file(dev.nix)       | 共通（catasto）
+-@file(dev.nix)       | 開発シェル（protoc を足すため、catasto の管理から外した）
 -@file(formatter.nix) | 共通（catasto）

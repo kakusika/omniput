@@ -53,6 +53,10 @@ Read the root `README.md` first, then @file(tmtroot/architecture.tmt) before any
 
 Read `CONTRIBUTING.md` for the contribution workflow, commit conventions, and verification steps.
 
+==[ Relationship to `tomet` ]
+
+omniput's configuration is cotomet (`.ctmt`), read and written through the `tomet` crates. `tomet` is a dependency, never a target: nothing in this repository edits its source. A gap in what `tomet` offers (for example, editing a `.ctmt` file without losing comments or ordering) is a feature request against that repository, filed and waited on -- not worked around here.
+
 ==[ Language ]
 
 Write all code comments in English. Do not use Japanese in code.

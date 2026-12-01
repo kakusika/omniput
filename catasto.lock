@@ -64,15 +64,6 @@
       },
       "commit": "a98d630f79fd92920b76e852d7b5b5ede356a245"
     },
-    "nix/dev.nix": {
-      "sha256": "8e2271d3854edc01cf087d35733e6fb5bdbcd3ecabb6aa4455ce410ccd90feeb",
-      "source": {
-        "git": "https://github.com/kakusika/commonfiles.git",
-        "rev": "main",
-        "path": "origiri/nix/dev.nix"
-      },
-      "commit": "a98d630f79fd92920b76e852d7b5b5ede356a245"
-    },
     "nix/formatter.nix": {
       "sha256": "988d93a52b73f9ed46649acf7932c3c163c127f22c66c15d9fa2924e7fd6c31b",
       "source": {

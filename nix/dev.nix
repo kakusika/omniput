@@ -33,6 +33,7 @@ mkShell rec {
     pkg-config
     cmake
     ninja
+    protobuf # protoc, for prost-build
     llvmPackages.libclang
     python3
     uv
