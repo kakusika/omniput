@@ -8,9 +8,11 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-memfd = "0.6.6"
 omniput-backend.workspace = true
 omniput-proto.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+memfd = "0.6.6"
 rustix = { version = "1.1.6", features = ["event"] }
 thiserror.workspace = true
 wayland-client = "0.31.15"

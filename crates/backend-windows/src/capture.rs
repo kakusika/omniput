@@ -1,0 +1,681 @@
+//! Synchronous Windows capture backend (`EdgeMonitor` + `CaptureBackend`).
+//!
+//! Spawns one dedicated OS thread running a Win32 message loop that owns:
+//! - `WH_KEYBOARD_LL` and `WH_MOUSE_LL` (suppressing local input when grabbed,
+//!   ignoring injected events, and copying events into a lock-free ring buffer
+//!   without blocking or allocating);
+//! - Raw Input (`RegisterRawInputDevices`, `RIDEV_INPUTSINK`) for
+//!   unaccelerated relative mouse deltas (`WM_INPUT`);
+//! - A 1×1 topmost layered tool window + `ClipCursor` + `SetCursor(NULL)` on
+//!   `WM_SETCURSOR` for cursor confinement and hiding while grabbed.
+
+use std::cell::Cell;
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use omniput_backend::{
+    CaptureBackend, CaptureSession, Edge, EdgeHit, EdgeMonitor, GrabGuard, GrabRelease,
+};
+use omniput_proto::{ButtonCode, Event, KeyState};
+
+use crate::error::WindowsError;
+use crate::geometry::{EdgeTracker, MonitorRect, confinement_origin, inward_nudge_point};
+use crate::ring::{HookEventRing, RawHookEvent};
+use crate::scancode::ll_hook_to_evdev;
+use crate::state::{AbsoluteMotionTracker, EvdevBitset};
+use crate::sys::{
+    self, CaptureEventSink, WM_APP_GRAB, WM_APP_QUIT, WM_APP_RELEASE, WinEvent, WindowHandle,
+};
+
+const DEFAULT_RETRIGGER_COOLDOWN: Duration = Duration::from_millis(250);
+const DEFAULT_UNLOCK_NUDGE_PX: i32 = 8;
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+const HOOK_LOSS_RAW_MOUSE_THRESHOLD: u32 = 16;
+const HOOK_LOSS_RAW_KBD_THRESHOLD: u32 = 4;
+const HOOK_LOSS_SILENCE_MS: u64 = 100;
+
+/// Configuration for [`WindowsCaptureBackend`].
+#[derive(Debug, Clone, Copy)]
+pub struct WindowsCaptureConfig {
+    /// Minimum post-release cooldown before the same outer edge can re-trigger.
+    pub retrigger_cooldown: Duration,
+    /// Distance in physical pixels nudged inward on grab release (`SetCursorPos`).
+    pub unlock_nudge_px: i32,
+}
+
+impl Default for WindowsCaptureConfig {
+    fn default() -> Self {
+        Self {
+            retrigger_cooldown: DEFAULT_RETRIGGER_COOLDOWN,
+            unlock_nudge_px: DEFAULT_UNLOCK_NUDGE_PX,
+        }
+    }
+}
+
+struct SharedCaptureState {
+    ring: HookEventRing,
+    wake_event: WinEvent,
+    ack_event: WinEvent,
+    start: Instant,
+
+    grabbed: AtomicBool,
+    hook_lost: AtomicBool,
+    reinstall_needed: AtomicBool,
+    thread_exited: AtomicBool,
+
+    raw_mouse_since_hook: AtomicU32,
+    raw_kbd_since_hook: AtomicU32,
+    last_mouse_hook_ms: AtomicU64,
+    last_kbd_hook_ms: AtomicU64,
+
+    cmd_x: AtomicI32,
+    cmd_y: AtomicI32,
+    cmd_has_nudge: AtomicBool,
+    cmd_ok: AtomicBool,
+    abs_span_w: AtomicI32,
+    abs_span_h: AtomicI32,
+
+    abs_tracker: ThreadUnsafeCellGuard,
+}
+
+/// Safe single-thread-accessed wrapper around [`AbsoluteMotionTracker`] used
+/// exclusively inside `WM_INPUT` on the hook thread (`Mutex::try_lock` never
+/// blocks because only the hook thread touches it).
+struct ThreadUnsafeCellGuard(Mutex<AbsoluteMotionTracker>);
+
+impl ThreadUnsafeCellGuard {
+    fn new() -> Self {
+        Self(Mutex::new(AbsoluteMotionTracker::new()))
+    }
+
+    fn reset(&self) {
+        if let Ok(mut g) = self.0.try_lock() {
+            g.reset();
+        }
+    }
+
+    fn push_abs(&self, ax: i32, ay: i32, w: i32, h: i32) -> (i32, i32) {
+        match self.0.try_lock() {
+            Ok(mut g) => g.push_absolute(ax, ay, w, h),
+            Err(_) => (0, 0),
+        }
+    }
+}
+
+impl SharedCaptureState {
+    fn elapsed_ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+
+    fn push_and_wake(&self, ev: RawHookEvent) {
+        if let Ok(became_non_empty) = self.ring.push(ev)
+            && became_non_empty
+        {
+            self.wake_event.signal();
+        }
+    }
+}
+
+impl CaptureEventSink for SharedCaptureState {
+    fn on_ll_key(&self, scan: u32, flags: u32, vk: u32, pressed: bool) -> bool {
+        self.raw_kbd_since_hook.store(0, Ordering::Relaxed);
+        self.last_kbd_hook_ms
+            .store(self.elapsed_ms(), Ordering::Relaxed);
+
+        if !self.grabbed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.push_and_wake(RawHookEvent::Key {
+            scan,
+            flags,
+            vk,
+            pressed,
+        });
+        true
+    }
+
+    fn on_ll_mouse_move(&self, x: i32, y: i32) -> bool {
+        self.raw_mouse_since_hook.store(0, Ordering::Relaxed);
+        self.last_mouse_hook_ms
+            .store(self.elapsed_ms(), Ordering::Relaxed);
+
+        if self.grabbed.load(Ordering::Acquire) {
+            // While grabbed, motion deltas come from Raw Input (WM_INPUT), and
+            // WH_MOUSE_LL suppresses local pointer movement.
+            return true;
+        }
+        self.push_and_wake(RawHookEvent::MouseMove { x, y });
+        false
+    }
+
+    fn on_ll_mouse_button(&self, button: ButtonCode, pressed: bool) -> bool {
+        self.raw_mouse_since_hook.store(0, Ordering::Relaxed);
+        self.last_mouse_hook_ms
+            .store(self.elapsed_ms(), Ordering::Relaxed);
+
+        if !self.grabbed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.push_and_wake(RawHookEvent::MouseButton {
+            button,
+            state: if pressed {
+                KeyState::Press
+            } else {
+                KeyState::Release
+            },
+        });
+        true
+    }
+
+    fn on_ll_mouse_wheel(&self, vertical: i32, horizontal: i32) -> bool {
+        self.raw_mouse_since_hook.store(0, Ordering::Relaxed);
+        self.last_mouse_hook_ms
+            .store(self.elapsed_ms(), Ordering::Relaxed);
+
+        if !self.grabbed.load(Ordering::Acquire) {
+            return false;
+        }
+        if vertical != 0 || horizontal != 0 {
+            self.push_and_wake(RawHookEvent::MouseWheel {
+                vertical,
+                horizontal,
+            });
+        }
+        true
+    }
+
+    fn on_raw_mouse(&self, hdevice_nonzero: bool, is_absolute: bool, dx: i32, dy: i32) {
+        if hdevice_nonzero {
+            let count = self.raw_mouse_since_hook.fetch_add(1, Ordering::Relaxed) + 1;
+            let now_ms = self.elapsed_ms();
+            let last_ms = self.last_mouse_hook_ms.load(Ordering::Relaxed);
+            if count >= HOOK_LOSS_RAW_MOUSE_THRESHOLD
+                && now_ms.saturating_sub(last_ms) >= HOOK_LOSS_SILENCE_MS
+            {
+                if self.grabbed.load(Ordering::Acquire) {
+                    if !self.hook_lost.swap(true, Ordering::AcqRel) {
+                        self.push_and_wake(RawHookEvent::HookLost);
+                    }
+                } else {
+                    self.raw_mouse_since_hook.store(0, Ordering::Relaxed);
+                    self.reinstall_needed.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        if !hdevice_nonzero || !self.grabbed.load(Ordering::Acquire) {
+            return;
+        }
+
+        let (rdx, rdy) = if is_absolute {
+            let w = self.abs_span_w.load(Ordering::Relaxed);
+            let h = self.abs_span_h.load(Ordering::Relaxed);
+            self.abs_tracker.push_abs(dx, dy, w, h)
+        } else {
+            (dx, dy)
+        };
+
+        if rdx != 0 || rdy != 0 {
+            self.push_and_wake(RawHookEvent::RawMotion { dx: rdx, dy: rdy });
+        }
+    }
+
+    fn on_raw_keyboard(&self, hdevice_nonzero: bool) {
+        if !hdevice_nonzero {
+            return;
+        }
+        let count = self.raw_kbd_since_hook.fetch_add(1, Ordering::Relaxed) + 1;
+        let now_ms = self.elapsed_ms();
+        let last_ms = self.last_kbd_hook_ms.load(Ordering::Relaxed);
+        if count >= HOOK_LOSS_RAW_KBD_THRESHOLD
+            && now_ms.saturating_sub(last_ms) >= HOOK_LOSS_SILENCE_MS
+        {
+            if self.grabbed.load(Ordering::Acquire) {
+                if !self.hook_lost.swap(true, Ordering::AcqRel) {
+                    self.push_and_wake(RawHookEvent::HookLost);
+                }
+            } else {
+                self.raw_kbd_since_hook.store(0, Ordering::Relaxed);
+                self.reinstall_needed.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn on_display_changed(&self) {
+        self.push_and_wake(RawHookEvent::DisplayChanged);
+    }
+
+    fn is_grabbed(&self) -> bool {
+        self.grabbed.load(Ordering::Acquire)
+    }
+
+    fn take_grab_request(&self) -> (i32, i32) {
+        self.abs_tracker.reset();
+        self.hook_lost.store(false, Ordering::Release);
+        self.raw_mouse_since_hook.store(0, Ordering::Relaxed);
+        self.raw_kbd_since_hook.store(0, Ordering::Relaxed);
+        let now_ms = self.elapsed_ms();
+        self.last_mouse_hook_ms.store(now_ms, Ordering::Relaxed);
+        self.last_kbd_hook_ms.store(now_ms, Ordering::Relaxed);
+        // Mark grabbed before ShowWindow/SetWindowPos so synchronous WM_SETCURSOR sees it.
+        self.grabbed.store(true, Ordering::Release);
+        (
+            self.cmd_x.load(Ordering::Acquire),
+            self.cmd_y.load(Ordering::Acquire),
+        )
+    }
+
+    fn take_release_request(&self) -> Option<(i32, i32)> {
+        self.grabbed.store(false, Ordering::Release);
+        self.abs_tracker.reset();
+        if self.cmd_has_nudge.load(Ordering::Acquire) {
+            Some((
+                self.cmd_x.load(Ordering::Acquire),
+                self.cmd_y.load(Ordering::Acquire),
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn complete_command(&self, ok: bool) {
+        if !ok {
+            self.grabbed.store(false, Ordering::Release);
+        }
+        self.cmd_ok.store(ok, Ordering::Release);
+        self.ack_event.signal();
+    }
+
+    fn take_hook_reinstall_needed(&self) -> bool {
+        self.reinstall_needed.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// Synchronous Windows capture backend implementing [`EdgeMonitor`] and
+/// [`CaptureBackend`].
+///
+/// `!Send` / `!Sync` by design (per `omniput-backend`'s single-thread
+/// ownership model) while internally owning a dedicated Win32 message-loop
+/// thread so low-level hooks never stall on downstream callbacks.
+pub struct WindowsCaptureBackend {
+    config: WindowsCaptureConfig,
+    shared: Arc<SharedCaptureState>,
+    window: WindowHandle,
+    thread: Option<JoinHandle<()>>,
+    monitors: Vec<MonitorRect>,
+    edge_tracker: EdgeTracker,
+    held_captured_keys: EvdevBitset,
+    _not_send: std::marker::PhantomData<Cell<()>>,
+}
+
+impl WindowsCaptureBackend {
+    /// Spawns the dedicated Win32 hook/Raw-Input thread, registers hooks and
+    /// Raw Input sinks, and enumerates current monitors.
+    pub fn connect(config: WindowsCaptureConfig) -> Result<Self, WindowsError> {
+        sys::enable_per_monitor_dpi();
+
+        let shared = Arc::new(SharedCaptureState {
+            ring: HookEventRing::new(),
+            wake_event: WinEvent::new_auto_reset()?,
+            ack_event: WinEvent::new_auto_reset()?,
+            start: Instant::now(),
+            grabbed: AtomicBool::new(false),
+            hook_lost: AtomicBool::new(false),
+            reinstall_needed: AtomicBool::new(false),
+            thread_exited: AtomicBool::new(false),
+            raw_mouse_since_hook: AtomicU32::new(0),
+            raw_kbd_since_hook: AtomicU32::new(0),
+            last_mouse_hook_ms: AtomicU64::new(0),
+            last_kbd_hook_ms: AtomicU64::new(0),
+            cmd_x: AtomicI32::new(0),
+            cmd_y: AtomicI32::new(0),
+            cmd_has_nudge: AtomicBool::new(false),
+            cmd_ok: AtomicBool::new(false),
+            abs_span_w: AtomicI32::new(1920),
+            abs_span_h: AtomicI32::new(1080),
+            abs_tracker: ThreadUnsafeCellGuard::new(),
+        });
+
+        let mut monitors = Vec::with_capacity(8);
+        sys::enumerate_monitors(&mut monitors)?;
+        Self::update_abs_span(&shared, &monitors);
+
+        let startup_event = Arc::new(WinEvent::new_auto_reset()?);
+        let startup_res = Arc::new(Mutex::new(None));
+
+        let thread_shared = Arc::clone(&shared);
+        let thread_startup_ev = Arc::clone(&startup_event);
+        let thread_startup_res = Arc::clone(&startup_res);
+
+        let handle = std::thread::Builder::new()
+            .name("omniput-win-capture".to_owned())
+            .spawn(move || {
+                let sink: Arc<dyn CaptureEventSink> = Arc::clone(&thread_shared) as _;
+                let _ = sys::run_capture_message_loop(sink, |res| {
+                    if let Ok(mut guard) = thread_startup_res.lock() {
+                        *guard = Some(res);
+                    }
+                    thread_startup_ev.signal();
+                });
+                thread_shared.thread_exited.store(true, Ordering::Release);
+                thread_shared.wake_event.signal();
+                thread_shared.ack_event.signal();
+            })?;
+
+        let _ = startup_event.wait(None);
+        let window = match startup_res.lock().ok().and_then(|mut g| g.take()) {
+            Some(Ok(hwnd)) => hwnd,
+            Some(Err(err)) => {
+                let _ = handle.join();
+                return Err(err);
+            }
+            None => {
+                let _ = handle.join();
+                return Err(WindowsError::ThreadExited);
+            }
+        };
+
+        Ok(Self {
+            config,
+            shared,
+            window,
+            thread: Some(handle),
+            monitors,
+            edge_tracker: EdgeTracker::new(config.retrigger_cooldown),
+            held_captured_keys: EvdevBitset::new(),
+            _not_send: std::marker::PhantomData,
+        })
+    }
+
+    /// Returns a snapshot of currently detected physical monitor rectangles.
+    #[must_use]
+    pub fn monitors(&self) -> &[MonitorRect] {
+        &self.monitors
+    }
+
+    fn update_abs_span(shared: &SharedCaptureState, monitors: &[MonitorRect]) {
+        if monitors.is_empty() {
+            return;
+        }
+        let min_x = monitors.iter().map(|m| m.left).min().unwrap_or(0);
+        let max_x = monitors.iter().map(|m| m.right).max().unwrap_or(1920);
+        let min_y = monitors.iter().map(|m| m.top).min().unwrap_or(0);
+        let max_y = monitors.iter().map(|m| m.bottom).max().unwrap_or(1080);
+        shared
+            .abs_span_w
+            .store((max_x - min_x).max(1), Ordering::Release);
+        shared
+            .abs_span_h
+            .store((max_y - min_y).max(1), Ordering::Release);
+    }
+
+    fn refresh_monitors(&mut self) -> Result<(), WindowsError> {
+        sys::enumerate_monitors(&mut self.monitors)?;
+        Self::update_abs_span(&self.shared, &self.monitors);
+        Ok(())
+    }
+
+    fn release_grab_internal(&mut self) {
+        let hit = self.edge_tracker.take_last_hit();
+        let nudge =
+            hit.and_then(|h| inward_nudge_point(&self.monitors, h, self.config.unlock_nudge_px));
+
+        match nudge {
+            Some((nx, ny)) => {
+                self.shared.cmd_x.store(nx, Ordering::Release);
+                self.shared.cmd_y.store(ny, Ordering::Release);
+                self.shared.cmd_has_nudge.store(true, Ordering::Release);
+            }
+            None => {
+                self.shared.cmd_has_nudge.store(false, Ordering::Release);
+            }
+        }
+
+        if !self.shared.thread_exited.load(Ordering::Acquire)
+            && self.window.post_command(WM_APP_RELEASE).is_ok()
+        {
+            let _ = self.shared.ack_event.wait(Some(COMMAND_TIMEOUT));
+        } else {
+            self.shared.grabbed.store(false, Ordering::Release);
+        }
+
+        self.held_captured_keys.clear();
+        self.shared.ring.clear();
+        self.edge_tracker.arm_retrigger_guard(hit, Instant::now());
+    }
+}
+
+impl Drop for WindowsCaptureBackend {
+    fn drop(&mut self) {
+        if self.shared.grabbed.load(Ordering::Acquire) {
+            self.release_grab_internal();
+        }
+        if !self.shared.thread_exited.load(Ordering::Acquire) {
+            let _ = self.window.post_command(WM_APP_QUIT);
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl EdgeMonitor for WindowsCaptureBackend {
+    type Error = WindowsError;
+
+    fn set_monitored_edges(&mut self, edges: &[Edge]) -> Result<(), Self::Error> {
+        self.edge_tracker.set_monitored_edges(edges);
+        Ok(())
+    }
+
+    fn dispatch_edges(
+        &mut self,
+        timeout: Option<Duration>,
+        on_hit: &mut dyn FnMut(EdgeHit) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>, Self::Error> {
+        let deadline = timeout.map(|d| Instant::now() + d);
+
+        loop {
+            if self.shared.thread_exited.load(Ordering::Acquire) {
+                return Err(WindowsError::ThreadExited);
+            }
+
+            while let Some(raw) = self.shared.ring.pop() {
+                match raw {
+                    RawHookEvent::MouseMove { x, y } => {
+                        if let Some(hit) =
+                            self.edge_tracker
+                                .on_pointer_move(&self.monitors, x, y, Instant::now())
+                            && on_hit(hit).is_break()
+                        {
+                            return Ok(ControlFlow::Break(()));
+                        }
+                    }
+                    RawHookEvent::DisplayChanged => {
+                        self.refresh_monitors()?;
+                    }
+                    _ => {}
+                }
+            }
+
+            let wait_dur = match deadline {
+                None => None,
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                    Some(rem)
+                }
+            };
+
+            if !self.shared.wake_event.wait(wait_dur)? {
+                return Ok(ControlFlow::Continue(()));
+            }
+        }
+    }
+}
+
+impl CaptureBackend for WindowsCaptureBackend {
+    type Error = WindowsError;
+    type Session<'a>
+        = WindowsCaptureSession<'a>
+    where
+        Self: 'a;
+
+    fn grab(&mut self) -> Result<GrabGuard<Self::Session<'_>>, Self::Error> {
+        if self.shared.thread_exited.load(Ordering::Acquire) {
+            return Err(WindowsError::ThreadExited);
+        }
+
+        let (px, py) = sys::cursor_pos().unwrap_or((0, 0));
+        let (cx, cy) = confinement_origin(&self.monitors, px, py);
+
+        self.held_captured_keys.clear();
+        self.shared.ring.clear();
+        self.shared.cmd_x.store(cx, Ordering::Release);
+        self.shared.cmd_y.store(cy, Ordering::Release);
+
+        let mut guard = GrabGuard::new(WindowsCaptureSession {
+            backend: self,
+            released: false,
+        });
+
+        {
+            let backend = &*guard.session_mut().backend;
+            backend.window.post_command(WM_APP_GRAB)?;
+            let acked = backend.shared.ack_event.wait(Some(COMMAND_TIMEOUT))?;
+            if !acked {
+                return Err(WindowsError::ThreadExited);
+            }
+            if !backend.shared.cmd_ok.load(Ordering::Acquire) {
+                return Err(WindowsError::Win32 {
+                    api: "ClipCursor/SetWindowPos",
+                    source: std::io::Error::last_os_error(),
+                });
+            }
+        }
+
+        Ok(guard)
+    }
+}
+
+/// Active grabbed Windows capture session owned by [`GrabGuard`].
+pub struct WindowsCaptureSession<'a> {
+    backend: &'a mut WindowsCaptureBackend,
+    released: bool,
+}
+
+impl GrabRelease for WindowsCaptureSession<'_> {
+    fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        self.backend.release_grab_internal();
+    }
+}
+
+impl CaptureSession for WindowsCaptureSession<'_> {
+    type Error = WindowsError;
+
+    fn dispatch_raw(
+        &mut self,
+        timeout: Option<Duration>,
+        on_raw: &mut dyn FnMut(Event) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>, Self::Error> {
+        let deadline = timeout.map(|d| Instant::now() + d);
+
+        loop {
+            if self.backend.shared.thread_exited.load(Ordering::Acquire) {
+                return Err(WindowsError::ThreadExited);
+            }
+            if self.backend.shared.hook_lost.load(Ordering::Acquire) {
+                return Err(WindowsError::HookLost);
+            }
+
+            while let Some(raw) = self.backend.shared.ring.pop() {
+                match raw {
+                    RawHookEvent::HookLost => {
+                        return Err(WindowsError::HookLost);
+                    }
+                    RawHookEvent::DisplayChanged => {
+                        self.backend.refresh_monitors()?;
+                    }
+                    RawHookEvent::RawMotion { dx, dy } => {
+                        if on_raw(Event::PointerMotion { dx, dy }).is_break() {
+                            return Ok(ControlFlow::Break(()));
+                        }
+                    }
+                    RawHookEvent::MouseButton { button, state } => {
+                        if on_raw(Event::Button {
+                            code: button,
+                            state,
+                        })
+                        .is_break()
+                        {
+                            return Ok(ControlFlow::Break(()));
+                        }
+                    }
+                    RawHookEvent::MouseWheel {
+                        vertical,
+                        horizontal,
+                    } => {
+                        if on_raw(Event::Scroll {
+                            vertical,
+                            horizontal,
+                        })
+                        .is_break()
+                        {
+                            return Ok(ControlFlow::Break(()));
+                        }
+                    }
+                    RawHookEvent::Key {
+                        scan,
+                        flags,
+                        vk,
+                        pressed,
+                    } => {
+                        if let Some(code) = ll_hook_to_evdev(scan, flags, vk) {
+                            let should_emit = if pressed {
+                                // Suppress Windows typematic repeat while key is already held.
+                                self.backend.held_captured_keys.insert(code.raw())
+                            } else {
+                                self.backend.held_captured_keys.remove(code.raw());
+                                true
+                            };
+                            if should_emit {
+                                let state = if pressed {
+                                    KeyState::Press
+                                } else {
+                                    KeyState::Release
+                                };
+                                if on_raw(Event::Key { code, state }).is_break() {
+                                    return Ok(ControlFlow::Break(()));
+                                }
+                            }
+                        }
+                    }
+                    RawHookEvent::MouseMove { .. } => {}
+                }
+            }
+
+            let wait_dur = match deadline {
+                None => None,
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                    Some(rem)
+                }
+            };
+
+            if !self.backend.shared.wake_event.wait(wait_dur)? {
+                return Ok(ControlFlow::Continue(()));
+            }
+        }
+    }
+}

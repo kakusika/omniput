@@ -6,7 +6,7 @@ Share keyboard, mouse and sound between Linux and Windows PCs, and remap any inp
 
 ## Status
 
-Early workspace: shared protocol, configuration types, remap engine, backend traits, Wayland/wlroots capture & emit backend, and `omniput config check` CLI. The architecture design lives in `tmtroot/architecture.tmt`.
+Early workspace: shared protocol, configuration types, remap engine, backend traits, Wayland/wlroots and Windows capture & emit backends, and `omniput config check` CLI. The architecture design lives in `tmtroot/architecture.tmt`.
 
 ## Repository layout
 
@@ -15,6 +15,7 @@ Early workspace: shared protocol, configuration types, remap engine, backend tra
 - **`crates/remap-engine`**: Pure `Stage` trait, panic-isolating `StageChain` runner, and `remap`/`swap`/`map` stages.
 - **`crates/backend`**: Synchronous edge-monitor, capture, and emit traits with RAII grab release and pre-stage `RawGuard`.
 - **`crates/backend-wayland`**: Wayland / wlroots (Hyprland) synchronous capture and virtual-input emit backend.
+- **`crates/backend-windows`**: Windows low-level hook / Raw Input capture and `SendInput` emit backend.
 - **`apps/omniput`**: CLI binary (`omniput config check <files...>`).
 - **`tmtroot`**: Documentation sources exported to Markdown via `just docs`.
 

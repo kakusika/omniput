@@ -78,15 +78,23 @@
 //!   buffers use `memfd::MemfdOptions`. Thus `unsafe_code = "forbid"` applies
 //!   across the entire crate.
 
+#[cfg(target_os = "linux")]
 pub mod capture;
+#[cfg(target_os = "linux")]
 pub mod emit;
+#[cfg(target_os = "linux")]
 pub mod error;
+#[cfg(target_os = "linux")]
 pub mod keymap;
 pub mod math;
+#[cfg(target_os = "linux")]
 pub mod wayland_util;
 
+#[cfg(target_os = "linux")]
 pub use capture::{
     OutputInfo, StripAppearance, WaylandCaptureBackend, WaylandCaptureConfig, WaylandCaptureSession,
 };
+#[cfg(target_os = "linux")]
 pub use emit::WaylandEmitBackend;
+#[cfg(target_os = "linux")]
 pub use error::WaylandError;
