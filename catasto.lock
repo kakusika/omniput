@@ -1,0 +1,131 @@
+{
+  "version": 1,
+  "files": {
+    ".editorconfig": {
+      "sha256": "5905dca3fa2cc3bad014497c9e19f5dcfe8544d3047e725664f8e23ad4cd90f9",
+      "source": {
+        "git": "https://github.com/kakusika/commonfiles.git",
+        "rev": "main",
+        "path": "origiri/.editorconfig"
+      },
+      "commit": "a98d630f79fd92920b76e852d7b5b5ede356a245"
+    },
+    ".envrc": {
+      "sha256": "3c8bdb9d52dd4e7440a504e0f43bb3a1929c06f8f4f2d4d7ef41baab974e39e2",
+      "source": {
+        "git": "https://github.com/kakusika/commonfiles.git",
+        "rev": "main",
+        "path": "origiri/.envrc"
+      },
+      "commit": "a98d630f79fd92920b76e852d7b5b5ede356a245"
+    },
+    ".gitattributes": {
+      "sha256": "2c4d2530e6c2f455de09b135a57ea1ec71790ccffaa4eadcdd4643ee466d76c3",
+      "source": {
+        "git": "https://github.com/kakusika/commonfiles.git",
+        "rev": "main",
+        "path": "origiri/.gitattributes"
+      },
+      "commit": "a98d630f79fd92920b76e852d7b5b5ede356a245"
+    },
+    ".gitignore": {
+      "sha256": "e6ada6bca95b50919b24819d7b27e94c86fa635489a75a3225ff55f14fb427b9",
+      "source": {
+        "git": "https://github.com/kakusika/commonfiles.git",
+        "rev": "main",
+        "path": "origiri/.gitignore"
+      },
+      "commit": "a98d630f79fd92920b76e852d7b5b5ede356a245"
+    },
+    "CLAUDE.md": {
+      "sha256": "336cc4fbf19beaada7ccf9986414fa91851a8d7a07dfb3ccbe800a69eed0ab49",
+      "source": {
+        "git": "https://github.com/kakusika/commonfiles.git",
+        "rev": "main",
+        "path": "origiri/CLAUDE.md"
+      },
+      "commit": "a98d630f79fd92920b76e852d7b5b5ede356a245"
+    },
+    "flake.nix": {
+      "sha256": "47def10a873289c5cba137fcc64959b09c17c67ea0c8aa54bdae1d32c50553d7",
+      "source": {
+        "git": "https://github.com/kakusika/commonfiles.git",
+        "rev": "main",
+        "path": "origiri/flake.nix"
+      },
+      "commit": "a98d630f79fd92920b76e852d7b5b5ede356a245"
+    },
+    "nix/base.nix": {
+      "sha256": "370d6d3db459ca243ce6916496fb057b3fc8bb23dc96b2f219127827275d0426",
+      "source": {
+        "git": "https://github.com/kakusika/commonfiles.git",
+        "rev": "main",
+        "path": "origiri/nix/base.nix"
+      },
+      "commit": "a98d630f79fd92920b76e852d7b5b5ede356a245"
+    },
+    "nix/dev.nix": {
+      "sha256": "8e2271d3854edc01cf087d35733e6fb5bdbcd3ecabb6aa4455ce410ccd90feeb",
+      "source": {
+        "git": "https://github.com/kakusika/commonfiles.git",
+        "rev": "main",
+        "path": "origiri/nix/dev.nix"
+      },
+      "commit": "a98d630f79fd92920b76e852d7b5b5ede356a245"
+    },
+    "nix/formatter.nix": {
+      "sha256": "988d93a52b73f9ed46649acf7932c3c163c127f22c66c15d9fa2924e7fd6c31b",
+      "source": {
+        "git": "https://github.com/kakusika/commonfiles.git",
+        "rev": "main",
+        "path": "origiri/nix/formatter.nix"
+      },
+      "commit": "a98d630f79fd92920b76e852d7b5b5ede356a245"
+    },
+    "tmtroot/schema/catasto@0.1.0.blueprint.ctmt": {
+      "sha256": "4e723aac057079cf32c49321320ff85c7e5ff02b261b061c9a563370271bf306",
+      "source": {
+        "git": "https://github.com/tomet-lang/fs-catasto.git",
+        "rev": "main",
+        "path": "tmtroot/schema/catasto@0.1.0.blueprint.ctmt"
+      },
+      "commit": "eb28aacc196c30f9ae45e20fabaf123da3267442"
+    },
+    "tmtroot/schema/catasto@0.1.0.vocabulary.tmt": {
+      "sha256": "5286fd67b4df2e7629ccd70ae12b1156e97a5870abfbc025678e9c2fe52c4d17",
+      "source": {
+        "git": "https://github.com/tomet-lang/fs-catasto.git",
+        "rev": "main",
+        "path": "tmtroot/schema/catasto@0.1.0.vocabulary.tmt"
+      },
+      "commit": "eb28aacc196c30f9ae45e20fabaf123da3267442"
+    },
+    "tmtroot/schema/rust@0.1.0.vocabulary.tmt": {
+      "sha256": "a34a84db3416f5647ad877ba312973c42a8240adc17c73cc6841121d0c1acd02",
+      "source": {
+        "git": "https://github.com/tomet-lang/vocabularies.git",
+        "rev": "main",
+        "path": "vocabularies/rust/rust@0.1.0.vocabulary.tmt"
+      },
+      "commit": "373d3b5ba079666d9af19250c0c05d198b723330"
+    },
+    "tmtroot/schema/writ@0.1.0.vocabulary.tmt": {
+      "sha256": "65273b2ab397a2261ef9932c7a4bc3620c36e08dd7a2e3fd546851fca17e37da",
+      "source": {
+        "git": "https://github.com/tomet-lang/vocabularies.git",
+        "rev": "main",
+        "path": "vocabularies/writ/writ@0.1.0.vocabulary.tmt"
+      },
+      "commit": "373d3b5ba079666d9af19250c0c05d198b723330"
+    },
+    "vault.config.tmt": {
+      "sha256": "ca3fb1f45095af0d726a5cbfd15928ed728b201e9989889dc1b9638a5b86a84d",
+      "source": {
+        "git": "https://github.com/kakusika/commonfiles.git",
+        "rev": "main",
+        "path": "origiri/vault.config.tmt"
+      },
+      "commit": "a98d630f79fd92920b76e852d7b5b5ede356a245"
+    }
+  }
+}

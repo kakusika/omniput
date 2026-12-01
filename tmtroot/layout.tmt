@@ -1,0 +1,16 @@
+=@dir(tmtroot)
+
+-@dir(schema)          | Tometの設定ファイル（catastoが管理する）
+-@file(architecture.tmt) | 全体の設計メモ。決まったこと、その理由、まだ決まっていないこと。
+-@dir(dev)             | 開発用メモ（必要になったら作る）
+  -@dir(design)        | ユーザー体験をどうしたいか、なぜそうしたかの意図。
+  -@dir(plans)         | 実装計画書。目的、制約、選択肢、決定、手順を書く。実装が済んだら、残すべき内容をコードのdocコメントへ移して閉じる。
+  -@dir(dropped)       | 不採用にした決定を、理由とともに記録する。
+-@dir(generated)       | 自動生成されたドキュメントは全てここに集約する。
+
+=@dir(nix)
+
+-@file(default.nix)   | このリポジトリのflake出力（まだパッケージは無い）
+-@file(base.nix)      | 共通（catasto）
+-@file(dev.nix)       | 共通（catasto）
+-@file(formatter.nix) | 共通（catasto）
