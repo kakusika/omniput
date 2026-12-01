@@ -14,6 +14,15 @@
 //!   [`CaptureSession::dispatch_raw`] and [`EmitBackend::emit`] must never
 //!   allocate on the heap, wait on the network, block on locks, or log/persist
 //!   which keys the user presses.
+//! - **Edge monitoring while ungrabbed:** [`EdgeMonitor`] reports pointer
+//!   entries on configured screen edges ([`EdgeHit`]) while input focus is
+//!   local, without grabbing input or emitting [`Event`] values. It is a
+//!   separate trait from [`CaptureBackend`] because some configurations combine
+//!   both roles on one backend (Wayland layer-shell, Windows hooks), whereas
+//!   Linux `inputd` pairs an evdev [`CaptureBackend`] with a Wayland
+//!   layer-shell [`EdgeMonitor`]. On unified backends, [`CaptureBackend::grab`]
+//!   holds `&mut self` inside [`GrabGuard`], statically preventing concurrent
+//!   edge monitoring during an active grab.
 //! - **Guaranteed grab release on drop:** [`CaptureBackend::grab`] returns a
 //!   [`GrabGuard`] wrapping a [`CaptureSession`] that implements
 //!   [`GrabRelease`]. Dropping [`GrabGuard`] unconditionally releases the
@@ -33,6 +42,55 @@ use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use omniput_proto::Event;
+
+/// Screen edge along which a remote peer screen may be arranged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Edge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// Pointer entry notification on a monitored screen edge while ungrabbed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EdgeHit {
+    /// Edge that the pointer entered.
+    pub edge: Edge,
+    /// Normalized coordinate along the edge in `[0.0, 1.0]`
+    /// (top-to-bottom for [`Edge::Left`]/[`Edge::Right`], left-to-right for
+    /// [`Edge::Top`]/[`Edge::Bottom`]).
+    pub position: f64,
+    /// Backend-assigned output identifier (for example, a Wayland `wl_output`
+    /// global name), or `0` if unknown.
+    pub output_id: u32,
+}
+
+/// Synchronous screen-edge monitor used while input focus is local (ungrabbed).
+///
+/// Implementations watch configured screen edges without grabbing keyboard or
+/// pointer input, reporting [`EdgeHit`] notifications so the core can decide
+/// when to enter a grabbed [`CaptureBackend::grab`] session.
+pub trait EdgeMonitor {
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// Replaces the set of monitored screen edges.
+    ///
+    /// Passing an empty slice disables edge triggers until new edges are set.
+    fn set_monitored_edges(&mut self, edges: &[Edge]) -> Result<(), Self::Error>;
+
+    /// Waits up to `timeout` for pointer entry on any monitored edge and
+    /// synchronously invokes `on_hit` without per-event heap allocation.
+    ///
+    /// Returns `Ok(ControlFlow::Break(()))` if `on_hit` stopped early, or
+    /// `Ok(ControlFlow::Continue(()))` when `timeout` elapsed or pending events
+    /// finished without a break.
+    fn dispatch_edges(
+        &mut self,
+        timeout: Option<Duration>,
+        on_hit: &mut dyn FnMut(EdgeHit) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>, Self::Error>;
+}
 
 /// Verdict returned by [`RawGuard::inspect_raw`] on each unremapped event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,5 +400,104 @@ mod tests {
         assert!(result.is_err());
         assert!(!grabbed.get());
         assert_eq!(release_count.get(), 1);
+    }
+
+    #[test]
+    fn edge_monitor_triggers_grab_and_releases_before_monitoring_resumes() {
+        struct UnifiedMock {
+            edges: Vec<Edge>,
+            pending_hits: Vec<EdgeHit>,
+            events: Vec<Event>,
+            grabbed: Rc<Cell<bool>>,
+            release_count: Rc<Cell<usize>>,
+        }
+
+        impl EdgeMonitor for UnifiedMock {
+            type Error = Infallible;
+
+            fn set_monitored_edges(&mut self, edges: &[Edge]) -> Result<(), Self::Error> {
+                self.edges = edges.to_vec();
+                Ok(())
+            }
+
+            fn dispatch_edges(
+                &mut self,
+                _timeout: Option<Duration>,
+                on_hit: &mut dyn FnMut(EdgeHit) -> ControlFlow<()>,
+            ) -> Result<ControlFlow<()>, Self::Error> {
+                assert!(!self.grabbed.get(), "cannot monitor edges while grabbed");
+                while let Some(hit) = self.pending_hits.pop() {
+                    if self.edges.contains(&hit.edge) && on_hit(hit).is_break() {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                }
+                Ok(ControlFlow::Continue(()))
+            }
+        }
+
+        impl CaptureBackend for UnifiedMock {
+            type Error = Infallible;
+            type Session<'a>
+                = MockSession<'a>
+            where
+                Self: 'a;
+
+            fn grab(&mut self) -> Result<GrabGuard<Self::Session<'_>>, Self::Error> {
+                self.grabbed.set(true);
+                Ok(GrabGuard::new(MockSession {
+                    events: &self.events,
+                    cursor: 0,
+                    grabbed: Rc::clone(&self.grabbed),
+                    release_count: Rc::clone(&self.release_count),
+                }))
+            }
+        }
+
+        let grabbed = Rc::new(Cell::new(false));
+        let release_count = Rc::new(Cell::new(0));
+        let mut backend = UnifiedMock {
+            edges: Vec::new(),
+            pending_hits: vec![EdgeHit {
+                edge: Edge::Right,
+                position: 0.5,
+                output_id: 1,
+            }],
+            events: vec![Event::Key {
+                code: KeyCode::ESC,
+                state: KeyState::Press,
+            }],
+            grabbed: Rc::clone(&grabbed),
+            release_count: Rc::clone(&release_count),
+        };
+
+        backend.set_monitored_edges(&[Edge::Right]).unwrap();
+        let mut hit = None;
+        let flow = backend
+            .dispatch_edges(Some(Duration::from_millis(10)), &mut |h| {
+                hit = Some(h);
+                ControlFlow::Break(())
+            })
+            .unwrap();
+        assert!(flow.is_break());
+        assert_eq!(hit.unwrap().edge, Edge::Right);
+
+        let mut guard = HomeOnEscGuard;
+        let reason = run_guarded(
+            &mut backend,
+            &mut guard,
+            |_| None,
+            |_| ControlFlow::Continue(()),
+            |_| ControlFlow::Continue(()),
+        )
+        .unwrap();
+        assert_eq!(reason, ExitReason::EmergencyHome);
+        assert!(!grabbed.get());
+        assert_eq!(release_count.get(), 1);
+
+        // Resuming edge monitoring after GrabGuard drops succeeds cleanly.
+        let flow = backend
+            .dispatch_edges(Some(Duration::ZERO), &mut |_| ControlFlow::Continue(()))
+            .unwrap();
+        assert!(flow.is_continue());
     }
 }

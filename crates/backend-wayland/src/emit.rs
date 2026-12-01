@@ -1,0 +1,406 @@
+//! Synchronous Wayland input injection backend (`EmitBackend`) built on
+//! `zwlr_virtual_pointer_v1` and `zwp_virtual_keyboard_v1`.
+
+use std::os::unix::io::AsFd;
+use std::time::Instant;
+
+use omniput_backend::EmitBackend;
+use omniput_proto::{ButtonCode, Event, KeyState};
+use wayland_client::protocol::{wl_keyboard, wl_pointer, wl_registry, wl_seat};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
+    zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1,
+};
+use wayland_protocols_wlr::virtual_pointer::v1::client::{
+    zwlr_virtual_pointer_manager_v1, zwlr_virtual_pointer_v1,
+};
+
+use crate::error::WaylandError;
+use crate::keymap::{XkbTracker, create_keymap_memfd, read_keymap_fd};
+use crate::math::{EvdevBitset, ScrollEmitAccumulator};
+use crate::wayland_util::dispatch_nonblocking;
+
+struct EmitState {
+    seat: Option<wl_seat::WlSeat>,
+    virtual_pointer_manager: Option<zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1>,
+    virtual_keyboard_manager: Option<zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1>,
+    seat_keyboard: Option<wl_keyboard::WlKeyboard>,
+    virtual_keyboard: Option<zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1>,
+
+    xkb: XkbTracker,
+    keymap_mirrored_from_seat: bool,
+    held_buttons: EvdevBitset,
+    scroll_acc: ScrollEmitAccumulator,
+    pending_error: Option<WaylandError>,
+}
+
+impl EmitState {
+    fn upload_keymap_to_virtual_keyboard(
+        vk: &zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
+        keymap_str: &str,
+    ) -> Result<(), WaylandError> {
+        let (mfd, total_len) = create_keymap_memfd(keymap_str)?;
+        vk.keymap(
+            wl_keyboard::KeymapFormat::XkbV1 as u32,
+            mfd.as_file().as_fd(),
+            total_len,
+        );
+        Ok(())
+    }
+}
+
+/// Synchronous Wayland input injection backend implementing [`EmitBackend`].
+///
+/// Owns one long-lived `zwlr_virtual_pointer_v1` and one long-lived
+/// `zwp_virtual_keyboard_v1` for the lifetime of the backend, mirroring the
+/// seat's `wl_keyboard::keymap` (and following runtime keymap changes) while
+/// tracking modifier state via `xkbcommon`.
+pub struct WaylandEmitBackend {
+    _conn: Connection,
+    queue: EventQueue<EmitState>,
+    state: EmitState,
+    virtual_pointer: zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
+    virtual_keyboard: zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
+    start: Instant,
+}
+
+impl WaylandEmitBackend {
+    /// Connects to the default Wayland display, binds virtual input managers,
+    /// creates persistent virtual pointer and keyboard devices, and uploads
+    /// the seat's current keymap (or a fallback `"us"` keymap if none was sent).
+    pub fn connect() -> Result<Self, WaylandError> {
+        let conn = Connection::connect_to_env()?;
+        let mut queue: EventQueue<EmitState> = conn.new_event_queue();
+        let qh = queue.handle();
+
+        let fallback_xkb = XkbTracker::new_default()?;
+        let mut state = EmitState {
+            seat: None,
+            virtual_pointer_manager: None,
+            virtual_keyboard_manager: None,
+            seat_keyboard: None,
+            virtual_keyboard: None,
+            xkb: fallback_xkb,
+            keymap_mirrored_from_seat: false,
+            held_buttons: EvdevBitset::new(),
+            scroll_acc: ScrollEmitAccumulator::new(),
+            pending_error: None,
+        };
+
+        let _registry = conn.display().get_registry(&qh, ());
+        queue.roundtrip(&mut state)?;
+
+        let seat = state
+            .seat
+            .clone()
+            .ok_or(WaylandError::MissingGlobal("wl_seat"))?;
+        let vp_mgr = state
+            .virtual_pointer_manager
+            .clone()
+            .ok_or(WaylandError::MissingGlobal(
+                "zwlr_virtual_pointer_manager_v1",
+            ))?;
+        let vk_mgr = state
+            .virtual_keyboard_manager
+            .clone()
+            .ok_or(WaylandError::MissingGlobal(
+                "zwp_virtual_keyboard_manager_v1",
+            ))?;
+
+        let virtual_pointer = vp_mgr.create_virtual_pointer(Some(&seat), &qh, ());
+        let virtual_keyboard = vk_mgr.create_virtual_keyboard(&seat, &qh, ());
+        state.virtual_keyboard = Some(virtual_keyboard.clone());
+
+        // Second roundtrip lets seat capabilities -> wl_keyboard -> keymap arrive.
+        queue.roundtrip(&mut state)?;
+        if let Some(err) = state.pending_error.take() {
+            return Err(err);
+        }
+
+        // If the seat had no physical keyboard keymap yet, upload the fallback
+        // keymap so zwp_virtual_keyboard_v1 never errors with `no_keymap`.
+        if !state.keymap_mirrored_from_seat {
+            EmitState::upload_keymap_to_virtual_keyboard(
+                &virtual_keyboard,
+                state.xkb.keymap_str(),
+            )?;
+            let mods = state.xkb.modifiers();
+            virtual_keyboard.modifiers(mods.depressed, mods.latched, mods.locked, mods.group);
+            queue.flush()?;
+        }
+
+        Ok(Self {
+            _conn: conn,
+            queue,
+            state,
+            virtual_pointer,
+            virtual_keyboard,
+            start: Instant::now(),
+        })
+    }
+
+    /// Returns whether the seat's `wl_keyboard::keymap` has been mirrored.
+    #[must_use]
+    pub fn has_mirrored_seat_keymap(&self) -> bool {
+        self.state.keymap_mirrored_from_seat
+    }
+
+    fn timestamp_ms(&self) -> u32 {
+        self.start.elapsed().as_millis() as u32
+    }
+
+    fn sync_pending_events(&mut self) -> Result<(), WaylandError> {
+        dispatch_nonblocking(&mut self.queue, &mut self.state)?;
+        if let Some(err) = self.state.pending_error.take() {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for WaylandEmitBackend {
+    fn drop(&mut self) {
+        let _ = self.release_all();
+        if let Some(kbd) = self.state.seat_keyboard.take() {
+            kbd.release();
+        }
+        self.virtual_pointer.destroy();
+        self.virtual_keyboard.destroy();
+        let _ = self.queue.flush();
+    }
+}
+
+impl EmitBackend for WaylandEmitBackend {
+    type Error = WaylandError;
+
+    fn emit(&mut self, event: Event) -> Result<(), Self::Error> {
+        self.sync_pending_events()?;
+        let time = self.timestamp_ms();
+
+        match event {
+            Event::Key { code, state } => {
+                if let Some(mods) = self.state.xkb.transition_key(code, state) {
+                    let wl_state = match state {
+                        KeyState::Press => wl_keyboard::KeyState::Pressed as u32,
+                        KeyState::Release => wl_keyboard::KeyState::Released as u32,
+                    };
+                    self.virtual_keyboard
+                        .key(time, u32::from(code.raw()), wl_state);
+                    self.virtual_keyboard.modifiers(
+                        mods.depressed,
+                        mods.latched,
+                        mods.locked,
+                        mods.group,
+                    );
+                }
+            }
+            Event::Button { code, state } => {
+                let raw = code.raw();
+                let changed = match state {
+                    KeyState::Press => self.state.held_buttons.insert(raw),
+                    KeyState::Release => self.state.held_buttons.remove(raw),
+                };
+                if changed {
+                    let wl_state = match state {
+                        KeyState::Press => wl_pointer::ButtonState::Pressed,
+                        KeyState::Release => wl_pointer::ButtonState::Released,
+                    };
+                    self.virtual_pointer.button(time, u32::from(raw), wl_state);
+                    self.virtual_pointer.frame();
+                }
+            }
+            Event::PointerMotion { dx, dy } => {
+                if dx != 0 || dy != 0 {
+                    self.virtual_pointer
+                        .motion(time, f64::from(dx), f64::from(dy));
+                    self.virtual_pointer.frame();
+                }
+            }
+            Event::Scroll {
+                vertical,
+                horizontal,
+            } => {
+                let (v_step, h_step) = self.state.scroll_acc.push(vertical, horizontal);
+                if v_step.is_some() || h_step.is_some() {
+                    self.virtual_pointer
+                        .axis_source(wl_pointer::AxisSource::Wheel);
+                    if let Some(step) = v_step {
+                        emit_axis_step(
+                            &self.virtual_pointer,
+                            time,
+                            wl_pointer::Axis::VerticalScroll,
+                            step,
+                        );
+                    }
+                    if let Some(step) = h_step {
+                        emit_axis_step(
+                            &self.virtual_pointer,
+                            time,
+                            wl_pointer::Axis::HorizontalScroll,
+                            step,
+                        );
+                    }
+                    self.virtual_pointer.frame();
+                }
+            }
+        }
+
+        self.queue.flush()?;
+        Ok(())
+    }
+
+    fn release_all(&mut self) -> Result<(), Self::Error> {
+        let _ = self.sync_pending_events();
+        let time = self.timestamp_ms();
+
+        if let Some(mods) = self.state.xkb.release_all_keys(|code| {
+            self.virtual_keyboard.key(
+                time,
+                u32::from(code.raw()),
+                wl_keyboard::KeyState::Released as u32,
+            );
+        }) {
+            self.virtual_keyboard
+                .modifiers(mods.depressed, mods.latched, mods.locked, mods.group);
+        }
+
+        if !self.state.held_buttons.is_empty() {
+            let vp = &self.virtual_pointer;
+            self.state.held_buttons.for_each(|raw| {
+                let _ = ButtonCode::from_raw(raw);
+                vp.button(time, u32::from(raw), wl_pointer::ButtonState::Released);
+            });
+            self.state.held_buttons.clear();
+            self.virtual_pointer.frame();
+        }
+
+        self.state.scroll_acc.reset();
+        self.queue.flush()?;
+        Ok(())
+    }
+}
+
+fn emit_axis_step(
+    vp: &zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
+    time: u32,
+    axis: wl_pointer::Axis,
+    step: crate::math::WaylandScrollStep,
+) {
+    if let Some(discrete) = step.discrete {
+        vp.axis_discrete(time, axis, step.value, discrete);
+    } else {
+        vp.axis(time, axis, step.value);
+    }
+}
+
+// ============================================================================
+// Wayland protocol Dispatch implementations for EmitState
+// ============================================================================
+
+impl Dispatch<wl_registry::WlRegistry, ()> for EmitState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_seat" if state.seat.is_none() => {
+                    state.seat = Some(registry.bind(name, version.clamp(5, 9), qh, ()));
+                }
+                "zwlr_virtual_pointer_manager_v1" if state.virtual_pointer_manager.is_none() => {
+                    state.virtual_pointer_manager =
+                        Some(registry.bind(name, version.min(2), qh, ()));
+                }
+                "zwp_virtual_keyboard_manager_v1" if state.virtual_keyboard_manager.is_none() => {
+                    state.virtual_keyboard_manager =
+                        Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for EmitState {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        {
+            if caps.contains(wl_seat::Capability::Keyboard) {
+                if state.seat_keyboard.is_none() {
+                    state.seat_keyboard = Some(seat.get_keyboard(qh, ()));
+                }
+            } else if let Some(kbd) = state.seat_keyboard.take() {
+                kbd.release();
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for EmitState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_keyboard::Event::Keymap { format, fd, size } = event {
+            if !matches!(format, WEnum::Value(wl_keyboard::KeymapFormat::XkbV1)) {
+                return;
+            }
+            let keymap_str = match read_keymap_fd(fd, size) {
+                Ok(s) => s,
+                Err(err) => {
+                    state.pending_error = Some(err);
+                    return;
+                }
+            };
+            let changed = match state.xkb.update_keymap(keymap_str) {
+                Ok(c) => c,
+                Err(err) => {
+                    state.pending_error = Some(err);
+                    return;
+                }
+            };
+            let first_mirror = !state.keymap_mirrored_from_seat;
+            state.keymap_mirrored_from_seat = true;
+
+            if (changed || first_mirror)
+                && let Some(vk) = &state.virtual_keyboard
+            {
+                if let Err(err) =
+                    Self::upload_keymap_to_virtual_keyboard(vk, state.xkb.keymap_str())
+                {
+                    state.pending_error = Some(err);
+                    return;
+                }
+                let mods = state.xkb.modifiers();
+                vk.modifiers(mods.depressed, mods.latched, mods.locked, mods.group);
+            }
+        }
+    }
+}
+
+delegate_noop!(EmitState: ignore zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1);
+delegate_noop!(EmitState: ignore zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1);
+delegate_noop!(EmitState: ignore zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1);
+delegate_noop!(EmitState: ignore zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1);

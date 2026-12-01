@@ -1,0 +1,20 @@
+[package]
+name = "omniput-backend-wayland"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+memfd = "0.6.6"
+omniput-backend.workspace = true
+omniput-proto.workspace = true
+rustix = { version = "1.1.6", features = ["event"] }
+thiserror.workspace = true
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "unstable"] }
+wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+xkbcommon = { version = "0.9.0", default-features = false, features = ["wayland"] }

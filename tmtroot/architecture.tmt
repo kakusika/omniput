@@ -235,14 +235,14 @@ Hyprland は layer-shell に対応しているので、画面の端の検出と�
 
 ===[ Hyprland の取得 ]
 
-- 他の PC を操作している間は、画面全体を覆う layer-shell の面でキーボードを独占し（keyboard interactivity を exclusive）、`zwp_keyboard_shortcuts_inhibit_manager_v1` で Hyprland 自身のキー割り当てを止める。layer-shell の面に対してこれが効くかは、実機で確かめる。
+- 他の PC を操作している間は、画面全体を覆う layer-shell の面でキーボードを独占し（keyboard interactivity を exclusive）、`zwp_keyboard_shortcuts_inhibit_manager_v1` で Hyprland 自身のキー割り当てを止める。layer-shell の面に対してもこれが効くことを、Hyprland の実機で確かめた（2026-12-02）。
 - ポインタは `zwp_pointer_constraints_v1` で固定し、`zwp_relative_pointer_manager_v1` で加速前の相対の移動量を取る。手元のカーソルは隠す。
 - omniput が落ちると、Wayland の接続が切れ、コンポジタが面と固定をすべて片付ける。キーボードとマウスは必ず手元に戻る。
 - 手元に戻ったときにすぐ端の帯に入り直さないよう、カーソルを少し内側へ動かすか、帯を出るまで入ったことを無視する。
 
 ===[ Hyprland の注入 ]
 
-- ポインタは `zwlr_virtual_pointer_v1` で注入する。高精度のスクロールを表す要求が無いので、細かいスクロールは小数の量で送り、1目盛り分たまったら目盛りのイベントも送る。Hyprland での振る舞いは実機で確かめる。
+- ポインタは `zwlr_virtual_pointer_v1` で注入する。高精度のスクロールを表す要求が無いので、細かいスクロールは小数の量で送り、1目盛り分たまったら目盛りのイベントも送る。Hyprland で正しく動くことを実機で確かめた（2026-12-02）。
 - キーボードは `zwp_virtual_keyboard_v1` で注入する。キー配列は omniput が渡す必要がある。JIS などで正しく動くよう、手元の席（seat）の今のキー配列をそのまま写して渡す。仮想キーボードは作ったり消したりせず、1つを使い続ける（作り直しで修飾キーや配列が乱れることがある）。
 
 ===[ Windows の取得と注入 ]
