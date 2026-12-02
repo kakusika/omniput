@@ -6,12 +6,13 @@ Share keyboard, mouse and sound between Linux and Windows PCs, and remap any inp
 
 ## Status
 
-Early workspace: shared protocol, configuration types, remap engine, backend traits, Wayland/wlroots and Windows capture & emit backends, and `omniput config check` CLI. The architecture design lives in `tmtroot/architecture.tmt`.
+Early workspace: shared protocol, configuration types, Noise-encrypted UDP networking and pairing, remap engine, backend traits, Wayland/wlroots and Windows capture & emit backends, and `omniput config check` CLI. The architecture design lives in `tmtroot/architecture.tmt`.
 
 ## Repository layout
 
-- **`crates/proto`**: Shared hot-path input events, Linux evdev key/button names, and protobuf wire encoding (`prost`).
-- **`crates/config`**: Declarative `.ctmt` configuration types and validation via `cotomet` (`serde_cotomet`).
+- **`crates/proto`**: Shared hot-path input events, Linux evdev key/button names, and protobuf wire encoding (`prost`) for `omniput.input.v1` and `omniput.net.v1`.
+- **`crates/config`**: Declarative `.ctmt` configuration types, trust-store schema, and validation via `cotomet` (`serde_cotomet`).
+- **`crates/net`**: Noise-encrypted UDP transport (`snow`), reliable key/button delivery, XX/KK pairing, cotomet trust store, and mDNS/DNS-SD peer discovery.
 - **`crates/remap-engine`**: Pure `Stage` trait, panic-isolating `StageChain` runner, and `remap`/`swap`/`map` stages.
 - **`crates/backend`**: Synchronous edge-monitor, capture, and emit traits with RAII grab release and pre-stage `RawGuard`.
 - **`crates/backend-wayland`**: Wayland / wlroots (Hyprland) synchronous capture and virtual-input emit backend.

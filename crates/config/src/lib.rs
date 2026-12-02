@@ -42,6 +42,13 @@
 //! awaiting upstream `tomet` support for `Value::Call` serde mapping and
 //! span-bearing data errors.
 
+pub mod trust;
+
+pub use trust::{
+    GroupInfo, LocalIdentityData, TRUST_STORE_VERSION, TrustMode, TrustScope, TrustStoreData,
+    TrustedPeerRecord, parse_trust_store, render_trust_store,
+};
+
 use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};

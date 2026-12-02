@@ -3,6 +3,7 @@ resolver = "3"
 members = [
   "crates/proto",
   "crates/config",
+  "crates/net",
   "crates/remap-engine",
   "crates/backend",
   "crates/backend-wayland",

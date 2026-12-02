@@ -1,0 +1,87 @@
+syntax = "proto3";
+
+package omniput.net.v1;
+
+// Noise handshake pattern selected for the session.
+enum HandshakePattern {
+  HANDSHAKE_PATTERN_UNSPECIFIED = 0;
+  HANDSHAKE_PATTERN_XX = 1;
+  HANDSHAKE_PATTERN_KK = 2;
+}
+
+// Reason an unauthenticated handshake initiation was refused.
+enum RejectReason {
+  REJECT_REASON_UNSPECIFIED = 0;
+  REJECT_REASON_PAIRING_CLOSED = 1;
+  REJECT_REASON_UNKNOWN_PEER = 2;
+  REJECT_REASON_PROTOCOL_MISMATCH = 3;
+  REJECT_REASON_HANDSHAKE_FAILED = 4;
+}
+
+// Unencrypted handshake envelope carried over UDP during Noise XX or KK.
+message HandshakePacket {
+  uint32 protocol_version = 1;
+  HandshakePattern pattern = 2;
+  uint32 step = 3;
+  uint32 sender_session_id = 4;
+  uint32 target_session_id = 5;
+  // Initiator static Curve25519 public key (32 bytes) included on KK step 1
+  // so the responder can look up the peer in its trust store before building
+  // the Noise KK responder state. Empty on XX and subsequent steps.
+  bytes sender_static_key = 6;
+  // Raw Noise handshake message bytes produced by snow.
+  bytes noise_payload = 7;
+}
+
+// Unauthenticated rejection sent when a handshake initiation is refused
+// (for example, pairing window closed or unknown peer static key).
+message HandshakeReject {
+  uint32 protocol_version = 1;
+  uint32 target_session_id = 2;
+  RejectReason reason = 3;
+}
+
+// Peer metadata carried as the Noise XX handshake payload.
+message PairMetadata {
+  uint32 protocol_version = 1;
+  string device_name = 2;
+}
+
+// Encrypted control-plane message carried over the Noise transport channel,
+// separate from omniput.input.v1 so the input hot path stays isolated.
+message ControlPacket {
+  oneof kind {
+    Ping ping = 1;
+    Pong pong = 2;
+    PairDecision pair_decision = 3;
+    PairDecisionAck pair_decision_ack = 4;
+    Disconnect disconnect = 5;
+    RekeyRequest rekey_request = 6;
+  }
+}
+
+message Ping {
+  uint64 seq = 1;
+  uint64 timestamp_nanos = 2;
+}
+
+message Pong {
+  uint64 seq = 1;
+  uint64 echo_timestamp_nanos = 2;
+}
+
+message PairDecision {
+  bool accepted = 1;
+}
+
+message PairDecisionAck {
+  bool accepted = 1;
+}
+
+message Disconnect {
+  string reason = 1;
+}
+
+message RekeyRequest {
+  uint32 new_session_id = 1;
+}

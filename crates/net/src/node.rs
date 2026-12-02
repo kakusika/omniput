@@ -1,0 +1,3543 @@
+//! Single-socket UDP Noise node, handshake/pairing state machines, hot-path
+//! sender, dedicated blocking receiver, and timer/liveness maintenance.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use omniput_proto::net_wire::net::{
+    ControlPacket, HandshakePacket, HandshakePattern, HandshakeReject, PairDecision,
+    PairDecisionAck, PairMetadata, Ping, Pong, RejectReason, control_packet,
+};
+use omniput_proto::wire::input::{Ack, HeldStateSnapshot, InputEvent, InputPacket, input_packet};
+use omniput_proto::{
+    Event, decode_control_into, decode_handshake, decode_handshake_reject, decode_packet_into,
+    decode_pair_metadata, encode_control_into, encode_handshake_into, encode_handshake_reject_into,
+    encode_packet_into, encode_pair_metadata_into, from_reliable_event, to_reliable_event,
+};
+use snow::{HandshakeState, StatelessTransportState};
+
+use crate::pairing::{Fingerprint, PairingWindow, derive_pairing_code, fingerprint_from_pubkey};
+use crate::reliable::ReliableReceiver;
+use crate::reliable::ReliableSender;
+use crate::replay::{ReplayError, ReplayWindow};
+use crate::trust::{TrustStore, TrustedPeer};
+use crate::wire::{
+    DecodedDatagram, PacketKind, decrypt_transport_into, encode_transport_frame_into,
+    encode_unencrypted_frame_into, parse_datagram,
+};
+use crate::{
+    COUNTER_HARD_LIMIT, NOISE_KK_PATTERN, NOISE_PROLOGUE, NOISE_XX_PATTERN, NetConfig, NetError,
+    PAIRING_WINDOW_DURATION, PROTOCOL_VERSION,
+};
+
+const RECV_BUF_BYTES: usize = 65536;
+const MAX_CACHED_HANDSHAKE_REPLIES: usize = 64;
+const TIMER_POLL_CAP: Duration = Duration::from_millis(50);
+
+/// Identifier for an in-flight pairing session surfaced to the UI/CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PairingId(pub u64);
+
+/// Reason a pairing attempt failed before storing trust.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairingFailure {
+    /// Responder's 2-minute pairing window was closed.
+    PairingWindowClosed,
+    /// Local user rejected the 6-digit confirmation code.
+    LocalRejected,
+    /// Remote user rejected the 6-digit confirmation code.
+    RemoteRejected,
+    /// Handshake or code confirmation timed out.
+    TimedOut,
+    /// Protocol version mismatch or cryptographic handshake error.
+    ProtocolError(String),
+}
+
+/// High-level events emitted by [`NetNode`] for the core daemon or CLI/UI.
+#[derive(Debug, Clone)]
+pub enum NetEvent {
+    /// Noise XX handshake finished; caller must display `code` to the user and
+    /// call [`NetNode::respond_pairing`] with the user's explicit decision.
+    PairingRequested {
+        id: PairingId,
+        addr: SocketAddr,
+        peer_name: String,
+        peer_fingerprint: Fingerprint,
+        code: String,
+    },
+    /// Both peers confirmed the 6-digit code and persisted the peer's static key.
+    PairingSucceeded {
+        id: PairingId,
+        peer: TrustedPeer,
+        addr: SocketAddr,
+    },
+    /// Pairing failed or was refused; nothing was persisted.
+    PairingFailed {
+        id: Option<PairingId>,
+        addr: SocketAddr,
+        reason: PairingFailure,
+    },
+    /// Encrypted Noise session became active (KK handshake or confirmed XX).
+    PeerConnected { peer: Fingerprint, addr: SocketAddr },
+    /// Decrypted, deduplicated, in-order input event from a trusted peer.
+    InputReceived { peer: Fingerprint, event: Event },
+    /// Peer went silent past `liveness_timeout`; caller should release all held
+    /// keys and buttons immediately.
+    PeerLivenessLost { peer: Fingerprint },
+    /// Peer explicitly disconnected or experienced a fatal session error.
+    PeerDisconnected { peer: Fingerprint, reason: String },
+    /// Keepalive RTT sample from a peer `Pong`.
+    PongReceived { peer: Fingerprint, rtt: Duration },
+}
+
+/// Caller-owned reusable buffers for zero-allocation hot-path sending.
+#[derive(Debug)]
+pub struct SendScratch {
+    plain_buf: Vec<u8>,
+    wire_buf: Vec<u8>,
+}
+
+impl Default for SendScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SendScratch {
+    /// Allocates reusable scratch buffers upfront (`512` bytes each).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            plain_buf: Vec::with_capacity(512),
+            wire_buf: Vec::with_capacity(512),
+        }
+    }
+}
+
+struct TxSession {
+    peer_fp: Fingerprint,
+    peer_sid: u32,
+    peer_addr: Mutex<SocketAddr>,
+    cipher: Arc<StatelessTransportState>,
+    tx_counter: AtomicU64,
+    reliable: Mutex<ReliableSender>,
+    last_tx_ms: AtomicU64,
+    last_snapshot_ms: AtomicU64,
+    rekey_requested: AtomicBool,
+}
+
+struct RxSession {
+    local_sid: u32,
+    cipher: Arc<StatelessTransportState>,
+    replay: ReplayWindow,
+    reliable: ReliableReceiver,
+    last_rx: Instant,
+    liveness_lost_emitted: bool,
+}
+
+struct PeerSlot {
+    addr: SocketAddr,
+    tx: Option<Arc<TxSession>>,
+    rx: Option<RxSession>,
+}
+
+struct PendingKk {
+    peer_fp: Fingerprint,
+    peer_addr: SocketAddr,
+    local_sid: u32,
+    hs: HandshakeState,
+    last_wire_bytes: Vec<u8>,
+    last_sent: Instant,
+    started_at: Instant,
+}
+
+enum XxPhase {
+    Handshaking {
+        hs: Box<HandshakeState>,
+        is_initiator: bool,
+        step: u32,
+        last_wire_bytes: Vec<u8>,
+        last_sent: Instant,
+        started_at: Instant,
+    },
+    AwaitingConfirm {
+        peer_pubkey: [u8; 32],
+        peer_fp: Fingerprint,
+        peer_name: String,
+        cipher: Arc<StatelessTransportState>,
+        replay: Box<ReplayWindow>,
+        tx_counter: u64,
+        local_decision: Option<bool>,
+        remote_decision: Option<bool>,
+        remote_acked_ours: bool,
+        started_at: Instant,
+        both_accepted_at: Option<Instant>,
+        last_decision_sent: Option<Instant>,
+    },
+    /// Local user refused; linger briefly to reliably deliver `PairDecision(false)`
+    /// until `PairDecisionAck(false)` arrives or `handshake_total_timeout` elapses.
+    Rejecting {
+        cipher: Arc<StatelessTransportState>,
+        replay: Box<ReplayWindow>,
+        tx_counter: u64,
+        started_at: Instant,
+        last_decision_sent: Instant,
+    },
+}
+
+struct PendingXx {
+    id: PairingId,
+    local_sid: u32,
+    remote_sid: u32,
+    addr: SocketAddr,
+    phase: XxPhase,
+}
+
+struct CachedReply {
+    remote_sid: u32,
+    request_payload: Vec<u8>,
+    reply_wire_bytes: Vec<u8>,
+    recorded_at: Instant,
+}
+
+struct SessionTable {
+    peers: HashMap<Fingerprint, PeerSlot>,
+    sid_to_peer: HashMap<u32, Fingerprint>,
+    kk_handshakes: HashMap<u32, PendingKk>,
+    xx_pairings: HashMap<PairingId, PendingXx>,
+    sid_to_pairing: HashMap<u32, PairingId>,
+    cached_replies: Vec<CachedReply>,
+    next_pairing_id: u64,
+    next_ping_seq: u64,
+}
+
+impl SessionTable {
+    fn new() -> Self {
+        Self {
+            peers: HashMap::new(),
+            sid_to_peer: HashMap::new(),
+            kk_handshakes: HashMap::new(),
+            xx_pairings: HashMap::new(),
+            sid_to_pairing: HashMap::new(),
+            cached_replies: Vec::new(),
+            next_pairing_id: 1,
+            next_ping_seq: 1,
+        }
+    }
+
+    fn alloc_sid(&self) -> Result<u32, NetError> {
+        for _ in 0..32 {
+            let sid = random_non_zero_u32()?;
+            if !self.sid_to_peer.contains_key(&sid)
+                && !self.kk_handshakes.contains_key(&sid)
+                && !self.sid_to_pairing.contains_key(&sid)
+            {
+                return Ok(sid);
+            }
+        }
+        Err(NetError::Random(
+            "failed to allocate unique session id".to_string(),
+        ))
+    }
+
+    fn cache_reply(
+        &mut self,
+        remote_sid: u32,
+        request_payload: &[u8],
+        reply_wire_bytes: &[u8],
+        now: Instant,
+    ) {
+        if self.cached_replies.len() >= MAX_CACHED_HANDSHAKE_REPLIES {
+            self.cached_replies.remove(0);
+        }
+        self.cached_replies.push(CachedReply {
+            remote_sid,
+            request_payload: request_payload.to_vec(),
+            reply_wire_bytes: reply_wire_bytes.to_vec(),
+            recorded_at: now,
+        });
+    }
+
+    fn find_cached_reply(&self, remote_sid: u32, request_payload: &[u8]) -> Option<&[u8]> {
+        self.cached_replies
+            .iter()
+            .find(|c| c.remote_sid == remote_sid && c.request_payload == request_payload)
+            .map(|c| c.reply_wire_bytes.as_slice())
+    }
+}
+
+struct NodeInner {
+    config: NetConfig,
+    socket: UdpSocket,
+    local_addr: SocketAddr,
+    epoch: Instant,
+    local_private_key: [u8; 32],
+    local_public_key: [u8; 32],
+    local_fingerprint: Fingerprint,
+    trust: Mutex<TrustStore>,
+    pairing_window: Mutex<PairingWindow>,
+    sessions: Mutex<SessionTable>,
+    event_tx: mpsc::Sender<NetEvent>,
+    shutdown: AtomicBool,
+    timer_wake_lock: Mutex<()>,
+    timer_wake_cv: Condvar,
+}
+
+impl NodeInner {
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    fn emit(&self, ev: NetEvent) {
+        let _ = self.event_tx.send(ev);
+    }
+
+    fn send_bytes(&self, bytes: &[u8], addr: SocketAddr) {
+        let _ = self.socket.send_to(bytes, addr);
+    }
+
+    fn wake_timer(&self) {
+        self.timer_wake_cv.notify_one();
+    }
+}
+
+/// Encrypted UDP network node sharing one socket across all peers.
+pub struct NetNode {
+    inner: Arc<NodeInner>,
+    recv_thread: Option<JoinHandle<()>>,
+    timer_thread: Option<JoinHandle<()>>,
+}
+
+impl NetNode {
+    /// Binds the single process UDP socket and starts the dedicated blocking
+    /// receive thread and background timer thread.
+    pub fn bind(
+        config: NetConfig,
+        trust: TrustStore,
+    ) -> Result<(Self, mpsc::Receiver<NetEvent>), NetError> {
+        let socket = UdpSocket::bind(config.listen_addr)?;
+        let local_addr = socket.local_addr()?;
+        let local_private_key = *trust.local_private_key();
+        let local_public_key = *trust.local_public_key();
+        let local_fingerprint = trust.local_fingerprint();
+
+        let (event_tx, event_rx) = mpsc::channel();
+        let inner = Arc::new(NodeInner {
+            config,
+            socket,
+            local_addr,
+            epoch: Instant::now(),
+            local_private_key,
+            local_public_key,
+            local_fingerprint,
+            trust: Mutex::new(trust),
+            pairing_window: Mutex::new(PairingWindow::new()),
+            sessions: Mutex::new(SessionTable::new()),
+            event_tx,
+            shutdown: AtomicBool::new(false),
+            timer_wake_lock: Mutex::new(()),
+            timer_wake_cv: Condvar::new(),
+        });
+
+        let recv_inner = Arc::clone(&inner);
+        let recv_thread = thread::Builder::new()
+            .name("omniput-net-recv".to_string())
+            .spawn(move || recv_loop(&recv_inner))
+            .map_err(NetError::Io)?;
+
+        let timer_inner = Arc::clone(&inner);
+        let timer_thread = thread::Builder::new()
+            .name("omniput-net-timer".to_string())
+            .spawn(move || timer_loop(&timer_inner))
+            .map_err(NetError::Io)?;
+
+        Ok((
+            Self {
+                inner,
+                recv_thread: Some(recv_thread),
+                timer_thread: Some(timer_thread),
+            },
+            event_rx,
+        ))
+    }
+
+    /// Actual local socket address (useful when bound to ephemeral port `0`).
+    #[must_use]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.inner.local_addr
+    }
+
+    /// Local node's Curve25519 static public key.
+    #[must_use]
+    pub fn local_public_key(&self) -> [u8; 32] {
+        self.inner.local_public_key
+    }
+
+    /// Local node's 128-bit public-key fingerprint.
+    #[must_use]
+    pub fn local_fingerprint(&self) -> Fingerprint {
+        self.inner.local_fingerprint
+    }
+
+    /// Opens the Noise XX pairing acceptance window for `duration`
+    /// (typically [`PAIRING_WINDOW_DURATION`] = 2 minutes).
+    pub fn open_pairing_window(&self, duration: Duration) {
+        let mut win = self.inner.pairing_window.lock().unwrap();
+        win.open_for(Instant::now(), duration);
+    }
+
+    /// Opens the pairing acceptance window for the architecture-defined
+    /// 2-minute duration.
+    pub fn open_default_pairing_window(&self) {
+        self.open_pairing_window(PAIRING_WINDOW_DURATION);
+    }
+
+    /// Closes the pairing acceptance window immediately.
+    pub fn close_pairing_window(&self) {
+        let mut win = self.inner.pairing_window.lock().unwrap();
+        win.close();
+    }
+
+    /// Returns `true` if incoming Noise XX pairing requests are currently accepted.
+    #[must_use]
+    pub fn is_pairing_window_open(&self) -> bool {
+        let win = self.inner.pairing_window.lock().unwrap();
+        win.is_open(Instant::now())
+    }
+
+    /// Returns a snapshot of currently trusted peers.
+    #[must_use]
+    pub fn trusted_peers(&self) -> Vec<TrustedPeer> {
+        self.inner.trust.lock().unwrap().peers()
+    }
+
+    /// Removes a trusted peer from the trust store and tears down its active session.
+    pub fn remove_peer(&self, fp: &Fingerprint) -> Result<bool, NetError> {
+        let removed = {
+            let mut trust = self.inner.trust.lock().unwrap();
+            let existed = trust.remove_peer(fp).is_some();
+            if existed {
+                trust.save_atomic()?;
+            }
+            existed
+        };
+        if removed {
+            let mut table = self.inner.sessions.lock().unwrap();
+            if let Some(slot) = table.peers.remove(fp)
+                && let Some(rx) = slot.rx
+            {
+                table.sid_to_peer.remove(&rx.local_sid);
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Initiates first-time pairing (Noise XX) with `addr`.
+    pub fn start_pairing(&self, addr: SocketAddr) -> Result<PairingId, NetError> {
+        let params: snow::params::NoiseParams = NOISE_XX_PATTERN.parse()?;
+        let mut hs = snow::Builder::new(params)
+            .local_private_key(&self.inner.local_private_key)?
+            .prologue(NOISE_PROLOGUE)?
+            .build_initiator()?;
+
+        let mut noise_buf = [0u8; 256];
+        let n = hs.write_message(&[], &mut noise_buf)?;
+
+        let mut table = self.inner.sessions.lock().unwrap();
+        let local_sid = table.alloc_sid()?;
+        let id = PairingId(table.next_pairing_id);
+        table.next_pairing_id += 1;
+
+        let pkt = HandshakePacket {
+            protocol_version: PROTOCOL_VERSION,
+            pattern: HandshakePattern::Xx as i32,
+            step: 1,
+            sender_session_id: local_sid,
+            target_session_id: 0,
+            sender_static_key: Vec::new(),
+            noise_payload: noise_buf[..n].to_vec(),
+        };
+        let mut proto_buf = Vec::with_capacity(256);
+        encode_handshake_into(&pkt, &mut proto_buf)?;
+        let mut wire_buf = Vec::with_capacity(proto_buf.len() + 4);
+        encode_unencrypted_frame_into(PacketKind::Handshake, &proto_buf, &mut wire_buf)?;
+
+        let now = Instant::now();
+        table.sid_to_pairing.insert(local_sid, id);
+        table.xx_pairings.insert(
+            id,
+            PendingXx {
+                id,
+                local_sid,
+                remote_sid: 0,
+                addr,
+                phase: XxPhase::Handshaking {
+                    hs: Box::new(hs),
+                    is_initiator: true,
+                    step: 1,
+                    last_wire_bytes: wire_buf.clone(),
+                    last_sent: now,
+                    started_at: now,
+                },
+            },
+        );
+        drop(table);
+
+        self.inner.send_bytes(&wire_buf, addr);
+        self.inner.wake_timer();
+        Ok(id)
+    }
+
+    /// Supplies the local user's explicit confirmation (`true`) or refusal
+    /// (`false`) for a [`NetEvent::PairingRequested`] code check.
+    pub fn respond_pairing(&self, id: PairingId, accepted: bool) -> Result<(), NetError> {
+        let now = Instant::now();
+        let mut table = self.inner.sessions.lock().unwrap();
+        let Some(pending) = table.xx_pairings.get_mut(&id) else {
+            return Err(NetError::UnknownPairing(id.0));
+        };
+        let addr = pending.addr;
+        let remote_sid = pending.remote_sid;
+
+        let mut plain = Vec::with_capacity(16);
+        let mut send_wire = Vec::with_capacity(64);
+
+        match &mut pending.phase {
+            XxPhase::AwaitingConfirm {
+                cipher,
+                tx_counter,
+                local_decision,
+                remote_decision,
+                both_accepted_at,
+                last_decision_sent,
+                ..
+            } => {
+                if local_decision.is_some() {
+                    return Err(NetError::InvalidFrame("pairing decision already submitted"));
+                }
+                if *tx_counter >= COUNTER_HARD_LIMIT {
+                    return Err(NetError::CounterExhausted);
+                }
+                let ctr = *tx_counter;
+                *tx_counter += 1;
+                if !encode_control_frame_into(
+                    control_packet::Kind::PairDecision(PairDecision { accepted }),
+                    remote_sid,
+                    ctr,
+                    cipher,
+                    &mut plain,
+                    &mut send_wire,
+                ) {
+                    return Err(NetError::InvalidFrame("failed to encode pairing decision"));
+                }
+
+                *local_decision = Some(accepted);
+                *last_decision_sent = Some(now);
+                if accepted && *remote_decision == Some(true) && both_accepted_at.is_none() {
+                    *both_accepted_at = Some(now);
+                }
+            }
+            XxPhase::Handshaking { .. } => {
+                return Err(NetError::InvalidFrame(
+                    "pairing handshake has not finished yet",
+                ));
+            }
+            XxPhase::Rejecting { .. } => {
+                return Err(NetError::UnknownPairing(id.0));
+            }
+        }
+
+        if !accepted {
+            let mut taken = table.xx_pairings.remove(&id).unwrap();
+            let XxPhase::AwaitingConfirm {
+                cipher,
+                replay,
+                tx_counter,
+                ..
+            } = taken.phase
+            else {
+                unreachable!();
+            };
+            taken.phase = XxPhase::Rejecting {
+                cipher,
+                replay,
+                tx_counter,
+                started_at: now,
+                last_decision_sent: now,
+            };
+            table.xx_pairings.insert(id, taken);
+            drop(table);
+            self.inner.send_bytes(&send_wire, addr);
+            self.inner.emit(NetEvent::PairingFailed {
+                id: Some(id),
+                addr,
+                reason: PairingFailure::LocalRejected,
+            });
+            self.inner.wake_timer();
+            return Ok(());
+        }
+
+        drop(table);
+        self.inner.send_bytes(&send_wire, addr);
+        self.inner.wake_timer();
+        Ok(())
+    }
+
+    /// Initiates a Noise KK connection to an already-trusted peer at `addr`.
+    pub fn connect_peer(&self, peer_fp: &Fingerprint, addr: SocketAddr) -> Result<(), NetError> {
+        let peer_pk = {
+            let trust = self.inner.trust.lock().unwrap();
+            trust
+                .get_peer(peer_fp)
+                .map(|p| p.public_key)
+                .ok_or_else(|| NetError::UnknownPeer(peer_fp.to_hex()))?
+        };
+        let mut table = self.inner.sessions.lock().unwrap();
+        let wire = start_kk_locked(&self.inner, &mut table, *peer_fp, peer_pk, addr)?;
+        drop(table);
+        self.inner.send_bytes(&wire, addr);
+        self.inner.wake_timer();
+        Ok(())
+    }
+
+    /// Sends an input [`Event`] to an active trusted peer on the hot path
+    /// without per-event heap allocation or blocking on the network.
+    pub fn send_input(
+        &self,
+        peer_fp: &Fingerprint,
+        event: Event,
+        scratch: &mut SendScratch,
+    ) -> Result<(), NetError> {
+        let tx = {
+            let table = self.inner.sessions.lock().unwrap();
+            table
+                .peers
+                .get(peer_fp)
+                .and_then(|slot| slot.tx.as_ref().map(Arc::clone))
+                .ok_or_else(|| NetError::NotConnected(peer_fp.to_hex()))?
+        };
+
+        let now = Instant::now();
+        let now_ms = self.inner.now_ms();
+        let is_reliable = matches!(event, Event::Key { .. } | Event::Button { .. });
+
+        let pkt = if is_reliable {
+            let seq = {
+                let mut rel = tx.reliable.lock().unwrap();
+                rel.record_transition(event, now)?
+            };
+            let rel_msg = to_reliable_event(seq, event)?;
+            InputPacket {
+                payload: Some(input_packet::Payload::Reliable(rel_msg)),
+            }
+        } else {
+            InputPacket {
+                payload: Some(input_packet::Payload::Unreliable(InputEvent::from(event))),
+            }
+        };
+
+        let counter = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+        if counter >= COUNTER_HARD_LIMIT {
+            trigger_rekey(&self.inner, &tx);
+            return Err(NetError::CounterExhausted);
+        }
+        if counter >= self.inner.config.rekey_counter_limit
+            && !tx.rekey_requested.swap(true, Ordering::AcqRel)
+        {
+            trigger_rekey(&self.inner, &tx);
+        }
+
+        encode_packet_into(&pkt, &mut scratch.plain_buf)?;
+        encode_transport_frame_into(
+            PacketKind::Input,
+            tx.peer_sid,
+            counter,
+            &scratch.plain_buf,
+            &tx.cipher,
+            &mut scratch.wire_buf,
+        )?;
+        tx.last_tx_ms.store(now_ms, Ordering::Relaxed);
+        let addr = *tx.peer_addr.lock().unwrap();
+        self.inner.socket.send_to(&scratch.wire_buf, addr)?;
+        Ok(())
+    }
+
+    /// Shuts down the receive and timer threads and releases the UDP socket.
+    pub fn shutdown(&mut self) {
+        if self.inner.shutdown.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.inner.wake_timer();
+        // Wake the blocking recv_from loop cleanly via a local 1-byte datagram.
+        let wake_addr = match self.inner.local_addr {
+            SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), v4.port())
+            }
+            SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), v6.port())
+            }
+            addr => addr,
+        };
+        let _ = self.inner.socket.send_to(&[0u8], wake_addr);
+
+        if let Some(h) = self.recv_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.timer_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for NetNode {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn start_kk_locked(
+    inner: &NodeInner,
+    table: &mut SessionTable,
+    peer_fp: Fingerprint,
+    peer_pk: [u8; 32],
+    addr: SocketAddr,
+) -> Result<Vec<u8>, NetError> {
+    // Drop any stale in-flight KK handshake to the same peer before starting a fresh one.
+    table
+        .kk_handshakes
+        .retain(|_, pending| pending.peer_fp != peer_fp);
+
+    let params: snow::params::NoiseParams = NOISE_KK_PATTERN.parse()?;
+    let mut hs = snow::Builder::new(params)
+        .local_private_key(&inner.local_private_key)?
+        .remote_public_key(&peer_pk)?
+        .prologue(NOISE_PROLOGUE)?
+        .build_initiator()?;
+
+    let mut noise_buf = [0u8; 256];
+    let n = hs.write_message(&[], &mut noise_buf)?;
+    let local_sid = table.alloc_sid()?;
+
+    let pkt = HandshakePacket {
+        protocol_version: PROTOCOL_VERSION,
+        pattern: HandshakePattern::Kk as i32,
+        step: 1,
+        sender_session_id: local_sid,
+        target_session_id: 0,
+        sender_static_key: inner.local_public_key.to_vec(),
+        noise_payload: noise_buf[..n].to_vec(),
+    };
+    let mut proto_buf = Vec::with_capacity(256);
+    encode_handshake_into(&pkt, &mut proto_buf)?;
+    let mut wire_buf = Vec::with_capacity(proto_buf.len() + 4);
+    encode_unencrypted_frame_into(PacketKind::Handshake, &proto_buf, &mut wire_buf)?;
+
+    let now = Instant::now();
+    table.kk_handshakes.insert(
+        local_sid,
+        PendingKk {
+            peer_fp,
+            peer_addr: addr,
+            local_sid,
+            hs,
+            last_wire_bytes: wire_buf.clone(),
+            last_sent: now,
+            started_at: now,
+        },
+    );
+    Ok(wire_buf)
+}
+
+fn trigger_rekey(inner: &NodeInner, tx: &TxSession) {
+    let peer_fp = tx.peer_fp;
+    let addr = *tx.peer_addr.lock().unwrap();
+    let peer_pk = {
+        let trust = inner.trust.lock().unwrap();
+        trust.get_peer(&peer_fp).map(|p| p.public_key)
+    };
+    let Some(peer_pk) = peer_pk else {
+        return;
+    };
+    let wire_opt = {
+        let mut table = inner.sessions.lock().unwrap();
+        if table.kk_handshakes.values().any(|k| k.peer_fp == peer_fp) {
+            None
+        } else {
+            start_kk_locked(inner, &mut table, peer_fp, peer_pk, addr).ok()
+        }
+    };
+    if let Some(wire) = wire_opt {
+        inner.send_bytes(&wire, addr);
+        inner.wake_timer();
+    }
+}
+
+fn recv_loop(inner: &NodeInner) {
+    let mut recv_buf = vec![0u8; RECV_BUF_BYTES];
+    let mut plain_buf = Vec::with_capacity(2048);
+    let mut ack_plain_buf = Vec::with_capacity(64);
+    let mut ack_wire_buf = Vec::with_capacity(128);
+    let mut input_pkt = InputPacket::default();
+    let mut ctrl_pkt = ControlPacket::default();
+    let mut out_events = Vec::with_capacity(32);
+
+    while !inner.shutdown.load(Ordering::Acquire) {
+        let (len, src_addr) = match inner.socket.recv_from(&mut recv_buf) {
+            Ok(res) => res,
+            Err(err) => {
+                if inner.shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                // On Windows, ICMP Port Unreachable can produce ConnectionReset on UDP recv_from.
+                if err.kind() == std::io::ErrorKind::ConnectionReset {
+                    continue;
+                }
+                break;
+            }
+        };
+
+        if inner.shutdown.load(Ordering::Acquire) {
+            break;
+        }
+
+        let datagram = &recv_buf[..len];
+        let Ok(parsed) = parse_datagram(datagram) else {
+            continue;
+        };
+
+        match parsed {
+            DecodedDatagram::Handshake(body) => {
+                if let Ok(hs_pkt) = decode_handshake(body) {
+                    handle_handshake(inner, hs_pkt, src_addr);
+                }
+            }
+            DecodedDatagram::HandshakeReject(body) => {
+                if let Ok(rej) = decode_handshake_reject(body) {
+                    handle_handshake_reject(inner, rej, src_addr);
+                }
+            }
+            DecodedDatagram::Transport(hdr) => {
+                handle_transport(
+                    inner,
+                    hdr,
+                    src_addr,
+                    &mut plain_buf,
+                    &mut ack_plain_buf,
+                    &mut ack_wire_buf,
+                    &mut input_pkt,
+                    &mut ctrl_pkt,
+                    &mut out_events,
+                );
+            }
+        }
+    }
+}
+
+fn handle_handshake_reject(inner: &NodeInner, rej: HandshakeReject, src_addr: SocketAddr) {
+    let mut table = inner.sessions.lock().unwrap();
+    if let Some(id) = table.sid_to_pairing.remove(&rej.target_session_id)
+        && let Some(pending) = table.xx_pairings.remove(&id)
+    {
+        let reason = match RejectReason::try_from(rej.reason) {
+            Ok(RejectReason::PairingClosed) => PairingFailure::PairingWindowClosed,
+            Ok(RejectReason::ProtocolMismatch) => {
+                PairingFailure::ProtocolError("protocol version mismatch".to_string())
+            }
+            _ => PairingFailure::ProtocolError("handshake rejected by peer".to_string()),
+        };
+        drop(table);
+        inner.emit(NetEvent::PairingFailed {
+            id: Some(id),
+            addr: pending.addr,
+            reason,
+        });
+        return;
+    }
+    if let Some(kk) = table.kk_handshakes.remove(&rej.target_session_id) {
+        let peer_fp = kk.peer_fp;
+        drop(table);
+        inner.emit(NetEvent::PeerDisconnected {
+            peer: peer_fp,
+            reason: format!("KK handshake rejected from {src_addr}"),
+        });
+    }
+}
+
+fn send_handshake_reject(
+    inner: &NodeInner,
+    target_session_id: u32,
+    reason: RejectReason,
+    addr: SocketAddr,
+) {
+    let rej = HandshakeReject {
+        protocol_version: PROTOCOL_VERSION,
+        target_session_id,
+        reason: reason as i32,
+    };
+    let mut proto_buf = Vec::with_capacity(32);
+    let mut wire_buf = Vec::with_capacity(36);
+    if encode_handshake_reject_into(&rej, &mut proto_buf).is_ok()
+        && encode_unencrypted_frame_into(PacketKind::HandshakeReject, &proto_buf, &mut wire_buf)
+            .is_ok()
+    {
+        inner.send_bytes(&wire_buf, addr);
+    }
+}
+
+fn handle_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: SocketAddr) {
+    if pkt.protocol_version != PROTOCOL_VERSION {
+        send_handshake_reject(
+            inner,
+            pkt.sender_session_id,
+            RejectReason::ProtocolMismatch,
+            src_addr,
+        );
+        return;
+    }
+
+    match HandshakePattern::try_from(pkt.pattern) {
+        Ok(HandshakePattern::Xx) => handle_xx_handshake(inner, pkt, src_addr),
+        Ok(HandshakePattern::Kk) => handle_kk_handshake(inner, pkt, src_addr),
+        _ => {}
+    }
+}
+
+fn handle_xx_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: SocketAddr) {
+    let now = Instant::now();
+    match pkt.step {
+        // M1 (Initiator -> Responder): `-> e`
+        1 => {
+            // Check duplicate M1 reply cache first before checking window state.
+            {
+                let table = inner.sessions.lock().unwrap();
+                if let Some(cached) =
+                    table.find_cached_reply(pkt.sender_session_id, &pkt.noise_payload)
+                {
+                    let copy = cached.to_vec();
+                    drop(table);
+                    inner.send_bytes(&copy, src_addr);
+                    return;
+                }
+                if let Some(&existing_id) = table
+                    .xx_pairings
+                    .values()
+                    .find(|p| p.remote_sid == pkt.sender_session_id && p.addr == src_addr)
+                    .map(|p| &p.id)
+                    && let Some(p) = table.xx_pairings.get(&existing_id)
+                    && let XxPhase::Handshaking {
+                        last_wire_bytes, ..
+                    } = &p.phase
+                {
+                    let copy = last_wire_bytes.clone();
+                    drop(table);
+                    inner.send_bytes(&copy, src_addr);
+                    return;
+                }
+            }
+
+            // Require an open 2-minute pairing window on the accepting side.
+            let is_open = inner.pairing_window.lock().unwrap().is_open(now);
+            if !is_open {
+                send_handshake_reject(
+                    inner,
+                    pkt.sender_session_id,
+                    RejectReason::PairingClosed,
+                    src_addr,
+                );
+                return;
+            }
+
+            let Ok(params) = NOISE_XX_PATTERN.parse::<snow::params::NoiseParams>() else {
+                return;
+            };
+            let Ok(mut hs) = snow::Builder::new(params)
+                .local_private_key(&inner.local_private_key)
+                .and_then(|b| b.prologue(NOISE_PROLOGUE))
+                .and_then(|b| b.build_responder())
+            else {
+                return;
+            };
+
+            let mut read_scratch = [0u8; 256];
+            if hs
+                .read_message(&pkt.noise_payload, &mut read_scratch)
+                .is_err()
+            {
+                send_handshake_reject(
+                    inner,
+                    pkt.sender_session_id,
+                    RejectReason::HandshakeFailed,
+                    src_addr,
+                );
+                return;
+            }
+
+            let meta = PairMetadata {
+                protocol_version: PROTOCOL_VERSION,
+                device_name: inner.config.device_name.clone(),
+            };
+            let mut meta_buf = Vec::with_capacity(64);
+            if encode_pair_metadata_into(&meta, &mut meta_buf).is_err() {
+                return;
+            }
+
+            let mut noise_out = [0u8; 512];
+            let Ok(n) = hs.write_message(&meta_buf, &mut noise_out) else {
+                return;
+            };
+
+            let mut table = inner.sessions.lock().unwrap();
+            let Ok(local_sid) = table.alloc_sid() else {
+                return;
+            };
+            let id = PairingId(table.next_pairing_id);
+            table.next_pairing_id += 1;
+
+            let reply = HandshakePacket {
+                protocol_version: PROTOCOL_VERSION,
+                pattern: HandshakePattern::Xx as i32,
+                step: 2,
+                sender_session_id: local_sid,
+                target_session_id: pkt.sender_session_id,
+                sender_static_key: Vec::new(),
+                noise_payload: noise_out[..n].to_vec(),
+            };
+            let mut proto_buf = Vec::with_capacity(512);
+            let mut wire_buf = Vec::with_capacity(520);
+            if encode_handshake_into(&reply, &mut proto_buf).is_err()
+                || encode_unencrypted_frame_into(PacketKind::Handshake, &proto_buf, &mut wire_buf)
+                    .is_err()
+            {
+                return;
+            }
+
+            table.cache_reply(pkt.sender_session_id, &pkt.noise_payload, &wire_buf, now);
+            table.sid_to_pairing.insert(local_sid, id);
+            table.xx_pairings.insert(
+                id,
+                PendingXx {
+                    id,
+                    local_sid,
+                    remote_sid: pkt.sender_session_id,
+                    addr: src_addr,
+                    phase: XxPhase::Handshaking {
+                        hs: Box::new(hs),
+                        is_initiator: false,
+                        step: 2,
+                        last_wire_bytes: wire_buf.clone(),
+                        last_sent: now,
+                        started_at: now,
+                    },
+                },
+            );
+            drop(table);
+            inner.send_bytes(&wire_buf, src_addr);
+            inner.wake_timer();
+        }
+        // M2 (Responder -> Initiator): `<- e, ee, s, es`
+        2 => {
+            let mut table = inner.sessions.lock().unwrap();
+            if let Some(cached) = table.find_cached_reply(pkt.sender_session_id, &pkt.noise_payload)
+            {
+                let copy = cached.to_vec();
+                drop(table);
+                inner.send_bytes(&copy, src_addr);
+                return;
+            }
+            let Some(&id) = table.sid_to_pairing.get(&pkt.target_session_id) else {
+                return;
+            };
+            let Some(pending) = table.xx_pairings.get_mut(&id) else {
+                return;
+            };
+            let XxPhase::Handshaking {
+                hs,
+                is_initiator: true,
+                step: 1,
+                ..
+            } = &mut pending.phase
+            else {
+                return;
+            };
+
+            let mut meta_bytes = [0u8; 512];
+            let Ok(meta_len) = hs.read_message(&pkt.noise_payload, &mut meta_bytes) else {
+                let removed = table.xx_pairings.remove(&id).unwrap();
+                table.sid_to_pairing.remove(&removed.local_sid);
+                drop(table);
+                inner.emit(NetEvent::PairingFailed {
+                    id: Some(id),
+                    addr: src_addr,
+                    reason: PairingFailure::ProtocolError("invalid XX message 2".to_string()),
+                });
+                return;
+            };
+            let Ok(remote_meta) = decode_pair_metadata(&meta_bytes[..meta_len]) else {
+                return;
+            };
+
+            let my_meta = PairMetadata {
+                protocol_version: PROTOCOL_VERSION,
+                device_name: inner.config.device_name.clone(),
+            };
+            let mut my_meta_buf = Vec::with_capacity(64);
+            if encode_pair_metadata_into(&my_meta, &mut my_meta_buf).is_err() {
+                return;
+            }
+            let mut noise_out = [0u8; 512];
+            let Ok(n) = hs.write_message(&my_meta_buf, &mut noise_out) else {
+                return;
+            };
+
+            let Some(remote_static) = hs
+                .get_remote_static()
+                .and_then(|s| <[u8; 32]>::try_from(s).ok())
+            else {
+                return;
+            };
+            let handshake_hash = hs.get_handshake_hash().to_vec();
+            let code = derive_pairing_code(&handshake_hash);
+            let peer_fp = fingerprint_from_pubkey(&remote_static);
+
+            // Replace Handshaking with AwaitingConfirm after extracting StatelessTransportState.
+            let local_sid = pending.local_sid;
+            let remote_sid = pkt.sender_session_id;
+            let taken = table.xx_pairings.remove(&id).unwrap();
+            let XxPhase::Handshaking { hs, .. } = taken.phase else {
+                unreachable!();
+            };
+            let Ok(stateless) = (*hs).into_stateless_transport_mode() else {
+                table.sid_to_pairing.remove(&local_sid);
+                return;
+            };
+
+            let m3_pkt = HandshakePacket {
+                protocol_version: PROTOCOL_VERSION,
+                pattern: HandshakePattern::Xx as i32,
+                step: 3,
+                sender_session_id: local_sid,
+                target_session_id: remote_sid,
+                sender_static_key: Vec::new(),
+                noise_payload: noise_out[..n].to_vec(),
+            };
+            let mut proto_buf = Vec::with_capacity(512);
+            let mut wire_buf = Vec::with_capacity(520);
+            if encode_handshake_into(&m3_pkt, &mut proto_buf).is_err()
+                || encode_unencrypted_frame_into(PacketKind::Handshake, &proto_buf, &mut wire_buf)
+                    .is_err()
+            {
+                table.sid_to_pairing.remove(&local_sid);
+                return;
+            }
+
+            table.cache_reply(remote_sid, &pkt.noise_payload, &wire_buf, now);
+            table.xx_pairings.insert(
+                id,
+                PendingXx {
+                    id,
+                    local_sid,
+                    remote_sid,
+                    addr: src_addr,
+                    phase: XxPhase::AwaitingConfirm {
+                        peer_pubkey: remote_static,
+                        peer_fp,
+                        peer_name: remote_meta.device_name.clone(),
+                        cipher: Arc::new(stateless),
+                        replay: Box::new(ReplayWindow::new()),
+                        tx_counter: 0,
+                        local_decision: None,
+                        remote_decision: None,
+                        remote_acked_ours: false,
+                        started_at: now,
+                        both_accepted_at: None,
+                        last_decision_sent: None,
+                    },
+                },
+            );
+            drop(table);
+
+            inner.send_bytes(&wire_buf, src_addr);
+            inner.emit(NetEvent::PairingRequested {
+                id,
+                addr: src_addr,
+                peer_name: remote_meta.device_name,
+                peer_fingerprint: peer_fp,
+                code,
+            });
+            inner.wake_timer();
+        }
+        // M3 (Initiator -> Responder): `-> s, se`
+        3 => {
+            let mut table = inner.sessions.lock().unwrap();
+            let Some(&id) = table.sid_to_pairing.get(&pkt.target_session_id) else {
+                return;
+            };
+            let Some(pending) = table.xx_pairings.get_mut(&id) else {
+                return;
+            };
+            if pending.remote_sid != pkt.sender_session_id {
+                return;
+            }
+            let XxPhase::Handshaking {
+                hs,
+                is_initiator: false,
+                step: 2,
+                ..
+            } = &mut pending.phase
+            else {
+                return;
+            };
+
+            let mut meta_bytes = [0u8; 512];
+            let Ok(meta_len) = hs.read_message(&pkt.noise_payload, &mut meta_bytes) else {
+                return;
+            };
+            let Ok(remote_meta) = decode_pair_metadata(&meta_bytes[..meta_len]) else {
+                return;
+            };
+            let Some(remote_static) = hs
+                .get_remote_static()
+                .and_then(|s| <[u8; 32]>::try_from(s).ok())
+            else {
+                return;
+            };
+            let handshake_hash = hs.get_handshake_hash().to_vec();
+            let code = derive_pairing_code(&handshake_hash);
+            let peer_fp = fingerprint_from_pubkey(&remote_static);
+
+            let taken = table.xx_pairings.remove(&id).unwrap();
+            let XxPhase::Handshaking { hs, .. } = taken.phase else {
+                unreachable!();
+            };
+            let Ok(stateless) = (*hs).into_stateless_transport_mode() else {
+                table.sid_to_pairing.remove(&taken.local_sid);
+                return;
+            };
+
+            table.xx_pairings.insert(
+                id,
+                PendingXx {
+                    id,
+                    local_sid: taken.local_sid,
+                    remote_sid: taken.remote_sid,
+                    addr: src_addr,
+                    phase: XxPhase::AwaitingConfirm {
+                        peer_pubkey: remote_static,
+                        peer_fp,
+                        peer_name: remote_meta.device_name.clone(),
+                        cipher: Arc::new(stateless),
+                        replay: Box::new(ReplayWindow::new()),
+                        tx_counter: 0,
+                        local_decision: None,
+                        remote_decision: None,
+                        remote_acked_ours: false,
+                        started_at: now,
+                        both_accepted_at: None,
+                        last_decision_sent: None,
+                    },
+                },
+            );
+            drop(table);
+
+            inner.emit(NetEvent::PairingRequested {
+                id,
+                addr: src_addr,
+                peer_name: remote_meta.device_name,
+                peer_fingerprint: peer_fp,
+                code,
+            });
+            inner.wake_timer();
+        }
+        _ => {}
+    }
+}
+
+fn handle_kk_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: SocketAddr) {
+    let now = Instant::now();
+    match pkt.step {
+        // KK M1 (Initiator -> Responder): `-> e, es, ss`
+        1 => {
+            // Check duplicate M1 reply cache first.
+            {
+                let table = inner.sessions.lock().unwrap();
+                if let Some(cached) =
+                    table.find_cached_reply(pkt.sender_session_id, &pkt.noise_payload)
+                {
+                    let copy = cached.to_vec();
+                    drop(table);
+                    inner.send_bytes(&copy, src_addr);
+                    return;
+                }
+            }
+
+            let Ok(claimed_pk) = <[u8; 32]>::try_from(pkt.sender_static_key.as_slice()) else {
+                send_handshake_reject(
+                    inner,
+                    pkt.sender_session_id,
+                    RejectReason::UnknownPeer,
+                    src_addr,
+                );
+                return;
+            };
+
+            // Only trusted peers from TrustStore may connect via KK.
+            let trusted_peer = {
+                let trust = inner.trust.lock().unwrap();
+                trust.find_by_public_key(&claimed_pk).cloned()
+            };
+            let Some(peer) = trusted_peer else {
+                send_handshake_reject(
+                    inner,
+                    pkt.sender_session_id,
+                    RejectReason::UnknownPeer,
+                    src_addr,
+                );
+                return;
+            };
+
+            let Ok(params) = NOISE_KK_PATTERN.parse::<snow::params::NoiseParams>() else {
+                return;
+            };
+            let Ok(mut hs) = snow::Builder::new(params)
+                .local_private_key(&inner.local_private_key)
+                .and_then(|b| b.remote_public_key(&peer.public_key))
+                .and_then(|b| b.prologue(NOISE_PROLOGUE))
+                .and_then(|b| b.build_responder())
+            else {
+                return;
+            };
+
+            let mut scratch = [0u8; 256];
+            if hs.read_message(&pkt.noise_payload, &mut scratch).is_err() {
+                send_handshake_reject(
+                    inner,
+                    pkt.sender_session_id,
+                    RejectReason::HandshakeFailed,
+                    src_addr,
+                );
+                return;
+            }
+
+            let mut noise_out = [0u8; 256];
+            let Ok(n) = hs.write_message(&[], &mut noise_out) else {
+                return;
+            };
+            let Ok(stateless) = hs.into_stateless_transport_mode() else {
+                return;
+            };
+
+            let mut table = inner.sessions.lock().unwrap();
+            let Ok(local_sid) = table.alloc_sid() else {
+                return;
+            };
+
+            let reply = HandshakePacket {
+                protocol_version: PROTOCOL_VERSION,
+                pattern: HandshakePattern::Kk as i32,
+                step: 2,
+                sender_session_id: local_sid,
+                target_session_id: pkt.sender_session_id,
+                sender_static_key: Vec::new(),
+                noise_payload: noise_out[..n].to_vec(),
+            };
+            let mut proto_buf = Vec::with_capacity(256);
+            let mut wire_buf = Vec::with_capacity(264);
+            if encode_handshake_into(&reply, &mut proto_buf).is_err()
+                || encode_unencrypted_frame_into(PacketKind::Handshake, &proto_buf, &mut wire_buf)
+                    .is_err()
+            {
+                return;
+            }
+
+            table.cache_reply(pkt.sender_session_id, &pkt.noise_payload, &wire_buf, now);
+            install_active_session(
+                inner,
+                &mut table,
+                peer.fingerprint,
+                src_addr,
+                local_sid,
+                pkt.sender_session_id,
+                Arc::new(stateless),
+                ReplayWindow::new(),
+                0,
+                now,
+            );
+            drop(table);
+
+            {
+                let mut trust = inner.trust.lock().unwrap();
+                trust.update_peer_addr(&peer.fingerprint, src_addr);
+            }
+            inner.send_bytes(&wire_buf, src_addr);
+            inner.emit(NetEvent::PeerConnected {
+                peer: peer.fingerprint,
+                addr: src_addr,
+            });
+            inner.wake_timer();
+        }
+        // KK M2 (Responder -> Initiator): `<- e, ee, se`
+        2 => {
+            let mut table = inner.sessions.lock().unwrap();
+            let Some(mut kk) = table.kk_handshakes.remove(&pkt.target_session_id) else {
+                return;
+            };
+
+            let mut scratch = [0u8; 256];
+            if kk
+                .hs
+                .read_message(&pkt.noise_payload, &mut scratch)
+                .is_err()
+            {
+                table.kk_handshakes.insert(pkt.target_session_id, kk);
+                return;
+            }
+            let Ok(stateless) = kk.hs.into_stateless_transport_mode() else {
+                return;
+            };
+
+            install_active_session(
+                inner,
+                &mut table,
+                kk.peer_fp,
+                src_addr,
+                kk.local_sid,
+                pkt.sender_session_id,
+                Arc::new(stateless),
+                ReplayWindow::new(),
+                0,
+                now,
+            );
+            drop(table);
+
+            inner.emit(NetEvent::PeerConnected {
+                peer: kk.peer_fp,
+                addr: src_addr,
+            });
+            inner.wake_timer();
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_active_session(
+    inner: &NodeInner,
+    table: &mut SessionTable,
+    peer_fp: Fingerprint,
+    addr: SocketAddr,
+    local_sid: u32,
+    peer_sid: u32,
+    cipher: Arc<StatelessTransportState>,
+    replay: ReplayWindow,
+    tx_counter: u64,
+    now: Instant,
+) {
+    if let Some(old) = table.peers.get(&peer_fp)
+        && let Some(old_rx) = &old.rx
+    {
+        table.sid_to_peer.remove(&old_rx.local_sid);
+    }
+    let now_ms = inner.now_ms();
+    let tx = Arc::new(TxSession {
+        peer_fp,
+        peer_sid,
+        peer_addr: Mutex::new(addr),
+        cipher: Arc::clone(&cipher),
+        tx_counter: AtomicU64::new(tx_counter),
+        reliable: Mutex::new(ReliableSender::new()),
+        last_tx_ms: AtomicU64::new(now_ms),
+        last_snapshot_ms: AtomicU64::new(now_ms),
+        rekey_requested: AtomicBool::new(false),
+    });
+    let rx = RxSession {
+        local_sid,
+        cipher,
+        replay,
+        reliable: ReliableReceiver::new(),
+        last_rx: now,
+        liveness_lost_emitted: false,
+    };
+    table.sid_to_peer.insert(local_sid, peer_fp);
+    table.peers.insert(
+        peer_fp,
+        PeerSlot {
+            addr,
+            tx: Some(tx),
+            rx: Some(rx),
+        },
+    );
+}
+
+fn encode_control_frame_into(
+    kind: control_packet::Kind,
+    remote_sid: u32,
+    counter: u64,
+    cipher: &StatelessTransportState,
+    plain_buf: &mut Vec<u8>,
+    wire_buf: &mut Vec<u8>,
+) -> bool {
+    let pkt = ControlPacket { kind: Some(kind) };
+    encode_control_into(&pkt, plain_buf).is_ok()
+        && encode_transport_frame_into(
+            PacketKind::Control,
+            remote_sid,
+            counter,
+            plain_buf,
+            cipher,
+            wire_buf,
+        )
+        .is_ok()
+}
+
+fn promote_confirmed_pairing(
+    inner: &NodeInner,
+    table: &mut SessionTable,
+    pending: PendingXx,
+    now: Instant,
+) -> Option<(NetEvent, NetEvent)> {
+    let XxPhase::AwaitingConfirm {
+        peer_pubkey,
+        peer_fp,
+        peer_name,
+        cipher,
+        replay,
+        tx_counter,
+        ..
+    } = pending.phase
+    else {
+        return None;
+    };
+
+    let peer = {
+        let mut trust = inner.trust.lock().unwrap();
+        let peer = trust.insert_direct_peer(peer_name.clone(), peer_pubkey, Some(pending.addr));
+        if let Err(err) = trust.save_atomic() {
+            drop(trust);
+            inner.emit(NetEvent::PairingFailed {
+                id: Some(pending.id),
+                addr: pending.addr,
+                reason: PairingFailure::ProtocolError(format!(
+                    "failed to persist trust store: {err}"
+                )),
+            });
+            return None;
+        }
+        peer
+    };
+
+    install_active_session(
+        inner,
+        table,
+        peer_fp,
+        pending.addr,
+        pending.local_sid,
+        pending.remote_sid,
+        cipher,
+        *replay,
+        tx_counter,
+        now,
+    );
+
+    Some((
+        NetEvent::PairingSucceeded {
+            id: pending.id,
+            peer,
+            addr: pending.addr,
+        },
+        NetEvent::PeerConnected {
+            peer: peer_fp,
+            addr: pending.addr,
+        },
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_decrypted_input(
+    rx: &mut RxSession,
+    tx_opt: Option<&Arc<TxSession>>,
+    plain_buf: &[u8],
+    ack_plain_buf: &mut Vec<u8>,
+    ack_wire_buf: &mut Vec<u8>,
+    input_pkt: &mut InputPacket,
+    out_events: &mut Vec<Event>,
+) -> bool {
+    out_events.clear();
+    if decode_packet_into(plain_buf, input_pkt).is_err() {
+        return false;
+    }
+    match input_pkt.payload.take() {
+        Some(input_packet::Payload::Unreliable(ev_msg)) => {
+            if let Ok(ev) = Event::try_from(ev_msg) {
+                out_events.push(ev);
+            }
+            false
+        }
+        Some(input_packet::Payload::Reliable(rel)) => {
+            let Ok((seq, ev)) = from_reliable_event(rel) else {
+                return false;
+            };
+            rx.reliable.on_reliable(seq, ev, out_events);
+            let ack_pkt = InputPacket {
+                payload: Some(input_packet::Payload::Ack(Ack { seq })),
+            };
+            tx_opt
+                .and_then(|tx| {
+                    let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                    if ctr >= COUNTER_HARD_LIMIT {
+                        return None;
+                    }
+                    encode_packet_into(&ack_pkt, ack_plain_buf).ok()?;
+                    encode_transport_frame_into(
+                        PacketKind::Input,
+                        tx.peer_sid,
+                        ctr,
+                        ack_plain_buf,
+                        &tx.cipher,
+                        ack_wire_buf,
+                    )
+                    .ok()?;
+                    Some(ctr)
+                })
+                .is_some()
+        }
+        Some(input_packet::Payload::Ack(ack)) => {
+            if let Some(tx) = tx_opt {
+                tx.reliable.lock().unwrap().ack(ack.seq);
+            }
+            false
+        }
+        Some(input_packet::Payload::HeldSnapshot(snap)) => {
+            rx.reliable
+                .on_snapshot(snap.seq, &snap.held_keys, &snap.held_buttons, out_events);
+            false
+        }
+        None => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_transport(
+    inner: &NodeInner,
+    hdr: crate::wire::TransportHeader<'_>,
+    src_addr: SocketAddr,
+    plain_buf: &mut Vec<u8>,
+    ack_plain_buf: &mut Vec<u8>,
+    ack_wire_buf: &mut Vec<u8>,
+    input_pkt: &mut InputPacket,
+    ctrl_pkt: &mut ControlPacket,
+    out_events: &mut Vec<Event>,
+) {
+    let now = Instant::now();
+    let mut table = inner.sessions.lock().unwrap();
+
+    // Case 1: Active peer session
+    if let Some(&peer_fp) = table.sid_to_peer.get(&hdr.dst_session_id) {
+        let Some(slot) = table.peers.get_mut(&peer_fp) else {
+            return;
+        };
+        let Some(rx) = slot.rx.as_mut() else {
+            return;
+        };
+
+        // Check replay window BEFORE AEAD decryption.
+        match rx.replay.check(hdr.counter) {
+            Ok(()) => {}
+            Err(ReplayError::CounterExhausted) => {
+                let tx_opt = slot.tx.clone();
+                drop(table);
+                if let Some(tx) = tx_opt {
+                    trigger_rekey(inner, &tx);
+                }
+                return;
+            }
+            Err(ReplayError::Duplicate | ReplayError::TooOld) => return,
+        }
+
+        if decrypt_transport_into(&hdr, &rx.cipher, plain_buf).is_err() {
+            return;
+        }
+        // Commit counter into anti-replay window ONLY after AEAD authentication succeeds.
+        rx.replay.accept(hdr.counter);
+        rx.last_rx = now;
+        rx.liveness_lost_emitted = false;
+        slot.addr = src_addr;
+
+        let tx_opt = slot.tx.clone();
+        if let Some(tx) = &tx_opt {
+            *tx.peer_addr.lock().unwrap() = src_addr;
+        }
+
+        match hdr.kind {
+            PacketKind::Input => {
+                let send_ack = handle_decrypted_input(
+                    rx,
+                    tx_opt.as_ref(),
+                    plain_buf,
+                    ack_plain_buf,
+                    ack_wire_buf,
+                    input_pkt,
+                    out_events,
+                );
+                drop(table);
+                if send_ack {
+                    inner.send_bytes(ack_wire_buf, src_addr);
+                }
+                for ev in out_events.drain(..) {
+                    inner.emit(NetEvent::InputReceived {
+                        peer: peer_fp,
+                        event: ev,
+                    });
+                }
+            }
+            PacketKind::Control => {
+                if decode_control_into(plain_buf, ctrl_pkt).is_err() {
+                    return;
+                }
+                match ctrl_pkt.kind.take() {
+                    Some(control_packet::Kind::Ping(ping)) => {
+                        if let Some(tx) = tx_opt {
+                            let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                            if ctr < COUNTER_HARD_LIMIT
+                                && encode_control_frame_into(
+                                    control_packet::Kind::Pong(Pong {
+                                        seq: ping.seq,
+                                        echo_timestamp_nanos: ping.timestamp_nanos,
+                                    }),
+                                    tx.peer_sid,
+                                    ctr,
+                                    &tx.cipher,
+                                    ack_plain_buf,
+                                    ack_wire_buf,
+                                )
+                            {
+                                drop(table);
+                                inner.send_bytes(ack_wire_buf, src_addr);
+                            }
+                        }
+                    }
+                    Some(control_packet::Kind::Pong(pong)) => {
+                        let now_nanos = inner.epoch.elapsed().as_nanos() as u64;
+                        let rtt = Duration::from_nanos(
+                            now_nanos.saturating_sub(pong.echo_timestamp_nanos),
+                        );
+                        drop(table);
+                        inner.emit(NetEvent::PongReceived { peer: peer_fp, rtt });
+                    }
+                    Some(control_packet::Kind::PairDecision(dec)) => {
+                        // Peer may still be waiting for PairDecisionAck after we promoted.
+                        if dec.accepted
+                            && let Some(tx) = tx_opt
+                        {
+                            let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                            if ctr < COUNTER_HARD_LIMIT
+                                && encode_control_frame_into(
+                                    control_packet::Kind::PairDecisionAck(PairDecisionAck {
+                                        accepted: true,
+                                    }),
+                                    tx.peer_sid,
+                                    ctr,
+                                    &tx.cipher,
+                                    ack_plain_buf,
+                                    ack_wire_buf,
+                                )
+                            {
+                                drop(table);
+                                inner.send_bytes(ack_wire_buf, src_addr);
+                            }
+                        }
+                    }
+                    Some(control_packet::Kind::Disconnect(disc)) => {
+                        if let Some(slot) = table.peers.remove(&peer_fp)
+                            && let Some(rx) = slot.rx
+                        {
+                            table.sid_to_peer.remove(&rx.local_sid);
+                        }
+                        drop(table);
+                        inner.emit(NetEvent::PeerDisconnected {
+                            peer: peer_fp,
+                            reason: disc.reason,
+                        });
+                    }
+                    Some(control_packet::Kind::RekeyRequest(_)) => {
+                        if let Some(tx) = tx_opt {
+                            drop(table);
+                            trigger_rekey(inner, &tx);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    // Case 2: Pending XX pairing awaiting confirmation or lingering rejection.
+    if let Some(&pairing_id) = table.sid_to_pairing.get(&hdr.dst_session_id)
+        && let Some(pending) = table.xx_pairings.get_mut(&pairing_id)
+    {
+        let remote_sid = pending.remote_sid;
+        match &mut pending.phase {
+            XxPhase::Handshaking { .. } => {}
+            XxPhase::Rejecting {
+                cipher,
+                replay,
+                tx_counter,
+                last_decision_sent,
+                ..
+            } => {
+                if hdr.kind != PacketKind::Control {
+                    return;
+                }
+                if replay.check(hdr.counter).is_err() {
+                    return;
+                }
+                if decrypt_transport_into(&hdr, cipher, plain_buf).is_err() {
+                    return;
+                }
+                replay.accept(hdr.counter);
+                if decode_control_into(plain_buf, ctrl_pkt).is_err() {
+                    return;
+                }
+                match ctrl_pkt.kind.take() {
+                    Some(control_packet::Kind::PairDecision(dec)) => {
+                        if *tx_counter >= COUNTER_HARD_LIMIT {
+                            return;
+                        }
+                        let ctr = *tx_counter;
+                        *tx_counter += 1;
+                        if !dec.accepted {
+                            let ok = encode_control_frame_into(
+                                control_packet::Kind::PairDecisionAck(PairDecisionAck {
+                                    accepted: false,
+                                }),
+                                remote_sid,
+                                ctr,
+                                cipher,
+                                ack_plain_buf,
+                                ack_wire_buf,
+                            );
+                            let removed = table.xx_pairings.remove(&pairing_id).unwrap();
+                            table.sid_to_pairing.remove(&removed.local_sid);
+                            drop(table);
+                            if ok {
+                                inner.send_bytes(ack_wire_buf, src_addr);
+                            }
+                        } else if encode_control_frame_into(
+                            control_packet::Kind::PairDecision(PairDecision { accepted: false }),
+                            remote_sid,
+                            ctr,
+                            cipher,
+                            ack_plain_buf,
+                            ack_wire_buf,
+                        ) {
+                            *last_decision_sent = now;
+                            drop(table);
+                            inner.send_bytes(ack_wire_buf, src_addr);
+                        }
+                    }
+                    Some(control_packet::Kind::PairDecisionAck(ack)) if !ack.accepted => {
+                        let removed = table.xx_pairings.remove(&pairing_id).unwrap();
+                        table.sid_to_pairing.remove(&removed.local_sid);
+                    }
+                    _ => {}
+                }
+            }
+            XxPhase::AwaitingConfirm {
+                peer_fp,
+                cipher,
+                replay,
+                tx_counter,
+                local_decision,
+                remote_decision,
+                remote_acked_ours,
+                both_accepted_at,
+                ..
+            } => {
+                let peer_fp = *peer_fp;
+                if hdr.kind == PacketKind::Input {
+                    // Only promote on authenticated Input if both users already confirmed;
+                    // this handles PairDecisionAck being reordered behind or lost before Input.
+                    if *local_decision != Some(true) || *remote_decision != Some(true) {
+                        return;
+                    }
+                    if replay.check(hdr.counter).is_err() {
+                        return;
+                    }
+                    if decrypt_transport_into(&hdr, cipher, plain_buf).is_err() {
+                        return;
+                    }
+                    replay.accept(hdr.counter);
+                    pending.addr = src_addr;
+
+                    let completed = table.xx_pairings.remove(&pairing_id).unwrap();
+                    table.sid_to_pairing.remove(&completed.local_sid);
+                    let promote_events =
+                        promote_confirmed_pairing(inner, &mut table, completed, now);
+                    let send_ack = if let Some(slot) = table.peers.get_mut(&peer_fp)
+                        && let Some(rx) = slot.rx.as_mut()
+                    {
+                        let tx_opt = slot.tx.clone();
+                        handle_decrypted_input(
+                            rx,
+                            tx_opt.as_ref(),
+                            plain_buf,
+                            ack_plain_buf,
+                            ack_wire_buf,
+                            input_pkt,
+                            out_events,
+                        )
+                    } else {
+                        false
+                    };
+                    drop(table);
+                    if send_ack {
+                        inner.send_bytes(ack_wire_buf, src_addr);
+                    }
+                    if let Some((ev_ok, ev_conn)) = promote_events {
+                        inner.emit(ev_ok);
+                        inner.emit(ev_conn);
+                        inner.wake_timer();
+                    }
+                    for ev in out_events.drain(..) {
+                        inner.emit(NetEvent::InputReceived {
+                            peer: peer_fp,
+                            event: ev,
+                        });
+                    }
+                    return;
+                }
+
+                if hdr.kind != PacketKind::Control {
+                    return;
+                }
+                if replay.check(hdr.counter).is_err() {
+                    return;
+                }
+                if decrypt_transport_into(&hdr, cipher, plain_buf).is_err() {
+                    return;
+                }
+                replay.accept(hdr.counter);
+                pending.addr = src_addr;
+
+                if decode_control_into(plain_buf, ctrl_pkt).is_err() {
+                    return;
+                }
+                match ctrl_pkt.kind.take() {
+                    Some(control_packet::Kind::PairDecision(dec)) => {
+                        let ack_ok = *tx_counter < COUNTER_HARD_LIMIT && {
+                            let ctr = *tx_counter;
+                            *tx_counter += 1;
+                            encode_control_frame_into(
+                                control_packet::Kind::PairDecisionAck(PairDecisionAck {
+                                    accepted: dec.accepted,
+                                }),
+                                remote_sid,
+                                ctr,
+                                cipher,
+                                ack_plain_buf,
+                                ack_wire_buf,
+                            )
+                        };
+
+                        if !dec.accepted {
+                            let removed = table.xx_pairings.remove(&pairing_id).unwrap();
+                            table.sid_to_pairing.remove(&removed.local_sid);
+                            drop(table);
+                            if ack_ok {
+                                inner.send_bytes(ack_wire_buf, src_addr);
+                            }
+                            inner.emit(NetEvent::PairingFailed {
+                                id: Some(pairing_id),
+                                addr: src_addr,
+                                reason: PairingFailure::RemoteRejected,
+                            });
+                            return;
+                        }
+
+                        *remote_decision = Some(true);
+                        if *local_decision == Some(true) && both_accepted_at.is_none() {
+                            *both_accepted_at = Some(now);
+                        }
+                        let ready = *local_decision == Some(true) && *remote_acked_ours;
+                        let promote_events = if ready {
+                            let completed = table.xx_pairings.remove(&pairing_id).unwrap();
+                            table.sid_to_pairing.remove(&completed.local_sid);
+                            promote_confirmed_pairing(inner, &mut table, completed, now)
+                        } else {
+                            None
+                        };
+                        drop(table);
+                        if ack_ok {
+                            inner.send_bytes(ack_wire_buf, src_addr);
+                        }
+                        if let Some((ev_ok, ev_conn)) = promote_events {
+                            inner.emit(ev_ok);
+                            inner.emit(ev_conn);
+                            inner.wake_timer();
+                        }
+                    }
+                    Some(control_packet::Kind::PairDecisionAck(ack)) if ack.accepted => {
+                        *remote_acked_ours = true;
+                        let ready = *local_decision == Some(true) && *remote_decision == Some(true);
+                        let promote_events = if ready {
+                            let completed = table.xx_pairings.remove(&pairing_id).unwrap();
+                            table.sid_to_pairing.remove(&completed.local_sid);
+                            promote_confirmed_pairing(inner, &mut table, completed, now)
+                        } else {
+                            None
+                        };
+                        drop(table);
+                        if let Some((ev_ok, ev_conn)) = promote_events {
+                            inner.emit(ev_ok);
+                            inner.emit(ev_conn);
+                            inner.wake_timer();
+                        }
+                    }
+                    Some(control_packet::Kind::Ping(ping)) if *tx_counter < COUNTER_HARD_LIMIT => {
+                        let ctr = *tx_counter;
+                        *tx_counter += 1;
+                        if encode_control_frame_into(
+                            control_packet::Kind::Pong(Pong {
+                                seq: ping.seq,
+                                echo_timestamp_nanos: ping.timestamp_nanos,
+                            }),
+                            remote_sid,
+                            ctr,
+                            cipher,
+                            ack_plain_buf,
+                            ack_wire_buf,
+                        ) {
+                            drop(table);
+                            inner.send_bytes(ack_wire_buf, src_addr);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn timer_loop(inner: &NodeInner) {
+    let mut retrans_buf = Vec::with_capacity(64);
+    let mut snap = HeldStateSnapshot::default();
+    let mut plain_buf = Vec::with_capacity(512);
+    let mut wire_buf = Vec::with_capacity(512);
+    let mut outbound: Vec<(Vec<u8>, SocketAddr)> = Vec::with_capacity(32);
+
+    while !inner.shutdown.load(Ordering::Acquire) {
+        let now = Instant::now();
+        let now_ms = inner.now_ms();
+        let timing = inner.config.timing;
+        outbound.clear();
+
+        {
+            let mut table = inner.sessions.lock().unwrap();
+
+            // 1. Prune expired handshake reply cache.
+            table.cached_replies.retain(|c| {
+                now.saturating_duration_since(c.recorded_at) < timing.handshake_total_timeout
+            });
+
+            // 2. Drive pending KK handshakes (retransmit or timeout).
+            let mut expired_kk = Vec::new();
+            for (&sid, kk) in &mut table.kk_handshakes {
+                if now.saturating_duration_since(kk.started_at) >= timing.handshake_total_timeout {
+                    expired_kk.push(sid);
+                } else if now.saturating_duration_since(kk.last_sent)
+                    >= timing.handshake_retransmit_interval
+                {
+                    kk.last_sent = now;
+                    outbound.push((kk.last_wire_bytes.clone(), kk.peer_addr));
+                }
+            }
+            for sid in expired_kk {
+                if let Some(kk) = table.kk_handshakes.remove(&sid) {
+                    inner.emit(NetEvent::PeerDisconnected {
+                        peer: kk.peer_fp,
+                        reason: "KK handshake timed out".to_string(),
+                    });
+                }
+            }
+
+            // 3. Drive pending XX pairings (retransmit handshake, retransmit PairDecision, or timeout).
+            let mut expired_xx = Vec::new();
+            let mut expired_rejecting = Vec::new();
+            for (&id, pending) in &mut table.xx_pairings {
+                let remote_sid = pending.remote_sid;
+                let addr = pending.addr;
+                match &mut pending.phase {
+                    XxPhase::Handshaking {
+                        last_wire_bytes,
+                        last_sent,
+                        started_at,
+                        ..
+                    } => {
+                        if now.saturating_duration_since(*started_at)
+                            >= timing.handshake_total_timeout
+                        {
+                            expired_xx.push(id);
+                        } else if now.saturating_duration_since(*last_sent)
+                            >= timing.handshake_retransmit_interval
+                        {
+                            *last_sent = now;
+                            outbound.push((last_wire_bytes.clone(), addr));
+                        }
+                    }
+                    XxPhase::AwaitingConfirm {
+                        cipher,
+                        tx_counter,
+                        local_decision,
+                        remote_acked_ours,
+                        started_at,
+                        both_accepted_at,
+                        last_decision_sent,
+                        ..
+                    } => {
+                        let base_deadline = *started_at + timing.pair_confirm_timeout;
+                        let deadline = match *both_accepted_at {
+                            Some(t) => base_deadline.max(t + timing.handshake_total_timeout),
+                            None => base_deadline,
+                        };
+                        if now >= deadline {
+                            expired_xx.push(id);
+                        } else if *local_decision == Some(true)
+                            && !*remote_acked_ours
+                            && *tx_counter < COUNTER_HARD_LIMIT
+                            && last_decision_sent.is_some_and(|t| {
+                                now.saturating_duration_since(t)
+                                    >= timing.handshake_retransmit_interval
+                            })
+                        {
+                            let ctr = *tx_counter;
+                            *tx_counter += 1;
+                            if encode_control_frame_into(
+                                control_packet::Kind::PairDecision(PairDecision { accepted: true }),
+                                remote_sid,
+                                ctr,
+                                cipher,
+                                &mut plain_buf,
+                                &mut wire_buf,
+                            ) {
+                                *last_decision_sent = Some(now);
+                                outbound.push((wire_buf.clone(), addr));
+                            }
+                        }
+                    }
+                    XxPhase::Rejecting {
+                        cipher,
+                        tx_counter,
+                        started_at,
+                        last_decision_sent,
+                        ..
+                    } => {
+                        if now.saturating_duration_since(*started_at)
+                            >= timing.handshake_total_timeout
+                        {
+                            expired_rejecting.push(id);
+                        } else if *tx_counter < COUNTER_HARD_LIMIT
+                            && now.saturating_duration_since(*last_decision_sent)
+                                >= timing.handshake_retransmit_interval
+                        {
+                            let ctr = *tx_counter;
+                            *tx_counter += 1;
+                            if encode_control_frame_into(
+                                control_packet::Kind::PairDecision(PairDecision {
+                                    accepted: false,
+                                }),
+                                remote_sid,
+                                ctr,
+                                cipher,
+                                &mut plain_buf,
+                                &mut wire_buf,
+                            ) {
+                                *last_decision_sent = now;
+                                outbound.push((wire_buf.clone(), addr));
+                            }
+                        }
+                    }
+                }
+            }
+            for id in expired_xx {
+                if let Some(removed) = table.xx_pairings.remove(&id) {
+                    table.sid_to_pairing.remove(&removed.local_sid);
+                    inner.emit(NetEvent::PairingFailed {
+                        id: Some(id),
+                        addr: removed.addr,
+                        reason: PairingFailure::TimedOut,
+                    });
+                }
+            }
+            for id in expired_rejecting {
+                if let Some(removed) = table.xx_pairings.remove(&id) {
+                    table.sid_to_pairing.remove(&removed.local_sid);
+                }
+            }
+
+            // 4. Active peer sessions: reliable retransmit, held snapshot, keepalive, liveness timeout.
+            let ping_base = table.next_ping_seq;
+            let mut pings_sent = 0u64;
+            let mut liveness_lost = Vec::new();
+            let mut rekey_targets = Vec::new();
+
+            for (&peer_fp, slot) in &mut table.peers {
+                let addr = slot.addr;
+                if let Some(rx) = slot.rx.as_mut()
+                    && !rx.liveness_lost_emitted
+                    && now.saturating_duration_since(rx.last_rx) >= timing.liveness_timeout
+                {
+                    rx.liveness_lost_emitted = true;
+                    liveness_lost.push(peer_fp);
+                }
+
+                let Some(tx) = slot.tx.as_ref() else {
+                    continue;
+                };
+
+                // Reliable key/button retransmits
+                {
+                    let mut rel = tx.reliable.lock().unwrap();
+                    rel.collect_retransmits(
+                        now,
+                        timing.reliable_retransmit_interval,
+                        &mut retrans_buf,
+                    );
+                }
+                for &(seq, ev) in &retrans_buf {
+                    if let Ok(rel_msg) = to_reliable_event(seq, ev) {
+                        let pkt = InputPacket {
+                            payload: Some(input_packet::Payload::Reliable(rel_msg)),
+                        };
+                        let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                        if ctr >= COUNTER_HARD_LIMIT {
+                            rekey_targets.push(Arc::clone(tx));
+                            break;
+                        }
+                        if encode_packet_into(&pkt, &mut plain_buf).is_ok()
+                            && encode_transport_frame_into(
+                                PacketKind::Input,
+                                tx.peer_sid,
+                                ctr,
+                                &plain_buf,
+                                &tx.cipher,
+                                &mut wire_buf,
+                            )
+                            .is_ok()
+                        {
+                            tx.last_tx_ms.store(now_ms, Ordering::Relaxed);
+                            outbound.push((wire_buf.clone(), addr));
+                        }
+                    }
+                }
+
+                // Periodic HeldStateSnapshot
+                let last_snap_ms = tx.last_snapshot_ms.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(last_snap_ms)
+                    >= timing.held_snapshot_interval.as_millis() as u64
+                {
+                    tx.last_snapshot_ms.store(now_ms, Ordering::Relaxed);
+                    {
+                        let rel = tx.reliable.lock().unwrap();
+                        rel.fill_snapshot(&mut snap);
+                    }
+                    if snap.seq > 0 {
+                        let pkt = InputPacket {
+                            payload: Some(input_packet::Payload::HeldSnapshot(snap.clone())),
+                        };
+                        let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                        if ctr < COUNTER_HARD_LIMIT
+                            && encode_packet_into(&pkt, &mut plain_buf).is_ok()
+                            && encode_transport_frame_into(
+                                PacketKind::Input,
+                                tx.peer_sid,
+                                ctr,
+                                &plain_buf,
+                                &tx.cipher,
+                                &mut wire_buf,
+                            )
+                            .is_ok()
+                        {
+                            tx.last_tx_ms.store(now_ms, Ordering::Relaxed);
+                            outbound.push((wire_buf.clone(), addr));
+                        }
+                    }
+                }
+
+                // Keepalive Ping when idle
+                let last_tx_ms = tx.last_tx_ms.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(last_tx_ms) >= timing.keepalive_interval.as_millis() as u64
+                {
+                    let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                    if ctr < COUNTER_HARD_LIMIT {
+                        let seq = ping_base + pings_sent;
+                        pings_sent += 1;
+                        if encode_control_frame_into(
+                            control_packet::Kind::Ping(Ping {
+                                seq,
+                                timestamp_nanos: inner.epoch.elapsed().as_nanos() as u64,
+                            }),
+                            tx.peer_sid,
+                            ctr,
+                            &tx.cipher,
+                            &mut plain_buf,
+                            &mut wire_buf,
+                        ) {
+                            tx.last_tx_ms.store(now_ms, Ordering::Relaxed);
+                            outbound.push((wire_buf.clone(), addr));
+                        }
+                    }
+                }
+            }
+
+            table.next_ping_seq += pings_sent;
+            drop(table);
+
+            for fp in liveness_lost {
+                inner.emit(NetEvent::PeerLivenessLost { peer: fp });
+            }
+            for tx in rekey_targets {
+                trigger_rekey(inner, &tx);
+            }
+        }
+
+        for (bytes, addr) in outbound.drain(..) {
+            inner.send_bytes(&bytes, addr);
+        }
+
+        let step = inner
+            .config
+            .timing
+            .reliable_retransmit_interval
+            .min(TIMER_POLL_CAP)
+            .max(Duration::from_millis(2));
+        let guard = inner.timer_wake_lock.lock().unwrap();
+        if !inner.shutdown.load(Ordering::Acquire) {
+            let _ = inner.timer_wake_cv.wait_timeout(guard, step);
+        }
+    }
+}
+
+fn random_non_zero_u32() -> Result<u32, NetError> {
+    let mut bytes = [0u8; 4];
+    loop {
+        getrandom::fill(&mut bytes).map_err(|err| NetError::Random(err.to_string()))?;
+        let val = u32::from_ne_bytes(bytes);
+        if val != 0 {
+            return Ok(val);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TimingConfig;
+    use omniput_proto::{ButtonCode, KeyCode, KeyState};
+    use std::collections::VecDeque;
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let s = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "omniput-net-node-test-{tag}-{}-{s}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fast_config(name: &str) -> NetConfig {
+        let mut cfg = NetConfig::loopback(name);
+        cfg.timing = TimingConfig {
+            handshake_retransmit_interval: Duration::from_millis(25),
+            handshake_total_timeout: Duration::from_millis(800),
+            pair_confirm_timeout: Duration::from_secs(5),
+            reliable_retransmit_interval: Duration::from_millis(15),
+            held_snapshot_interval: Duration::from_millis(60),
+            keepalive_interval: Duration::from_millis(80),
+            liveness_timeout: Duration::from_millis(350),
+        };
+        cfg
+    }
+
+    fn wait_for_event<F>(rx: &mpsc::Receiver<NetEvent>, timeout: Duration, mut pred: F) -> NetEvent
+    where
+        F: FnMut(&NetEvent) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for expected NetEvent");
+            let ev = rx
+                .recv_timeout(rem)
+                .expect("event channel closed or timed out");
+            if pred(&ev) {
+                return ev;
+            }
+        }
+    }
+
+    fn pair_two_nodes(
+        node_a: &NetNode,
+        rx_a: &mpsc::Receiver<NetEvent>,
+        node_b: &NetNode,
+        rx_b: &mpsc::Receiver<NetEvent>,
+        target_b_addr: SocketAddr,
+    ) {
+        node_b.open_default_pairing_window();
+        let id_a = node_a.start_pairing(target_b_addr).unwrap();
+
+        let (code_a, fp_b) = match wait_for_event(rx_a, Duration::from_secs(3), |e| {
+            matches!(e, NetEvent::PairingRequested { .. })
+        }) {
+            NetEvent::PairingRequested {
+                code,
+                peer_fingerprint,
+                ..
+            } => (code, peer_fingerprint),
+            _ => unreachable!(),
+        };
+
+        let (id_b, code_b, fp_a) = match wait_for_event(rx_b, Duration::from_secs(3), |e| {
+            matches!(e, NetEvent::PairingRequested { .. })
+        }) {
+            NetEvent::PairingRequested {
+                id,
+                code,
+                peer_fingerprint,
+                ..
+            } => (id, code, peer_fingerprint),
+            _ => unreachable!(),
+        };
+
+        assert_eq!(code_a, code_b);
+        assert_eq!(fp_a, node_a.local_fingerprint());
+        assert_eq!(fp_b, node_b.local_fingerprint());
+
+        node_a.respond_pairing(id_a, true).unwrap();
+        node_b.respond_pairing(id_b, true).unwrap();
+
+        wait_for_event(rx_a, Duration::from_secs(3), |e| {
+            matches!(e, NetEvent::PairingSucceeded { .. })
+        });
+        wait_for_event(rx_b, Duration::from_secs(3), |e| {
+            matches!(e, NetEvent::PairingSucceeded { .. })
+        });
+    }
+
+    #[test]
+    fn xx_pairing_then_kk_reconnect_over_loopback() {
+        let dir = TempDir::new("xx-kk");
+        let path_a = dir.0.join("a.ctmt");
+        let path_b = dir.0.join("b.ctmt");
+
+        let trust_a = TrustStore::load_or_create(path_a.clone(), "node-a").unwrap();
+        let trust_b = TrustStore::load_or_create(path_b.clone(), "node-b").unwrap();
+
+        let (mut node_a, rx_a) = NetNode::bind(fast_config("node-a"), trust_a).unwrap();
+        let (mut node_b, rx_b) = NetNode::bind(fast_config("node-b"), trust_b).unwrap();
+
+        let addr_b = node_b.local_addr();
+        pair_two_nodes(&node_a, &rx_a, &node_b, &rx_b, addr_b);
+
+        let fp_b = node_b.local_fingerprint();
+        let mut scratch = SendScratch::new();
+        node_a
+            .send_input(
+                &fp_b,
+                Event::Key {
+                    code: KeyCode::A,
+                    state: KeyState::Press,
+                },
+                &mut scratch,
+            )
+            .unwrap();
+        wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+            matches!(
+                e,
+                NetEvent::InputReceived {
+                    event: Event::Key {
+                        code: KeyCode::A,
+                        state: KeyState::Press
+                    },
+                    ..
+                }
+            )
+        });
+
+        // Restart both nodes from persisted trust stores and reconnect via Noise KK.
+        node_a.shutdown();
+        node_b.shutdown();
+
+        let trust_a2 = TrustStore::load(path_a).unwrap();
+        let trust_b2 = TrustStore::load(path_b).unwrap();
+        let (mut node_a2, rx_a2) = NetNode::bind(fast_config("node-a"), trust_a2).unwrap();
+        let (mut node_b2, rx_b2) = NetNode::bind(fast_config("node-b"), trust_b2).unwrap();
+
+        node_a2.connect_peer(&fp_b, node_b2.local_addr()).unwrap();
+        wait_for_event(&rx_a2, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PeerConnected { .. })
+        });
+        wait_for_event(&rx_b2, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PeerConnected { .. })
+        });
+
+        node_a2
+            .send_input(&fp_b, Event::PointerMotion { dx: 12, dy: -7 }, &mut scratch)
+            .unwrap();
+        wait_for_event(&rx_b2, Duration::from_secs(2), |e| {
+            matches!(
+                e,
+                NetEvent::InputReceived {
+                    event: Event::PointerMotion { dx: 12, dy: -7 },
+                    ..
+                }
+            )
+        });
+
+        node_a2.shutdown();
+        node_b2.shutdown();
+    }
+
+    #[test]
+    fn pairing_refusal_mismatch_and_closed_window_store_nothing() {
+        let dir = TempDir::new("pair-reject");
+        let path_a = dir.0.join("a.ctmt");
+        let path_b = dir.0.join("b.ctmt");
+
+        let trust_a = TrustStore::load_or_create(path_a.clone(), "node-a").unwrap();
+        let trust_b = TrustStore::load_or_create(path_b.clone(), "node-b").unwrap();
+        let (mut node_a, rx_a) = NetNode::bind(fast_config("node-a"), trust_a).unwrap();
+        let (mut node_b, rx_b) = NetNode::bind(fast_config("node-b"), trust_b).unwrap();
+
+        // 1. Pairing window closed on B -> immediate PairingWindowClosed, nothing stored.
+        let _id1 = node_a.start_pairing(node_b.local_addr()).unwrap();
+        let ev = wait_for_event(&rx_a, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PairingFailed { .. })
+        });
+        assert!(matches!(
+            ev,
+            NetEvent::PairingFailed {
+                reason: PairingFailure::PairingWindowClosed,
+                ..
+            }
+        ));
+        assert!(node_a.trusted_peers().is_empty());
+        assert!(node_b.trusted_peers().is_empty());
+
+        // 2. Open window, complete XX, A accepts while B refuses (e.g. code mismatch) -> neither stores.
+        node_b.open_default_pairing_window();
+        let id_a = node_a.start_pairing(node_b.local_addr()).unwrap();
+        wait_for_event(&rx_a, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PairingRequested { .. })
+        });
+        let id_b = match wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PairingRequested { .. })
+        }) {
+            NetEvent::PairingRequested { id, .. } => id,
+            _ => unreachable!(),
+        };
+
+        node_a.respond_pairing(id_a, true).unwrap();
+        node_b.respond_pairing(id_b, false).unwrap();
+
+        let fail_b = wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PairingFailed { .. })
+        });
+        let fail_a = wait_for_event(&rx_a, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PairingFailed { .. })
+        });
+        assert!(matches!(
+            fail_b,
+            NetEvent::PairingFailed {
+                reason: PairingFailure::LocalRejected,
+                ..
+            }
+        ));
+        assert!(matches!(
+            fail_a,
+            NetEvent::PairingFailed {
+                reason: PairingFailure::RemoteRejected,
+                ..
+            }
+        ));
+        assert!(node_a.trusted_peers().is_empty());
+        assert!(node_b.trusted_peers().is_empty());
+
+        node_a.shutdown();
+        node_b.shutdown();
+
+        assert!(TrustStore::load(path_a).unwrap().peers().is_empty());
+        assert!(TrustStore::load(path_b).unwrap().peers().is_empty());
+    }
+
+    #[test]
+    fn mitm_xx_produces_mismatching_codes_and_stores_nothing() {
+        let dir = TempDir::new("mitm-mismatch");
+        let path_a = dir.0.join("a.ctmt");
+        let path_b = dir.0.join("b.ctmt");
+        let path_m1 = dir.0.join("m1.ctmt");
+        let path_m2 = dir.0.join("m2.ctmt");
+
+        let (mut node_a, rx_a) = NetNode::bind(
+            fast_config("node-a"),
+            TrustStore::load_or_create(path_a.clone(), "node-a").unwrap(),
+        )
+        .unwrap();
+        let (mut node_b, rx_b) = NetNode::bind(
+            fast_config("node-b"),
+            TrustStore::load_or_create(path_b.clone(), "node-b").unwrap(),
+        )
+        .unwrap();
+        let (mut mitm_r, rx_m1) = NetNode::bind(
+            fast_config("mitm-r"),
+            TrustStore::load_or_create(path_m1, "mitm-r").unwrap(),
+        )
+        .unwrap();
+        let (mut mitm_i, rx_m2) = NetNode::bind(
+            fast_config("mitm-i"),
+            TrustStore::load_or_create(path_m2, "mitm-i").unwrap(),
+        )
+        .unwrap();
+
+        mitm_r.open_default_pairing_window();
+        node_b.open_default_pairing_window();
+
+        let id_a = node_a.start_pairing(mitm_r.local_addr()).unwrap();
+        let id_m2 = mitm_i.start_pairing(node_b.local_addr()).unwrap();
+
+        let code_a = match wait_for_event(&rx_a, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PairingRequested { .. })
+        }) {
+            NetEvent::PairingRequested { code, .. } => code,
+            _ => unreachable!(),
+        };
+        let _ = wait_for_event(&rx_m1, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PairingRequested { .. })
+        });
+        let _ = wait_for_event(&rx_m2, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PairingRequested { .. })
+        });
+        let (id_b, code_b) = match wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PairingRequested { .. })
+        }) {
+            NetEvent::PairingRequested { id, code, .. } => (id, code),
+            _ => unreachable!(),
+        };
+
+        assert_ne!(
+            code_a, code_b,
+            "MITM split handshakes must yield different codes"
+        );
+        node_a.respond_pairing(id_a, false).unwrap();
+        node_b.respond_pairing(id_b, false).unwrap();
+        let _ = id_m2;
+
+        wait_for_event(&rx_a, Duration::from_secs(2), |e| {
+            matches!(
+                e,
+                NetEvent::PairingFailed {
+                    reason: PairingFailure::LocalRejected,
+                    ..
+                }
+            )
+        });
+        wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+            matches!(
+                e,
+                NetEvent::PairingFailed {
+                    reason: PairingFailure::LocalRejected,
+                    ..
+                }
+            )
+        });
+
+        node_a.shutdown();
+        node_b.shutdown();
+        mitm_r.shutdown();
+        mitm_i.shutdown();
+
+        assert!(TrustStore::load(path_a).unwrap().peers().is_empty());
+        assert!(TrustStore::load(path_b).unwrap().peers().is_empty());
+    }
+
+    #[test]
+    fn unknown_key_kk_is_rejected() {
+        let dir = TempDir::new("unknown-kk");
+        let trust_a = TrustStore::load_or_create(dir.0.join("a.ctmt"), "node-a").unwrap();
+        let trust_b = TrustStore::load_or_create(dir.0.join("b.ctmt"), "node-b").unwrap();
+        let pk_b = *trust_b.local_public_key();
+        let pk_a = *trust_a.local_public_key();
+
+        let (mut node_b, _rx_b) = NetNode::bind(fast_config("node-b"), trust_b).unwrap();
+
+        // Raw rogue initiator pretends to know B's public key and initiates KK without B trusting A.
+        let rogue_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rogue_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let params: snow::params::NoiseParams = NOISE_KK_PATTERN.parse().unwrap();
+        let mut hs = snow::Builder::new(params)
+            .local_private_key(trust_a.local_private_key())
+            .unwrap()
+            .remote_public_key(&pk_b)
+            .unwrap()
+            .prologue(NOISE_PROLOGUE)
+            .unwrap()
+            .build_initiator()
+            .unwrap();
+        let mut noise_buf = [0u8; 256];
+        let n = hs.write_message(&[], &mut noise_buf).unwrap();
+        let pkt = HandshakePacket {
+            protocol_version: PROTOCOL_VERSION,
+            pattern: HandshakePattern::Kk as i32,
+            step: 1,
+            sender_session_id: 0xDEAD_BEEF,
+            target_session_id: 0,
+            sender_static_key: pk_a.to_vec(),
+            noise_payload: noise_buf[..n].to_vec(),
+        };
+        let mut proto_buf = Vec::new();
+        let mut wire_buf = Vec::new();
+        encode_handshake_into(&pkt, &mut proto_buf).unwrap();
+        encode_unencrypted_frame_into(PacketKind::Handshake, &proto_buf, &mut wire_buf).unwrap();
+        rogue_sock.send_to(&wire_buf, node_b.local_addr()).unwrap();
+
+        let mut resp = [0u8; 512];
+        let (len, _) = rogue_sock.recv_from(&mut resp).unwrap();
+        let DecodedDatagram::HandshakeReject(rej_bytes) = parse_datagram(&resp[..len]).unwrap()
+        else {
+            panic!("expected HandshakeReject");
+        };
+        let rej = decode_handshake_reject(rej_bytes).unwrap();
+        assert_eq!(rej.target_session_id, 0xDEAD_BEEF);
+        assert_eq!(rej.reason, RejectReason::UnknownPeer as i32);
+
+        node_b.shutdown();
+    }
+
+    #[test]
+    fn replay_and_reordering_over_loopback_proxy() {
+        let dir = TempDir::new("replay-proxy");
+        let trust_a = TrustStore::load_or_create(dir.0.join("a.ctmt"), "node-a").unwrap();
+        let trust_b = TrustStore::load_or_create(dir.0.join("b.ctmt"), "node-b").unwrap();
+
+        let (mut node_a, rx_a) = NetNode::bind(fast_config("node-a"), trust_a).unwrap();
+        let (mut node_b, rx_b) = NetNode::bind(fast_config("node-b"), trust_b).unwrap();
+
+        // In-process proxy socket on loopback capturing & replaying encrypted packets.
+        let proxy_for_a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let proxy_for_b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let proxy_a_addr = proxy_for_a.local_addr().unwrap();
+        let b_addr = node_b.local_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let recorded_input = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+
+        let stop_ab = Arc::clone(&stop);
+        let rec_ab = Arc::clone(&recorded_input);
+        let fwd_b = proxy_for_b.try_clone().unwrap();
+        let fwd_a = proxy_for_a.try_clone().unwrap();
+        let a_peer = Arc::new(Mutex::new(None::<SocketAddr>));
+        let a_peer_ab = Arc::clone(&a_peer);
+
+        let t_ab = thread::spawn(move || {
+            proxy_for_a
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            let mut buf = [0u8; 4096];
+            let mut hold: Option<Vec<u8>> = None;
+            while !stop_ab.load(Ordering::Acquire) {
+                if let Ok((n, src)) = proxy_for_a.recv_from(&mut buf) {
+                    *a_peer_ab.lock().unwrap() = Some(src);
+                    let pkt = buf[..n].to_vec();
+                    if let Ok(DecodedDatagram::Transport(hdr)) = parse_datagram(&pkt)
+                        && hdr.kind == PacketKind::Input
+                    {
+                        rec_ab.lock().unwrap().push(pkt.clone());
+                        // Reorder: hold first input packet, send after second arrives!
+                        if let Some(prev) = hold.take() {
+                            let _ = fwd_b.send_to(&pkt, b_addr);
+                            let _ = fwd_b.send_to(&prev, b_addr);
+                            continue;
+                        }
+                        hold = Some(pkt);
+                        continue;
+                    }
+                    let _ = fwd_b.send_to(&pkt, b_addr);
+                }
+            }
+        });
+
+        let stop_ba = Arc::clone(&stop);
+        let a_peer_ba = Arc::clone(&a_peer);
+        let t_ba = thread::spawn(move || {
+            proxy_for_b
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            let mut buf = [0u8; 4096];
+            while !stop_ba.load(Ordering::Acquire) {
+                if let Ok((n, _)) = proxy_for_b.recv_from(&mut buf)
+                    && let Some(a_addr) = *a_peer_ba.lock().unwrap()
+                {
+                    let _ = fwd_a.send_to(&buf[..n], a_addr);
+                }
+            }
+        });
+
+        pair_two_nodes(&node_a, &rx_a, &node_b, &rx_b, proxy_a_addr);
+
+        let fp_b = node_b.local_fingerprint();
+        let mut scratch = SendScratch::new();
+        node_a
+            .send_input(&fp_b, Event::PointerMotion { dx: 1, dy: 1 }, &mut scratch)
+            .unwrap();
+        node_a
+            .send_input(&fp_b, Event::PointerMotion { dx: 2, dy: 2 }, &mut scratch)
+            .unwrap();
+
+        // Both reordered motions arrive once
+        wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+            matches!(
+                e,
+                NetEvent::InputReceived {
+                    event: Event::PointerMotion { dx: 2, dy: 2 },
+                    ..
+                }
+            )
+        });
+        wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+            matches!(
+                e,
+                NetEvent::InputReceived {
+                    event: Event::PointerMotion { dx: 1, dy: 1 },
+                    ..
+                }
+            )
+        });
+
+        // Replay the exact captured encrypted datagrams; anti-replay window must drop them.
+        let captured = recorded_input.lock().unwrap().clone();
+        assert_eq!(captured.len(), 2);
+        let replay_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        for pkt in &captured {
+            replay_sock.send_to(pkt, b_addr).unwrap();
+        }
+        thread::sleep(Duration::from_millis(40));
+        while let Ok(ev) = rx_b.try_recv() {
+            assert!(
+                !matches!(ev, NetEvent::InputReceived { .. }),
+                "replayed encrypted packet was accepted: {ev:?}"
+            );
+        }
+
+        stop.store(true, Ordering::Release);
+        let _ = t_ab.join();
+        let _ = t_ba.join();
+        node_a.shutdown();
+        node_b.shutdown();
+    }
+
+    #[test]
+    fn reliable_delivery_under_lossy_duplicating_reordering_relay() {
+        let dir = TempDir::new("lossy-relay");
+        let trust_a = TrustStore::load_or_create(dir.0.join("a.ctmt"), "node-a").unwrap();
+        let trust_b = TrustStore::load_or_create(dir.0.join("b.ctmt"), "node-b").unwrap();
+
+        let (mut node_a, rx_a) = NetNode::bind(fast_config("node-a"), trust_a).unwrap();
+        let (mut node_b, rx_b) = NetNode::bind(fast_config("node-b"), trust_b).unwrap();
+
+        let relay_a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let relay_b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let relay_a_addr = relay_a.local_addr().unwrap();
+        let b_addr = node_b.local_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let a_addr_slot = Arc::new(Mutex::new(None::<SocketAddr>));
+
+        // Deterministic fault injector: drops every 3rd Input packet, duplicates every 4th,
+        // and swaps adjacent pairs on a rotating queue.
+        let stop_ab = Arc::clone(&stop);
+        let a_slot_1 = Arc::clone(&a_addr_slot);
+        let tx_to_b = relay_b.try_clone().unwrap();
+        let tx_to_a = relay_a.try_clone().unwrap();
+        let t_ab = thread::spawn(move || {
+            relay_a
+                .set_read_timeout(Some(Duration::from_millis(10)))
+                .unwrap();
+            let mut buf = [0u8; 4096];
+            let mut input_idx = 0usize;
+            let mut queue: VecDeque<Vec<u8>> = VecDeque::new();
+            while !stop_ab.load(Ordering::Acquire) {
+                if let Ok((n, src)) = relay_a.recv_from(&mut buf) {
+                    *a_slot_1.lock().unwrap() = Some(src);
+                    let pkt = buf[..n].to_vec();
+                    if let Ok(DecodedDatagram::Transport(hdr)) = parse_datagram(&pkt)
+                        && hdr.kind == PacketKind::Input
+                    {
+                        input_idx += 1;
+                        if input_idx.is_multiple_of(3) {
+                            continue; // drop
+                        }
+                        if input_idx.is_multiple_of(4) {
+                            queue.push_back(pkt.clone()); // duplicate
+                        }
+                        if queue.len() == 1 {
+                            let prev = queue.pop_front().unwrap();
+                            let _ = tx_to_b.send_to(&pkt, b_addr);
+                            let _ = tx_to_b.send_to(&prev, b_addr);
+                        } else {
+                            queue.push_back(pkt);
+                            while let Some(item) = queue.pop_front() {
+                                let _ = tx_to_b.send_to(&item, b_addr);
+                            }
+                        }
+                        continue;
+                    }
+                    let _ = tx_to_b.send_to(&pkt, b_addr);
+                } else if let Some(item) = queue.pop_front() {
+                    let _ = tx_to_b.send_to(&item, b_addr);
+                }
+            }
+        });
+
+        let stop_ba = Arc::clone(&stop);
+        let a_slot_2 = Arc::clone(&a_addr_slot);
+        let t_ba = thread::spawn(move || {
+            relay_b
+                .set_read_timeout(Some(Duration::from_millis(10)))
+                .unwrap();
+            let mut buf = [0u8; 4096];
+            let mut ack_idx = 0usize;
+            while !stop_ba.load(Ordering::Acquire) {
+                if let Ok((n, _)) = relay_b.recv_from(&mut buf)
+                    && let Some(a_addr) = *a_slot_2.lock().unwrap()
+                {
+                    ack_idx += 1;
+                    // Also drop every 5th return packet to test Ack loss recovery.
+                    if ack_idx.is_multiple_of(5)
+                        && matches!(
+                            parse_datagram(&buf[..n]),
+                            Ok(DecodedDatagram::Transport(hdr)) if hdr.kind == PacketKind::Input
+                        )
+                    {
+                        continue;
+                    }
+                    let _ = tx_to_a.send_to(&buf[..n], a_addr);
+                }
+            }
+        });
+
+        pair_two_nodes(&node_a, &rx_a, &node_b, &rx_b, relay_a_addr);
+
+        let expected = vec![
+            Event::Key {
+                code: KeyCode::LEFT_CTRL,
+                state: KeyState::Press,
+            },
+            Event::Key {
+                code: KeyCode::A,
+                state: KeyState::Press,
+            },
+            Event::Key {
+                code: KeyCode::A,
+                state: KeyState::Release,
+            },
+            Event::Button {
+                code: ButtonCode::LEFT,
+                state: KeyState::Press,
+            },
+            Event::Button {
+                code: ButtonCode::LEFT,
+                state: KeyState::Release,
+            },
+            Event::Key {
+                code: KeyCode::LEFT_CTRL,
+                state: KeyState::Release,
+            },
+        ];
+
+        let fp_b = node_b.local_fingerprint();
+        let mut scratch = SendScratch::new();
+        for &ev in &expected {
+            node_a.send_input(&fp_b, ev, &mut scratch).unwrap();
+        }
+
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while received.len() < expected.len() && Instant::now() < deadline {
+            if let Ok(NetEvent::InputReceived { event, .. }) =
+                rx_b.recv_timeout(Duration::from_millis(50))
+            {
+                received.push(event);
+            }
+        }
+        assert_eq!(received, expected);
+
+        // Wait past snapshot interval and verify zero spurious extra events arrive.
+        thread::sleep(Duration::from_millis(120));
+        while let Ok(ev) = rx_b.try_recv() {
+            assert!(
+                !matches!(ev, NetEvent::InputReceived { .. }),
+                "unexpected extra event after convergence: {ev:?}"
+            );
+        }
+
+        stop.store(true, Ordering::Release);
+        let _ = t_ab.join();
+        let _ = t_ba.join();
+        node_a.shutdown();
+        node_b.shutdown();
+    }
+
+    #[test]
+    fn liveness_timeout_and_counter_exhaustion_rehandshake() {
+        let dir = TempDir::new("liveness-rekey");
+        let trust_a = TrustStore::load_or_create(dir.0.join("a.ctmt"), "node-a").unwrap();
+        let trust_b = TrustStore::load_or_create(dir.0.join("b.ctmt"), "node-b").unwrap();
+
+        let mut cfg_a = fast_config("node-a");
+        cfg_a.rekey_counter_limit = 4; // low threshold to test automatic KK re-handshake
+
+        let (mut node_a, rx_a) = NetNode::bind(cfg_a, trust_a).unwrap();
+        let (mut node_b, rx_b) = NetNode::bind(fast_config("node-b"), trust_b).unwrap();
+
+        pair_two_nodes(&node_a, &rx_a, &node_b, &rx_b, node_b.local_addr());
+
+        // Drain initial PeerConnected events.
+        while rx_a.try_recv().is_ok() {}
+        while rx_b.try_recv().is_ok() {}
+
+        let fp_b = node_b.local_fingerprint();
+        let mut scratch = SendScratch::new();
+        for i in 0..6 {
+            node_a
+                .send_input(&fp_b, Event::PointerMotion { dx: i, dy: i }, &mut scratch)
+                .unwrap();
+        }
+
+        // Reaching rekey_counter_limit triggers automatic KK re-handshake -> new PeerConnected.
+        wait_for_event(&rx_a, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PeerConnected { .. })
+        });
+        wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PeerConnected { .. })
+        });
+
+        // Traffic keeps flowing after re-handshake.
+        node_a
+            .send_input(
+                &fp_b,
+                Event::Key {
+                    code: KeyCode::B,
+                    state: KeyState::Press,
+                },
+                &mut scratch,
+            )
+            .unwrap();
+        wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+            matches!(
+                e,
+                NetEvent::InputReceived {
+                    event: Event::Key {
+                        code: KeyCode::B,
+                        state: KeyState::Press
+                    },
+                    ..
+                }
+            )
+        });
+
+        // Shut down A -> B must emit PeerLivenessLost within liveness_timeout so held keys can be released.
+        node_a.shutdown();
+        wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PeerLivenessLost { .. })
+        });
+
+        node_b.shutdown();
+    }
+
+    fn drain_and_assert_no_liveness_lost(rx: &mpsc::Receiver<NetEvent>, label: &str) {
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                !matches!(ev, NetEvent::PeerLivenessLost { .. }),
+                "unexpected PeerLivenessLost on {label}: {ev:?}"
+            );
+            assert!(
+                !matches!(ev, NetEvent::PairingFailed { .. }),
+                "unexpected PairingFailed on {label}: {ev:?}"
+            );
+        }
+    }
+
+    fn assert_delayed_confirmation(initiator_first: bool) {
+        let tag = if initiator_first {
+            "delay-init-first"
+        } else {
+            "delay-resp-first"
+        };
+        let dir = TempDir::new(tag);
+        let path_a = dir.0.join("a.ctmt");
+        let path_b = dir.0.join("b.ctmt");
+
+        let cfg_a = fast_config("node-a");
+        let cfg_b = fast_config("node-b");
+        // Delay strictly longer than handshake_retransmit_interval (25ms),
+        // keepalive_interval (80ms), and liveness_timeout (350ms), but well
+        // within pair_confirm_timeout (5s).
+        let delay = Duration::from_millis(600);
+        assert!(delay > cfg_a.timing.handshake_retransmit_interval);
+        assert!(delay > cfg_a.timing.keepalive_interval);
+        assert!(delay > cfg_a.timing.liveness_timeout);
+
+        let (mut node_a, rx_a) = NetNode::bind(
+            cfg_a,
+            TrustStore::load_or_create(path_a.clone(), "node-a").unwrap(),
+        )
+        .unwrap();
+        let (mut node_b, rx_b) = NetNode::bind(
+            cfg_b,
+            TrustStore::load_or_create(path_b.clone(), "node-b").unwrap(),
+        )
+        .unwrap();
+
+        node_b.open_default_pairing_window();
+        let id_a = node_a.start_pairing(node_b.local_addr()).unwrap();
+
+        let (code_a, fp_b) = match wait_for_event(&rx_a, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PairingRequested { .. })
+        }) {
+            NetEvent::PairingRequested {
+                code,
+                peer_fingerprint,
+                ..
+            } => (code, peer_fingerprint),
+            _ => unreachable!(),
+        };
+        let (id_b, code_b, fp_a) = match wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PairingRequested { .. })
+        }) {
+            NetEvent::PairingRequested {
+                id,
+                code,
+                peer_fingerprint,
+                ..
+            } => (id, code, peer_fingerprint),
+            _ => unreachable!(),
+        };
+        assert_eq!(code_a, code_b);
+
+        if initiator_first {
+            node_a.respond_pairing(id_a, true).unwrap();
+            thread::sleep(delay);
+            drain_and_assert_no_liveness_lost(&rx_a, "initiator-waiting");
+            drain_and_assert_no_liveness_lost(&rx_b, "responder-waiting");
+            node_b.respond_pairing(id_b, true).unwrap();
+        } else {
+            node_b.respond_pairing(id_b, true).unwrap();
+            thread::sleep(delay);
+            drain_and_assert_no_liveness_lost(&rx_a, "initiator-waiting");
+            drain_and_assert_no_liveness_lost(&rx_b, "responder-waiting");
+            node_a.respond_pairing(id_a, true).unwrap();
+        }
+
+        wait_for_event(&rx_a, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PairingSucceeded { .. })
+        });
+        wait_for_event(&rx_a, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PeerConnected { .. })
+        });
+        wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PairingSucceeded { .. })
+        });
+        wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PeerConnected { .. })
+        });
+
+        // Remain idle past liveness_timeout right after confirmation; keepalives
+        // must keep both sessions healthy with zero PeerLivenessLost events.
+        thread::sleep(Duration::from_millis(500));
+        drain_and_assert_no_liveness_lost(&rx_a, "initiator-post-confirm");
+        drain_and_assert_no_liveness_lost(&rx_b, "responder-post-confirm");
+
+        // Bidirectional input must flow immediately in both directions.
+        let mut scratch = SendScratch::new();
+        node_a
+            .send_input(
+                &fp_b,
+                Event::Key {
+                    code: KeyCode::C,
+                    state: KeyState::Press,
+                },
+                &mut scratch,
+            )
+            .unwrap();
+        wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+            matches!(
+                e,
+                NetEvent::InputReceived {
+                    event: Event::Key {
+                        code: KeyCode::C,
+                        state: KeyState::Press
+                    },
+                    ..
+                }
+            )
+        });
+
+        node_b
+            .send_input(&fp_a, Event::PointerMotion { dx: 9, dy: -4 }, &mut scratch)
+            .unwrap();
+        wait_for_event(&rx_a, Duration::from_secs(2), |e| {
+            matches!(
+                e,
+                NetEvent::InputReceived {
+                    event: Event::PointerMotion { dx: 9, dy: -4 },
+                    ..
+                }
+            )
+        });
+
+        node_a.shutdown();
+        node_b.shutdown();
+        assert_eq!(TrustStore::load(path_a).unwrap().peers().len(), 1);
+        assert_eq!(TrustStore::load(path_b).unwrap().peers().len(), 1);
+    }
+
+    #[test]
+    fn xx_pairing_initiator_first_with_confirmation_delay() {
+        assert_delayed_confirmation(true);
+    }
+
+    #[test]
+    fn xx_pairing_responder_first_with_confirmation_delay() {
+        assert_delayed_confirmation(false);
+    }
+
+    #[test]
+    fn xx_pairing_lossy_confirm_exchange_converges_without_split_brain() {
+        let dir = TempDir::new("lossy-confirm");
+        let path_a = dir.0.join("a.ctmt");
+        let path_b = dir.0.join("b.ctmt");
+
+        let (mut node_a, rx_a) = NetNode::bind(
+            fast_config("node-a"),
+            TrustStore::load_or_create(path_a.clone(), "node-a").unwrap(),
+        )
+        .unwrap();
+        let (mut node_b, rx_b) = NetNode::bind(
+            fast_config("node-b"),
+            TrustStore::load_or_create(path_b.clone(), "node-b").unwrap(),
+        )
+        .unwrap();
+
+        // Loopback relay that drops the first Control packet from B->A after the
+        // initial PairDecisionAck (i.e. B's PairDecision), and the first Control
+        // packet from A->B after B confirms (A's final PairDecisionAck).
+        let relay_a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let relay_b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let relay_a_addr = relay_a.local_addr().unwrap();
+        let b_addr = node_b.local_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let a_addr_slot = Arc::new(Mutex::new(None::<SocketAddr>));
+        let drop_next_ab = Arc::new(AtomicBool::new(false));
+
+        let stop_ab = Arc::clone(&stop);
+        let a_slot_1 = Arc::clone(&a_addr_slot);
+        let drop_ab = Arc::clone(&drop_next_ab);
+        let tx_to_b = relay_b.try_clone().unwrap();
+        let tx_to_a = relay_a.try_clone().unwrap();
+        let t_ab = thread::spawn(move || {
+            relay_a
+                .set_read_timeout(Some(Duration::from_millis(10)))
+                .unwrap();
+            let mut buf = [0u8; 4096];
+            while !stop_ab.load(Ordering::Acquire) {
+                if let Ok((n, src)) = relay_a.recv_from(&mut buf) {
+                    *a_slot_1.lock().unwrap() = Some(src);
+                    let pkt = &buf[..n];
+                    if matches!(
+                        parse_datagram(pkt),
+                        Ok(DecodedDatagram::Transport(hdr)) if hdr.kind == PacketKind::Control
+                    ) && drop_ab.swap(false, Ordering::AcqRel)
+                    {
+                        continue;
+                    }
+                    let _ = tx_to_b.send_to(pkt, b_addr);
+                }
+            }
+        });
+
+        let stop_ba = Arc::clone(&stop);
+        let a_slot_2 = Arc::clone(&a_addr_slot);
+        let drop_ba_armed = Arc::new(AtomicBool::new(false));
+        let drop_ba = Arc::clone(&drop_ba_armed);
+        let t_ba = thread::spawn(move || {
+            relay_b
+                .set_read_timeout(Some(Duration::from_millis(10)))
+                .unwrap();
+            let mut buf = [0u8; 4096];
+            while !stop_ba.load(Ordering::Acquire) {
+                if let Ok((n, _)) = relay_b.recv_from(&mut buf)
+                    && let Some(a_addr) = *a_slot_2.lock().unwrap()
+                {
+                    let pkt = &buf[..n];
+                    if matches!(
+                        parse_datagram(pkt),
+                        Ok(DecodedDatagram::Transport(hdr)) if hdr.kind == PacketKind::Control
+                    ) && drop_ba.swap(false, Ordering::AcqRel)
+                    {
+                        continue;
+                    }
+                    let _ = tx_to_a.send_to(pkt, a_addr);
+                }
+            }
+        });
+
+        node_b.open_default_pairing_window();
+        let id_a = node_a.start_pairing(relay_a_addr).unwrap();
+        wait_for_event(&rx_a, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PairingRequested { .. })
+        });
+        let id_b = match wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PairingRequested { .. })
+        }) {
+            NetEvent::PairingRequested { id, .. } => id,
+            _ => unreachable!(),
+        };
+
+        // Initiator confirms first; wait until B acks it (so B has remote_decision=Some(true)),
+        // then arm drops for BOTH B's PairDecision(true) and A's final PairDecisionAck(true).
+        node_a.respond_pairing(id_a, true).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        drop_ba_armed.store(true, Ordering::Release);
+        drop_next_ab.store(true, Ordering::Release);
+        thread::sleep(Duration::from_millis(350));
+
+        node_b.respond_pairing(id_b, true).unwrap();
+
+        wait_for_event(&rx_a, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PairingSucceeded { .. })
+        });
+        wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PairingSucceeded { .. })
+        });
+
+        let fp_b = node_b.local_fingerprint();
+        let mut scratch = SendScratch::new();
+        node_a
+            .send_input(&fp_b, Event::PointerMotion { dx: 5, dy: 5 }, &mut scratch)
+            .unwrap();
+        wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+            matches!(
+                e,
+                NetEvent::InputReceived {
+                    event: Event::PointerMotion { dx: 5, dy: 5 },
+                    ..
+                }
+            )
+        });
+
+        stop.store(true, Ordering::Release);
+        let _ = t_ab.join();
+        let _ = t_ba.join();
+        node_a.shutdown();
+        node_b.shutdown();
+        assert_eq!(TrustStore::load(path_a).unwrap().peers().len(), 1);
+        assert_eq!(TrustStore::load(path_b).unwrap().peers().len(), 1);
+    }
+
+    #[test]
+    fn xx_pairing_delayed_refusal_after_peer_accepted_stores_nothing() {
+        for initiator_accepts_first in [true, false] {
+            let dir = TempDir::new("delayed-refuse");
+            let path_a = dir.0.join("a.ctmt");
+            let path_b = dir.0.join("b.ctmt");
+
+            let (mut node_a, rx_a) = NetNode::bind(
+                fast_config("node-a"),
+                TrustStore::load_or_create(path_a.clone(), "node-a").unwrap(),
+            )
+            .unwrap();
+            let (mut node_b, rx_b) = NetNode::bind(
+                fast_config("node-b"),
+                TrustStore::load_or_create(path_b.clone(), "node-b").unwrap(),
+            )
+            .unwrap();
+
+            node_b.open_default_pairing_window();
+            let id_a = node_a.start_pairing(node_b.local_addr()).unwrap();
+            wait_for_event(&rx_a, Duration::from_secs(2), |e| {
+                matches!(e, NetEvent::PairingRequested { .. })
+            });
+            let id_b = match wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+                matches!(e, NetEvent::PairingRequested { .. })
+            }) {
+                NetEvent::PairingRequested { id, .. } => id,
+                _ => unreachable!(),
+            };
+
+            if initiator_accepts_first {
+                node_a.respond_pairing(id_a, true).unwrap();
+                thread::sleep(Duration::from_millis(450));
+                node_b.respond_pairing(id_b, false).unwrap();
+
+                let fail_b = wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+                    matches!(e, NetEvent::PairingFailed { .. })
+                });
+                let fail_a = wait_for_event(&rx_a, Duration::from_secs(2), |e| {
+                    matches!(e, NetEvent::PairingFailed { .. })
+                });
+                assert!(matches!(
+                    fail_b,
+                    NetEvent::PairingFailed {
+                        reason: PairingFailure::LocalRejected,
+                        ..
+                    }
+                ));
+                assert!(matches!(
+                    fail_a,
+                    NetEvent::PairingFailed {
+                        reason: PairingFailure::RemoteRejected,
+                        ..
+                    }
+                ));
+            } else {
+                node_b.respond_pairing(id_b, true).unwrap();
+                thread::sleep(Duration::from_millis(450));
+                node_a.respond_pairing(id_a, false).unwrap();
+
+                let fail_a = wait_for_event(&rx_a, Duration::from_secs(2), |e| {
+                    matches!(e, NetEvent::PairingFailed { .. })
+                });
+                let fail_b = wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+                    matches!(e, NetEvent::PairingFailed { .. })
+                });
+                assert!(matches!(
+                    fail_a,
+                    NetEvent::PairingFailed {
+                        reason: PairingFailure::LocalRejected,
+                        ..
+                    }
+                ));
+                assert!(matches!(
+                    fail_b,
+                    NetEvent::PairingFailed {
+                        reason: PairingFailure::RemoteRejected,
+                        ..
+                    }
+                ));
+            }
+
+            assert!(node_a.trusted_peers().is_empty());
+            assert!(node_b.trusted_peers().is_empty());
+            node_a.shutdown();
+            node_b.shutdown();
+            assert!(TrustStore::load(path_a).unwrap().peers().is_empty());
+            assert!(TrustStore::load(path_b).unwrap().peers().is_empty());
+        }
+    }
+
+    #[test]
+    fn xx_pairing_confirmation_after_timeout_fails_and_stores_nothing() {
+        for accept_one_early in [false, true] {
+            let dir = TempDir::new("confirm-timeout");
+            let path_a = dir.0.join("a.ctmt");
+            let path_b = dir.0.join("b.ctmt");
+
+            let mut cfg_a = fast_config("node-a");
+            cfg_a.timing.pair_confirm_timeout = Duration::from_millis(200);
+            cfg_a.timing.liveness_timeout = Duration::from_millis(100);
+            let mut cfg_b = fast_config("node-b");
+            cfg_b.timing.pair_confirm_timeout = Duration::from_millis(200);
+            cfg_b.timing.liveness_timeout = Duration::from_millis(100);
+
+            let (mut node_a, rx_a) = NetNode::bind(
+                cfg_a,
+                TrustStore::load_or_create(path_a.clone(), "node-a").unwrap(),
+            )
+            .unwrap();
+            let (mut node_b, rx_b) = NetNode::bind(
+                cfg_b,
+                TrustStore::load_or_create(path_b.clone(), "node-b").unwrap(),
+            )
+            .unwrap();
+
+            node_b.open_default_pairing_window();
+            let id_a = node_a.start_pairing(node_b.local_addr()).unwrap();
+            wait_for_event(&rx_a, Duration::from_secs(2), |e| {
+                matches!(e, NetEvent::PairingRequested { .. })
+            });
+            let id_b = match wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+                matches!(e, NetEvent::PairingRequested { .. })
+            }) {
+                NetEvent::PairingRequested { id, .. } => id,
+                _ => unreachable!(),
+            };
+
+            if accept_one_early {
+                node_a.respond_pairing(id_a, true).unwrap();
+            }
+
+            let fail_a = wait_for_event(&rx_a, Duration::from_secs(2), |e| {
+                matches!(e, NetEvent::PairingFailed { .. })
+            });
+            let fail_b = wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+                matches!(e, NetEvent::PairingFailed { .. })
+            });
+            assert!(matches!(
+                fail_a,
+                NetEvent::PairingFailed {
+                    reason: PairingFailure::TimedOut,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                fail_b,
+                NetEvent::PairingFailed {
+                    reason: PairingFailure::TimedOut,
+                    ..
+                }
+            ));
+
+            // Late confirmation arriving after timeout must be rejected as UnknownPairing.
+            if !accept_one_early {
+                assert!(matches!(
+                    node_a.respond_pairing(id_a, true),
+                    Err(NetError::UnknownPairing(_))
+                ));
+            }
+            assert!(matches!(
+                node_b.respond_pairing(id_b, true),
+                Err(NetError::UnknownPairing(_))
+            ));
+
+            drain_and_assert_no_liveness_lost(&rx_a, "timeout-a");
+            drain_and_assert_no_liveness_lost(&rx_b, "timeout-b");
+            assert!(node_a.trusted_peers().is_empty());
+            assert!(node_b.trusted_peers().is_empty());
+
+            node_a.shutdown();
+            node_b.shutdown();
+            assert!(TrustStore::load(path_a).unwrap().peers().is_empty());
+            assert!(TrustStore::load(path_b).unwrap().peers().is_empty());
+        }
+    }
+}
