@@ -467,6 +467,9 @@ pub(crate) fn format_windows_command_line(args: &[String]) -> String {
 }
 
 /// Renders a Windows Task Scheduler 1.2 XML definition from typed data.
+///
+/// The text declares UTF-16 because `schtasks /Create /XML` only accepts
+/// UTF-16 files; write it with [`encode_task_xml_file`].
 pub(crate) fn render_windows_task_xml(spec: &WindowsTaskSpec) -> Result<String, String> {
     if spec.user_id.trim().is_empty() {
         return Err("task UserId cannot be empty".to_string());
@@ -484,7 +487,7 @@ pub(crate) fn render_windows_task_xml(spec: &WindowsTaskSpec) -> Result<String, 
     };
 
     Ok(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
 <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
   <RegistrationInfo>\n\
     <Description>{desc}</Description>\n\
@@ -727,7 +730,7 @@ pub(crate) fn install_windows_service(
     let xml = render_windows_task_xml(&spec)?;
 
     let xml_path = temp_dir.join(format!("omniput-task-{}.xml", std::process::id()));
-    fs::write(&xml_path, xml.as_bytes()).map_err(|e| {
+    fs::write(&xml_path, encode_task_xml_file(&xml)).map_err(|e| {
         format!(
             "failed to write temporary task XML `{}`: {e}",
             xml_path.display()
@@ -1194,9 +1197,31 @@ pub(crate) fn run_service_command(
     }
 }
 
+/// Encodes task XML as the file bytes `schtasks /Create /XML` accepts:
+/// UTF-16LE with a byte order mark.
+fn encode_task_xml_file(xml: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(2 + xml.len() * 2);
+    bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in xml.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_xml_file_is_utf16le_with_bom_and_declares_utf16() {
+        let xml = "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n<Task>é</Task>";
+        let bytes = encode_task_xml_file(xml);
+        assert_eq!(&bytes[..2], &[0xFF, 0xFE]);
+        let (pairs, rest) = bytes[2..].as_chunks::<2>();
+        assert!(rest.is_empty());
+        let units: Vec<u16> = pairs.iter().map(|&p| u16::from_le_bytes(p)).collect();
+        assert_eq!(String::from_utf16(&units).unwrap(), xml);
+    }
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
