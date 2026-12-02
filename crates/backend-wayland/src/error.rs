@@ -1,9 +1,19 @@
 //! Error types for `omniput-backend-wayland`.
 
+use std::io::ErrorKind;
+
+use omniput_backend::{BackendError, ErrorClass};
 use thiserror::Error;
 use wayland_client::ConnectError;
 use wayland_client::DispatchError;
 use wayland_client::backend::WaylandError as ClientWaylandError;
+
+fn is_transient_io(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::TimedOut
+    )
+}
 
 /// Errors returned by [`crate::WaylandCaptureBackend`] and
 /// [`crate::WaylandEmitBackend`].
@@ -40,4 +50,41 @@ pub enum WaylandError {
     /// Operating system I/O error (polling, memfd, or reading keymap fd).
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl BackendError for WaylandError {
+    fn classify(&self) -> ErrorClass {
+        match self {
+            Self::Connect(_) | Self::MissingGlobal(_) => ErrorClass::Fatal,
+            Self::Protocol(ClientWaylandError::Protocol(_)) => ErrorClass::Fatal,
+            Self::Protocol(ClientWaylandError::Io(err)) => {
+                if is_transient_io(err) {
+                    ErrorClass::Transient
+                } else {
+                    ErrorClass::Fatal
+                }
+            }
+            Self::Dispatch(DispatchError::BadMessage { .. }) => ErrorClass::Fatal,
+            Self::Dispatch(DispatchError::Backend(ClientWaylandError::Protocol(_))) => {
+                ErrorClass::Fatal
+            }
+            Self::Dispatch(DispatchError::Backend(ClientWaylandError::Io(err))) => {
+                if is_transient_io(err) {
+                    ErrorClass::Transient
+                } else {
+                    ErrorClass::Fatal
+                }
+            }
+            Self::Io(err) => {
+                if is_transient_io(err) {
+                    ErrorClass::Transient
+                } else {
+                    ErrorClass::Fatal
+                }
+            }
+            Self::MissingCapability(_) | Self::GrabSurfaceClosed | Self::Keymap(_) => {
+                ErrorClass::Transient
+            }
+        }
+    }
 }

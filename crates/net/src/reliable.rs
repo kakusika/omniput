@@ -9,7 +9,9 @@
 //!   ignores duplicates (`seq < next_seq`), and reconciles any lost transition
 //!   using `HeldStateSnapshot` while ignoring stale snapshots (`snap_seq < next_seq`).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::clock::BootTime;
 
 use omniput_proto::wire::input::HeldStateSnapshot;
 use omniput_proto::{ButtonCode, Event, KeyCode, KeyState};
@@ -100,7 +102,7 @@ impl EvdevBitset {
 struct PendingReliable {
     seq: u64,
     event: Event,
-    last_sent: Instant,
+    last_sent: BootTime,
 }
 
 /// Sender-side state for reliable key/button delivery and snapshot generation.
@@ -132,7 +134,7 @@ impl ReliableSender {
 
     /// Records a key or button transition, updates held-state tracking, and
     /// returns the assigned sequence number (`>= 1`).
-    pub fn record_transition(&mut self, event: Event, now: Instant) -> Result<u64, NetError> {
+    pub fn record_transition(&mut self, event: Event, now: BootTime) -> Result<u64, NetError> {
         match event {
             Event::Key { code, state } => match state {
                 KeyState::Press => self.held_keys.insert(code.raw()),
@@ -181,7 +183,7 @@ impl ReliableSender {
     /// `last_sent` timestamp. Reuses `out` without reallocating.
     pub fn collect_retransmits(
         &mut self,
-        now: Instant,
+        now: BootTime,
         interval: Duration,
         out: &mut Vec<(u64, Event)>,
     ) {
@@ -486,7 +488,7 @@ mod tests {
         let mut tx = ReliableSender::new();
         let mut rx = ReliableReceiver::new();
         let mut out = Vec::new();
-        let now = Instant::now();
+        let now = BootTime::ZERO;
 
         let s1 = tx
             .record_transition(key_press(KeyCode::LEFT_CTRL), now)
@@ -548,7 +550,7 @@ mod tests {
     #[test]
     fn retransmit_stops_after_ack() {
         let mut tx = ReliableSender::new();
-        let t0 = Instant::now();
+        let t0 = BootTime::ZERO;
         let interval = Duration::from_millis(15);
         let mut retrans = Vec::new();
 

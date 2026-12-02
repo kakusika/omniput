@@ -52,6 +52,12 @@ impl Drop for TempDir {
 #[error("{0}")]
 struct FakeError(String);
 
+impl omniput_backend::BackendError for FakeError {
+    fn classify(&self) -> omniput_backend::ErrorClass {
+        omniput_backend::ErrorClass::Transient
+    }
+}
+
 struct FakeCaptureState {
     idle_queue: Mutex<VecDeque<IdleEvent>>,
     raw_queue: Mutex<VecDeque<Event>>,
@@ -174,9 +180,11 @@ impl EdgeMonitor for FakeCaptureBackend {
     ) -> Result<ControlFlow<()>, Self::Error> {
         self.dispatch_idle(timeout, &mut |ev| match ev {
             IdleEvent::EdgeHit(hit) => on_hit(hit),
-            IdleEvent::Key(_) | IdleEvent::LocalTakeover | IdleEvent::CannotInject(_) => {
-                ControlFlow::Continue(())
-            }
+            IdleEvent::Key(_)
+            | IdleEvent::LocalTakeover
+            | IdleEvent::CannotInject(_)
+            | IdleEvent::PowerSuspend
+            | IdleEvent::PowerResume => ControlFlow::Continue(()),
         })
     }
 
@@ -315,6 +323,8 @@ fn test_daemon_config(dir: &TempDir, name: &str) -> DaemonConfig {
         idle_dispatch_step: Duration::from_millis(15),
         grab_dispatch_step: Duration::from_millis(15),
         logger: Default::default(),
+        clock: omniput_core::daemon::default_platform_clock(),
+        on_fatal: None,
     }
 }
 

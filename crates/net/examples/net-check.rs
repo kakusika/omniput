@@ -322,8 +322,13 @@ fn run_responder(
                 | NetEvent::EdgeReachedReceived { .. }
                 | NetEvent::PointerSettingsReceived { .. }
                 | NetEvent::PointerMeasureStartReceived { .. }
-                | NetEvent::PointerMeasureResultReceived { .. },
+                | NetEvent::PointerMeasureResultReceived { .. }
+                | NetEvent::SystemResumed,
             ) => {}
+            Ok(NetEvent::FatalError { worker, detail }) => {
+                eprintln!("Fatal net error in {worker}: {detail}");
+                break;
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }

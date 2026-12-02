@@ -15,7 +15,7 @@
 
 use std::cell::Cell;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -33,19 +33,17 @@ use crate::geometry::{
 };
 use crate::ring::{HookEventRing, RawHookEvent};
 use crate::scancode::ll_hook_to_evdev;
-use crate::state::{AbsoluteMotionTracker, AtomicVkBitset, EvdevBitset};
+use crate::state::{AbsoluteMotionTracker, EvdevBitset, HookLossState};
 use crate::sys::{
     self, CaptureEventSink, ForegroundEventSink, ForegroundThreadHandle, WM_APP_FG_CHECK,
-    WM_APP_FG_QUIT, WM_APP_GRAB, WM_APP_QUIT, WM_APP_RELEASE, WinEvent, WindowHandle,
+    WM_APP_FG_QUIT, WM_APP_GRAB, WM_APP_QUIT, WM_APP_REINSTALL_HOOKS, WM_APP_RELEASE, WinEvent,
+    WindowHandle,
 };
 
 const DEFAULT_RETRIGGER_COOLDOWN: Duration = Duration::from_millis(250);
 const DEFAULT_UNLOCK_NUDGE_PX: i32 = 8;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 const FG_CHECK_TIMEOUT: Duration = Duration::from_millis(50);
-const HOOK_LOSS_RAW_MOUSE_THRESHOLD: u32 = 16;
-const HOOK_LOSS_RAW_KBD_THRESHOLD: u32 = 4;
-const HOOK_LOSS_SILENCE_MS: u64 = 100;
 
 /// Configuration for [`WindowsCaptureBackend`].
 #[derive(Debug, Clone, Copy)]
@@ -76,22 +74,16 @@ struct SharedCaptureState {
     fg_ack_event: WinEvent,
     start: Instant,
 
-    grabbed: AtomicBool,
+    hook_state: HookLossState,
     controlled: AtomicBool,
     observe_ungrabbed_keys: AtomicBool,
-    hook_lost: AtomicBool,
-    reinstall_needed: AtomicBool,
     thread_exited: AtomicBool,
     fg_thread_exited: AtomicBool,
     local_takeover_reported: AtomicBool,
     higher_il_detected: AtomicBool,
-
-    ungrabbed_vks: AtomicVkBitset,
-
-    raw_mouse_since_hook: AtomicU32,
-    raw_kbd_since_hook: AtomicU32,
-    last_mouse_hook_ms: AtomicU64,
-    last_kbd_hook_ms: AtomicU64,
+    power_suspend_pending: AtomicBool,
+    power_resume_pending: AtomicBool,
+    fatal_reinstall_error: Mutex<Option<(u32, String)>>,
 
     cmd_x: AtomicI32,
     cmd_y: AtomicI32,
@@ -140,6 +132,21 @@ impl SharedCaptureState {
             self.wake_event.signal();
         }
     }
+
+    fn check_thread_health(&self) -> Result<(), WindowsError> {
+        if let Ok(guard) = self.fatal_reinstall_error.lock()
+            && let Some((attempts, ref msg)) = *guard
+        {
+            return Err(WindowsError::HookReinstallFailed {
+                attempts,
+                source: std::io::Error::other(msg.clone()),
+            });
+        }
+        if self.thread_exited.load(Ordering::Acquire) {
+            return Err(WindowsError::ThreadExited);
+        }
+        Ok(())
+    }
 }
 
 impl ForegroundEventSink for SharedCaptureState {
@@ -159,15 +166,13 @@ impl ForegroundEventSink for SharedCaptureState {
 
 impl CaptureEventSink for SharedCaptureState {
     fn on_ll_key(&self, scan: u32, flags: u32, vk: u32, pressed: bool) -> bool {
-        self.raw_kbd_since_hook.store(0, Ordering::Relaxed);
-        self.last_kbd_hook_ms
-            .store(self.elapsed_ms(), Ordering::Relaxed);
+        self.hook_state.record_kbd_hook(self.elapsed_ms());
 
-        if !self.grabbed.load(Ordering::Acquire) {
+        if !self.hook_state.grabbed.load(Ordering::Acquire) {
             let was_held = if pressed {
-                !self.ungrabbed_vks.insert(vk)
+                !self.hook_state.ungrabbed_vks.insert(vk)
             } else {
-                self.ungrabbed_vks.remove(vk)
+                self.hook_state.ungrabbed_vks.remove(vk)
             };
             if self.controlled.load(Ordering::Acquire)
                 && pressed
@@ -188,7 +193,7 @@ impl CaptureEventSink for SharedCaptureState {
             // Never suppress local key events while ungrabbed so local user keeps working.
             return false;
         }
-        if !pressed && self.ungrabbed_vks.remove(vk) {
+        if !pressed && self.hook_state.ungrabbed_vks.remove(vk) {
             // Key was pressed locally before the grab began; let its release
             // reach local Windows so modifiers do not stick locally.
             return false;
@@ -204,12 +209,10 @@ impl CaptureEventSink for SharedCaptureState {
 
     fn on_ll_mouse_move(&self, x: i32, y: i32, injected: bool) -> bool {
         if !injected {
-            self.raw_mouse_since_hook.store(0, Ordering::Relaxed);
-            self.last_mouse_hook_ms
-                .store(self.elapsed_ms(), Ordering::Relaxed);
+            self.hook_state.record_mouse_hook(self.elapsed_ms());
         }
 
-        if self.grabbed.load(Ordering::Acquire) {
+        if self.hook_state.grabbed.load(Ordering::Acquire) {
             // While grabbed, motion deltas come from Raw Input (WM_INPUT), and
             // WH_MOUSE_LL swallows physical pointer movement so the cursor stays
             // parked on our 1x1 window without global ClipCursor state.
@@ -234,11 +237,9 @@ impl CaptureEventSink for SharedCaptureState {
     }
 
     fn on_ll_mouse_button(&self, button: ButtonCode, pressed: bool) -> bool {
-        self.raw_mouse_since_hook.store(0, Ordering::Relaxed);
-        self.last_mouse_hook_ms
-            .store(self.elapsed_ms(), Ordering::Relaxed);
+        self.hook_state.record_mouse_hook(self.elapsed_ms());
 
-        if !self.grabbed.load(Ordering::Acquire) {
+        if !self.hook_state.grabbed.load(Ordering::Acquire) {
             if self.controlled.load(Ordering::Acquire)
                 && !self.local_takeover_reported.swap(true, Ordering::AcqRel)
             {
@@ -258,11 +259,9 @@ impl CaptureEventSink for SharedCaptureState {
     }
 
     fn on_ll_mouse_wheel(&self, vertical: i32, horizontal: i32) -> bool {
-        self.raw_mouse_since_hook.store(0, Ordering::Relaxed);
-        self.last_mouse_hook_ms
-            .store(self.elapsed_ms(), Ordering::Relaxed);
+        self.hook_state.record_mouse_hook(self.elapsed_ms());
 
-        if !self.grabbed.load(Ordering::Acquire) {
+        if !self.hook_state.grabbed.load(Ordering::Acquire) {
             if self.controlled.load(Ordering::Acquire)
                 && !self.local_takeover_reported.swap(true, Ordering::AcqRel)
             {
@@ -280,25 +279,14 @@ impl CaptureEventSink for SharedCaptureState {
     }
 
     fn on_raw_mouse(&self, hdevice_nonzero: bool, is_absolute: bool, dx: i32, dy: i32) {
-        if hdevice_nonzero {
-            let count = self.raw_mouse_since_hook.fetch_add(1, Ordering::Relaxed) + 1;
-            let now_ms = self.elapsed_ms();
-            let last_ms = self.last_mouse_hook_ms.load(Ordering::Relaxed);
-            if count >= HOOK_LOSS_RAW_MOUSE_THRESHOLD
-                && now_ms.saturating_sub(last_ms) >= HOOK_LOSS_SILENCE_MS
-            {
-                if self.grabbed.load(Ordering::Acquire) {
-                    if !self.hook_lost.swap(true, Ordering::AcqRel) {
-                        self.push_and_wake(RawHookEvent::HookLost);
-                    }
-                } else {
-                    self.raw_mouse_since_hook.store(0, Ordering::Relaxed);
-                    self.reinstall_needed.store(true, Ordering::Release);
-                }
-            }
+        if self
+            .hook_state
+            .on_raw_mouse(hdevice_nonzero, self.elapsed_ms())
+        {
+            self.push_and_wake(RawHookEvent::HookLost);
         }
 
-        if !hdevice_nonzero || !self.grabbed.load(Ordering::Acquire) {
+        if !hdevice_nonzero || !self.hook_state.grabbed.load(Ordering::Acquire) {
             return;
         }
 
@@ -316,23 +304,11 @@ impl CaptureEventSink for SharedCaptureState {
     }
 
     fn on_raw_keyboard(&self, hdevice_nonzero: bool) {
-        if !hdevice_nonzero {
-            return;
-        }
-        let count = self.raw_kbd_since_hook.fetch_add(1, Ordering::Relaxed) + 1;
-        let now_ms = self.elapsed_ms();
-        let last_ms = self.last_kbd_hook_ms.load(Ordering::Relaxed);
-        if count >= HOOK_LOSS_RAW_KBD_THRESHOLD
-            && now_ms.saturating_sub(last_ms) >= HOOK_LOSS_SILENCE_MS
+        if self
+            .hook_state
+            .on_raw_keyboard(hdevice_nonzero, self.elapsed_ms())
         {
-            if self.grabbed.load(Ordering::Acquire) {
-                if !self.hook_lost.swap(true, Ordering::AcqRel) {
-                    self.push_and_wake(RawHookEvent::HookLost);
-                }
-            } else {
-                self.raw_kbd_since_hook.store(0, Ordering::Relaxed);
-                self.reinstall_needed.store(true, Ordering::Release);
-            }
+            self.push_and_wake(RawHookEvent::HookLost);
         }
     }
 
@@ -341,7 +317,7 @@ impl CaptureEventSink for SharedCaptureState {
     }
 
     fn is_grabbed(&self) -> bool {
-        self.grabbed.load(Ordering::Acquire)
+        self.hook_state.grabbed.load(Ordering::Acquire)
     }
 
     fn is_controlled(&self) -> bool {
@@ -350,14 +326,8 @@ impl CaptureEventSink for SharedCaptureState {
 
     fn take_grab_request(&self) -> (i32, i32) {
         self.abs_tracker.reset();
-        self.hook_lost.store(false, Ordering::Release);
-        self.raw_mouse_since_hook.store(0, Ordering::Relaxed);
-        self.raw_kbd_since_hook.store(0, Ordering::Relaxed);
-        let now_ms = self.elapsed_ms();
-        self.last_mouse_hook_ms.store(now_ms, Ordering::Relaxed);
-        self.last_kbd_hook_ms.store(now_ms, Ordering::Relaxed);
         // Mark grabbed before ShowWindow/SetWindowPos so synchronous WM_SETCURSOR sees it.
-        self.grabbed.store(true, Ordering::Release);
+        self.hook_state.begin_grab(self.elapsed_ms());
         (
             self.cmd_x.load(Ordering::Acquire),
             self.cmd_y.load(Ordering::Acquire),
@@ -365,7 +335,7 @@ impl CaptureEventSink for SharedCaptureState {
     }
 
     fn take_release_request(&self) -> Option<(i32, i32)> {
-        self.grabbed.store(false, Ordering::Release);
+        self.hook_state.end_grab();
         self.abs_tracker.reset();
         if self.cmd_has_nudge.load(Ordering::Acquire) {
             Some((
@@ -379,14 +349,43 @@ impl CaptureEventSink for SharedCaptureState {
 
     fn complete_command(&self, ok: bool) {
         if !ok {
-            self.grabbed.store(false, Ordering::Release);
+            self.hook_state.end_grab();
         }
         self.cmd_ok.store(ok, Ordering::Release);
         self.ack_event.signal();
     }
 
     fn take_hook_reinstall_needed(&self) -> bool {
-        self.reinstall_needed.swap(false, Ordering::AcqRel)
+        self.hook_state.take_reinstall_needed()
+    }
+
+    fn request_hook_reinstall(&self) {
+        self.hook_state.request_reinstall();
+    }
+
+    fn on_hooks_reinstalled(&self) {
+        self.hook_state.on_hooks_reinstalled(self.elapsed_ms());
+    }
+
+    fn on_power_suspend(&self) {
+        self.hook_state.ungrabbed_vks.clear();
+        self.power_suspend_pending.store(true, Ordering::Release);
+        self.wake_event.signal();
+    }
+
+    fn on_power_resume(&self) {
+        self.hook_state.ungrabbed_vks.clear();
+        self.power_resume_pending.store(true, Ordering::Release);
+        self.wake_event.signal();
+    }
+
+    fn set_fatal_reinstall_error(&self, attempts: u32, err: std::io::Error) {
+        if let Ok(mut guard) = self.fatal_reinstall_error.lock() {
+            *guard = Some((attempts, err.to_string()));
+        }
+        self.thread_exited.store(true, Ordering::Release);
+        self.wake_event.signal();
+        self.ack_event.signal();
     }
 }
 
@@ -425,20 +424,16 @@ impl WindowsCaptureBackend {
             ack_event: WinEvent::new_auto_reset()?,
             fg_ack_event: WinEvent::new_auto_reset()?,
             start: Instant::now(),
-            grabbed: AtomicBool::new(false),
+            hook_state: HookLossState::new(0),
             controlled: AtomicBool::new(false),
             observe_ungrabbed_keys: AtomicBool::new(config.observe_ungrabbed_keys),
-            hook_lost: AtomicBool::new(false),
-            reinstall_needed: AtomicBool::new(false),
             thread_exited: AtomicBool::new(false),
             fg_thread_exited: AtomicBool::new(false),
             local_takeover_reported: AtomicBool::new(false),
             higher_il_detected: AtomicBool::new(false),
-            ungrabbed_vks: AtomicVkBitset::new(),
-            raw_mouse_since_hook: AtomicU32::new(0),
-            raw_kbd_since_hook: AtomicU32::new(0),
-            last_mouse_hook_ms: AtomicU64::new(0),
-            last_kbd_hook_ms: AtomicU64::new(0),
+            power_suspend_pending: AtomicBool::new(false),
+            power_resume_pending: AtomicBool::new(false),
+            fatal_reinstall_error: Mutex::new(None),
             cmd_x: AtomicI32::new(0),
             cmd_y: AtomicI32::new(0),
             cmd_has_nudge: AtomicBool::new(false),
@@ -588,7 +583,7 @@ impl WindowsCaptureBackend {
         let now = Instant::now();
         let last_hit = self.edge_tracker.take_last_hit();
         let mut release_hint = self.release_hint.take();
-        if release_hint.is_none() && self.shared.hook_lost.load(Ordering::Acquire) {
+        if release_hint.is_none() && self.shared.hook_state.hook_lost.load(Ordering::Acquire) {
             release_hint = Some(ReleaseCursorHint::Center);
         }
 
@@ -642,9 +637,11 @@ impl WindowsCaptureBackend {
         {
             let _ = self.shared.ack_event.wait(Some(COMMAND_TIMEOUT));
         } else {
-            self.shared.grabbed.store(false, Ordering::Release);
+            self.shared.hook_state.end_grab();
         }
 
+        // Always clear pre-grab and per-mode held key sets when a grab ends.
+        self.shared.hook_state.ungrabbed_vks.clear();
         self.held_captured_keys.clear();
         self.held_ungrabbed_keys.clear();
         self.release_hint = None;
@@ -664,8 +661,22 @@ impl WindowsCaptureBackend {
         let deadline = timeout.map(|d| Instant::now() + d);
 
         loop {
-            if self.shared.thread_exited.load(Ordering::Acquire) {
-                return Err(WindowsError::ThreadExited);
+            self.shared.check_thread_health()?;
+            if self
+                .shared
+                .power_suspend_pending
+                .swap(false, Ordering::AcqRel)
+                && on_event(IdleEvent::PowerSuspend).is_break()
+            {
+                return Ok(ControlFlow::Break(()));
+            }
+            if self
+                .shared
+                .power_resume_pending
+                .swap(false, Ordering::AcqRel)
+                && on_event(IdleEvent::PowerResume).is_break()
+            {
+                return Ok(ControlFlow::Break(()));
             }
             if self.shared.higher_il_detected.swap(false, Ordering::AcqRel)
                 && self.shared.controlled.load(Ordering::Acquire)
@@ -747,7 +758,8 @@ impl WindowsCaptureBackend {
 
 impl Drop for WindowsCaptureBackend {
     fn drop(&mut self) {
-        if self.shared.grabbed.load(Ordering::Acquire) {
+        let _ = WM_APP_REINSTALL_HOOKS;
+        if self.shared.hook_state.grabbed.load(Ordering::Acquire) {
             self.release_grab_internal();
         }
         if !self.shared.fg_thread_exited.load(Ordering::Acquire) {
@@ -775,6 +787,8 @@ impl EdgeMonitor for WindowsCaptureBackend {
 
     fn set_controlled_mode(&mut self, state: ControlledState) -> Result<(), Self::Error> {
         let now = Instant::now();
+        self.shared.hook_state.ungrabbed_vks.clear();
+        self.held_ungrabbed_keys.clear();
         match state {
             ControlledState::Controlled { entry_edge } => {
                 self.shared
@@ -805,6 +819,12 @@ impl EdgeMonitor for WindowsCaptureBackend {
         Ok(())
     }
 
+    fn clear_held_state(&mut self) {
+        self.shared.hook_state.ungrabbed_vks.clear();
+        self.held_captured_keys.clear();
+        self.held_ungrabbed_keys.clear();
+    }
+
     fn dispatch_edges(
         &mut self,
         timeout: Option<Duration>,
@@ -812,9 +832,11 @@ impl EdgeMonitor for WindowsCaptureBackend {
     ) -> Result<ControlFlow<()>, Self::Error> {
         self.dispatch_ring_idle(timeout, |ev| match ev {
             IdleEvent::EdgeHit(hit) => on_hit(hit),
-            IdleEvent::Key(_) | IdleEvent::LocalTakeover | IdleEvent::CannotInject(_) => {
-                ControlFlow::Continue(())
-            }
+            IdleEvent::Key(_)
+            | IdleEvent::LocalTakeover
+            | IdleEvent::CannotInject(_)
+            | IdleEvent::PowerSuspend
+            | IdleEvent::PowerResume => ControlFlow::Continue(()),
         })
     }
 
@@ -836,9 +858,7 @@ impl CaptureBackend for WindowsCaptureBackend {
         Self: 'a;
 
     fn grab(&mut self) -> Result<GrabGuard<Self::Session<'_>>, Self::Error> {
-        if self.shared.thread_exited.load(Ordering::Acquire) {
-            return Err(WindowsError::ThreadExited);
-        }
+        self.shared.check_thread_health()?;
 
         let (px, py) = sys::cursor_pos().unwrap_or((0, 0));
         let (cx, cy) = confinement_origin(&self.monitors, px, py);
@@ -908,11 +928,29 @@ impl CaptureSession for WindowsCaptureSession<'_> {
         let deadline = timeout.map(|d| Instant::now() + d);
 
         loop {
-            if self.backend.shared.thread_exited.load(Ordering::Acquire) {
-                return Err(WindowsError::ThreadExited);
-            }
-            if self.backend.shared.hook_lost.load(Ordering::Acquire) {
+            self.backend.shared.check_thread_health()?;
+            if self
+                .backend
+                .shared
+                .hook_state
+                .hook_lost
+                .load(Ordering::Acquire)
+            {
                 return Err(WindowsError::HookLost);
+            }
+            if self
+                .backend
+                .shared
+                .power_suspend_pending
+                .load(Ordering::Acquire)
+                || self
+                    .backend
+                    .shared
+                    .power_resume_pending
+                    .load(Ordering::Acquire)
+            {
+                self.backend.release_hint = Some(ReleaseCursorHint::Center);
+                return Ok(ControlFlow::Break(()));
             }
 
             while let Some(raw) = self.backend.shared.ring.pop() {

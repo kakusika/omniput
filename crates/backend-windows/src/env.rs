@@ -82,10 +82,10 @@ impl PointerEnvironmentReader for WindowsPointerEnvironmentReader {
         }
     }
 
-    fn wait_for_change(&mut self) -> ControlFlow<()> {
-        match self.window.wait_for_change(&self.stopped) {
-            Ok(true) => ControlFlow::Continue(()),
-            Ok(false) | Err(_) => ControlFlow::Break(()),
+    fn wait_for_change(&mut self) -> Result<ControlFlow<()>, Self::Error> {
+        match self.window.wait_for_change(&self.stopped)? {
+            true => Ok(ControlFlow::Continue(())),
+            false => Ok(ControlFlow::Break(())),
         }
     }
 }

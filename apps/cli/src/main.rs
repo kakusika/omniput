@@ -1712,6 +1712,11 @@ mod tests {
         }
     }
     impl std::error::Error for DummyErr {}
+    impl omniput_backend::BackendError for DummyErr {
+        fn classify(&self) -> omniput_backend::ErrorClass {
+            omniput_backend::ErrorClass::Transient
+        }
+    }
 
     struct IdleCap(std::marker::PhantomData<Cell<()>>);
     struct IdleSess;
@@ -1827,6 +1832,8 @@ mod tests {
                 idle_dispatch_step: Duration::from_millis(15),
                 grab_dispatch_step: Duration::from_millis(15),
                 logger: Default::default(),
+                clock: omniput_core::daemon::default_platform_clock(),
+                on_fatal: None,
             }
         };
 

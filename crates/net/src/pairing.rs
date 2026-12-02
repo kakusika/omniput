@@ -19,7 +19,9 @@
 
 use std::fmt;
 use std::str::FromStr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::clock::BootTime;
 
 use blake2::{Blake2s256, Digest};
 
@@ -141,7 +143,7 @@ pub fn derive_pairing_code(handshake_hash: &[u8]) -> String {
 /// Time-limited acceptance window for incoming Noise XX pairing requests.
 #[derive(Debug, Default)]
 pub struct PairingWindow {
-    deadline: Option<Instant>,
+    deadline: Option<BootTime>,
 }
 
 impl PairingWindow {
@@ -152,7 +154,7 @@ impl PairingWindow {
     }
 
     /// Opens (or extends) the pairing window until `now + duration`.
-    pub fn open_for(&mut self, now: Instant, duration: Duration) {
+    pub fn open_for(&mut self, now: BootTime, duration: Duration) {
         self.deadline = Some(now + duration);
     }
 
@@ -163,13 +165,13 @@ impl PairingWindow {
 
     /// Returns `true` if pairing is currently accepted at `now`.
     #[must_use]
-    pub fn is_open(&self, now: Instant) -> bool {
+    pub fn is_open(&self, now: BootTime) -> bool {
         self.deadline.is_some_and(|d| now < d)
     }
 
     /// Returns the remaining open duration at `now`, or `None` if closed.
     #[must_use]
-    pub fn remaining(&self, now: Instant) -> Option<Duration> {
+    pub fn remaining(&self, now: BootTime) -> Option<Duration> {
         self.deadline
             .and_then(|d| d.checked_duration_since(now))
             .filter(|rem| !rem.is_zero())
@@ -241,7 +243,7 @@ mod tests {
 
     #[test]
     fn pairing_window_opens_and_expires() {
-        let t0 = Instant::now();
+        let t0 = BootTime::ZERO;
         let mut win = PairingWindow::new();
         assert!(!win.is_open(t0));
 

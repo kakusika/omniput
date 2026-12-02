@@ -525,4 +525,27 @@ mod tests {
         };
         assert!(!guard.should_suppress_enter(other, t0 + Duration::from_millis(5)));
     }
+
+    #[test]
+    fn dispatch_until_returns_fatal_error_immediately_on_socket_disconnect() {
+        use omniput_backend::BackendError;
+        use std::os::unix::net::UnixStream;
+
+        let (sock_a, sock_b) = UnixStream::pair().unwrap();
+        let conn = wayland_client::Connection::from_socket(sock_a).unwrap();
+        let mut queue: EventQueue<()> = conn.new_event_queue();
+        drop(sock_b);
+
+        let started = Instant::now();
+        let err = dispatch_until(&mut queue, &mut (), Some(Duration::from_secs(5)), |_| false)
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "socket disconnect should return immediately without spinning or waiting for timeout"
+        );
+        assert!(
+            err.is_fatal(),
+            "Wayland socket disconnect must classify as Fatal, got: {err}"
+        );
+    }
 }

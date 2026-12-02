@@ -1,7 +1,7 @@
 //! Allocation-free held key/button bitset, atomic Win32 VK bitset, and
 //! absolute-to-relative mouse delta fallback tracker.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Fixed-capacity lock-free bitset covering Win32 virtual-key codes `0..256`.
 ///
@@ -222,6 +222,185 @@ pub enum ForegroundIntegrityVerdict {
     },
 }
 
+/// Number of `WM_INPUT` mouse packets with zero `WH_MOUSE_LL` callbacks
+/// (after [`HOOK_LOSS_SILENCE_MS`]) that indicates Windows dropped the hook.
+pub const HOOK_LOSS_RAW_MOUSE_THRESHOLD: u32 = 16;
+/// Number of `WM_INPUT` keyboard packets with zero `WH_KEYBOARD_LL` callbacks
+/// (after [`HOOK_LOSS_SILENCE_MS`]) that indicates Windows dropped the hook.
+pub const HOOK_LOSS_RAW_KBD_THRESHOLD: u32 = 4;
+/// Minimum silence duration (ms) since the last hook callback before inferring hook loss.
+pub const HOOK_LOSS_SILENCE_MS: u64 = 100;
+
+/// Exponential backoff delays (ms) when `SetWindowsHookExW` fails during recovery.
+pub const HOOK_REINSTALL_BACKOFF_MS: [u32; 6] = [50, 100, 200, 500, 1000, 2000];
+
+/// Shared hook-loss, reinstall, and pre-grab held-key state used by the
+/// Windows capture backend and message loop.
+#[derive(Debug, Default)]
+pub struct HookLossState {
+    pub grabbed: AtomicBool,
+    pub hook_lost: AtomicBool,
+    pub reinstall_needed: AtomicBool,
+    pub ungrabbed_vks: AtomicVkBitset,
+    pub raw_mouse_since_hook: AtomicU32,
+    pub raw_kbd_since_hook: AtomicU32,
+    pub last_mouse_hook_ms: AtomicU64,
+    pub last_kbd_hook_ms: AtomicU64,
+}
+
+impl HookLossState {
+    /// Creates an initialized [`HookLossState`] anchored at `now_ms`.
+    #[must_use]
+    pub const fn new(now_ms: u64) -> Self {
+        Self {
+            grabbed: AtomicBool::new(false),
+            hook_lost: AtomicBool::new(false),
+            reinstall_needed: AtomicBool::new(false),
+            ungrabbed_vks: AtomicVkBitset::new(),
+            raw_mouse_since_hook: AtomicU32::new(0),
+            raw_kbd_since_hook: AtomicU32::new(0),
+            last_mouse_hook_ms: AtomicU64::new(now_ms),
+            last_kbd_hook_ms: AtomicU64::new(now_ms),
+        }
+    }
+
+    /// Records a real `WH_MOUSE_LL` callback at `now_ms`.
+    pub fn record_mouse_hook(&self, now_ms: u64) {
+        self.raw_mouse_since_hook.store(0, Ordering::Relaxed);
+        self.last_mouse_hook_ms.store(now_ms, Ordering::Relaxed);
+    }
+
+    /// Records a real `WH_KEYBOARD_LL` callback at `now_ms`.
+    pub fn record_kbd_hook(&self, now_ms: u64) {
+        self.raw_kbd_since_hook.store(0, Ordering::Relaxed);
+        self.last_kbd_hook_ms.store(now_ms, Ordering::Relaxed);
+    }
+
+    /// Evaluates a Raw Input `RIM_TYPEMOUSE` event for silent hook loss.
+    ///
+    /// Always sets `reinstall_needed` when hook loss is detected — regardless of
+    /// `grabbed` — so hooks are reinstalled immediately rather than lingering
+    /// dead after grab release. Returns `true` if `RawHookEvent::HookLost`
+    /// should be emitted (only while grabbed, once per loss episode).
+    pub fn on_raw_mouse(&self, hdevice_nonzero: bool, now_ms: u64) -> bool {
+        if !hdevice_nonzero {
+            return false;
+        }
+        let count = self.raw_mouse_since_hook.fetch_add(1, Ordering::Relaxed) + 1;
+        let last_ms = self.last_mouse_hook_ms.load(Ordering::Relaxed);
+        if count >= HOOK_LOSS_RAW_MOUSE_THRESHOLD
+            && now_ms.saturating_sub(last_ms) >= HOOK_LOSS_SILENCE_MS
+        {
+            self.raw_mouse_since_hook.store(0, Ordering::Relaxed);
+            self.last_mouse_hook_ms.store(now_ms, Ordering::Relaxed);
+            self.reinstall_needed.store(true, Ordering::Release);
+            if self.grabbed.load(Ordering::Acquire) {
+                return !self.hook_lost.swap(true, Ordering::AcqRel);
+            }
+        }
+        false
+    }
+
+    /// Evaluates a Raw Input `RIM_TYPEKEYBOARD` event for silent hook loss.
+    ///
+    /// Always sets `reinstall_needed` when hook loss is detected — regardless of
+    /// `grabbed` — and returns `true` when `RawHookEvent::HookLost` should be
+    /// emitted while grabbed.
+    pub fn on_raw_keyboard(&self, hdevice_nonzero: bool, now_ms: u64) -> bool {
+        if !hdevice_nonzero {
+            return false;
+        }
+        let count = self.raw_kbd_since_hook.fetch_add(1, Ordering::Relaxed) + 1;
+        let last_ms = self.last_kbd_hook_ms.load(Ordering::Relaxed);
+        if count >= HOOK_LOSS_RAW_KBD_THRESHOLD
+            && now_ms.saturating_sub(last_ms) >= HOOK_LOSS_SILENCE_MS
+        {
+            self.raw_kbd_since_hook.store(0, Ordering::Relaxed);
+            self.last_kbd_hook_ms.store(now_ms, Ordering::Relaxed);
+            self.reinstall_needed.store(true, Ordering::Release);
+            if self.grabbed.load(Ordering::Acquire) {
+                return !self.hook_lost.swap(true, Ordering::AcqRel);
+            }
+        }
+        false
+    }
+
+    /// Transitions into grabbed mode without clearing `ungrabbed_vks` (so
+    /// modifiers pressed before grab can still release locally right after).
+    pub fn begin_grab(&self, now_ms: u64) {
+        self.hook_lost.store(false, Ordering::Release);
+        self.raw_mouse_since_hook.store(0, Ordering::Relaxed);
+        self.raw_kbd_since_hook.store(0, Ordering::Relaxed);
+        self.last_mouse_hook_ms.store(now_ms, Ordering::Relaxed);
+        self.last_kbd_hook_ms.store(now_ms, Ordering::Relaxed);
+        self.grabbed.store(true, Ordering::Release);
+    }
+
+    /// Transitions out of grabbed mode and clears stale `ungrabbed_vks`.
+    pub fn end_grab(&self) {
+        self.grabbed.store(false, Ordering::Release);
+        self.ungrabbed_vks.clear();
+    }
+
+    /// Resets hook counters and `hook_lost` after `reinstall_hooks` succeeds.
+    pub fn on_hooks_reinstalled(&self, now_ms: u64) {
+        self.hook_lost.store(false, Ordering::Release);
+        self.raw_mouse_since_hook.store(0, Ordering::Relaxed);
+        self.raw_kbd_since_hook.store(0, Ordering::Relaxed);
+        self.last_mouse_hook_ms.store(now_ms, Ordering::Relaxed);
+        self.last_kbd_hook_ms.store(now_ms, Ordering::Relaxed);
+    }
+
+    /// Atomically consumes `reinstall_needed`.
+    pub fn take_reinstall_needed(&self) -> bool {
+        self.reinstall_needed.swap(false, Ordering::AcqRel)
+    }
+
+    /// Returns `true` when `reinstall_needed` is currently set.
+    #[must_use]
+    pub fn is_reinstall_needed(&self) -> bool {
+        self.reinstall_needed.load(Ordering::Acquire)
+    }
+
+    /// Requests a hook reinstallation (e.g. from a backoff retry timer).
+    pub fn request_reinstall(&self) {
+        self.reinstall_needed.store(true, Ordering::Release);
+    }
+}
+
+/// Bounded exponential backoff tracker for failed hook reinstallations.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HookReinstallTracker {
+    attempts: u32,
+}
+
+impl HookReinstallTracker {
+    /// Creates a new tracker with zero failed attempts.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { attempts: 0 }
+    }
+
+    /// Resets failure count after a successful hook reinstall.
+    pub fn on_success(&mut self) {
+        self.attempts = 0;
+    }
+
+    /// Records a failed reinstall attempt. Returns `Some(delay_ms)` while
+    /// retries remain, or `None` once retries are exhausted (fatal).
+    pub fn on_failure(&mut self) -> Option<u32> {
+        let idx = self.attempts as usize;
+        self.attempts = self.attempts.saturating_add(1);
+        HOOK_REINSTALL_BACKOFF_MS.get(idx).copied()
+    }
+
+    /// Total consecutive failed reinstall attempts so far.
+    #[must_use]
+    pub const fn attempts(&self) -> u32 {
+        self.attempts
+    }
+}
+
 /// Evaluates whether a daemon with `daemon` token privileges can inject input
 /// into a foreground window whose integrity query returned `foreground`.
 #[must_use]
@@ -375,5 +554,60 @@ mod tests {
                 foreground_rid: Some(SECURITY_MANDATORY_SYSTEM_RID),
             }
         );
+    }
+
+    #[test]
+    fn hook_loss_while_grabbed_sets_reinstall_and_end_grab_clears_ungrabbed_vks() {
+        let state = HookLossState::new(1000);
+        assert!(state.ungrabbed_vks.insert(0x5B)); // VK_LWIN
+        assert!(state.ungrabbed_vks.insert(0x12)); // VK_MENU
+
+        state.begin_grab(1000);
+        // Grab entry keeps ungrabbed_vks so modifiers held before grab release locally.
+        assert!(state.grabbed.load(Ordering::Acquire));
+
+        let mut triggered = false;
+        for _ in 0..HOOK_LOSS_RAW_MOUSE_THRESHOLD {
+            if state.on_raw_mouse(true, 1000 + HOOK_LOSS_SILENCE_MS) {
+                triggered = true;
+            }
+        }
+        assert!(triggered, "should emit HookLost once while grabbed");
+        assert!(state.hook_lost.load(Ordering::Acquire));
+        assert!(
+            state.is_reinstall_needed(),
+            "hook loss while grabbed must still schedule hook reinstallation"
+        );
+        assert!(state.take_reinstall_needed());
+        assert!(!state.take_reinstall_needed());
+
+        // Ending grab clears stale pre-grab VKs so they cannot leak into subsequent grabs.
+        state.end_grab();
+        assert!(!state.grabbed.load(Ordering::Acquire));
+        assert!(!state.ungrabbed_vks.remove(0x5B));
+        assert!(!state.ungrabbed_vks.remove(0x12));
+
+        // Keyboard hook loss while ungrabbed does not emit grabbed HookLost,
+        // yet still flags reinstall_needed so hooks recover in the background.
+        let mut ungrabbed_triggered = false;
+        for _ in 0..HOOK_LOSS_RAW_KBD_THRESHOLD {
+            if state.on_raw_keyboard(true, 1500 + HOOK_LOSS_SILENCE_MS) {
+                ungrabbed_triggered = true;
+            }
+        }
+        assert!(!ungrabbed_triggered);
+        assert!(state.is_reinstall_needed());
+    }
+
+    #[test]
+    fn hook_reinstall_tracker_backs_off_and_resets() {
+        let mut tracker = HookReinstallTracker::new();
+        for &expected_ms in &HOOK_REINSTALL_BACKOFF_MS {
+            assert_eq!(tracker.on_failure(), Some(expected_ms));
+        }
+        assert_eq!(tracker.on_failure(), None);
+
+        tracker.on_success();
+        assert_eq!(tracker.on_failure(), Some(HOOK_REINSTALL_BACKOFF_MS[0]));
     }
 }

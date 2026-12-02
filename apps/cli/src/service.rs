@@ -536,6 +536,8 @@ pub(crate) struct SystemdUnitSpec {
     pub(crate) exec_start: PathBuf,
     pub(crate) args: Vec<String>,
     pub(crate) restart_sec: u32,
+    pub(crate) start_limit_interval_sec: u32,
+    pub(crate) start_limit_burst: u32,
 }
 
 impl SystemdUnitSpec {
@@ -544,7 +546,12 @@ impl SystemdUnitSpec {
             description: "omniput input sharing daemon".to_string(),
             exec_start: daemon_bin,
             args,
+            // Recover promptly (2s) on compositor crash/restart, and allow up to
+            // 25 attempts within 120s (~50s of startup tolerance) so slow
+            // graphical-session environment imports do not trip `start-limit-hit`.
             restart_sec: 2,
+            start_limit_interval_sec: 120,
+            start_limit_burst: 25,
         }
     }
 }
@@ -591,6 +598,9 @@ pub(crate) fn render_systemd_unit(spec: &SystemdUnitSpec) -> String {
 Description={desc}\n\
 PartOf=graphical-session.target\n\
 After=graphical-session.target\n\
+# Allow 25 restarts in 120s (~50s at RestartSec=2) so slow session env imports survive.\n\
+StartLimitIntervalSec={limit_interval}\n\
+StartLimitBurst={limit_burst}\n\
 \n\
 [Service]\n\
 Type=simple\n\
@@ -601,6 +611,8 @@ RestartSec={restart_sec}\n\
 [Install]\n\
 WantedBy=graphical-session.target\n",
         desc = spec.description,
+        limit_interval = spec.start_limit_interval_sec,
+        limit_burst = spec.start_limit_burst,
         restart_sec = spec.restart_sec
     )
 }
@@ -1386,7 +1398,10 @@ mod tests {
         assert!(unit.contains("PartOf=graphical-session.target"));
         assert!(unit.contains("After=graphical-session.target"));
         assert!(unit.contains("WantedBy=graphical-session.target"));
+        assert!(unit.contains("StartLimitIntervalSec=120"));
+        assert!(unit.contains("StartLimitBurst=25"));
         assert!(unit.contains("Restart=on-failure"));
+        assert!(unit.contains("RestartSec=2"));
         assert!(unit.contains(
             r#"ExecStart="/opt/my omniput/omniput-daemon" --name "my%%pc \"1\"" --no-mdns"#
         ));

@@ -8,9 +8,43 @@ mod imp {
     use std::ffi::c_void;
     use std::io;
     use std::mem::MaybeUninit;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicI32, Ordering};
 
     static SIGNAL_WAKE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+    struct PipeFds {
+        read_fd: i32,
+        write_fd: i32,
+    }
+
+    impl Drop for PipeFds {
+        fn drop(&mut self) {
+            // SAFETY: Both descriptors are owned by `PipeFds` and closed once when
+            // the last `ShutdownWaiter`/`ShutdownWaker` reference drops.
+            unsafe {
+                libc::close(self.read_fd);
+                libc::close(self.write_fd);
+            }
+        }
+    }
+
+    /// Thread-safe handle capable of waking [`ShutdownWaiter::wait`] cleanly
+    /// when a worker thread encounters a fatal error.
+    #[derive(Clone)]
+    pub(crate) struct ShutdownWaker {
+        pipe: Arc<PipeFds>,
+    }
+
+    impl ShutdownWaker {
+        pub(crate) fn wake(&self) {
+            let byte: u8 = 1;
+            // SAFETY: `self.pipe.write_fd` remains open while `Arc<PipeFds>` is alive.
+            unsafe {
+                let _ = libc::write(self.pipe.write_fd, (&raw const byte).cast::<c_void>(), 1);
+            }
+        }
+    }
 
     extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
         let fd = SIGNAL_WAKE_WRITE_FD.load(Ordering::Acquire);
@@ -24,11 +58,10 @@ mod imp {
         }
     }
 
-    /// Blocks until `SIGTERM` or `SIGINT` is delivered, then closes the signal
-    /// wake pipe on drop.
+    /// Blocks until `SIGTERM`, `SIGINT`, or [`ShutdownWaker::wake`] is delivered,
+    /// then disarms the signal handler and releases the pipe on drop.
     pub(crate) struct ShutdownWaiter {
-        read_fd: i32,
-        write_fd: i32,
+        pipe: Arc<PipeFds>,
     }
 
     impl ShutdownWaiter {
@@ -63,6 +96,7 @@ mod imp {
                 }
             }
 
+            let pipe = Arc::new(PipeFds { read_fd, write_fd });
             SIGNAL_WAKE_WRITE_FD.store(write_fd, Ordering::Release);
 
             // SAFETY: `sigaction` is a C struct zero-initialized before setting
@@ -80,24 +114,30 @@ mod imp {
                 if unsafe { libc::sigaction(sig, &raw const sa, std::ptr::null_mut()) } != 0 {
                     let err = io::Error::last_os_error();
                     SIGNAL_WAKE_WRITE_FD.store(-1, Ordering::Release);
-                    // SAFETY: `read_fd` and `write_fd` are open fds owned here.
-                    unsafe {
-                        libc::close(read_fd);
-                        libc::close(write_fd);
-                    }
+                    drop(pipe);
                     return Err(err);
                 }
             }
 
-            Ok(Self { read_fd, write_fd })
+            Ok(Self { pipe })
+        }
+
+        pub(crate) fn waker(&self) -> ShutdownWaker {
+            ShutdownWaker {
+                pipe: Arc::clone(&self.pipe),
+            }
         }
 
         pub(crate) fn wait(&self) {
             let mut buf = [0u8; 16];
             loop {
-                // SAFETY: `self.read_fd` is open and `buf` is valid writable storage.
+                // SAFETY: `self.pipe.read_fd` is open and `buf` is valid writable storage.
                 let n = unsafe {
-                    libc::read(self.read_fd, buf.as_mut_ptr().cast::<c_void>(), buf.len())
+                    libc::read(
+                        self.pipe.read_fd,
+                        buf.as_mut_ptr().cast::<c_void>(),
+                        buf.len(),
+                    )
                 };
                 if n >= 0 {
                     break;
@@ -112,11 +152,6 @@ mod imp {
     impl Drop for ShutdownWaiter {
         fn drop(&mut self) {
             SIGNAL_WAKE_WRITE_FD.store(-1, Ordering::Release);
-            // SAFETY: Both descriptors are owned by `Self` and closed once on drop.
-            unsafe {
-                libc::close(self.read_fd);
-                libc::close(self.write_fd);
-            }
         }
     }
 }
@@ -124,7 +159,8 @@ mod imp {
 #[cfg(target_os = "windows")]
 mod imp {
     use std::io;
-    use std::ptr::{null, null_mut};
+    use std::ptr::null;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicIsize, Ordering};
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
@@ -171,38 +207,72 @@ mod imp {
         stderr_handle_valid()
     }
 
-    /// Blocks until a console/ctrl shutdown event arrives or the process is
-    /// terminated.
+    struct EventHandle(usize);
+
+    impl Drop for EventHandle {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: `self.0` is a valid Win32 event handle closed once when the last Arc drops.
+                unsafe {
+                    CloseHandle(self.0 as HANDLE);
+                }
+                self.0 = 0;
+            }
+        }
+    }
+
+    /// Thread-safe handle capable of waking [`ShutdownWaiter::wait`] cleanly
+    /// when a worker thread encounters a fatal error.
+    #[derive(Clone)]
+    pub(crate) struct ShutdownWaker {
+        event: Arc<EventHandle>,
+    }
+
+    impl ShutdownWaker {
+        pub(crate) fn wake(&self) {
+            // SAFETY: `self.event.0` remains open while `Arc<EventHandle>` is alive.
+            unsafe {
+                SetEvent(self.event.0 as HANDLE);
+            }
+        }
+    }
+
+    /// Blocks until a console/ctrl shutdown event or [`ShutdownWaker::wake`]
+    /// arrives.
     pub(crate) struct ShutdownWaiter {
-        event: HANDLE,
+        event: Arc<EventHandle>,
     }
 
     impl ShutdownWaiter {
         pub(crate) fn install() -> io::Result<Self> {
             // SAFETY: Null security/name creates an unnamed manual-reset event.
-            let event = unsafe { CreateEventW(null(), 1, 0, null()) };
-            if event.is_null() {
+            let raw = unsafe { CreateEventW(null(), 1, 0, null()) };
+            if raw.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            SHUTDOWN_EVENT_HANDLE.store(event as isize, Ordering::Release);
+            let event = Arc::new(EventHandle(raw as usize));
+            SHUTDOWN_EVENT_HANDLE.store(raw as isize, Ordering::Release);
             // SAFETY: `console_ctrl_handler` matches `PHANDLER_ROUTINE` and
             // `Add = 1` registers it.
             if unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), 1) } == 0 {
                 let err = io::Error::last_os_error();
                 SHUTDOWN_EVENT_HANDLE.store(0, Ordering::Release);
-                // SAFETY: `event` is a valid handle owned here.
-                unsafe {
-                    CloseHandle(event);
-                }
+                drop(event);
                 return Err(err);
             }
             Ok(Self { event })
         }
 
+        pub(crate) fn waker(&self) -> ShutdownWaker {
+            ShutdownWaker {
+                event: Arc::clone(&self.event),
+            }
+        }
+
         pub(crate) fn wait(&self) {
-            // SAFETY: `self.event` is a valid Win32 event handle owned by `Self`.
+            // SAFETY: `self.event.0` is a valid Win32 event handle owned by `Self`.
             unsafe {
-                WaitForSingleObject(self.event, INFINITE);
+                WaitForSingleObject(self.event.0 as HANDLE, INFINITE);
             }
         }
     }
@@ -214,19 +284,12 @@ mod imp {
                 let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 0);
             }
             SHUTDOWN_EVENT_HANDLE.store(0, Ordering::Release);
-            if !self.event.is_null() {
-                // SAFETY: `self.event` is closed once on drop.
-                unsafe {
-                    CloseHandle(self.event);
-                }
-                self.event = null_mut();
-            }
         }
     }
 }
 
 #[cfg(any(unix, target_os = "windows"))]
-pub(crate) use imp::ShutdownWaiter;
+pub(crate) use imp::{ShutdownWaiter, ShutdownWaker};
 
 #[cfg(target_os = "windows")]
 pub(crate) use imp::ensure_attached_stderr;

@@ -87,6 +87,29 @@ fn reload_and_send(
         .is_ok()
 }
 
+struct WatcherPanicGuard {
+    shutdown: Arc<AtomicBool>,
+    core_tx: mpsc::Sender<CoreMsg>,
+    worker: &'static str,
+    disarmed: bool,
+}
+
+impl Drop for WatcherPanicGuard {
+    fn drop(&mut self) {
+        if !self.disarmed && !self.shutdown.load(Ordering::Acquire) {
+            let detail = if thread::panicking() {
+                "config watcher thread panicked".to_string()
+            } else {
+                "config watcher thread exited unexpectedly".to_string()
+            };
+            let _ = self.core_tx.send(CoreMsg::WorkerFatal {
+                worker: self.worker,
+                detail,
+            });
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn spawn_platform_watcher(
     base_paths: Vec<PathBuf>,
@@ -156,14 +179,22 @@ fn spawn_platform_watcher(
         pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC).map_err(std::io::Error::from)?;
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_t = Arc::clone(&shutdown);
+    let core_tx_guard = core_tx.clone();
     let (ready_tx, ready_rx) = mpsc::sync_channel::<std::io::Result<()>>(1);
 
     let thread = thread::Builder::new()
         .name("omniput-core-config".to_string())
         .spawn(move || {
+            let mut panic_guard = WatcherPanicGuard {
+                shutdown: Arc::clone(&shutdown_t),
+                core_tx: core_tx_guard,
+                worker: "omniput-core-config",
+                disarmed: false,
+            };
             let inot = match inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC) {
                 Ok(fd) => fd,
                 Err(err) => {
+                    panic_guard.disarmed = true;
                     let _ = ready_tx.send(Err(std::io::Error::from(err)));
                     return;
                 }
@@ -240,6 +271,7 @@ fn spawn_platform_watcher(
 
             let mut dir_to_wd: HashMap<PathBuf, i32> = HashMap::new();
             if let Err(err) = sync_watches(&inot, &mut targets, &mut dir_to_wd, false) {
+                panic_guard.disarmed = true;
                 let _ = ready_tx.send(Err(err));
                 return;
             }
@@ -262,7 +294,14 @@ fn spawn_platform_watcher(
                 let ready = match rustix::event::poll(&mut fds, timeout.as_ref()) {
                     Ok(n) => n,
                     Err(Errno::INTR) => continue,
-                    Err(_) => break,
+                    Err(err) => {
+                        panic_guard.disarmed = true;
+                        let _ = core_tx.send(CoreMsg::WorkerFatal {
+                            worker: "omniput-core-config",
+                            detail: format!("inotify poll failed: {err}"),
+                        });
+                        break;
+                    }
                 };
 
                 if shutdown_t.load(Ordering::Acquire) {
@@ -339,6 +378,11 @@ fn spawn_platform_watcher(
                         .map(|t| t.watched_dir.as_deref() == Some(t.target_dir.as_path()))
                         .collect();
                     if sync_watches(&inot, &mut targets, &mut dir_to_wd, true).is_err() {
+                        panic_guard.disarmed = true;
+                        let _ = core_tx.send(CoreMsg::WorkerFatal {
+                            worker: "omniput-core-config",
+                            detail: "failed to re-arm config inotify watches".to_string(),
+                        });
                         break;
                     }
                     for (t, was_target) in targets.iter().zip(was_target_dirs) {
@@ -352,6 +396,7 @@ fn spawn_platform_watcher(
                     }
                 }
             }
+            panic_guard.disarmed = true;
         })?;
 
     match ready_rx.recv() {
@@ -413,9 +458,16 @@ fn spawn_platform_watcher(
         let thread = thread::Builder::new()
             .name(format!("omniput-core-config-{idx}"))
             .spawn(move || {
+                let mut panic_guard = WatcherPanicGuard {
+                    shutdown: Arc::clone(&shutdown_t),
+                    core_tx: core_tx_t.clone(),
+                    worker: "omniput-core-config",
+                    disarmed: false,
+                };
                 let mut watcher = match WindowsConfigWatcher::new(watch_path.clone()) {
                     Ok(w) => w,
                     Err(err) => {
+                        panic_guard.disarmed = true;
                         let _ = ready_tx.send(Err(std::io::Error::other(err.to_string())));
                         return;
                     }
@@ -442,10 +494,18 @@ fn spawn_platform_watcher(
                         Ok(false) => break,
                         Err(err) => {
                             logger_t.log(&format!("omniput-core: config watcher stopped: {err}"));
+                            if !shutdown_t.load(Ordering::Acquire) {
+                                panic_guard.disarmed = true;
+                                let _ = core_tx_t.send(CoreMsg::WorkerFatal {
+                                    worker: "omniput-core-config",
+                                    detail: err.to_string(),
+                                });
+                            }
                             break;
                         }
                     }
                 }
+                panic_guard.disarmed = true;
             })?;
 
         match ready_rx.recv() {

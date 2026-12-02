@@ -596,6 +596,7 @@ impl WaylandCaptureBackend {
         self.state.motion_acc.reset();
         self.state.scroll_acc.reset();
         self.state.pending_events.clear();
+        self.state.pending_hits.clear();
         let _ = self.queue.flush();
     }
 }
@@ -632,6 +633,14 @@ impl EdgeMonitor for WaylandCaptureBackend {
         self.state.sync_strips(&self.qh)?;
         self.queue.flush()?;
         Ok(())
+    }
+
+    fn clear_held_state(&mut self) {
+        self.state.motion_acc.reset();
+        self.state.scroll_acc.reset();
+        self.state.pending_events.clear();
+        self.state.pending_hits.clear();
+        self.state.pointer_on_strip = None;
     }
 
     fn set_controlled_mode(&mut self, state: ControlledState) -> Result<(), Self::Error> {

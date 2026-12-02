@@ -324,9 +324,9 @@ impl PointerEnvironmentReader for WaylandPointerEnvironmentReader {
         }
     }
 
-    fn wait_for_change(&mut self) -> ControlFlow<()> {
+    fn wait_for_change(&mut self) -> Result<ControlFlow<()>, Self::Error> {
         if self.wake_state.stopped.load(Ordering::Acquire) {
-            return ControlFlow::Break(());
+            return Ok(ControlFlow::Break(()));
         }
 
         let deadline = self
@@ -336,18 +336,18 @@ impl PointerEnvironmentReader for WaylandPointerEnvironmentReader {
 
         loop {
             if self.wake_state.stopped.load(Ordering::Acquire) {
-                return ControlFlow::Break(());
+                return Ok(ControlFlow::Break(()));
             }
 
             self.maybe_reconnect_event_socket();
 
             if let Some(w) = &mut self.wayland {
-                if w.queue.dispatch_pending(&mut w.state).is_err() {
-                    return ControlFlow::Break(());
+                w.queue.dispatch_pending(&mut w.state)?;
+                if let Err(err) = w.queue.flush() {
+                    return Err(err.into());
                 }
-                let _ = w.queue.flush();
                 if std::mem::take(&mut w.state.dirty) {
-                    return ControlFlow::Continue(());
+                    return Ok(ControlFlow::Continue(()));
                 }
             }
 
@@ -355,7 +355,7 @@ impl PointerEnvironmentReader for WaylandPointerEnvironmentReader {
                 Some(dl) => {
                     let rem = dl.saturating_duration_since(Instant::now());
                     if rem.is_zero() {
-                        return ControlFlow::Continue(());
+                        return Ok(ControlFlow::Continue(()));
                     }
                     Timespec::try_from(rem).ok()
                 }
@@ -407,13 +407,13 @@ impl PointerEnvironmentReader for WaylandPointerEnvironmentReader {
             drop(poll_fds);
 
             match poll_res {
-                Err(_) => {
+                Err(err) => {
                     drop(wayland_guard);
-                    return ControlFlow::Break(());
+                    return Err(io::Error::from(err).into());
                 }
                 Ok(0) => {
                     drop(wayland_guard);
-                    return ControlFlow::Continue(());
+                    return Ok(ControlFlow::Continue(()));
                 }
                 Ok(_) => {}
             }
@@ -425,20 +425,11 @@ impl PointerEnvironmentReader for WaylandPointerEnvironmentReader {
                         Ok(_) => {}
                         Err(wayland_client::backend::WaylandError::Io(io_err))
                             if io_err.kind() == io::ErrorKind::WouldBlock => {}
-                        Err(_) => {
-                            if self.hypr_cmd.is_none() {
-                                return ControlFlow::Break(());
-                            }
-                            self.wayland = None;
-                        }
+                        Err(err) => return Err(err.into()),
                     }
                     if let Some(w) = &mut self.wayland {
-                        if w.queue.dispatch_pending(&mut w.state).is_err() {
-                            if self.hypr_cmd.is_none() {
-                                return ControlFlow::Break(());
-                            }
-                            self.wayland = None;
-                        } else if std::mem::take(&mut w.state.dirty) {
+                        w.queue.dispatch_pending(&mut w.state)?;
+                        if std::mem::take(&mut w.state.dirty) {
                             wayland_dirty = true;
                         }
                     }
@@ -450,16 +441,16 @@ impl PointerEnvironmentReader for WaylandPointerEnvironmentReader {
             if wake_ready {
                 self.drain_wake_pipe();
                 if self.wake_state.stopped.load(Ordering::Acquire) {
-                    return ControlFlow::Break(());
+                    return Ok(ControlFlow::Break(()));
                 }
             }
 
             if hypr_ready && self.read_hyprland_events() {
-                return ControlFlow::Continue(());
+                return Ok(ControlFlow::Continue(()));
             }
 
             if wayland_dirty {
-                return ControlFlow::Continue(());
+                return Ok(ControlFlow::Continue(()));
             }
         }
     }
@@ -653,11 +644,11 @@ mod tests {
         // Update sensitivity, send irrelevant events first (must NOT wake), then `configreloaded>>`.
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let reader_thread = thread::spawn(move || {
-            let flow1 = reader.wait_for_change();
+            let flow1 = reader.wait_for_change().unwrap();
             assert!(flow1.is_continue());
             let env2 = reader.read_environment();
             let _ = done_tx.send(env2);
-            let flow2 = reader.wait_for_change();
+            let flow2 = reader.wait_for_change().unwrap();
             assert!(flow2.is_break());
         });
 

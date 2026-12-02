@@ -128,6 +128,35 @@ pub enum CannotInjectReason {
     EmitFailed,
 }
 
+/// Severity classification for backend errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ErrorClass {
+    /// Transient error (e.g. a single contention or temporary failure); callers
+    /// should wait before retrying rather than spinning or terminating.
+    Transient,
+    /// Fatal backend failure (e.g. compositor connection lost, EOF, broken pipe,
+    /// or dedicated OS hook thread exited); the daemon must shut down cleanly
+    /// with a non-zero exit code.
+    Fatal,
+}
+
+/// Classification support for backend error types.
+pub trait BackendError: std::error::Error + Send + Sync + 'static {
+    /// Classifies whether this error is [`ErrorClass::Fatal`] or [`ErrorClass::Transient`].
+    fn classify(&self) -> ErrorClass;
+
+    /// Returns `true` when [`Self::classify`] is [`ErrorClass::Fatal`].
+    fn is_fatal(&self) -> bool {
+        self.classify() == ErrorClass::Fatal
+    }
+}
+
+impl BackendError for Infallible {
+    fn classify(&self) -> ErrorClass {
+        match *self {}
+    }
+}
+
 /// Event surfaced while ungrabbed by [`EdgeMonitor::dispatch_idle`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum IdleEvent {
@@ -143,6 +172,10 @@ pub enum IdleEvent {
     LocalTakeover,
     /// This controlled PC detected that it cannot inject remote input.
     CannotInject(CannotInjectReason),
+    /// The OS is about to suspend (`PBT_APMSUSPEND` on Windows).
+    PowerSuspend,
+    /// The OS resumed from suspend (`WM_POWERBROADCAST` resume on Windows).
+    PowerResume,
 }
 
 /// Synchronous screen-edge monitor used while input focus is local (ungrabbed).
@@ -151,7 +184,7 @@ pub enum IdleEvent {
 /// pointer input, reporting [`EdgeHit`] notifications so the core can decide
 /// when to enter a grabbed [`CaptureBackend::grab`] session.
 pub trait EdgeMonitor {
-    type Error: std::error::Error + Send + Sync + 'static;
+    type Error: BackendError;
 
     /// Replaces the set of monitored screen edges.
     ///
@@ -161,6 +194,10 @@ pub trait EdgeMonitor {
     /// Switches edge monitoring between [`ControlledState::Local`] and
     /// [`ControlledState::Controlled`].
     fn set_controlled_mode(&mut self, state: ControlledState) -> Result<(), Self::Error>;
+
+    /// Clears any backend-local per-mode held key/button tracking (e.g. across
+    /// suspend/resume transitions).
+    fn clear_held_state(&mut self) {}
 
     /// Waits up to `timeout` for pointer entry on any monitored edge and
     /// synchronously invokes `on_hit` without per-event heap allocation.
@@ -263,7 +300,7 @@ pub enum ReleaseCursorHint {
 
 /// Active grabbed capture session owned by a dedicated capture thread.
 pub trait CaptureSession: GrabRelease {
-    type Error: std::error::Error + Send + Sync + 'static;
+    type Error: BackendError;
 
     /// Waits up to `timeout` for OS input and synchronously passes each raw
     /// [`Event`] to `on_raw` without per-event heap allocation.
@@ -280,7 +317,7 @@ pub trait CaptureSession: GrabRelease {
 
 /// Synchronous input capture backend.
 pub trait CaptureBackend {
-    type Error: std::error::Error + Send + Sync + 'static;
+    type Error: BackendError;
     type Session<'a>: CaptureSession<Error = Self::Error>
     where
         Self: 'a;
@@ -313,7 +350,7 @@ pub type EmitAlertSink = Arc<dyn Fn(EmitAlert) + Send + Sync>;
 
 /// Synchronous input injection backend owned by a dedicated emit thread.
 pub trait EmitBackend {
-    type Error: std::error::Error + Send + Sync + 'static;
+    type Error: BackendError;
 
     /// Places the local cursor on `edge` at normalized `position` in
     /// `[0.0, 1.0]` when remote control begins via a screen-edge crossing.
@@ -355,7 +392,7 @@ pub trait EnvironmentReaderWaker: Send + Sync {
 /// Implementations may be `!Send` (such as a Win32 `HWND` message loop or a
 /// Wayland `EventQueue`) and are constructed directly inside the reader thread.
 pub trait PointerEnvironmentReader {
-    type Error: std::error::Error + Send + Sync + 'static;
+    type Error: BackendError;
     type Waker: EnvironmentReaderWaker + 'static;
 
     /// Returns a thread-safe waker capable of unblocking
@@ -368,10 +405,10 @@ pub trait PointerEnvironmentReader {
     /// Blocks on platform change notifications (or a reader-local fallback
     /// timer) until the environment may have changed or shutdown is requested.
     ///
-    /// Returns `ControlFlow::Continue(())` to trigger another
-    /// [`Self::read_environment`] snapshot, or `ControlFlow::Break(())` if the
-    /// notification source closed permanently.
-    fn wait_for_change(&mut self) -> ControlFlow<()>;
+    /// Returns `Ok(ControlFlow::Continue(()))` to trigger another
+    /// [`Self::read_environment`] snapshot, `Ok(ControlFlow::Break(()))` on
+    /// clean shutdown, or `Err(err)` if the notification source failed.
+    fn wait_for_change(&mut self) -> Result<ControlFlow<()>, Self::Error>;
 }
 
 #[derive(Default)]
@@ -432,12 +469,12 @@ impl PointerEnvironmentReader for StaticPointerEnvironmentReader {
         self.env.clone()
     }
 
-    fn wait_for_change(&mut self) -> ControlFlow<()> {
+    fn wait_for_change(&mut self) -> Result<ControlFlow<()>, Self::Error> {
         let mut g = self.wake.lock.lock().unwrap();
         while !*g && !self.wake.stopped.load(Ordering::Acquire) {
             g = self.wake.cv.wait(g).unwrap();
         }
-        ControlFlow::Break(())
+        Ok(ControlFlow::Break(()))
     }
 }
 
@@ -528,32 +565,39 @@ where
         let mut exit = None;
         let mut release_hint: Option<ReleaseCursorHint> = None;
 
-        let flow =
-            grab.session_mut()
-                .dispatch_raw(timeout, &mut |raw| match guard.inspect_raw(raw) {
-                    GuardVerdict::TriggerHome => {
-                        release_hint = Some(ReleaseCursorHint::Center);
-                        exit = Some(ExitReason::EmergencyHome);
+        let flow = match grab
+            .session_mut()
+            .dispatch_raw(timeout, &mut |raw| match guard.inspect_raw(raw) {
+                GuardVerdict::TriggerHome => {
+                    release_hint = Some(ReleaseCursorHint::Center);
+                    exit = Some(ExitReason::EmergencyHome);
+                    ControlFlow::Break(())
+                }
+                GuardVerdict::Pass => match on_event(raw) {
+                    GrabControl::Continue => ControlFlow::Continue(()),
+                    GrabControl::Release => {
+                        exit = Some(ExitReason::Stopped);
                         ControlFlow::Break(())
                     }
-                    GuardVerdict::Pass => match on_event(raw) {
-                        GrabControl::Continue => ControlFlow::Continue(()),
-                        GrabControl::Release => {
-                            exit = Some(ExitReason::Stopped);
-                            ControlFlow::Break(())
-                        }
-                        GrabControl::ReleaseAt { edge, position } => {
-                            release_hint = Some(ReleaseCursorHint::Edge { edge, position });
-                            exit = Some(ExitReason::Stopped);
-                            ControlFlow::Break(())
-                        }
-                        GrabControl::ReleaseCenter => {
-                            release_hint = Some(ReleaseCursorHint::Center);
-                            exit = Some(ExitReason::Stopped);
-                            ControlFlow::Break(())
-                        }
-                    },
-                })?;
+                    GrabControl::ReleaseAt { edge, position } => {
+                        release_hint = Some(ReleaseCursorHint::Edge { edge, position });
+                        exit = Some(ExitReason::Stopped);
+                        ControlFlow::Break(())
+                    }
+                    GrabControl::ReleaseCenter => {
+                        release_hint = Some(ReleaseCursorHint::Center);
+                        exit = Some(ExitReason::Stopped);
+                        ControlFlow::Break(())
+                    }
+                },
+            }) {
+            Ok(flow) => flow,
+            Err(err) => {
+                grab.session_mut()
+                    .set_release_cursor_hint(ReleaseCursorHint::Center);
+                return Err(err);
+            }
+        };
 
         if let Some(hint) = release_hint {
             grab.session_mut().set_release_cursor_hint(hint);

@@ -895,6 +895,7 @@ dependencies = [
  "mdns-sd",
  "omniput-config",
  "omniput-proto",
+ "rustix",
  "snow",
  "thiserror",
 ]

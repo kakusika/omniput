@@ -1,7 +1,8 @@
 //! Core daemon runtime: synchronous capture/emit threads, focus state machine,
 //! mDNS/KK peer lifecycle, and local IPC request/subscription routing.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::RandomState};
+use std::hash::BuildHasher;
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
@@ -11,10 +12,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use omniput_backend::{
-    CannotInjectReason, CaptureBackend, ControlledState, Edge, EdgeMonitor, EmitAlert, EmitBackend,
-    EnvironmentReaderWaker, ExitReason, GrabControl, IdleEvent, PointerEnvironment,
-    PointerEnvironmentReader, PointerMeasureReport, PointerMeasureTap, ReleaseCursorHint,
-    run_guarded_with_release_hint,
+    BackendError, CannotInjectReason, CaptureBackend, ControlledState, Edge, EdgeMonitor,
+    EmitAlert, EmitBackend, EnvironmentReaderWaker, ExitReason, GrabControl, IdleEvent,
+    PointerEnvironment, PointerEnvironmentReader, PointerMeasureReport, PointerMeasureTap,
+    ReleaseCursorHint, run_guarded_with_release_hint,
 };
 use omniput_config::{
     ConfigError, ConfigLayerInput, GroupInfo, HotkeyConfig, LayerKind, LayoutAdjacency, LayoutAxis,
@@ -25,10 +26,10 @@ use omniput_config::{
 };
 use omniput_net::discovery::DiscoveryEvent;
 use omniput_net::{
-    DisconnectKind, DiscoveredPeer, EvdevBitset, Fingerprint, MdnsDiscovery, NetConfig, NetEdge,
-    NetError, NetEvent, NetFocusReturnReason, NetNode, PAIRING_WINDOW_DURATION, PairingFailure,
-    PairingId, PairingReplacement, SendScratch, ServiceAdvertisement, TrustStore,
-    default_trust_store_path, derive_group_id,
+    BootTime, Clock, DisconnectKind, DiscoveredPeer, EvdevBitset, Fingerprint, MdnsDiscovery,
+    NetConfig, NetEdge, NetError, NetEvent, NetFocusReturnReason, NetNode, PAIRING_WINDOW_DURATION,
+    PairingFailure, PairingId, PairingReplacement, ResumeDetector, SendScratch,
+    ServiceAdvertisement, TrustStore, default_trust_store_path, derive_group_id,
 };
 use omniput_proto::ipc_wire::ipc::{
     self, AcceptPairingResponse, ConfigErrorInfo, ConfigLayerInfo, ConfigLoadState,
@@ -65,11 +66,67 @@ use omniput_ipc::{
 const DEFAULT_IDLE_STEP: Duration = Duration::from_millis(25);
 const DEFAULT_GRAB_STEP: Duration = Duration::from_millis(25);
 const MAX_GROUP_NOTICES: usize = 32;
-const MAX_RECONNECT_ATTEMPTS: u32 = 6;
-const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(60);
+/// Base delay for indefinite exponential reconnect backoff (`100 ms`).
+pub const RECONNECT_BASE_DELAY: Duration = Duration::from_millis(100);
+/// Upper cap for indefinite exponential reconnect backoff (`20 s`, in `15-30 s`).
+pub const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(20);
 const DEFAULT_MEASURE_SECS: u32 = 10;
 const MAX_MEASURE_SECS: u32 = 300;
 const MEASURE_RESULT_GRACE: Duration = Duration::from_secs(5);
+
+/// Computes the reconnect backoff delay for `attempt` (`0`-indexed) with
+/// bounded 25% jitter (`[0.75 * d, 1.0 * d]`, strictly inside `[75 ms, 20 s]`).
+#[must_use]
+pub fn compute_reconnect_delay(attempt: u32, jitter_unit: f64) -> Duration {
+    let shift = attempt.min(8);
+    let base_ms = RECONNECT_BASE_DELAY.as_millis() as u64;
+    let max_ms = RECONNECT_MAX_DELAY.as_millis() as u64;
+    let exp_ms = base_ms.saturating_mul(1u64 << shift).min(max_ms);
+    let u = if jitter_unit.is_finite() {
+        jitter_unit.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let factor = 0.75 + 0.25 * u;
+    let jittered_ms = ((exp_ms as f64) * factor).round() as u64;
+    Duration::from_millis(jittered_ms.clamp(1, max_ms))
+}
+
+fn sample_jitter_unit(seq: u64) -> f64 {
+    let h = RandomState::new().hash_one(seq);
+    (h & 0xFFFF_FFFF) as f64 / f64::from(u32::MAX)
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Debug)]
+struct WindowsPlatformClock;
+
+#[cfg(target_os = "windows")]
+impl Clock for WindowsPlatformClock {
+    fn now(&self) -> BootTime {
+        // `Instant` (QPC) is not documented to advance across sleep;
+        // interrupt time is.
+        BootTime(omniput_backend_windows::interrupt_time())
+    }
+
+    fn awake_now(&self) -> Option<Duration> {
+        Some(omniput_backend_windows::unbiased_interrupt_time())
+    }
+}
+
+/// Returns the default platform [`Clock`] (`CLOCK_BOOTTIME` + `CLOCK_MONOTONIC`
+/// on Linux; `QueryInterruptTime` + `QueryUnbiasedInterruptTime` on Windows).
+#[must_use]
+pub fn default_platform_clock() -> Arc<dyn Clock> {
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(WindowsPlatformClock)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        omniput_net::system_clock()
+    }
+}
 
 /// Errors returned by [`CoreDaemon`].
 #[derive(Debug, Error)]
@@ -134,7 +191,7 @@ impl std::fmt::Debug for DaemonLogger {
 }
 
 /// Configuration used to start [`CoreDaemon`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DaemonConfig {
     pub device_name: String,
     pub name_overridden: bool,
@@ -154,6 +211,28 @@ pub struct DaemonConfig {
     pub idle_dispatch_step: Duration,
     pub grab_dispatch_step: Duration,
     pub logger: DaemonLogger,
+    /// Monotonic suspend-inclusive clock used for liveness, reconnect, and
+    /// `--max-grab` timing (injectable for tests).
+    pub clock: Arc<dyn Clock>,
+    /// Optional callback invoked when any worker thread fails fatally or panics
+    /// so the process entrypoint can wake `ShutdownWaiter` and exit non-zero.
+    pub on_fatal: Option<FatalCallback>,
+}
+
+/// Callback invoked once when a daemon worker terminates with a fatal error or panic.
+pub type FatalCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
+impl std::fmt::Debug for DaemonConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonConfig")
+            .field("device_name", &self.device_name)
+            .field("ipc_endpoint", &self.ipc_endpoint)
+            .field("enable_mdns", &self.enable_mdns)
+            .field("max_grab", &self.max_grab)
+            .field("clock", &self.clock)
+            .field("has_on_fatal", &self.on_fatal.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl DaemonConfig {
@@ -227,6 +306,8 @@ impl DaemonConfig {
             idle_dispatch_step: DEFAULT_IDLE_STEP,
             grab_dispatch_step: DEFAULT_GRAB_STEP,
             logger: DaemonLogger::default(),
+            clock: default_platform_clock(),
+            on_fatal: None,
         })
     }
 }
@@ -272,6 +353,13 @@ pub(crate) enum CoreMsg {
         report: PointerMeasureReport,
         settings: omniput_backend::OsPointerSettings,
     },
+    PowerSuspend,
+    PowerResume,
+    WorkerFatal {
+        worker: &'static str,
+        detail: String,
+    },
+    Tick,
     Shutdown,
 }
 
@@ -352,9 +440,80 @@ struct SharedCaptureCtrl {
     shutdown: AtomicBool,
     dirty: AtomicBool,
     controlled: AtomicBool,
+    clear_held_requested: AtomicBool,
     active_factor: PointerFactorHandle,
     emergency_handle: EmergencyConfigHandle,
     state: Mutex<CaptureSharedState>,
+}
+
+struct FatalState {
+    error: Mutex<Option<String>>,
+    triggered: AtomicBool,
+    on_fatal: Option<FatalCallback>,
+    capture_ctrl: Arc<SharedCaptureCtrl>,
+    env_shutdown: Arc<AtomicBool>,
+    env_waker: Mutex<Option<Arc<dyn EnvironmentReaderWaker>>>,
+    core_tx: mpsc::Sender<CoreMsg>,
+    logger: DaemonLogger,
+}
+
+impl FatalState {
+    fn trigger(&self, worker: &str, detail: &str) {
+        let msg = format!("{worker} failed: {detail}");
+        {
+            let mut err_slot = self.error.lock().unwrap();
+            if err_slot.is_none() {
+                *err_slot = Some(msg.clone());
+            }
+        }
+        if !self.triggered.swap(true, Ordering::AcqRel) {
+            self.logger.log(&format!("omniput-core: fatal: {msg}"));
+            self.capture_ctrl.shutdown.store(true, Ordering::Release);
+            self.env_shutdown.store(true, Ordering::Release);
+            if let Ok(g) = self.env_waker.lock()
+                && let Some(w) = g.as_ref()
+            {
+                w.wake();
+            }
+            let _ = self.core_tx.send(CoreMsg::Shutdown);
+            if let Some(cb) = &self.on_fatal {
+                cb(&msg);
+            }
+        }
+    }
+}
+
+struct WorkerGuard {
+    worker: &'static str,
+    fatal: Arc<FatalState>,
+    disarmed: bool,
+}
+
+impl WorkerGuard {
+    fn new(worker: &'static str, fatal: Arc<FatalState>) -> Self {
+        Self {
+            worker,
+            fatal,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        if !self.disarmed && !self.fatal.capture_ctrl.shutdown.load(Ordering::Acquire) {
+            let detail = if thread::panicking() {
+                "worker thread panicked"
+            } else {
+                "worker thread exited unexpectedly"
+            };
+            self.fatal.trigger(self.worker, detail);
+        }
+    }
 }
 
 /// Running omniput core daemon owning the input pipeline, peer networking,
@@ -363,10 +522,12 @@ pub struct CoreDaemon {
     local_addr: SocketAddr,
     local_fingerprint: Fingerprint,
     ipc_endpoint: IpcEndpoint,
+    clock: Arc<dyn Clock>,
     core_tx: mpsc::Sender<CoreMsg>,
     capture_ctrl: Arc<SharedCaptureCtrl>,
     env_shutdown: Arc<AtomicBool>,
     env_waker: Option<Arc<dyn EnvironmentReaderWaker>>,
+    fatal: Arc<FatalState>,
     config_watcher: Option<ConfigWatcherHandle>,
     net_node: Option<Arc<NetNode>>,
     mdns: Option<MdnsCleanup>,
@@ -409,7 +570,9 @@ impl CoreDaemon {
             managed_state.save_atomic(&config.state_path)?;
         }
 
-        let (net_node_raw, net_rx) = NetNode::bind(config.net.clone(), trust)?;
+        let clock = Arc::clone(&config.clock);
+        let (net_node_raw, net_rx) =
+            NetNode::bind_with_clock(config.net.clone(), trust, Arc::clone(&clock))?;
         let local_addr = net_node_raw.local_addr();
         let local_fingerprint = net_node_raw.local_fingerprint();
         let net_node = Arc::new(net_node_raw);
@@ -518,39 +681,6 @@ impl CoreDaemon {
 
         let measure_tap = Arc::new(PointerMeasureTap::new());
 
-        // Start dedicated Emit thread.
-        let (emit_tx, emit_rx) = mpsc::channel::<EmitCmd>();
-        let (emit_ready_tx, emit_ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
-        let emit_tap = Arc::clone(&measure_tap);
-        let emit_core_tx = core_tx.clone();
-        let emit_thread = thread::Builder::new()
-            .name("omniput-core-emit".to_string())
-            .spawn(move || {
-                run_emit_thread(
-                    make_emit,
-                    target_chain,
-                    emit_rx,
-                    emit_tap,
-                    emit_core_tx,
-                    emit_ready_tx,
-                );
-            })?;
-
-        match emit_ready_rx.recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                let _ = emit_thread.join();
-                return Err(CoreError::Backend(err));
-            }
-            Err(_) => {
-                let _ = emit_thread.join();
-                return Err(CoreError::Backend(
-                    "emit thread exited during startup".into(),
-                ));
-            }
-        }
-
-        // Start dedicated Capture thread.
         let initial_routes = CaptureRoutes {
             local_name: config.device_name.clone(),
             layout: managed_state.clone(),
@@ -572,6 +702,7 @@ impl CoreDaemon {
             shutdown: AtomicBool::new(false),
             dirty: AtomicBool::new(true),
             controlled: AtomicBool::new(false),
+            clear_held_requested: AtomicBool::new(false),
             active_factor,
             emergency_handle,
             state: Mutex::new(CaptureSharedState {
@@ -590,11 +721,63 @@ impl CoreDaemon {
                 hotkeys: config.user_config.hotkeys.clone(),
             }),
         });
+        let env_shutdown = Arc::new(AtomicBool::new(false));
+        let fatal = Arc::new(FatalState {
+            error: Mutex::new(None),
+            triggered: AtomicBool::new(false),
+            on_fatal: config.on_fatal.clone(),
+            capture_ctrl: Arc::clone(&capture_ctrl),
+            env_shutdown: Arc::clone(&env_shutdown),
+            env_waker: Mutex::new(None),
+            core_tx: core_tx.clone(),
+            logger: logger.clone(),
+        });
 
+        // Start dedicated Emit thread.
+        let (emit_tx, emit_rx) = mpsc::channel::<EmitCmd>();
+        let (emit_ready_tx, emit_ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let emit_tap = Arc::clone(&measure_tap);
+        let emit_core_tx = core_tx.clone();
+        let emit_fatal = Arc::clone(&fatal);
+        let emit_shutdown = Arc::clone(&capture_ctrl);
+        let emit_thread = thread::Builder::new()
+            .name("omniput-core-emit".to_string())
+            .spawn(move || {
+                run_emit_thread(
+                    make_emit,
+                    target_chain,
+                    emit_rx,
+                    emit_tap,
+                    emit_core_tx,
+                    emit_ready_tx,
+                    emit_shutdown,
+                    emit_fatal,
+                );
+            })?;
+
+        match emit_ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                capture_ctrl.shutdown.store(true, Ordering::Release);
+                let _ = emit_thread.join();
+                return Err(CoreError::Backend(err));
+            }
+            Err(_) => {
+                capture_ctrl.shutdown.store(true, Ordering::Release);
+                let _ = emit_thread.join();
+                return Err(CoreError::Backend(
+                    "emit thread exited during startup".into(),
+                ));
+            }
+        }
+
+        // Start dedicated Capture thread.
         let (cap_ready_tx, cap_ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let cap_ctrl_clone = Arc::clone(&capture_ctrl);
         let cap_net = Arc::clone(&net_node);
         let cap_core_tx = core_tx.clone();
+        let cap_clock = Arc::clone(&clock);
+        let cap_fatal = Arc::clone(&fatal);
         let hotkey_cfg = config.user_config.hotkeys.clone();
         let max_grab = config.max_grab;
         let idle_step = config.idle_dispatch_step;
@@ -611,10 +794,12 @@ impl CoreDaemon {
                     cap_net,
                     cap_core_tx,
                     cap_tap,
+                    cap_clock,
                     max_grab,
                     idle_step,
                     grab_step,
                     cap_ready_tx,
+                    cap_fatal,
                 );
             })?;
 
@@ -639,19 +824,29 @@ impl CoreDaemon {
         }
 
         // Start dedicated Pointer Environment Reader thread.
-        let env_shutdown = Arc::new(AtomicBool::new(false));
         let (env_ready_tx, env_ready_rx) =
             mpsc::sync_channel::<Result<Arc<dyn EnvironmentReaderWaker>, String>>(1);
         let env_shutdown_c = Arc::clone(&env_shutdown);
         let env_core_tx = core_tx.clone();
+        let env_fatal = Arc::clone(&fatal);
         let env_thread = thread::Builder::new()
             .name("omniput-core-env".to_string())
             .spawn(move || {
-                run_env_thread(make_env_reader, env_shutdown_c, env_core_tx, env_ready_tx);
+                run_env_thread(
+                    make_env_reader,
+                    env_shutdown_c,
+                    env_core_tx,
+                    env_ready_tx,
+                    idle_step,
+                    env_fatal,
+                );
             })?;
 
         let env_waker = match env_ready_rx.recv() {
-            Ok(Ok(waker)) => waker,
+            Ok(Ok(waker)) => {
+                *fatal.env_waker.lock().unwrap() = Some(Arc::clone(&waker));
+                waker
+            }
             Ok(Err(err)) => {
                 env_shutdown.store(true, Ordering::Release);
                 capture_ctrl.shutdown.store(true, Ordering::Release);
@@ -678,70 +873,111 @@ impl CoreDaemon {
         let mut bridge_threads = Vec::new();
         {
             let tx = core_tx.clone();
+            let b_fatal = Arc::clone(&fatal);
+            let b_shutdown = Arc::clone(&capture_ctrl);
             bridge_threads.push(
                 thread::Builder::new()
                     .name("omniput-bridge-net".to_string())
                     .spawn(move || {
+                        let mut guard =
+                            WorkerGuard::new("omniput-bridge-net", Arc::clone(&b_fatal));
                         while let Ok(ev) = net_rx.recv() {
+                            if let NetEvent::FatalError { worker, detail } = ev {
+                                guard.disarm();
+                                b_fatal.trigger(worker, &detail);
+                                return;
+                            }
                             if tx.send(CoreMsg::Net(ev)).is_err() {
                                 break;
                             }
                         }
+                        if !b_shutdown.shutdown.load(Ordering::Acquire) {
+                            guard.disarm();
+                            b_fatal.trigger(
+                                "omniput-bridge-net",
+                                "network event channel closed unexpectedly",
+                            );
+                            return;
+                        }
+                        guard.disarm();
                     })?,
             );
         }
         {
             let tx = core_tx.clone();
+            let b_fatal = Arc::clone(&fatal);
+            let b_shutdown = Arc::clone(&capture_ctrl);
             bridge_threads.push(
                 thread::Builder::new()
                     .name("omniput-bridge-ipc".to_string())
                     .spawn(move || {
+                        let mut guard =
+                            WorkerGuard::new("omniput-bridge-ipc", Arc::clone(&b_fatal));
                         while let Ok(req) = ipc_rx.recv() {
                             if tx.send(CoreMsg::Ipc(req)).is_err() {
                                 break;
                             }
                         }
+                        if !b_shutdown.shutdown.load(Ordering::Acquire) {
+                            guard.disarm();
+                            b_fatal.trigger(
+                                "omniput-bridge-ipc",
+                                "IPC request channel closed unexpectedly",
+                            );
+                            return;
+                        }
+                        guard.disarm();
                     })?,
             );
         }
         if let Some(rx) = mdns_rx {
             let tx = core_tx.clone();
+            let b_fatal = Arc::clone(&fatal);
             bridge_threads.push(
                 thread::Builder::new()
                     .name("omniput-bridge-mdns".to_string())
                     .spawn(move || {
+                        let mut guard = WorkerGuard::new("omniput-bridge-mdns", b_fatal);
                         while let Ok(ev) = rx.recv() {
                             if tx.send(CoreMsg::Discovery(ev)).is_err() {
                                 break;
                             }
                         }
+                        guard.disarm();
                     })?,
             );
         }
 
-        // Initiate Noise KK connections to any trusted peers with known addresses.
-        // Simultaneous initiation is resolved deterministically inside `NetNode`.
+        // Initiate Noise KK connections to every eligible trusted peer (scheduling
+        // indefinite capped backoff for all disconnected members).
+        let now_boot = clock.now();
         let mut initial_reconnects = HashMap::new();
-        for peer in net_node.trusted_peers() {
+        for (idx, peer) in net_node.trusted_peers().into_iter().enumerate() {
+            if peer.fingerprint == local_fingerprint {
+                continue;
+            }
+            let fp_hex = peer.fingerprint.to_hex();
+            if managed_state.member(&fp_hex).is_some_and(|m| m.removed) {
+                continue;
+            }
             let addr = peer.last_addr.or_else(|| {
-                managed_state
-                    .member(&peer.fingerprint.to_hex())
-                    .and_then(|m| {
-                        m.addr_hints
-                            .iter()
-                            .find_map(|s| s.parse::<SocketAddr>().ok())
-                    })
+                managed_state.member(&fp_hex).and_then(|m| {
+                    m.addr_hints
+                        .iter()
+                        .find_map(|s| s.parse::<SocketAddr>().ok())
+                })
             });
             if let Some(addr) = addr {
                 let _ = net_node.connect_peer(&peer.fingerprint, addr);
-                initial_reconnects.insert(
-                    peer.fingerprint,
-                    ReconnectBackoff {
-                        next_at: Instant::now() + INITIAL_RECONNECT_DELAY,
-                        attempts: 0,
-                    },
-                );
             }
+            let delay = compute_reconnect_delay(0, sample_jitter_unit(idx as u64));
+            initial_reconnects.insert(
+                peer.fingerprint,
+                ReconnectBackoff {
+                    next_at: now_boot + delay,
+                    attempts: 0,
+                },
+            );
         }
 
         // Start Control thread.
@@ -751,6 +987,8 @@ impl CoreDaemon {
         let ctrl_device_name = config.device_name.clone();
         let ctrl_tap = Arc::clone(&measure_tap);
         let ctrl_core_tx = core_tx.clone();
+        let ctrl_clock = Arc::clone(&clock);
+        let ctrl_fatal = Arc::clone(&fatal);
         let ctrl_user_config = config.user_config.clone();
         let ctrl_provenance = config.user_config_provenance.clone();
         let ctrl_name_overridden = config.name_overridden;
@@ -758,12 +996,17 @@ impl CoreDaemon {
         let control_thread = thread::Builder::new()
             .name("omniput-core-control".to_string())
             .spawn(move || {
+                let mut guard = WorkerGuard::new("omniput-core-control", Arc::clone(&ctrl_fatal));
+                let resume_detector = ResumeDetector::new(ctrl_clock.as_ref());
                 let mut ctl = ControlLoop {
                     local_name: ctrl_device_name,
                     name_overridden: ctrl_name_overridden,
                     local_addr,
                     listen_overridden: ctrl_listen_overridden,
                     local_fingerprint,
+                    clock: ctrl_clock,
+                    resume_detector,
+                    fatal: ctrl_fatal,
                     state_path: ctrl_state_path,
                     managed_state,
                     base_config_paths: normalized_base_paths,
@@ -799,22 +1042,25 @@ impl CoreDaemon {
                     pending_controlled_place: None,
                     pending_controlled_inputs: Vec::new(),
                     subscribers: Vec::new(),
-                    pending_go: HashMap::new(),
                     notices: Vec::new(),
                     pending_reconnects: initial_reconnects,
+                    jitter_seq: 1,
                     logger,
                 };
                 ctl.run();
+                guard.disarm();
             })?;
 
         Ok(Self {
             local_addr,
             local_fingerprint,
             ipc_endpoint,
+            clock,
             core_tx,
             capture_ctrl,
             env_shutdown,
             env_waker: Some(env_waker),
+            fatal,
             config_watcher,
             net_node: Some(net_node),
             mdns: mdns_cleanup,
@@ -844,6 +1090,33 @@ impl CoreDaemon {
     #[must_use]
     pub const fn ipc_endpoint(&self) -> &IpcEndpoint {
         &self.ipc_endpoint
+    }
+
+    /// Returns the fatal error message if any worker thread failed or panicked.
+    #[must_use]
+    pub fn fatal_error(&self) -> Option<String> {
+        self.fatal.error.lock().unwrap().clone()
+    }
+
+    /// Returns `true` if a fatal worker error or panic triggered daemon shutdown.
+    #[must_use]
+    pub fn is_fatal(&self) -> bool {
+        self.fatal.triggered.load(Ordering::Acquire)
+    }
+
+    /// Wakes `NetNode` timers and `ControlLoop` after advancing an injected
+    /// [`ManualClock`](omniput_net::ManualClock) in tests.
+    pub fn notify_clock_advanced(&self) {
+        if let Some(node) = &self.net_node {
+            node.wake_timer();
+        }
+        let _ = self.core_tx.send(CoreMsg::Tick);
+    }
+
+    /// Returns a reference to the daemon's [`Clock`].
+    #[must_use]
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
     }
 
     /// Returns a thread-safe shutdown trigger closure (useful for signal handlers).
@@ -920,7 +1193,7 @@ impl Drop for CoreDaemon {
 }
 
 struct ReconnectBackoff {
-    next_at: Instant,
+    next_at: BootTime,
     attempts: u32,
 }
 
@@ -930,7 +1203,7 @@ struct PendingMeasure {
     peer_name: String,
     req_id: u64,
     client: ClientHandle,
-    deadline: Instant,
+    deadline: BootTime,
 }
 
 struct ActiveLocalMeasure {
@@ -946,6 +1219,9 @@ struct ControlLoop {
     local_addr: SocketAddr,
     listen_overridden: bool,
     local_fingerprint: Fingerprint,
+    clock: Arc<dyn Clock>,
+    resume_detector: ResumeDetector,
+    fatal: Arc<FatalState>,
     state_path: PathBuf,
     managed_state: ManagedState,
     base_config_paths: Vec<PathBuf>,
@@ -972,7 +1248,7 @@ struct ControlLoop {
     next_measure_session_id: u64,
     pending_measure: Option<PendingMeasure>,
     active_local_measure: Option<ActiveLocalMeasure>,
-    pairing_window_deadline: Option<Instant>,
+    pairing_window_deadline: Option<BootTime>,
     current_focus: FocusTarget,
     focus_seq: u64,
     active_remote_sender: Option<Fingerprint>,
@@ -981,14 +1257,14 @@ struct ControlLoop {
     pending_controlled_place: Option<(u64, Edge, f64)>,
     pending_controlled_inputs: Vec<Event>,
     subscribers: Vec<ClientHandle>,
-    pending_go: HashMap<Fingerprint, (u64, ClientHandle)>,
     notices: Vec<GroupNotice>,
     pending_reconnects: HashMap<Fingerprint, ReconnectBackoff>,
+    jitter_seq: u64,
     logger: DaemonLogger,
 }
 
 impl ControlLoop {
-    fn next_deadline(&self) -> Option<Instant> {
+    fn next_deadline(&self) -> Option<BootTime> {
         [
             self.next_reconnect_deadline(),
             self.pending_measure.as_ref().map(|m| m.deadline),
@@ -1000,13 +1276,19 @@ impl ControlLoop {
 
     fn run(&mut self) {
         loop {
+            if self.resume_detector.poll(self.clock.as_ref()).is_some() {
+                self.handle_system_resume();
+            }
             let msg = match self.next_deadline() {
                 Some(dl) => {
-                    let rem = dl.saturating_duration_since(Instant::now());
+                    let rem = dl.saturating_duration_since(self.clock.now());
                     match self.core_rx.recv_timeout(rem) {
                         Ok(m) => m,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            let now = Instant::now();
+                            if self.resume_detector.poll(self.clock.as_ref()).is_some() {
+                                self.handle_system_resume();
+                            }
+                            let now = self.clock.now();
                             self.drive_reconnects();
                             self.check_pending_measure_timeout(now);
                             continue;
@@ -1020,6 +1302,24 @@ impl ControlLoop {
                 },
             };
             match msg {
+                CoreMsg::Tick => {
+                    if self.resume_detector.poll(self.clock.as_ref()).is_some() {
+                        self.handle_system_resume();
+                    }
+                    let now = self.clock.now();
+                    self.drive_reconnects();
+                    self.check_pending_measure_timeout(now);
+                }
+                CoreMsg::PowerSuspend => {
+                    self.handle_power_suspend();
+                }
+                CoreMsg::PowerResume => {
+                    self.resume_detector.sync(self.clock.as_ref());
+                    self.handle_system_resume();
+                }
+                CoreMsg::WorkerFatal { worker, detail } => {
+                    self.fatal.trigger(worker, &detail);
+                }
                 CoreMsg::Shutdown => {
                     if let Some(pending) = self.pending_measure.take() {
                         pending
@@ -1217,24 +1517,6 @@ impl ControlLoop {
                 {
                     self.send_group_sync_to(peer);
                 }
-                if let Some((req_id, client)) = self.pending_go.remove(&peer) {
-                    if let Some(p) = self
-                        .net_node
-                        .trusted_peers()
-                        .into_iter()
-                        .find(|t| t.fingerprint == peer)
-                    {
-                        self.request_capture_focus(
-                            FocusTarget::Remote {
-                                peer_fp: peer,
-                                peer_name: p.name,
-                            },
-                            Some((req_id, client)),
-                        );
-                    } else {
-                        client.send_response(error_resp(req_id, "peer no longer trusted"));
-                    }
-                }
                 let name = self.peer_name_for_fp(&peer);
                 self.broadcast_event(&IpcEvent {
                     kind: Some(ipc_event::Kind::PeerChanged(PeerChangedEvent {
@@ -1264,6 +1546,7 @@ impl ControlLoop {
                     );
                 }
                 self.refresh_capture_routes();
+                self.schedule_reconnect(peer, false);
                 let name = self.peer_name_for_fp(&peer);
                 self.broadcast_event(&IpcEvent {
                     kind: Some(ipc_event::Kind::PeerChanged(PeerChangedEvent {
@@ -1287,9 +1570,6 @@ impl ControlLoop {
                 if self.controlled_by == Some(peer) {
                     self.exit_controlled_mode();
                 }
-                if let Some((req_id, client)) = self.pending_go.remove(&peer) {
-                    client.send_response(error_resp(req_id, &reason));
-                }
                 if self.active_remote_focus_matches(peer) {
                     let ret_reason = match kind {
                         DisconnectKind::Shutdown => FocusReturnReason::TargetShutdown,
@@ -1305,10 +1585,12 @@ impl ControlLoop {
                     );
                 }
                 if kind == DisconnectKind::Removed {
+                    self.pending_reconnects.remove(&peer);
                     self.handle_self_removed_by(peer, &reason);
                     return;
                 }
                 self.refresh_capture_routes();
+                self.schedule_reconnect(peer, false);
                 let label = match kind {
                     DisconnectKind::Shutdown => format!("peer left: {reason}"),
                     DisconnectKind::Removed => format!("peer removed us: {reason}"),
@@ -1513,6 +1795,13 @@ impl ControlLoop {
                     }
                 }
             }
+            NetEvent::SystemResumed => {
+                self.resume_detector.sync(self.clock.as_ref());
+                self.handle_system_resume();
+            }
+            NetEvent::FatalError { worker, detail } => {
+                self.fatal.trigger(worker, &detail);
+            }
         }
     }
 
@@ -1523,19 +1812,10 @@ impl ControlLoop {
                     return;
                 }
                 let fp = peer.fingerprint;
-                let addr = peer.preferred_addr();
                 self.discovered.insert(fp, peer);
 
-                let is_trusted = self
-                    .net_node
-                    .trusted_peers()
-                    .iter()
-                    .any(|t| t.fingerprint == fp);
-                if is_trusted
-                    && !self.net_node.is_peer_connected(&fp)
-                    && let Some(addr) = addr
-                {
-                    let _ = self.net_node.connect_peer(&fp, addr);
+                if self.is_reconnect_eligible(&fp) && !self.net_node.is_peer_connected(&fp) {
+                    self.schedule_reconnect(fp, true);
                 }
             }
             DiscoveryEvent::PeerRemoved { fullname } => {
@@ -1574,7 +1854,7 @@ impl ControlLoop {
                     Duration::from_secs(u64::from(msg.duration_secs))
                 };
                 self.net_node.open_pairing_window(dur);
-                self.pairing_window_deadline = Some(Instant::now() + dur);
+                self.pairing_window_deadline = Some(self.clock.now() + dur);
                 client.send_response(DaemonResponse {
                     request_id: req_id,
                     result: Some(daemon_response::Result::AcceptPairing(
@@ -1644,16 +1924,13 @@ impl ControlLoop {
                         },
                         Some((req_id, client)),
                     );
-                } else if let Some(addr) = self.best_addr_for_peer(&peer.fingerprint) {
-                    if let Err(err) = self.net_node.connect_peer(&peer.fingerprint, addr) {
-                        client.send_response(error_resp(req_id, &err.to_string()));
-                    } else {
-                        self.pending_go.insert(peer.fingerprint, (req_id, client));
-                    }
                 } else {
+                    if self.best_addr_for_peer(&peer.fingerprint).is_some() {
+                        self.schedule_reconnect(peer.fingerprint, true);
+                    }
                     client.send_response(error_resp(
                         req_id,
-                        &format!("peer `{}` is offline with no known address", peer.name),
+                        &format!("peer `{}` is offline", peer.name),
                     ));
                 }
             }
@@ -1751,7 +2028,6 @@ impl ControlLoop {
                             return;
                         }
                         self.pending_reconnects.remove(&peer.fingerprint);
-                        self.pending_go.remove(&peer.fingerprint);
                         self.peer_pointer_settings.remove(&peer.fingerprint);
                         self.runtime_speed_overrides.remove(&peer.fingerprint);
                         if self.controlled_by == Some(peer.fingerprint) {
@@ -1888,7 +2164,7 @@ impl ControlLoop {
                     peer_name: peer.name,
                     req_id,
                     client,
-                    deadline: Instant::now()
+                    deadline: self.clock.now()
                         + Duration::from_millis(u64::from(duration_ms))
                         + MEASURE_RESULT_GRACE,
                 });
@@ -2755,7 +3031,7 @@ impl ControlLoop {
         let window_open = self.net_node.is_pairing_window_open();
         let remaining_secs = if window_open {
             self.pairing_window_deadline
-                .and_then(|d| d.checked_duration_since(Instant::now()))
+                .and_then(|d| d.checked_duration_since(self.clock.now()))
                 .map_or(0, |d| d.as_secs() as u32)
         } else {
             0
@@ -3007,6 +3283,9 @@ impl ControlLoop {
         {
             return Some(addr);
         }
+        if let Some(addr) = self.net_node.peer_addr(fp) {
+            return Some(addr);
+        }
         if let Some(peer) = self
             .net_node
             .trusted_peers()
@@ -3023,28 +3302,70 @@ impl ControlLoop {
         })
     }
 
-    fn schedule_connect_or_retry(&mut self, fp: Fingerprint) {
-        if fp == self.local_fingerprint || self.net_node.is_peer_connected(&fp) {
-            self.pending_reconnects.remove(&fp);
-            return;
+    fn is_reconnect_eligible(&self, fp: &Fingerprint) -> bool {
+        if *fp == self.local_fingerprint {
+            return false;
         }
-        if let Some(addr) = self.best_addr_for_peer(&fp) {
-            let _ = self.net_node.connect_peer(&fp, addr);
-            self.pending_reconnects
-                .entry(fp)
-                .or_insert(ReconnectBackoff {
-                    next_at: Instant::now() + INITIAL_RECONNECT_DELAY,
-                    attempts: 0,
-                });
+        let fp_hex = fp.to_hex();
+        let trusted = self
+            .net_node
+            .trusted_peers()
+            .iter()
+            .any(|p| p.fingerprint == *fp);
+        if !trusted {
+            return false;
+        }
+        if self.managed_state.group.is_some() {
+            self.managed_state.is_active_member(&fp_hex)
+        } else {
+            !self
+                .managed_state
+                .member(&fp_hex)
+                .is_some_and(|m| m.removed)
         }
     }
 
-    fn next_reconnect_deadline(&self) -> Option<Instant> {
+    fn next_jitter_unit(&mut self) -> f64 {
+        self.jitter_seq = self.jitter_seq.wrapping_add(1);
+        sample_jitter_unit(self.jitter_seq)
+    }
+
+    fn schedule_reconnect(&mut self, fp: Fingerprint, immediate: bool) {
+        if !self.is_reconnect_eligible(&fp) || self.net_node.is_peer_connected(&fp) {
+            self.pending_reconnects.remove(&fp);
+            return;
+        }
+        let now = self.clock.now();
+        if immediate {
+            if let Some(addr) = self.best_addr_for_peer(&fp) {
+                let _ = self.net_node.connect_peer(&fp, addr);
+            }
+            let jitter = self.next_jitter_unit();
+            self.pending_reconnects.insert(
+                fp,
+                ReconnectBackoff {
+                    next_at: now + compute_reconnect_delay(0, jitter),
+                    attempts: 0,
+                },
+            );
+        } else if !self.pending_reconnects.contains_key(&fp) {
+            let jitter = self.next_jitter_unit();
+            self.pending_reconnects.insert(
+                fp,
+                ReconnectBackoff {
+                    next_at: now + compute_reconnect_delay(0, jitter),
+                    attempts: 0,
+                },
+            );
+        }
+    }
+
+    fn next_reconnect_deadline(&self) -> Option<BootTime> {
         self.pending_reconnects.values().map(|b| b.next_at).min()
     }
 
     fn drive_reconnects(&mut self) {
-        let now = Instant::now();
+        let now = self.clock.now();
         let due: Vec<Fingerprint> = self
             .pending_reconnects
             .iter()
@@ -3052,27 +3373,118 @@ impl ControlLoop {
             .collect();
 
         for fp in due {
-            if self.net_node.is_peer_connected(&fp)
-                || !self.managed_state.is_active_member(&fp.to_hex())
-            {
+            if self.net_node.is_peer_connected(&fp) || !self.is_reconnect_eligible(&fp) {
                 self.pending_reconnects.remove(&fp);
                 continue;
             }
+            let jitter = self.next_jitter_unit();
             let Some(entry) = self.pending_reconnects.get_mut(&fp) else {
                 continue;
             };
-            entry.attempts += 1;
-            let attempts = entry.attempts;
-            if attempts > MAX_RECONNECT_ATTEMPTS {
-                self.pending_reconnects.remove(&fp);
-                continue;
-            }
-            let shift = (attempts - 1).min(5);
-            entry.next_at = now + INITIAL_RECONNECT_DELAY.saturating_mul(1 << shift);
+            let delay = compute_reconnect_delay(entry.attempts, jitter);
+            entry.attempts = entry.attempts.saturating_add(1);
+            entry.next_at = now + delay;
 
             if let Some(addr) = self.best_addr_for_peer(&fp) {
                 let _ = self.net_node.connect_peer(&fp, addr);
             }
+        }
+    }
+
+    fn handle_power_suspend(&mut self) {
+        self.logger
+            .log("omniput-core: system suspending; releasing grabs and disconnecting peers");
+        self.resume_detector.sync(&*self.clock);
+        self.capture_ctrl
+            .clear_held_requested
+            .store(true, Ordering::Release);
+        if matches!(self.current_focus, FocusTarget::Remote { .. })
+            || self
+                .capture_ctrl
+                .state
+                .lock()
+                .unwrap()
+                .active_grab_fp
+                .is_some()
+        {
+            self.request_return_to_local(
+                FocusReturnReason::TargetDisconnected,
+                "system suspending".to_string(),
+                Some(ReleaseCursorHint::Center),
+                None,
+            );
+        } else {
+            self.capture_ctrl.dirty.store(true, Ordering::Release);
+        }
+        if self.controlled_by.is_some() {
+            self.exit_controlled_mode();
+        }
+        let _ = self.emit_tx.send(EmitCmd::ReleaseAll);
+        self.active_remote_sender = None;
+        self.peer_pointer_settings.clear();
+        self.pending_reconnects.clear();
+        if let Some(pending) = self.pending_measure.take() {
+            pending
+                .client
+                .send_response(error_resp(pending.req_id, "system suspending"));
+        }
+        self.stop_active_local_measure();
+        let disconnected = self.net_node.suspend_disconnect_all();
+        self.refresh_capture_routes();
+        for fp in disconnected {
+            let name = self.peer_name_for_fp(&fp);
+            self.broadcast_event(&IpcEvent {
+                kind: Some(ipc_event::Kind::PeerChanged(PeerChangedEvent {
+                    peer_name: name,
+                    peer_fingerprint: fp.to_hex(),
+                    connected: false,
+                    reason: "system suspending".to_string(),
+                })),
+            });
+        }
+    }
+
+    fn handle_system_resume(&mut self) {
+        self.logger
+            .log("omniput-core: system resumed from sleep; resetting sessions and reconnecting");
+        self.resume_detector.sync(&*self.clock);
+        let torn_down = self.net_node.suspend_disconnect_all();
+        self.capture_ctrl
+            .clear_held_requested
+            .store(true, Ordering::Release);
+        self.request_return_to_local(
+            FocusReturnReason::TargetDisconnected,
+            "system resumed from sleep".to_string(),
+            Some(ReleaseCursorHint::Center),
+            None,
+        );
+        if self.controlled_by.is_some() {
+            self.exit_controlled_mode();
+        }
+        let _ = self.emit_tx.send(EmitCmd::ReleaseAll);
+        self.active_remote_sender = None;
+        self.peer_pointer_settings.clear();
+        if let Some(pending) = self.pending_measure.take() {
+            pending
+                .client
+                .send_response(error_resp(pending.req_id, "system resumed from sleep"));
+        }
+        self.stop_active_local_measure();
+        self.refresh_capture_routes();
+        for fp in torn_down {
+            let name = self.peer_name_for_fp(&fp);
+            self.broadcast_event(&IpcEvent {
+                kind: Some(ipc_event::Kind::PeerChanged(PeerChangedEvent {
+                    peer_name: name,
+                    peer_fingerprint: fp.to_hex(),
+                    connected: false,
+                    reason: "system resumed".to_string(),
+                })),
+            });
+        }
+        self.pending_reconnects.clear();
+        for peer in self.net_node.trusted_peers() {
+            self.schedule_reconnect(peer.fingerprint, true);
         }
     }
 
@@ -3112,7 +3524,6 @@ impl ControlLoop {
                 .managed_state
                 .remove_member_preserving_layout(&old_hex, &local_hex);
             self.pending_reconnects.remove(&old.fingerprint);
-            self.pending_go.remove(&old.fingerprint);
             self.peer_pointer_settings.remove(&old.fingerprint);
             self.runtime_speed_overrides.remove(&old.fingerprint);
             if self.controlled_by == Some(old.fingerprint) {
@@ -3357,7 +3768,6 @@ impl ControlLoop {
                 let name = self.member_name_for_fp(&fp);
                 let _ = self.net_node.remove_peer(&fp);
                 self.pending_reconnects.remove(&fp);
-                self.pending_go.remove(&fp);
                 self.runtime_speed_overrides.remove(&fp);
                 if self.controlled_by == Some(fp) {
                     self.exit_controlled_mode();
@@ -3492,7 +3902,7 @@ impl ControlLoop {
                 .upsert_trusted_peer(m.name.clone(), pk, scope, intro_fp, addr);
 
             if !self.net_node.is_peer_connected(&fp) {
-                self.schedule_connect_or_retry(fp);
+                self.schedule_reconnect(fp, true);
             }
         }
 
@@ -3573,9 +3983,6 @@ impl ControlLoop {
         let _ = self.managed_state.save_atomic(&self.state_path);
         self.pending_reconnects.clear();
         self.runtime_speed_overrides.clear();
-        for (_, (req_id, client)) in self.pending_go.drain() {
-            client.send_response(error_resp(req_id, "removed from group"));
-        }
         self.refresh_capture_routes();
 
         self.broadcast_event(&IpcEvent {
@@ -3633,7 +4040,7 @@ impl ControlLoop {
         self.subscribers.retain(|sub| sub.send_event(ev));
     }
 
-    fn check_pending_measure_timeout(&mut self, now: Instant) {
+    fn check_pending_measure_timeout(&mut self, now: BootTime) {
         if let Some(pending) = &self.pending_measure
             && now >= pending.deadline
             && let Some(pending) = self.pending_measure.take()
@@ -3737,20 +4144,24 @@ fn run_capture_thread<C, CF>(
     net_node: Arc<NetNode>,
     core_tx: mpsc::Sender<CoreMsg>,
     measure_tap: Arc<PointerMeasureTap>,
+    clock: Arc<dyn Clock>,
     max_grab: Option<Duration>,
     idle_step: Duration,
     grab_step: Duration,
     ready_tx: mpsc::SyncSender<Result<(), String>>,
+    fatal: Arc<FatalState>,
 ) where
     C: CaptureBackend + EdgeMonitor + 'static,
     CF: FnOnce() -> Result<C, <C as CaptureBackend>::Error>,
 {
+    let mut worker_guard = WorkerGuard::new("omniput-core-capture", Arc::clone(&fatal));
     let mut backend = match make_capture() {
         Ok(mut b) => {
             b.set_pointer_measure_tap(Some(measure_tap));
             b
         }
         Err(err) => {
+            worker_guard.disarm();
             let _ = ready_tx.send(Err(err.to_string()));
             return;
         }
@@ -3780,10 +4191,21 @@ fn run_capture_thread<C, CF>(
         last_config_gen = g.config_gen;
     }
     let mut last_monitored = routes.monitored_edges();
-    let _ = backend.set_monitored_edges(&last_monitored);
+    if let Err(err) = backend.set_monitored_edges(&last_monitored)
+        && err.is_fatal()
+    {
+        worker_guard.disarm();
+        fatal.trigger("omniput-core-capture", &err.to_string());
+        return;
+    }
     let mut focus_gen = 0u64;
 
     while !ctrl.shutdown.load(Ordering::Acquire) {
+        if ctrl.clear_held_requested.swap(false, Ordering::AcqRel) {
+            guard.reset();
+            hotkey.reset();
+            backend.clear_held_state();
+        }
         if ctrl.dirty.swap(false, Ordering::AcqRel) {
             let mut g = ctrl.state.lock().unwrap();
             routes = g.routes.clone();
@@ -3824,34 +4246,64 @@ fn run_capture_thread<C, CF>(
             if next_controlled {
                 if last_monitored != ALL_OUTER_EDGES {
                     last_monitored = ALL_OUTER_EDGES.to_vec();
-                    let _ = backend.set_monitored_edges(&last_monitored);
+                    if let Err(err) = backend.set_monitored_edges(&last_monitored)
+                        && err.is_fatal()
+                    {
+                        worker_guard.disarm();
+                        fatal.trigger("omniput-core-capture", &err.to_string());
+                        break;
+                    }
                 }
                 if !last_controlled || ack_controlled_seq.is_some() {
                     last_controlled = true;
-                    let _ = backend.set_controlled_mode(ControlledState::Controlled {
+                    if let Err(err) = backend.set_controlled_mode(ControlledState::Controlled {
                         entry_edge: controlled_entry,
-                    });
+                    }) && err.is_fatal()
+                    {
+                        worker_guard.disarm();
+                        fatal.trigger("omniput-core-capture", &err.to_string());
+                        break;
+                    }
                 }
                 if let Some(c_seq) = ack_controlled_seq {
                     // Drain any immediate grant-time check (e.g. elevated foreground on Windows)
                     // before confirming readiness to place the cursor.
                     let mut blocked_at_grant = false;
-                    let _ = backend.dispatch_idle(Some(Duration::ZERO), &mut |ev| match ev {
-                        IdleEvent::LocalTakeover => {
-                            blocked_at_grant = true;
-                            let _ = core_tx.send(CoreMsg::ControlledLocalTakeover);
-                            ControlFlow::Break(())
+                    let grant_res =
+                        backend.dispatch_idle(Some(Duration::ZERO), &mut |ev| match ev {
+                            IdleEvent::LocalTakeover => {
+                                blocked_at_grant = true;
+                                let _ = core_tx.send(CoreMsg::ControlledLocalTakeover);
+                                ControlFlow::Break(())
+                            }
+                            IdleEvent::CannotInject(reason) => {
+                                blocked_at_grant = true;
+                                let _ = core_tx.send(CoreMsg::ControlledCannotInject {
+                                    reason,
+                                    detail: "blocked at moment control was granted".to_string(),
+                                });
+                                ControlFlow::Break(())
+                            }
+                            IdleEvent::PowerSuspend => {
+                                blocked_at_grant = true;
+                                let _ = core_tx.send(CoreMsg::PowerSuspend);
+                                ControlFlow::Break(())
+                            }
+                            IdleEvent::PowerResume => {
+                                blocked_at_grant = true;
+                                let _ = core_tx.send(CoreMsg::PowerResume);
+                                ControlFlow::Break(())
+                            }
+                            IdleEvent::EdgeHit(_) | IdleEvent::Key(_) => ControlFlow::Continue(()),
+                        });
+                    if let Err(err) = grant_res {
+                        if err.is_fatal() {
+                            worker_guard.disarm();
+                            fatal.trigger("omniput-core-capture", &err.to_string());
+                            break;
                         }
-                        IdleEvent::CannotInject(reason) => {
-                            blocked_at_grant = true;
-                            let _ = core_tx.send(CoreMsg::ControlledCannotInject {
-                                reason,
-                                detail: "blocked at moment control was granted".to_string(),
-                            });
-                            ControlFlow::Break(())
-                        }
-                        IdleEvent::EdgeHit(_) | IdleEvent::Key(_) => ControlFlow::Continue(()),
-                    });
+                        thread::sleep(idle_step);
+                    }
                     if !blocked_at_grant {
                         let _ = core_tx.send(CoreMsg::CaptureControlledReady { seq: c_seq });
                     }
@@ -3859,12 +4311,24 @@ fn run_capture_thread<C, CF>(
             } else {
                 if last_controlled {
                     last_controlled = false;
-                    let _ = backend.set_controlled_mode(ControlledState::Local);
+                    if let Err(err) = backend.set_controlled_mode(ControlledState::Local)
+                        && err.is_fatal()
+                    {
+                        worker_guard.disarm();
+                        fatal.trigger("omniput-core-capture", &err.to_string());
+                        break;
+                    }
                 }
                 let next_edges = routes.monitored_edges();
                 if next_edges != last_monitored {
                     last_monitored = next_edges;
-                    let _ = backend.set_monitored_edges(&last_monitored);
+                    if let Err(err) = backend.set_monitored_edges(&last_monitored)
+                        && err.is_fatal()
+                    {
+                        worker_guard.disarm();
+                        fatal.trigger("omniput-core-capture", &err.to_string());
+                        break;
+                    }
                 }
             }
         }
@@ -3883,7 +4347,9 @@ fn run_capture_thread<C, CF>(
             let mut hit_to_report: Option<(Edge, f64)> = None;
             let mut local_takeover = false;
             let mut cannot_inject: Option<CannotInjectReason> = None;
-            let _ = backend.dispatch_idle(Some(idle_step), &mut |ev| {
+            let mut power_suspend = false;
+            let mut power_resume = false;
+            let idle_res = backend.dispatch_idle(Some(idle_step), &mut |ev| {
                 if ctrl.shutdown.load(Ordering::Acquire) {
                     return ControlFlow::Break(());
                 }
@@ -3963,6 +4429,14 @@ fn run_capture_thread<C, CF>(
                             return ControlFlow::Break(());
                         }
                     }
+                    IdleEvent::PowerSuspend => {
+                        power_suspend = true;
+                        return ControlFlow::Break(());
+                    }
+                    IdleEvent::PowerResume => {
+                        power_resume = true;
+                        return ControlFlow::Break(());
+                    }
                 }
                 if dirty_now || ctrl.dirty.load(Ordering::Acquire) {
                     ControlFlow::Break(())
@@ -3970,7 +4444,29 @@ fn run_capture_thread<C, CF>(
                     ControlFlow::Continue(())
                 }
             });
-            if let Some(reason) = cannot_inject {
+            if let Err(err) = idle_res {
+                if err.is_fatal() {
+                    worker_guard.disarm();
+                    fatal.trigger("omniput-core-capture", &err.to_string());
+                    break;
+                }
+                // Transient error: never busy-loop; wait at least `idle_step`.
+                thread::sleep(idle_step);
+                continue;
+            }
+            if power_suspend {
+                guard.reset();
+                hotkey.reset();
+                backend.clear_held_state();
+                let _ = core_tx.send(CoreMsg::PowerSuspend);
+                continue;
+            } else if power_resume {
+                guard.reset();
+                hotkey.reset();
+                backend.clear_held_state();
+                let _ = core_tx.send(CoreMsg::PowerResume);
+                continue;
+            } else if let Some(reason) = cannot_inject {
                 let _ = core_tx.send(CoreMsg::ControlledCannotInject {
                     reason,
                     detail: "foreground window has higher integrity level".to_string(),
@@ -4002,7 +4498,12 @@ fn run_capture_thread<C, CF>(
             continue;
         }
 
-        let grab_deadline = max_grab.map(|d| Instant::now() + d);
+        // Reset hotkey detector on grab entry so modifiers released locally
+        // right after a hotkey-initiated grab cannot combine with bare keys.
+        guard.reset();
+        hotkey.reset();
+
+        let grab_deadline = max_grab.map(|d| clock.now() + d);
 
         struct GrabLoopState<'a> {
             active_fp: Fingerprint,
@@ -4161,7 +4662,7 @@ fn run_capture_thread<C, CF>(
                     }
                     let mut step = grab_step;
                     if let Some(dl) = grab_deadline {
-                        step = step.min(dl.saturating_duration_since(now));
+                        step = step.min(dl.saturating_duration_since(clock.now()));
                     }
                     if let Some(stage_dl) = st.source_chain.next_deadline() {
                         step = step.min(stage_dl.saturating_duration_since(now));
@@ -4179,7 +4680,7 @@ fn run_capture_thread<C, CF>(
                         return GrabControl::ReleaseCenter;
                     }
                     if let Some(dl) = grab_deadline
-                        && now >= dl
+                        && clock.now() >= dl
                     {
                         st.local_return = Some(FocusReturnInfo {
                             reason: FocusReturnReason::MaxGrab,
@@ -4300,7 +4801,7 @@ fn run_capture_thread<C, CF>(
                         return GrabControl::ReleaseCenter;
                     }
                     if let Some(dl) = grab_deadline
-                        && Instant::now() >= dl
+                        && clock.now() >= dl
                     {
                         st.local_return = Some(FocusReturnInfo {
                             reason: FocusReturnReason::MaxGrab,
@@ -4371,6 +4872,7 @@ fn run_capture_thread<C, CF>(
         let send_failed = final_state.send_failed;
         let mut final_return_info = final_state.local_return;
 
+        let mut grab_fatal_err: Option<String> = None;
         match &grab_res {
             Ok(ExitReason::EmergencyHome) => {
                 final_return_info = Some(match guard.last_trigger() {
@@ -4402,11 +4904,15 @@ fn run_capture_thread<C, CF>(
                 if let Some((_, req_id, client)) = g.pending_client_ack.take() {
                     client.send_response(error_resp(req_id, &err.to_string()));
                 }
+                if err.is_fatal() {
+                    grab_fatal_err = Some(err.to_string());
+                }
             }
         }
 
         guard.reset();
         hotkey.reset();
+        backend.clear_held_state();
         if !send_failed && routes.connected_fps.contains(&active_fp) {
             release_held_to_target(
                 &net_node,
@@ -4446,8 +4952,22 @@ fn run_capture_thread<C, CF>(
                 return_info: final_return_info,
             });
         }
-        if !ctrl.controlled.load(Ordering::Acquire) {
-            let _ = backend.set_monitored_edges(&last_monitored);
+        if let Some(err_msg) = grab_fatal_err {
+            worker_guard.disarm();
+            fatal.trigger("omniput-core-capture", &err_msg);
+            break;
+        }
+        if grab_res.is_err() {
+            // Transient grab/capture failure: back off before retrying.
+            thread::sleep(idle_step);
+        }
+        if !ctrl.controlled.load(Ordering::Acquire)
+            && let Err(err) = backend.set_monitored_edges(&last_monitored)
+            && err.is_fatal()
+        {
+            worker_guard.disarm();
+            fatal.trigger("omniput-core-capture", &err.to_string());
+            break;
         }
     }
 
@@ -4456,6 +4976,7 @@ fn run_capture_thread<C, CF>(
     if let Some((_, req_id, client)) = g.pending_client_ack.take() {
         client.send_response(error_resp(req_id, "daemon shutting down"));
     }
+    worker_guard.disarm();
 }
 
 fn track_sent_held(ev: Event, keys: &mut EvdevBitset, buttons: &mut EvdevBitset) {
@@ -4527,13 +5048,17 @@ fn run_env_thread<R, RF>(
     shutdown: Arc<AtomicBool>,
     core_tx: mpsc::Sender<CoreMsg>,
     ready_tx: mpsc::SyncSender<Result<Arc<dyn EnvironmentReaderWaker>, String>>,
+    idle_step: Duration,
+    fatal: Arc<FatalState>,
 ) where
     R: PointerEnvironmentReader + 'static,
     RF: FnOnce() -> Result<R, <R as PointerEnvironmentReader>::Error>,
 {
+    let mut worker_guard = WorkerGuard::new("omniput-core-env", Arc::clone(&fatal));
     let mut reader = match make_reader() {
         Ok(r) => r,
         Err(err) => {
+            worker_guard.disarm();
             let _ = ready_tx.send(Err(err.to_string()));
             return;
         }
@@ -4554,12 +5079,30 @@ fn run_env_thread<R, RF>(
                 break;
             }
         }
-        if reader.wait_for_change().is_break() {
-            break;
+        match reader.wait_for_change() {
+            Ok(ControlFlow::Continue(())) => {}
+            Ok(ControlFlow::Break(())) => {
+                if !shutdown.load(Ordering::Acquire) {
+                    worker_guard.disarm();
+                    fatal.trigger("omniput-core-env", "environment reader closed unexpectedly");
+                    return;
+                }
+                break;
+            }
+            Err(err) => {
+                if err.is_fatal() {
+                    worker_guard.disarm();
+                    fatal.trigger("omniput-core-env", &err.to_string());
+                    return;
+                }
+                thread::sleep(idle_step);
+            }
         }
     }
+    worker_guard.disarm();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_emit_thread<E, EF>(
     make_emit: EF,
     mut target_chain: StageChain,
@@ -4567,10 +5110,13 @@ fn run_emit_thread<E, EF>(
     measure_tap: Arc<PointerMeasureTap>,
     core_tx: mpsc::Sender<CoreMsg>,
     ready_tx: mpsc::SyncSender<Result<(), String>>,
+    ctrl: Arc<SharedCaptureCtrl>,
+    fatal: Arc<FatalState>,
 ) where
     E: EmitBackend + 'static,
     EF: FnOnce() -> Result<E, <E as EmitBackend>::Error>,
 {
+    let mut worker_guard = WorkerGuard::new("omniput-core-emit", Arc::clone(&fatal));
     let mut emit = match make_emit() {
         Ok(mut b) => {
             b.set_pointer_measure_tap(Some(Arc::clone(&measure_tap)));
@@ -4586,6 +5132,7 @@ fn run_emit_thread<E, EF>(
             b
         }
         Err(err) => {
+            worker_guard.disarm();
             let _ = ready_tx.send(Err(err.to_string()));
             return;
         }
@@ -4603,6 +5150,7 @@ fn run_emit_thread<E, EF>(
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         stage_cx.clear();
                         target_chain.on_tick(Instant::now(), &mut stage_cx);
+                        let mut fatal_msg = None;
                         for &ev in stage_cx.as_slice() {
                             if let Event::PointerMotion { dx, dy } = ev {
                                 measure_tap.push_emit_motion(dx, dy);
@@ -4611,21 +5159,48 @@ fn run_emit_thread<E, EF>(
                                 let _ = emit.release_all();
                                 let mut tmp = StageCx::new();
                                 target_chain.on_focus_change(FocusChange::Lost, &mut tmp);
-                                let _ = core_tx.send(CoreMsg::ControlledCannotInject {
-                                    reason: CannotInjectReason::EmitFailed,
-                                    detail: err.to_string(),
-                                });
+                                if err.is_fatal() {
+                                    fatal_msg = Some(err.to_string());
+                                } else {
+                                    let _ = core_tx.send(CoreMsg::ControlledCannotInject {
+                                        reason: CannotInjectReason::EmitFailed,
+                                        detail: err.to_string(),
+                                    });
+                                }
                                 break;
                             }
                         }
+                        if let Some(msg) = fatal_msg {
+                            worker_guard.disarm();
+                            fatal.trigger("omniput-core-emit", &msg);
+                            return;
+                        }
                         continue;
                     }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        emit.set_controlled_mode(false);
+                        let _ = emit.release_all();
+                        if !ctrl.shutdown.load(Ordering::Acquire) {
+                            worker_guard.disarm();
+                            fatal.trigger("omniput-core-emit", "emit channel disconnected");
+                            return;
+                        }
+                        break;
+                    }
                 }
             }
             None => match rx.recv() {
                 Ok(c) => c,
-                Err(_) => break,
+                Err(_) => {
+                    emit.set_controlled_mode(false);
+                    let _ = emit.release_all();
+                    if !ctrl.shutdown.load(Ordering::Acquire) {
+                        worker_guard.disarm();
+                        fatal.trigger("omniput-core-emit", "emit channel disconnected");
+                        return;
+                    }
+                    break;
+                }
             },
         };
 
@@ -4637,6 +5212,11 @@ fn run_emit_thread<E, EF>(
                 measure_tap.push_emit_reset();
                 if let Err(err) = emit.place_cursor(edge, position) {
                     let _ = emit.release_all();
+                    if err.is_fatal() {
+                        worker_guard.disarm();
+                        fatal.trigger("omniput-core-emit", &err.to_string());
+                        return;
+                    }
                     let _ = core_tx.send(CoreMsg::ControlledCannotInject {
                         reason: CannotInjectReason::EmitFailed,
                         detail: err.to_string(),
@@ -4646,6 +5226,7 @@ fn run_emit_thread<E, EF>(
             EmitCmd::Input(ev) => {
                 stage_cx.clear();
                 target_chain.on_event(ev, &mut stage_cx);
+                let mut fatal_msg = None;
                 for &out_ev in stage_cx.as_slice() {
                     if let Event::PointerMotion { dx, dy } = out_ev {
                         measure_tap.push_emit_motion(dx, dy);
@@ -4655,18 +5236,33 @@ fn run_emit_thread<E, EF>(
                         let _ = emit.release_all();
                         let mut tmp = StageCx::new();
                         target_chain.on_focus_change(FocusChange::Lost, &mut tmp);
-                        let _ = core_tx.send(CoreMsg::ControlledCannotInject {
-                            reason: CannotInjectReason::EmitFailed,
-                            detail: err.to_string(),
-                        });
+                        if err.is_fatal() {
+                            fatal_msg = Some(err.to_string());
+                        } else {
+                            let _ = core_tx.send(CoreMsg::ControlledCannotInject {
+                                reason: CannotInjectReason::EmitFailed,
+                                detail: err.to_string(),
+                            });
+                        }
                         break;
                     }
+                }
+                if let Some(msg) = fatal_msg {
+                    worker_guard.disarm();
+                    fatal.trigger("omniput-core-emit", &msg);
+                    return;
                 }
             }
             EmitCmd::ReleaseAll => {
                 stage_cx.clear();
                 target_chain.on_focus_change(FocusChange::Lost, &mut stage_cx);
-                let _ = emit.release_all();
+                if let Err(err) = emit.release_all()
+                    && err.is_fatal()
+                {
+                    worker_guard.disarm();
+                    fatal.trigger("omniput-core-emit", &err.to_string());
+                    return;
+                }
             }
             EmitCmd::StartPointerMeasure(reply) => {
                 emit.set_pointer_measuring(true);
@@ -4684,6 +5280,7 @@ fn run_emit_thread<E, EF>(
             }
         }
     }
+    worker_guard.disarm();
 }
 
 const fn focus_return_reason_label(reason: FocusReturnReason) -> &'static str {
@@ -5156,5 +5753,29 @@ mod tests {
                 .name,
             "beta"
         );
+    }
+
+    #[test]
+    fn reconnect_backoff_respects_bounds_caps_and_jitter() {
+        let min_first = RECONNECT_BASE_DELAY.mul_f64(0.75);
+        assert_eq!(compute_reconnect_delay(0, 0.0), min_first);
+        assert_eq!(compute_reconnect_delay(0, 1.0), RECONNECT_BASE_DELAY);
+
+        let mut prev_max = RECONNECT_BASE_DELAY;
+        for attempt in 1..16 {
+            let low = compute_reconnect_delay(attempt, 0.0);
+            let high = compute_reconnect_delay(attempt, 1.0);
+            assert!(low >= RECONNECT_BASE_DELAY.mul_f64(0.75));
+            assert!(high <= RECONNECT_MAX_DELAY);
+            assert!(high >= prev_max);
+            assert!(low <= high);
+            prev_max = high;
+        }
+
+        // Large attempt counts must never overflow and must stay capped within [0.75 * max, max].
+        let capped_low = compute_reconnect_delay(u32::MAX, 0.0);
+        let capped_high = compute_reconnect_delay(u32::MAX, 1.0);
+        assert_eq!(capped_low, RECONNECT_MAX_DELAY.mul_f64(0.75));
+        assert_eq!(capped_high, RECONNECT_MAX_DELAY);
     }
 }

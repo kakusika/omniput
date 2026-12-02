@@ -63,6 +63,7 @@
 //!   device name, and public-key fingerprint in TXT records. Pure record
 //!   building and parsing live in [`discovery`] and are tested without multicast.
 
+pub mod clock;
 pub mod discovery;
 pub mod node;
 pub mod pairing;
@@ -246,6 +247,10 @@ pub enum NetError {
 /// Optional location override or path wrapper used by trust-store helpers.
 pub type TrustPath = PathBuf;
 
+pub use clock::{
+    BootTime, Clock, DEFAULT_RESUME_JUMP_THRESHOLD, ManualClock, ResumeDetector, SystemClock,
+    system_clock,
+};
 pub use discovery::{
     DiscoveredPeer, DiscoveryError, MdnsDiscovery, PROTOCOL_VERSION_STR, SERVICE_TYPE,
     ServiceAdvertisement, parse_discovered_peer, validate_device_name,

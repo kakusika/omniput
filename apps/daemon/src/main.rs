@@ -19,6 +19,7 @@ use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
@@ -133,6 +134,25 @@ where
             ));
         }
     }
+
+    let is_hyprland = get_env("XDG_CURRENT_DESKTOP").is_some_and(|v| {
+        v.to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("hyprland")
+    });
+    if is_hyprland
+        && get_env("HYPRLAND_INSTANCE_SIGNATURE")
+            .filter(|v| !v.is_empty())
+            .is_none()
+    {
+        return Err(
+            "HYPRLAND_INSTANCE_SIGNATURE is not set while XDG_CURRENT_DESKTOP indicates Hyprland; \
+             omniput-daemon requires Hyprland's instance signature for IPC and monitor/pointer tracking. \
+             If running under systemd --user, import your compositor environment first (e.g. \
+             `exec-once = dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE` in hyprland.conf)."
+                .to_string(),
+        );
+    }
     Ok(())
 }
 
@@ -165,6 +185,15 @@ fn run_daemon(
 
     #[cfg(any(unix, target_os = "windows"))]
     let waiter = sys::ShutdownWaiter::install().map_err(|e| format!("signal setup failed: {e}"))?;
+    #[cfg(any(unix, target_os = "windows"))]
+    {
+        let waker: sys::ShutdownWaker = waiter.waker();
+        let fatal_logger = logger.clone();
+        cfg.on_fatal = Some(Arc::new(move |msg| {
+            fatal_logger.log(&format!("omniput-daemon fatal worker failure: {msg}"));
+            waker.wake();
+        }));
+    }
 
     let name = cfg.device_name.clone();
     let max_grab = cfg.max_grab;
@@ -184,7 +213,7 @@ fn run_daemon(
         ));
     }
 
-    // Block with zero CPU until terminated or signaled.
+    // Block with zero CPU until terminated, signaled, or woken by a fatal worker error.
     #[cfg(any(unix, target_os = "windows"))]
     {
         waiter.wait();
@@ -197,6 +226,9 @@ fn run_daemon(
 
     logger.log("omniput-daemon shutting down");
     daemon.shutdown();
+    if let Some(err) = daemon.fatal_error() {
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -308,6 +340,48 @@ mod tests {
         assert!(
             validate_wayland_env_with(|k| match k {
                 "WAYLAND_DISPLAY" => Some(OsString::from("/run/user/1000/wayland-1")),
+                _ => None,
+            })
+            .is_ok()
+        );
+
+        // Hyprland sessions require HYPRLAND_INSTANCE_SIGNATURE as well as WAYLAND_DISPLAY.
+        let err_hypr_missing = validate_wayland_env_with(|k| match k {
+            "WAYLAND_DISPLAY" => Some(OsString::from("wayland-1")),
+            "XDG_RUNTIME_DIR" => Some(OsString::from("/run/user/1000")),
+            "XDG_CURRENT_DESKTOP" => Some(OsString::from("Hyprland:wlroots")),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(err_hypr_missing.contains("HYPRLAND_INSTANCE_SIGNATURE"));
+
+        let err_hypr_empty = validate_wayland_env_with(|k| match k {
+            "WAYLAND_DISPLAY" => Some(OsString::from("wayland-1")),
+            "XDG_RUNTIME_DIR" => Some(OsString::from("/run/user/1000")),
+            "XDG_CURRENT_DESKTOP" => Some(OsString::from("hyprland")),
+            "HYPRLAND_INSTANCE_SIGNATURE" => Some(OsString::from("")),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(err_hypr_empty.contains("HYPRLAND_INSTANCE_SIGNATURE"));
+
+        assert!(
+            validate_wayland_env_with(|k| match k {
+                "WAYLAND_DISPLAY" => Some(OsString::from("wayland-1")),
+                "XDG_RUNTIME_DIR" => Some(OsString::from("/run/user/1000")),
+                "XDG_CURRENT_DESKTOP" => Some(OsString::from("Hyprland")),
+                "HYPRLAND_INSTANCE_SIGNATURE" => Some(OsString::from("sig123")),
+                _ => None,
+            })
+            .is_ok()
+        );
+
+        // Non-Hyprland compositors do not require HYPRLAND_INSTANCE_SIGNATURE.
+        assert!(
+            validate_wayland_env_with(|k| match k {
+                "WAYLAND_DISPLAY" => Some(OsString::from("wayland-1")),
+                "XDG_RUNTIME_DIR" => Some(OsString::from("/run/user/1000")),
+                "XDG_CURRENT_DESKTOP" => Some(OsString::from("sway")),
                 _ => None,
             })
             .is_ok()

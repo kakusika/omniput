@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use omniput_config::{GroupInfo, TrustMode, TrustScope};
 use omniput_proto::net_wire::net::{
@@ -25,6 +25,8 @@ use omniput_proto::{
     encode_packet_into, encode_pair_metadata_into, from_reliable_event, to_reliable_event,
 };
 use snow::{HandshakeState, StatelessTransportState};
+
+use crate::clock::{BootTime, Clock, ResumeDetector, system_clock};
 
 use crate::pairing::{Fingerprint, PairingWindow, derive_pairing_code, fingerprint_from_pubkey};
 use crate::reliable::ReliableReceiver;
@@ -170,6 +172,15 @@ pub enum NetEvent {
         peer: Fingerprint,
         result: PointerMeasureResult,
     },
+    /// The suspend-inclusive clock jumped ahead of the awake clock, indicating
+    /// OS resume from suspend; active sessions were torn down.
+    SystemResumed,
+    /// A `NetNode` worker thread (`omniput-net-recv` or `omniput-net-timer`)
+    /// terminated unexpectedly due to a fatal I/O error or panic.
+    FatalError {
+        worker: &'static str,
+        detail: String,
+    },
 }
 
 /// Caller-owned reusable buffers for zero-allocation hot-path sending.
@@ -213,8 +224,7 @@ struct RxSession {
     cipher: Arc<StatelessTransportState>,
     replay: ReplayWindow,
     reliable: ReliableReceiver,
-    last_rx: Instant,
-    liveness_lost_emitted: bool,
+    last_rx: BootTime,
     last_focus_seq: u64,
     last_edge_seq: u64,
     last_focus_return_seq: u64,
@@ -226,7 +236,7 @@ struct RxSession {
 struct PendingControlSync {
     sync_seq: u64,
     sync: GroupStateSync,
-    last_sent: Instant,
+    last_sent: BootTime,
 }
 
 #[derive(Clone, Copy)]
@@ -254,38 +264,38 @@ impl PendingFocusKind {
 struct PendingFocusControl {
     seq: u64,
     kind: PendingFocusKind,
-    last_sent: Instant,
+    last_sent: BootTime,
 }
 
 struct PendingEdgeReached {
     seq: u64,
     edge: NetEdge,
     position: f64,
-    last_sent: Instant,
+    last_sent: BootTime,
 }
 
 struct PendingFocusReturn {
     seq: u64,
     reason: FocusReturnReason,
-    last_sent: Instant,
+    last_sent: BootTime,
 }
 
 struct PendingPointerSettings {
     seq: u64,
     settings: NetPointerSettings,
-    last_sent: Instant,
+    last_sent: BootTime,
 }
 
 struct PendingMeasureStart {
     session_id: u64,
     duration_ms: u32,
-    last_sent: Instant,
+    last_sent: BootTime,
 }
 
 struct PendingMeasureResult {
     session_id: u64,
     result: PointerMeasureResult,
-    last_sent: Instant,
+    last_sent: BootTime,
 }
 
 struct PeerSlot {
@@ -301,14 +311,28 @@ struct PeerSlot {
     pending_measure_result: Option<PendingMeasureResult>,
 }
 
+impl PeerSlot {
+    fn clear_session(&mut self) {
+        self.tx = None;
+        self.rx = None;
+        self.pending_sync = None;
+        self.pending_focus = None;
+        self.pending_edge_reached = None;
+        self.pending_focus_return = None;
+        self.pending_pointer_settings = None;
+        self.pending_measure_start = None;
+        self.pending_measure_result = None;
+    }
+}
+
 struct PendingKk {
     peer_fp: Fingerprint,
     peer_addr: SocketAddr,
     local_sid: u32,
     hs: HandshakeState,
     last_wire_bytes: Vec<u8>,
-    last_sent: Instant,
-    started_at: Instant,
+    last_sent: BootTime,
+    started_at: BootTime,
 }
 
 enum XxPhase {
@@ -317,8 +341,8 @@ enum XxPhase {
         is_initiator: bool,
         step: u32,
         last_wire_bytes: Vec<u8>,
-        last_sent: Instant,
-        started_at: Instant,
+        last_sent: BootTime,
+        started_at: BootTime,
     },
     /// Encrypted channel established; exchanging `PairPrepare` conflict checks
     /// before displaying confirmation prompts on both sides.
@@ -335,8 +359,8 @@ enum XxPhase {
         local_replaces: Vec<PairingReplacement>,
         local_prepare_wire: Vec<u8>,
         remote_acked_prepare: bool,
-        started_at: Instant,
-        last_prepare_sent: Instant,
+        started_at: BootTime,
+        last_prepare_sent: BootTime,
     },
     AwaitingConfirm {
         peer_pubkey: [u8; 32],
@@ -348,13 +372,13 @@ enum XxPhase {
         tx_counter: u64,
         local_prepare_wire: Vec<u8>,
         remote_acked_prepare: bool,
-        last_prepare_sent: Instant,
+        last_prepare_sent: BootTime,
         local_decision: Option<bool>,
         remote_decision: Option<bool>,
         remote_acked_ours: bool,
-        started_at: Instant,
-        both_accepted_at: Option<Instant>,
-        last_decision_sent: Option<Instant>,
+        started_at: BootTime,
+        both_accepted_at: Option<BootTime>,
+        last_decision_sent: Option<BootTime>,
     },
     /// Local user refused; linger briefly to reliably deliver `PairDecision(false)`
     /// until `PairDecisionAck(false)` arrives or `handshake_total_timeout` elapses.
@@ -362,8 +386,8 @@ enum XxPhase {
         cipher: Arc<StatelessTransportState>,
         replay: Box<ReplayWindow>,
         tx_counter: u64,
-        started_at: Instant,
-        last_decision_sent: Instant,
+        started_at: BootTime,
+        last_decision_sent: BootTime,
     },
 }
 
@@ -379,7 +403,7 @@ struct CachedReply {
     remote_sid: u32,
     request_payload: Vec<u8>,
     reply_wire_bytes: Vec<u8>,
-    recorded_at: Instant,
+    recorded_at: BootTime,
 }
 
 struct SessionTable {
@@ -437,7 +461,7 @@ impl SessionTable {
         remote_sid: u32,
         request_payload: &[u8],
         reply_wire_bytes: &[u8],
-        now: Instant,
+        now: BootTime,
     ) {
         if self.cached_replies.len() >= MAX_CACHED_HANDSHAKE_REPLIES {
             self.cached_replies.remove(0);
@@ -462,7 +486,9 @@ struct NodeInner {
     config: NetConfig,
     socket: UdpSocket,
     local_addr: SocketAddr,
-    epoch: Instant,
+    clock: Arc<dyn Clock>,
+    epoch: BootTime,
+    resume_detector: Mutex<ResumeDetector>,
     local_private_key: [u8; 32],
     local_public_key: [u8; 32],
     local_fingerprint: Fingerprint,
@@ -476,8 +502,22 @@ struct NodeInner {
 }
 
 impl NodeInner {
+    fn now(&self) -> BootTime {
+        self.clock.now()
+    }
+
     fn now_ms(&self) -> u64 {
-        self.epoch.elapsed().as_millis() as u64
+        self.clock
+            .now()
+            .saturating_duration_since(self.epoch)
+            .as_millis() as u64
+    }
+
+    fn now_nanos(&self) -> u64 {
+        self.clock
+            .now()
+            .saturating_duration_since(self.epoch)
+            .as_nanos() as u64
     }
 
     fn emit(&self, ev: NetEvent) {
@@ -501,24 +541,38 @@ pub struct NetNode {
 }
 
 impl NetNode {
-    /// Binds the single process UDP socket and starts the dedicated blocking
-    /// receive thread and background timer thread.
+    /// Binds the single process UDP socket using the default platform [`Clock`]
+    /// and starts the dedicated blocking receive thread and background timer thread.
     pub fn bind(
         config: NetConfig,
         trust: TrustStore,
+    ) -> Result<(Self, mpsc::Receiver<NetEvent>), NetError> {
+        Self::bind_with_clock(config, trust, system_clock())
+    }
+
+    /// Binds the single process UDP socket with an explicit [`Clock`]
+    /// implementation (for suspend-inclusive timing and deterministic tests).
+    pub fn bind_with_clock(
+        config: NetConfig,
+        trust: TrustStore,
+        clock: Arc<dyn Clock>,
     ) -> Result<(Self, mpsc::Receiver<NetEvent>), NetError> {
         let socket = UdpSocket::bind(config.listen_addr)?;
         let local_addr = socket.local_addr()?;
         let local_private_key = *trust.local_private_key();
         let local_public_key = *trust.local_public_key();
         let local_fingerprint = trust.local_fingerprint();
+        let epoch = clock.now();
+        let resume_detector = Mutex::new(ResumeDetector::new(clock.as_ref()));
 
         let (event_tx, event_rx) = mpsc::channel();
         let inner = Arc::new(NodeInner {
             config,
             socket,
             local_addr,
-            epoch: Instant::now(),
+            clock,
+            epoch,
+            resume_detector,
             local_private_key,
             local_public_key,
             local_fingerprint,
@@ -553,6 +607,11 @@ impl NetNode {
         ))
     }
 
+    /// Wakes the background timer thread immediately (used on clock advances in tests).
+    pub fn wake_timer(&self) {
+        self.inner.wake_timer();
+    }
+
     /// Actual local socket address (useful when bound to ephemeral port `0`).
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {
@@ -575,7 +634,7 @@ impl NetNode {
     /// (typically [`PAIRING_WINDOW_DURATION`] = 2 minutes).
     pub fn open_pairing_window(&self, duration: Duration) {
         let mut win = self.inner.pairing_window.lock().unwrap();
-        win.open_for(Instant::now(), duration);
+        win.open_for(self.inner.now(), duration);
     }
 
     /// Opens the pairing acceptance window for the architecture-defined
@@ -594,7 +653,7 @@ impl NetNode {
     #[must_use]
     pub fn is_pairing_window_open(&self) -> bool {
         let win = self.inner.pairing_window.lock().unwrap();
-        win.is_open(Instant::now())
+        win.is_open(self.inner.now())
     }
 
     /// Returns a snapshot of currently trusted peers.
@@ -694,7 +753,7 @@ impl NetNode {
             slot.pending_sync = Some(PendingControlSync {
                 sync_seq,
                 sync,
-                last_sent: Instant::now(),
+                last_sent: self.inner.now(),
             });
             addr
         };
@@ -766,7 +825,7 @@ impl NetNode {
             slot.pending_focus = Some(PendingFocusControl {
                 seq,
                 kind,
-                last_sent: Instant::now(),
+                last_sent: self.inner.now(),
             });
             addr
         };
@@ -824,7 +883,7 @@ impl NetNode {
                 seq,
                 edge,
                 position: pos,
-                last_sent: Instant::now(),
+                last_sent: self.inner.now(),
             });
             addr
         };
@@ -881,7 +940,7 @@ impl NetNode {
             slot.pending_focus_return = Some(PendingFocusReturn {
                 seq,
                 reason,
-                last_sent: Instant::now(),
+                last_sent: self.inner.now(),
             });
             addr
         };
@@ -954,13 +1013,13 @@ impl NetNode {
     fn send_reliable_control_with(
         &self,
         peer_fp: &Fingerprint,
-        build: impl FnOnce(&mut SessionTable, &mut PeerSlot, Instant) -> control_packet::Kind,
+        build: impl FnOnce(&mut SessionTable, &mut PeerSlot, BootTime) -> control_packet::Kind,
     ) -> Result<(), NetError> {
         let mut plain_buf = Vec::with_capacity(256);
         let mut wire_buf = Vec::with_capacity(320);
         let addr = {
             let mut table = self.inner.sessions.lock().unwrap();
-            let now = Instant::now();
+            let now = self.inner.now();
             let Some(mut slot) = table.peers.remove(peer_fp) else {
                 return Err(NetError::NotConnected(peer_fp.to_hex()));
             };
@@ -1010,6 +1069,42 @@ impl NetNode {
             .iter()
             .filter_map(|(&fp, slot)| slot.tx.as_ref().map(|_| (fp, slot.addr)))
             .collect()
+    }
+
+    /// Returns the last known socket address for `fp` (preserved across
+    /// liveness loss and non-removal disconnects for reconnection).
+    #[must_use]
+    pub fn peer_addr(&self, fp: &Fingerprint) -> Option<SocketAddr> {
+        let table = self.inner.sessions.lock().unwrap();
+        table.peers.get(fp).map(|slot| slot.addr)
+    }
+
+    /// Sends `Disconnect(Shutdown)` to all connected peers before OS suspend
+    /// and tears down active sessions while preserving peer addresses.
+    pub fn suspend_disconnect_all(&self) -> Vec<Fingerprint> {
+        self.send_disconnect_all(DisconnectReason::Shutdown, "system suspending");
+        self.reset_all_sessions()
+    }
+
+    /// Tears down all active peer sessions and in-flight KK handshakes while
+    /// preserving peer addresses (e.g. upon OS resume). Returns fingerprints of
+    /// peers whose sessions were torn down.
+    pub fn reset_all_sessions(&self) -> Vec<Fingerprint> {
+        let torn_down = {
+            let mut table = self.inner.sessions.lock().unwrap();
+            teardown_all_sessions_locked(&mut table)
+        };
+        self.sync_resume_baseline();
+        torn_down
+    }
+
+    /// Resets the internal resume-jump baseline to the current clock readings.
+    pub fn sync_resume_baseline(&self) {
+        self.inner
+            .resume_detector
+            .lock()
+            .unwrap()
+            .sync(self.inner.clock.as_ref());
     }
 
     /// Removes a trusted peer from the trust store and tears down its active session,
@@ -1079,7 +1174,7 @@ impl NetNode {
         let mut wire_buf = Vec::with_capacity(proto_buf.len() + 4);
         encode_unencrypted_frame_into(PacketKind::Handshake, &proto_buf, &mut wire_buf)?;
 
-        let now = Instant::now();
+        let now = self.inner.now();
         table.sid_to_pairing.insert(local_sid, id);
         table.xx_pairings.insert(
             id,
@@ -1108,7 +1203,7 @@ impl NetNode {
     /// Supplies the local user's explicit confirmation (`true`) or refusal
     /// (`false`) for a [`NetEvent::PairingRequested`] code check.
     pub fn respond_pairing(&self, id: PairingId, accepted: bool) -> Result<(), NetError> {
-        let now = Instant::now();
+        let now = self.inner.now();
         let mut table = self.inner.sessions.lock().unwrap();
         let Some(pending) = table.xx_pairings.get_mut(&id) else {
             return Err(NetError::UnknownPairing(id.0));
@@ -1234,7 +1329,7 @@ impl NetNode {
                 .ok_or_else(|| NetError::NotConnected(peer_fp.to_hex()))?
         };
 
-        let now = Instant::now();
+        let now = self.inner.now();
         let now_ms = self.inner.now_ms();
         let is_reliable = matches!(event, Event::Key { .. } | Event::Button { .. });
 
@@ -1379,7 +1474,7 @@ fn start_kk_locked(
     let mut wire_buf = Vec::with_capacity(proto_buf.len() + 4);
     encode_unencrypted_frame_into(PacketKind::Handshake, &proto_buf, &mut wire_buf)?;
 
-    let now = Instant::now();
+    let now = inner.now();
     table.kk_handshakes.insert(
         local_sid,
         PendingKk {
@@ -1419,7 +1514,57 @@ fn trigger_rekey(inner: &NodeInner, tx: &TxSession) {
     }
 }
 
+struct WorkerPanicGuard<'a> {
+    inner: &'a NodeInner,
+    worker: &'static str,
+    disarmed: bool,
+}
+
+impl<'a> WorkerPanicGuard<'a> {
+    fn new(inner: &'a NodeInner, worker: &'static str) -> Self {
+        Self {
+            inner,
+            worker,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for WorkerPanicGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed && !self.inner.shutdown.load(Ordering::Acquire) {
+            let detail = if thread::panicking() {
+                format!("{} panicked", self.worker)
+            } else {
+                format!("{} exited unexpectedly", self.worker)
+            };
+            self.inner.emit(NetEvent::FatalError {
+                worker: self.worker,
+                detail,
+            });
+        }
+    }
+}
+
+fn teardown_all_sessions_locked(table: &mut SessionTable) -> Vec<Fingerprint> {
+    let mut torn_down = Vec::new();
+    table.kk_handshakes.clear();
+    table.sid_to_peer.clear();
+    for (&fp, slot) in &mut table.peers {
+        if slot.tx.is_some() || slot.rx.is_some() {
+            torn_down.push(fp);
+        }
+        slot.clear_session();
+    }
+    torn_down
+}
+
 fn recv_loop(inner: &NodeInner) {
+    let mut panic_guard = WorkerPanicGuard::new(inner, "omniput-net-recv");
     let mut recv_buf = vec![0u8; RECV_BUF_BYTES];
     let mut plain_buf = Vec::with_capacity(2048);
     let mut ack_plain_buf = Vec::with_capacity(64);
@@ -1442,6 +1587,15 @@ fn recv_loop(inner: &NodeInner) {
                 if err.kind() == std::io::ErrorKind::ConnectionReset {
                     continue;
                 }
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                panic_guard.disarm();
+                inner.emit(NetEvent::FatalError {
+                    worker: "omniput-net-recv",
+                    detail: format!("UDP recv_from failed: {err}"),
+                });
                 break;
             }
         };
@@ -1481,6 +1635,7 @@ fn recv_loop(inner: &NodeInner) {
             }
         }
     }
+    panic_guard.disarm();
 }
 
 fn handle_handshake_reject(inner: &NodeInner, rej: HandshakeReject, src_addr: SocketAddr) {
@@ -1554,7 +1709,7 @@ fn handle_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: SocketAdd
 }
 
 fn handle_xx_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: SocketAddr) {
-    let now = Instant::now();
+    let now = inner.now();
     match pkt.step {
         // M1 (Initiator -> Responder): `-> e`
         1 => {
@@ -1958,7 +2113,7 @@ fn parse_remote_group(meta: &PairMetadata) -> Option<GroupInfo> {
 }
 
 fn handle_kk_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: SocketAddr) {
-    let now = Instant::now();
+    let now = inner.now();
     match pkt.step {
         // KK M1 (Initiator -> Responder): `-> e, es, ss`
         1 => {
@@ -2154,7 +2309,7 @@ fn install_active_session(
     cipher: Arc<StatelessTransportState>,
     replay: ReplayWindow,
     tx_counter: u64,
-    now: Instant,
+    now: BootTime,
 ) {
     if let Some(old) = table.peers.get(&peer_fp)
         && let Some(old_rx) = &old.rx
@@ -2179,7 +2334,6 @@ fn install_active_session(
         replay,
         reliable: ReliableReceiver::new(),
         last_rx: now,
-        liveness_lost_emitted: false,
         last_focus_seq: 0,
         last_edge_seq: 0,
         last_focus_return_seq: 0,
@@ -2361,7 +2515,7 @@ fn promote_confirmed_pairing(
     inner: &NodeInner,
     table: &mut SessionTable,
     pending: PendingXx,
-    now: Instant,
+    now: BootTime,
 ) -> Vec<NetEvent> {
     let XxPhase::AwaitingConfirm {
         peer_pubkey,
@@ -2521,7 +2675,7 @@ fn handle_transport(
     ctrl_pkt: &mut ControlPacket,
     out_events: &mut Vec<Event>,
 ) {
-    let now = Instant::now();
+    let now = inner.now();
     let mut table = inner.sessions.lock().unwrap();
 
     // Case 1: Active peer session
@@ -2553,7 +2707,6 @@ fn handle_transport(
         // Commit counter into anti-replay window ONLY after AEAD authentication succeeds.
         rx.replay.accept(hdr.counter);
         rx.last_rx = now;
-        rx.liveness_lost_emitted = false;
         slot.addr = src_addr;
 
         let tx_opt = slot.tx.clone();
@@ -2610,7 +2763,7 @@ fn handle_transport(
                         }
                     }
                     Some(control_packet::Kind::Pong(pong)) => {
-                        let now_nanos = inner.epoch.elapsed().as_nanos() as u64;
+                        let now_nanos = inner.now_nanos();
                         let rtt = Duration::from_nanos(
                             now_nanos.saturating_sub(pong.echo_timestamp_nanos),
                         );
@@ -2641,16 +2794,24 @@ fn handle_transport(
                         }
                     }
                     Some(control_packet::Kind::Disconnect(disc)) => {
-                        if let Some(slot) = table.peers.remove(&peer_fp)
-                            && let Some(rx) = slot.rx
-                        {
-                            table.sid_to_peer.remove(&rx.local_sid);
-                        }
                         let kind = match DisconnectReason::try_from(disc.code) {
                             Ok(DisconnectReason::Shutdown) => DisconnectKind::Shutdown,
                             Ok(DisconnectReason::Removed) => DisconnectKind::Removed,
                             _ => DisconnectKind::Explicit,
                         };
+                        if kind == DisconnectKind::Removed {
+                            if let Some(slot) = table.peers.remove(&peer_fp)
+                                && let Some(rx) = slot.rx
+                            {
+                                table.sid_to_peer.remove(&rx.local_sid);
+                            }
+                        } else if let Some(slot) = table.peers.get_mut(&peer_fp) {
+                            let sid = slot.rx.as_ref().map(|rx| rx.local_sid);
+                            slot.clear_session();
+                            if let Some(sid) = sid {
+                                table.sid_to_peer.remove(&sid);
+                            }
+                        }
                         drop(table);
                         inner.emit(NetEvent::PeerDisconnected {
                             peer: peer_fp,
@@ -3486,6 +3647,7 @@ fn handle_transport(
 }
 
 fn timer_loop(inner: &NodeInner) {
+    let mut panic_guard = WorkerPanicGuard::new(inner, "omniput-net-timer");
     let mut retrans_buf = Vec::with_capacity(64);
     let mut snap = HeldStateSnapshot::default();
     let mut plain_buf = Vec::with_capacity(512);
@@ -3493,12 +3655,36 @@ fn timer_loop(inner: &NodeInner) {
     let mut outbound: Vec<(Vec<u8>, SocketAddr)> = Vec::with_capacity(32);
 
     while !inner.shutdown.load(Ordering::Acquire) {
-        let now = Instant::now();
+        let now = inner.now();
         let now_ms = inner.now_ms();
         let timing = inner.config.timing;
         outbound.clear();
 
-        {
+        let resumed = inner
+            .resume_detector
+            .lock()
+            .unwrap()
+            .poll(inner.clock.as_ref())
+            .is_some();
+        if resumed {
+            {
+                let mut table = inner.sessions.lock().unwrap();
+                for slot in table.peers.values() {
+                    if let Some(tx) = slot.tx.as_ref()
+                        && let Some((wire, addr)) = build_disconnect_frame(
+                            tx,
+                            slot.addr,
+                            DisconnectReason::Shutdown,
+                            "system resumed",
+                        )
+                    {
+                        outbound.push((wire, addr));
+                    }
+                }
+                teardown_all_sessions_locked(&mut table);
+            }
+            inner.emit(NetEvent::SystemResumed);
+        } else {
             let mut table = inner.sessions.lock().unwrap();
 
             // 1. Prune expired handshake reply cache.
@@ -3684,17 +3870,17 @@ fn timer_loop(inner: &NodeInner) {
             // 4. Active peer sessions: reliable retransmit, held snapshot, keepalive, liveness timeout.
             let ping_base = table.next_ping_seq;
             let mut pings_sent = 0u64;
-            let mut liveness_lost = Vec::new();
+            let mut liveness_lost: Vec<(Fingerprint, u32)> = Vec::new();
             let mut rekey_targets = Vec::new();
 
             for (&peer_fp, slot) in &mut table.peers {
                 let addr = slot.addr;
-                if let Some(rx) = slot.rx.as_mut()
-                    && !rx.liveness_lost_emitted
+                if let Some(rx) = slot.rx.as_ref()
                     && now.saturating_duration_since(rx.last_rx) >= timing.liveness_timeout
                 {
-                    rx.liveness_lost_emitted = true;
-                    liveness_lost.push(peer_fp);
+                    liveness_lost.push((peer_fp, rx.local_sid));
+                    slot.clear_session();
+                    continue;
                 }
 
                 let Some(tx) = slot.tx.as_ref() else {
@@ -3948,7 +4134,7 @@ fn timer_loop(inner: &NodeInner) {
                         if encode_control_frame_into(
                             control_packet::Kind::Ping(Ping {
                                 seq,
-                                timestamp_nanos: inner.epoch.elapsed().as_nanos() as u64,
+                                timestamp_nanos: inner.now_nanos(),
                             }),
                             tx.peer_sid,
                             ctr,
@@ -3964,9 +4150,12 @@ fn timer_loop(inner: &NodeInner) {
             }
 
             table.next_ping_seq += pings_sent;
+            for (_, sid) in &liveness_lost {
+                table.sid_to_peer.remove(sid);
+            }
             drop(table);
 
-            for fp in liveness_lost {
+            for (fp, _) in liveness_lost {
                 inner.emit(NetEvent::PeerLivenessLost { peer: fp });
             }
             for tx in rekey_targets {
@@ -3989,6 +4178,7 @@ fn timer_loop(inner: &NodeInner) {
             let _ = inner.timer_wake_cv.wait_timeout(guard, step);
         }
     }
+    panic_guard.disarm();
 }
 
 fn normalize_edge_ratio(position: f64) -> f64 {
@@ -4013,10 +4203,11 @@ fn random_non_zero_u32() -> Result<u32, NetError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TimingConfig;
+    use crate::{ManualClock, TimingConfig};
     use omniput_proto::{ButtonCode, KeyCode, KeyState};
     use std::collections::VecDeque;
     use std::path::PathBuf;
+    use std::time::Instant;
 
     struct TempDir(PathBuf);
 
@@ -5700,5 +5891,163 @@ mod tests {
 
         node_a.shutdown();
         node_new.shutdown();
+    }
+
+    #[test]
+    fn liveness_loss_tears_down_session_stops_retransmit_and_reconnects_after_old_budget() {
+        use std::net::UdpSocket;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = TempDir::new("liveness-teardown");
+        let trust_a = TrustStore::load_or_create(dir.0.join("a.ctmt"), "node-a").unwrap();
+        let trust_b = TrustStore::load_or_create(dir.0.join("b.ctmt"), "node-b").unwrap();
+
+        let clock_a = Arc::new(ManualClock::new());
+        let clock_b = Arc::new(ManualClock::new());
+
+        let mut cfg_a = fast_config("node-a");
+        cfg_a.timing.liveness_timeout = Duration::from_millis(250);
+        cfg_a.timing.keepalive_interval = Duration::from_millis(80);
+        cfg_a.timing.reliable_retransmit_interval = Duration::from_millis(40);
+
+        let mut cfg_b = fast_config("node-b");
+        cfg_b.timing.liveness_timeout = Duration::from_secs(60);
+
+        let (mut node_a, rx_a) = NetNode::bind_with_clock(cfg_a, trust_a, clock_a.clone()).unwrap();
+        let (mut node_b, rx_b) = NetNode::bind_with_clock(cfg_b, trust_b, clock_b).unwrap();
+
+        // UDP proxy between node_a and node_b so we can blackhole traffic and count packets.
+        let proxy_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        proxy_sock
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let proxy_addr = proxy_sock.local_addr().unwrap();
+        let addr_a = node_a.local_addr();
+        let addr_b = node_b.local_addr();
+
+        let drop_all = Arc::new(AtomicBool::new(false));
+        let stop_proxy = Arc::new(AtomicBool::new(false));
+        let a_to_b_packets = Arc::new(AtomicUsize::new(0));
+
+        let drop_c = Arc::clone(&drop_all);
+        let stop_c = Arc::clone(&stop_proxy);
+        let count_c = Arc::clone(&a_to_b_packets);
+        let proxy_handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while !stop_c.load(Ordering::Acquire) {
+                match proxy_sock.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        if src == addr_a {
+                            count_c.fetch_add(1, Ordering::AcqRel);
+                        }
+                        if drop_c.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let dst = if src == addr_a { addr_b } else { addr_a };
+                        let _ = proxy_sock.send_to(&buf[..n], dst);
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+
+        pair_two_nodes(&node_a, &rx_a, &node_b, &rx_b, proxy_addr);
+        let fp_b = node_b.local_fingerprint();
+        while rx_a.try_recv().is_ok() {}
+        while rx_b.try_recv().is_ok() {}
+
+        // Blackhole traffic and send a reliable message so node_a starts retransmitting.
+        drop_all.store(true, Ordering::Release);
+        node_a
+            .send_focus_enter(&fp_b, Some(NetEdge::Right), 0.5)
+            .unwrap();
+
+        clock_a.advance(Duration::from_millis(60));
+        node_a.wake_timer();
+        std::thread::sleep(Duration::from_millis(20));
+        let pkts_before_timeout = a_to_b_packets.load(Ordering::Acquire);
+        assert!(pkts_before_timeout > 0);
+
+        // Advance ManualClock past liveness_timeout -> PeerLivenessLost tears down session.
+        clock_a.advance(Duration::from_millis(300));
+        node_a.wake_timer();
+        wait_for_event(
+            &rx_a,
+            Duration::from_secs(2),
+            |e| matches!(e, NetEvent::PeerLivenessLost { peer } if *peer == fp_b),
+        );
+
+        assert!(!node_a.is_peer_connected(&fp_b));
+        assert_eq!(node_a.peer_addr(&fp_b), Some(proxy_addr));
+        assert!(node_a.send_focus_enter(&fp_b, None, 0.5).is_err());
+
+        // Reliable retransmission must have stopped completely after session teardown.
+        std::thread::sleep(Duration::from_millis(30));
+        let count_at_teardown = a_to_b_packets.load(Ordering::Acquire);
+        for _ in 0..5 {
+            clock_a.advance(Duration::from_millis(100));
+            node_a.wake_timer();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            a_to_b_packets.load(Ordering::Acquire),
+            count_at_teardown,
+            "retransmissions continued after PeerLivenessLost"
+        );
+
+        // Restore connectivity well past the old 3.8s reconnect cutoff and initiate KK.
+        clock_a.advance(Duration::from_secs(10));
+        drop_all.store(false, Ordering::Release);
+        node_a.connect_peer(&fp_b, proxy_addr).unwrap();
+        wait_for_event(
+            &rx_a,
+            Duration::from_secs(2),
+            |e| matches!(e, NetEvent::PeerConnected { peer, .. } if *peer == fp_b),
+        );
+        assert!(node_a.is_peer_connected(&fp_b));
+
+        stop_proxy.store(true, Ordering::Release);
+        let _ = proxy_handle.join();
+        node_a.shutdown();
+        node_b.shutdown();
+    }
+
+    #[test]
+    fn manual_clock_suspend_jump_tears_down_session_and_emits_system_resumed() {
+        let dir = TempDir::new("clock-resume");
+        let trust_a = TrustStore::load_or_create(dir.0.join("a.ctmt"), "node-a").unwrap();
+        let trust_b = TrustStore::load_or_create(dir.0.join("b.ctmt"), "node-b").unwrap();
+
+        let clock_a = Arc::new(ManualClock::new());
+        let clock_b = Arc::new(ManualClock::new());
+
+        let (mut node_a, rx_a) =
+            NetNode::bind_with_clock(fast_config("node-a"), trust_a, clock_a.clone()).unwrap();
+        let (mut node_b, rx_b) =
+            NetNode::bind_with_clock(fast_config("node-b"), trust_b, clock_b).unwrap();
+
+        let addr_b = node_b.local_addr();
+        pair_two_nodes(&node_a, &rx_a, &node_b, &rx_b, addr_b);
+        let fp_b = node_b.local_fingerprint();
+        assert!(node_a.is_peer_connected(&fp_b));
+        while rx_a.try_recv().is_ok() {}
+
+        clock_a.advance_suspend(Duration::from_secs(5));
+        node_a.wake_timer();
+
+        wait_for_event(&rx_a, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::SystemResumed)
+        });
+
+        assert!(!node_a.is_peer_connected(&fp_b));
+        assert_eq!(node_a.peer_addr(&fp_b), Some(addr_b));
+
+        node_a.shutdown();
+        node_b.shutdown();
     }
 }

@@ -39,10 +39,14 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentThreadId, INFINITE, OpenProcess, OpenProcessToken,
     PROCESS_QUERY_LIMITED_INFORMATION, ResetEvent, SetEvent, WaitForMultipleObjects,
     WaitForSingleObject,
+};
+use windows_sys::Win32::System::WindowsProgramming::{
+    QueryInterruptTime, QueryUnbiasedInterruptTime,
 };
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::{
@@ -65,24 +69,26 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetForegroundWindow, GetMessageW,
     GetWindowThreadProcessId, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED,
     LLKHF_LOWER_IL_INJECTED, LLKHF_UP, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, LWA_ALPHA,
-    MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
-    PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW, SPI_GETMOUSE,
-    SPI_GETMOUSESPEED, SPI_SETMOUSE, SPI_SETMOUSESPEED, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SetCursor, SetCursorPos, SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowsHookExW,
-    ShowWindow, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESTANDBY, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PM_NOREMOVE, PM_REMOVE,
+    PeekMessageW, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW,
+    SPI_GETMOUSE, SPI_GETMOUSESPEED, SPI_SETMOUSE, SPI_SETMOUSESPEED, SW_HIDE, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SetCursor, SetCursorPos, SetLayeredWindowAttributes, SetTimer, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx,
+    UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::error::WindowsError;
 use crate::geometry::MonitorRect;
 use crate::scancode::{WinMouseButton, xbutton_to_evdev};
 use crate::state::{
-    ForegroundIntegrityVerdict, IntegrityReadError, ProcessPrivilege, evaluate_foreground_integrity,
+    ForegroundIntegrityVerdict, HookReinstallTracker, IntegrityReadError, ProcessPrivilege,
+    evaluate_foreground_integrity,
 };
 
 const HC_ACTION_I32: i32 = 0;
@@ -91,6 +97,7 @@ const HC_ACTION_I32: i32 = 0;
 pub const WM_APP_GRAB: u32 = WM_APP + 1;
 pub const WM_APP_RELEASE: u32 = WM_APP + 2;
 pub const WM_APP_QUIT: u32 = WM_APP + 3;
+pub const WM_APP_REINSTALL_HOOKS: u32 = WM_APP + 4;
 
 /// Custom window message posted to wake/stop the environment-reader window.
 pub const WM_APP_ENV_QUIT: u32 = WM_APP + 10;
@@ -100,6 +107,7 @@ pub const WM_APP_FG_CHECK: u32 = WM_APP + 20;
 pub const WM_APP_FG_QUIT: u32 = WM_APP + 21;
 
 const ENV_FALLBACK_TIMER_ID: usize = 1;
+const REINSTALL_TIMER_ID: usize = 2;
 const ENV_FALLBACK_POLL_MS: u32 = 30_000;
 
 /// Safe handle wrapper for a Win32 auto-reset synchronization event.
@@ -206,8 +214,18 @@ pub trait CaptureEventSink: Send + Sync {
     fn take_release_request(&self) -> Option<(i32, i32)>;
     /// Marks grab/release command completion with `ok`.
     fn complete_command(&self, ok: bool);
-    /// Returns `true` if `WM_INPUT` detected silent hook removal while ungrabbed.
+    /// Returns `true` if `WM_INPUT` detected silent hook removal (regardless of grab state).
     fn take_hook_reinstall_needed(&self) -> bool;
+    /// Requests a hook reinstallation (e.g. from a retry backoff timer).
+    fn request_hook_reinstall(&self);
+    /// Resets hook timestamps/state after a successful hook reinstall.
+    fn on_hooks_reinstalled(&self);
+    /// Handles `WM_POWERBROADCAST(PBT_APMSUSPEND)`.
+    fn on_power_suspend(&self);
+    /// Handles `WM_POWERBROADCAST(PBT_APMRESUME*)`.
+    fn on_power_resume(&self);
+    /// Records a fatal hook-reinstall failure once retries are exhausted.
+    fn set_fatal_reinstall_error(&self, attempts: u32, err: std::io::Error);
 }
 
 thread_local! {
@@ -563,6 +581,7 @@ pub fn run_capture_message_loop(
         pt: POINT { x: 0, y: 0 },
     };
 
+    let mut reinstall_tracker = HookReinstallTracker::new();
     let loop_res = loop {
         // SAFETY: `msg` is a valid stack `MSG`; `0, 0` receives all thread/window messages.
         let ret = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
@@ -578,8 +597,49 @@ pub fn run_capture_message_loop(
             DispatchMessageW(&msg);
         }
 
-        if sink.take_hook_reinstall_needed() && !sink.is_grabbed() {
-            let _ = reinstall_hooks(hinstance);
+        if sink.take_hook_reinstall_needed() {
+            match reinstall_hooks(hinstance) {
+                Ok(()) => {
+                    reinstall_tracker.on_success();
+                    // SAFETY: `hwnd` is owned by this thread; cancels any retry timer.
+                    unsafe {
+                        let _ = KillTimer(hwnd, REINSTALL_TIMER_ID);
+                    }
+                    sink.on_hooks_reinstalled();
+                }
+                Err(err) => {
+                    let io_err = match err {
+                        WindowsError::Win32 { source, .. } => source,
+                        other => std::io::Error::other(other.to_string()),
+                    };
+                    match reinstall_tracker.on_failure() {
+                        Some(delay_ms) => {
+                            // SAFETY: Schedules bounded backoff retry timer on our owned capture window.
+                            let timer_ok =
+                                unsafe { SetTimer(hwnd, REINSTALL_TIMER_ID, delay_ms, None) };
+                            if timer_ok == 0 {
+                                let attempts = reinstall_tracker.attempts();
+                                let copy_err =
+                                    std::io::Error::new(io_err.kind(), io_err.to_string());
+                                sink.set_fatal_reinstall_error(attempts, copy_err);
+                                break Err(WindowsError::HookReinstallFailed {
+                                    attempts,
+                                    source: io_err,
+                                });
+                            }
+                        }
+                        None => {
+                            let attempts = reinstall_tracker.attempts();
+                            let copy_err = std::io::Error::new(io_err.kind(), io_err.to_string());
+                            sink.set_fatal_reinstall_error(attempts, copy_err);
+                            break Err(WindowsError::HookReinstallFailed {
+                                attempts,
+                                source: io_err,
+                            });
+                        }
+                    }
+                }
+            }
         }
     };
 
@@ -890,6 +950,50 @@ unsafe extern "system" fn capture_wnd_proc(
                     sink.on_display_changed();
                 }
             });
+        }
+        WM_TIMER => {
+            if w_param == REINSTALL_TIMER_ID {
+                // SAFETY: `hwnd` is our owned capture window; stop the one-shot backoff timer.
+                unsafe {
+                    let _ = KillTimer(hwnd, REINSTALL_TIMER_ID);
+                }
+                SINK.with_borrow(|slot| {
+                    if let Some(sink) = slot.as_ref() {
+                        sink.request_hook_reinstall();
+                    }
+                });
+                return 0;
+            }
+        }
+        WM_APP_REINSTALL_HOOKS => {
+            SINK.with_borrow(|slot| {
+                if let Some(sink) = slot.as_ref() {
+                    sink.request_hook_reinstall();
+                }
+            });
+            return 0;
+        }
+        WM_POWERBROADCAST => {
+            let event = w_param as u32;
+            if event == PBT_APMSUSPEND {
+                release_confinement(hwnd, None);
+                SINK.with_borrow(|slot| {
+                    if let Some(sink) = slot.as_ref() {
+                        sink.on_power_suspend();
+                    }
+                });
+                return 1;
+            } else if matches!(
+                event,
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMRESUMESTANDBY
+            ) {
+                SINK.with_borrow(|slot| {
+                    if let Some(sink) = slot.as_ref() {
+                        sink.on_power_resume();
+                    }
+                });
+                return 1;
+            }
         }
         WM_APP_GRAB => {
             let coords = SINK.with_borrow(|slot| slot.as_ref().map(|s| s.take_grab_request()));
@@ -1930,5 +2034,35 @@ impl Drop for OverlappedDirWatcher {
             }
             self.pending = false;
         }
+    }
+}
+
+/// Returns the system uptime in milliseconds, including sleep/hibernate time
+/// (`GetTickCount64`).
+pub fn tick_count_ms() -> u64 {
+    // SAFETY: `GetTickCount64` takes no parameters and always succeeds.
+    unsafe { GetTickCount64() }
+}
+
+/// Returns monotonic time that keeps counting across sleep and hibernate
+/// (`QueryInterruptTime`, 100 ns units since boot).
+pub fn interrupt_time() -> Duration {
+    let mut ticks: u64 = 0;
+    // SAFETY: `ticks` is valid stack storage for `QueryInterruptTime`, which
+    // only writes the current interrupt-time count to it.
+    unsafe { QueryInterruptTime(&mut ticks) };
+    Duration::from_nanos(ticks.saturating_mul(100))
+}
+
+/// Returns monotonic awake-only time excluding sleep/hibernate intervals
+/// (`QueryUnbiasedInterruptTime`).
+pub fn unbiased_interrupt_time() -> Duration {
+    let mut ticks: u64 = 0;
+    // SAFETY: `ticks` is valid stack storage for `QueryUnbiasedInterruptTime`.
+    let ok = unsafe { QueryUnbiasedInterruptTime(&mut ticks) };
+    if ok != 0 {
+        Duration::from_nanos(ticks.saturating_mul(100))
+    } else {
+        Duration::from_millis(tick_count_ms())
     }
 }

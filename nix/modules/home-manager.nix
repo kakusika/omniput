@@ -196,6 +196,11 @@ in
         Description = "omniput input sharing daemon";
         PartOf = [ "graphical-session.target" ];
         After = [ "graphical-session.target" ];
+        # Recover within 2s on compositor restart, and allow 25 attempts in 120s
+        # (~50s of retry budget) so slow WAYLAND_DISPLAY / HYPRLAND_INSTANCE_SIGNATURE
+        # exports on login do not exhaust systemd's default 5-in-10s start limit.
+        StartLimitIntervalSec = 120;
+        StartLimitBurst = 25;
         X-Restart-Triggers = [ (toString baseConfig) ];
       };
       Service = {
