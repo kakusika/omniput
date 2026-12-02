@@ -23,21 +23,38 @@
 //!   ungrabbed (`EdgeMonitor`) it transparently re-installs the hooks on the
 //!   message-loop thread; while grabbed (`CaptureSession`) it returns
 //!   [`WindowsError::HookLost`] so [`omniput_backend::GrabGuard`] immediately
-//!   drops and releases confinement.
+//!   drops and releases the grab.
 //!
-//! - **Cursor confinement and hiding (never `SetSystemCursor`):**
-//!   While grabbed, a 1×1 topmost layered tool window (`WS_EX_TOPMOST |
+//! - **Cursor parking and hiding (nothing outlives the process):**
+//!   `ClipCursor` and `SetSystemCursor` are never used because both mutate
+//!   global OS state that survives a force-kill (`TerminateProcess`). Instead,
+//!   while grabbed, a 1×1 topmost layered tool window (`WS_EX_TOPMOST |
 //!   WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE`, alpha `1/255`
-//!   without `WS_EX_TRANSPARENT`) is shown under the confinement origin,
-//!   `ClipCursor` confines the pointer to that 1×1 rectangle, and
-//!   `WM_SETCURSOR` calls `SetCursor(NULL)`. Dropping `GrabGuard` (or any error
-//!   / unwind) releases `ClipCursor(NULL)`, hides the 1×1 window, nudges the
-//!   pointer inward via `SetCursorPos`, and arms a post-release re-trigger
-//!   guard mirroring `omniput-backend-wayland`.
+//!   without `WS_EX_TRANSPARENT`) is shown under the parked cursor,
+//!   `WH_MOUSE_LL` swallows physical `WM_MOUSEMOVE` events so the OS cursor
+//!   remains parked over that 1×1 window while relative motion comes from Raw
+//!   Input, and `WM_SETCURSOR` calls `SetCursor(NULL)`. Dropping `GrabGuard`
+//!   (or any error / unwind) hides the 1×1 window, places the cursor inward
+//!   or at the monitor center via `SetCursorPos`, and arms a post-release
+//!   re-trigger guard mirroring `omniput-backend-wayland`. If the daemon is
+//!   force-killed, Windows automatically removes all hooks, Raw Input sinks,
+//!   and windows, leaving the cursor completely free.
+//!
+//! - **Local takeover & foreground integrity monitoring:**
+//!   While remotely controlled (`Controlled`), `WH_KEYBOARD_LL` and
+//!   `WH_MOUSE_LL` distinguish physical local input from injected events using
+//!   `LLKHF_INJECTED` / `LLMHF_INJECTED` (and `*_LOWER_IL_INJECTED`), reporting
+//!   [`omniput_backend::IdleEvent::LocalTakeover`] without suppressing the
+//!   local user's input. A separate non-hot-path thread (`omniput-win-fg`)
+//!   installs an out-of-context `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)`
+//!   hook and checks the foreground process's token integrity level both at
+//!   the moment control is granted and on every foreground change, reporting
+//!   [`omniput_backend::IdleEvent::CannotInject`] immediately if a higher
+//!   integrity window (UIPI) blocks `SendInput`.
 //!
 //! - **Edge detection (`EdgeMonitor`), controlled return-edge watching & DPI awareness:**
 //!   The capture thread sets `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` so
-//!   `EnumDisplayMonitors`, `ClipCursor`, `SetWindowPos`, and `SetCursorPos`
+//!   `EnumDisplayMonitors`, `SetWindowPos`, and `SetCursorPos`
 //!   match `MSLLHOOKSTRUCT::pt` in physical coordinates, follows
 //!   `WM_DISPLAYCHANGE`, and triggers only on outer desktop perimeter edges.
 //!   While remotely controlled (`EdgeMonitor::set_controlled_mode` = `Controlled`)

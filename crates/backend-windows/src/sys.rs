@@ -20,16 +20,22 @@ use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     HID_USAGE_GENERIC_KEYBOARD, HID_USAGE_GENERIC_MOUSE, HID_USAGE_PAGE_GENERIC,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_HOOK_HANDLE, HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT,
-    WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_HOOK_HANDLE, GetLastError, HANDLE, HMODULE,
+    HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
+use windows_sys::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
+    TOKEN_QUERY, TokenIntegrityLevel, TokenUIAccess,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentThreadId, INFINITE, SetEvent, WaitForSingleObject,
+    CreateEventW, GetCurrentProcess, GetCurrentThreadId, INFINITE, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION, SetEvent, WaitForSingleObject,
 };
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext,
@@ -46,24 +52,29 @@ use windows_sys::Win32::UI::Input::{
     RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetMessageW, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetWindowThreadProcessId, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED,
     LLKHF_LOWER_IL_INJECTED, LLKHF_UP, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, LWA_ALPHA,
-    MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PM_REMOVE, PeekMessageW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETMOUSE, SPI_GETMOUSESPEED, SPI_SETMOUSE,
-    SPI_SETMOUSESPEED, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetCursorPos,
-    SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
+    PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW, SPI_GETMOUSE,
+    SPI_GETMOUSESPEED, SPI_SETMOUSE, SPI_SETMOUSESPEED, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SetCursor, SetCursorPos, SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowsHookExW,
+    ShowWindow, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::error::WindowsError;
 use crate::geometry::MonitorRect;
 use crate::scancode::{WinMouseButton, xbutton_to_evdev};
+use crate::state::{
+    ForegroundIntegrityVerdict, IntegrityReadError, ProcessPrivilege, evaluate_foreground_integrity,
+};
 
 const HC_ACTION_I32: i32 = 0;
 
@@ -74,6 +85,10 @@ pub const WM_APP_QUIT: u32 = WM_APP + 3;
 
 /// Custom window message posted to wake/stop the environment-reader window.
 pub const WM_APP_ENV_QUIT: u32 = WM_APP + 10;
+
+/// Custom thread messages posted to the foreground-integrity monitor thread.
+pub const WM_APP_FG_CHECK: u32 = WM_APP + 20;
+pub const WM_APP_FG_QUIT: u32 = WM_APP + 21;
 
 const ENV_FALLBACK_TIMER_ID: usize = 1;
 const ENV_FALLBACK_POLL_MS: u32 = 30_000;
@@ -194,7 +209,7 @@ thread_local! {
 }
 
 /// Enables per-monitor DPI v2 awareness for the calling thread so
-/// `EnumDisplayMonitors`, `ClipCursor`, `SetWindowPos`, and `SetCursorPos`
+/// `EnumDisplayMonitors`, `SetWindowPos`, and `SetCursorPos`
 /// share the same physical coordinate space as `MSLLHOOKSTRUCT::pt`.
 pub fn enable_per_monitor_dpi() {
     // SAFETY: `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` and `_AWARE` are valid Win32 pseudo-handles.
@@ -669,10 +684,6 @@ fn unhook_all() {
 }
 
 fn cleanup_thread_resources() {
-    // SAFETY: Always safe to release any residual cursor clip before tearing down.
-    unsafe {
-        ClipCursor(null());
-    }
     unhook_all();
     let hwnd = CUR_HWND.replace(null_mut());
     if !hwnd.is_null() {
@@ -684,7 +695,9 @@ fn cleanup_thread_resources() {
 }
 
 fn activate_confinement(hwnd: HWND, cx: i32, cy: i32) -> bool {
-    // SAFETY: Positions our 1x1 topmost layered tool window without stealing focus.
+    // SAFETY: Positions our 1x1 topmost layered tool window under the parked cursor
+    // without stealing focus. Cursor stays parked via WH_MOUSE_LL move swallowing
+    // (no ClipCursor global OS state is ever installed).
     let pos_ok = unsafe {
         SetWindowPos(
             hwnd,
@@ -700,23 +713,7 @@ fn activate_confinement(hwnd: HWND, cx: i32, cy: i32) -> bool {
         return false;
     }
 
-    let rect = RECT {
-        left: cx,
-        top: cy,
-        right: cx.saturating_add(1),
-        bottom: cy.saturating_add(1),
-    };
-    // SAFETY: `rect` is a valid 1x1 clipping rectangle on screen.
-    if unsafe { ClipCursor(&rect) } == 0 {
-        // SAFETY: Roll back partial confinement on failure.
-        unsafe {
-            ClipCursor(null());
-            ShowWindow(hwnd, SW_HIDE);
-        }
-        return false;
-    }
-
-    // SAFETY: Move cursor inside the 1x1 window and clear cursor image for this thread.
+    // SAFETY: Park cursor over the 1x1 window and clear cursor image for this thread.
     unsafe {
         SetCursorPos(cx, cy);
         SetCursor(null_mut());
@@ -725,13 +722,12 @@ fn activate_confinement(hwnd: HWND, cx: i32, cy: i32) -> bool {
 }
 
 fn release_confinement(hwnd: HWND, nudge: Option<(i32, i32)>) {
-    // SAFETY: Passing null releases any active ClipCursor confinement and hides the 1x1 window.
+    // SAFETY: Hides our 1x1 cursor-hiding window.
     unsafe {
-        ClipCursor(null());
         ShowWindow(hwnd, SW_HIDE);
     }
     if let Some((nx, ny)) = nudge {
-        // SAFETY: Nudges cursor inward from the trigger edge to prevent immediate re-trigger.
+        // SAFETY: Places cursor at the target release coordinate (inward nudge or monitor center).
         unsafe {
             SetCursorPos(nx, ny);
         }
@@ -1328,4 +1324,319 @@ unsafe extern "system" fn env_wnd_proc(
     }
     // SAFETY: Standard fallback window procedure for unhandled messages.
     unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+}
+
+/// RAII wrapper ensuring Win32 `HANDLE` values are closed once on drop.
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is an owned Win32 handle not yet closed.
+            unsafe {
+                CloseHandle(self.0);
+            }
+            self.0 = null_mut();
+        }
+    }
+}
+
+/// Callbacks for the non-hot-path foreground-integrity WinEvent monitor thread.
+pub trait ForegroundEventSink: Send + Sync {
+    /// Returns `true` when this PC is currently remotely controlled.
+    fn is_controlled(&self) -> bool;
+    /// Invoked when the foreground window has a higher integrity level than the daemon.
+    fn on_higher_integrity_foreground(&self);
+    /// Signals completion of an explicit `WM_APP_FG_CHECK` request.
+    fn ack_foreground_check(&self);
+}
+
+/// Safe `Copy + Send + Sync` handle for posting `WM_APP_FG_*` messages to
+/// the foreground-integrity monitor thread.
+#[derive(Debug, Clone, Copy)]
+pub struct ForegroundThreadHandle(u32);
+
+impl ForegroundThreadHandle {
+    /// Posts `msg` to the foreground monitor thread's Win32 message queue.
+    pub fn post_command(self, msg: u32) -> Result<(), WindowsError> {
+        if self.0 == 0 {
+            return Err(WindowsError::ThreadExited);
+        }
+        // SAFETY: `self.0` is a valid thread id whose Win32 message queue was primed before ready.
+        let ok = unsafe { PostThreadMessageW(self.0, msg, 0, 0) };
+        if ok == 0 {
+            Err(win32_err("PostThreadMessageW"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+thread_local! {
+    static FG_CTX: RefCell<Option<(Arc<dyn ForegroundEventSink>, ProcessPrivilege)>> =
+        const { RefCell::new(None) };
+}
+
+fn read_token_integrity_rid(token: HANDLE) -> Result<u32, IntegrityReadError> {
+    let mut len: u32 = 0;
+    // SAFETY: Queries required buffer size for `TokenIntegrityLevel`.
+    unsafe {
+        GetTokenInformation(token, TokenIntegrityLevel, null_mut(), 0, &mut len);
+    }
+    if len == 0 {
+        // SAFETY: `GetLastError` reads the calling thread's Win32 error code.
+        let err = unsafe { GetLastError() };
+        return Err(if err == ERROR_ACCESS_DENIED {
+            IntegrityReadError::AccessDenied
+        } else {
+            IntegrityReadError::Unavailable
+        });
+    }
+    let mut buf = vec![0u8; len as usize];
+    let mut ret_len: u32 = 0;
+    // SAFETY: `buf` is `len` bytes long and writable for `GetTokenInformation`.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            buf.as_mut_ptr().cast::<c_void>(),
+            len,
+            &mut ret_len,
+        )
+    };
+    if ok == 0 || (ret_len as usize) < size_of::<TOKEN_MANDATORY_LABEL>() {
+        // SAFETY: `GetLastError` reads the calling thread's Win32 error code.
+        let err = unsafe { GetLastError() };
+        return Err(if err == ERROR_ACCESS_DENIED {
+            IntegrityReadError::AccessDenied
+        } else {
+            IntegrityReadError::Unavailable
+        });
+    }
+    // SAFETY: `GetTokenInformation(TokenIntegrityLevel)` writes a `TOKEN_MANDATORY_LABEL`
+    // at the start of `buf`, and its `Label.Sid` points inside `buf`.
+    let label = unsafe { &*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>() };
+    let sid = label.Label.Sid;
+    if sid.is_null() {
+        return Err(IntegrityReadError::Unavailable);
+    }
+    // SAFETY: `sid` is a valid SID returned by `GetTokenInformation`.
+    let count_ptr = unsafe { GetSidSubAuthorityCount(sid) };
+    if count_ptr.is_null() {
+        return Err(IntegrityReadError::Unavailable);
+    }
+    // SAFETY: `count_ptr` points to the sub-authority count byte inside `sid`.
+    let count = u32::from(unsafe { *count_ptr });
+    if count == 0 {
+        return Err(IntegrityReadError::Unavailable);
+    }
+    // SAFETY: `count - 1` is within `[0, count)` for `sid`.
+    let rid_ptr = unsafe { GetSidSubAuthority(sid, count - 1) };
+    if rid_ptr.is_null() {
+        return Err(IntegrityReadError::Unavailable);
+    }
+    // SAFETY: `rid_ptr` points to the last `u32` sub-authority (the integrity RID).
+    Ok(unsafe { *rid_ptr })
+}
+
+fn read_current_process_privilege() -> Result<ProcessPrivilege, WindowsError> {
+    let mut tok: HANDLE = null_mut();
+    // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `tok` receives a new token handle.
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) };
+    if ok == 0 {
+        return Err(win32_err("OpenProcessToken(current)"));
+    }
+    let _tok_guard = OwnedHandle(tok);
+
+    let integrity_rid = read_token_integrity_rid(tok).map_err(|_| WindowsError::Win32 {
+        api: "GetTokenInformation(TokenIntegrityLevel)",
+        source: std::io::Error::last_os_error(),
+    })?;
+
+    let mut ui_access_val: u32 = 0;
+    let mut ret_len: u32 = 0;
+    // SAFETY: `ui_access_val` is a writable `u32` for `TokenUIAccess`.
+    let ui_ok = unsafe {
+        GetTokenInformation(
+            tok,
+            TokenUIAccess,
+            (&mut ui_access_val as *mut u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+            &mut ret_len,
+        )
+    };
+    let ui_access = ui_ok != 0 && ui_access_val != 0;
+
+    Ok(ProcessPrivilege {
+        integrity_rid,
+        ui_access,
+    })
+}
+
+fn read_foreground_integrity() -> Result<u32, IntegrityReadError> {
+    // SAFETY: `GetForegroundWindow` returns the current foreground `HWND` or null.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return Err(IntegrityReadError::Unavailable);
+    }
+    let mut pid: u32 = 0;
+    // SAFETY: `hwnd` is non-null; `pid` is a writable stack `u32`.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    if pid == 0 {
+        return Err(IntegrityReadError::Unavailable);
+    }
+    // SAFETY: `PROCESS_QUERY_LIMITED_INFORMATION` queries token metadata only.
+    let hproc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if hproc.is_null() {
+        // SAFETY: `GetLastError` reads the calling thread's Win32 error code.
+        let err = unsafe { GetLastError() };
+        return Err(if err == ERROR_ACCESS_DENIED {
+            IntegrityReadError::AccessDenied
+        } else {
+            IntegrityReadError::Unavailable
+        });
+    }
+    let _proc_guard = OwnedHandle(hproc);
+
+    let mut tok: HANDLE = null_mut();
+    // SAFETY: `hproc` is a valid process handle owned by `_proc_guard`.
+    let ok = unsafe { OpenProcessToken(hproc, TOKEN_QUERY, &mut tok) };
+    if ok == 0 {
+        // SAFETY: `GetLastError` reads the calling thread's Win32 error code.
+        let err = unsafe { GetLastError() };
+        return Err(if err == ERROR_ACCESS_DENIED {
+            IntegrityReadError::AccessDenied
+        } else {
+            IntegrityReadError::Unavailable
+        });
+    }
+    let _tok_guard = OwnedHandle(tok);
+
+    read_token_integrity_rid(tok)
+}
+
+fn check_foreground_and_notify(sink: &dyn ForegroundEventSink, daemon_priv: ProcessPrivilege) {
+    if !sink.is_controlled() {
+        return;
+    }
+    if matches!(
+        evaluate_foreground_integrity(daemon_priv, read_foreground_integrity()),
+        ForegroundIntegrityVerdict::BlockedHigherIntegrity { .. }
+    ) {
+        sink.on_higher_integrity_foreground();
+    }
+}
+
+unsafe extern "system" fn fg_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if event != EVENT_SYSTEM_FOREGROUND {
+        return;
+    }
+    FG_CTX.with_borrow(|slot| {
+        if let Some((sink, priv_)) = slot.as_ref() {
+            check_foreground_and_notify(sink.as_ref(), *priv_);
+        }
+    });
+}
+
+/// Runs a dedicated non-hot-path Win32 message loop owning a
+/// `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` hook and checking foreground
+/// token integrity whenever control is granted or the foreground window changes.
+pub fn run_foreground_monitor_loop(
+    sink: Arc<dyn ForegroundEventSink>,
+    on_ready: impl FnOnce(Result<ForegroundThreadHandle, WindowsError>),
+) -> Result<(), WindowsError> {
+    let daemon_priv = match read_current_process_privilege() {
+        Ok(p) => p,
+        Err(err) => {
+            on_ready(Err(err));
+            return Ok(());
+        }
+    };
+
+    // Prime the thread message queue before reporting the thread ID so
+    // `PostThreadMessageW` never fails with `ERROR_INVALID_THREAD_ID`.
+    let mut msg = MSG {
+        hwnd: null_mut(),
+        message: 0,
+        wParam: 0,
+        lParam: 0,
+        time: 0,
+        pt: POINT { x: 0, y: 0 },
+    };
+    // SAFETY: `msg` is a valid stack `MSG`; `PM_NOREMOVE` ensures a queue exists.
+    unsafe {
+        PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+    }
+
+    FG_CTX.with_borrow_mut(|slot| {
+        *slot = Some((Arc::clone(&sink), daemon_priv));
+    });
+
+    // SAFETY: `WINEVENT_OUTOFCONTEXT` delivers `EVENT_SYSTEM_FOREGROUND` on this
+    // dedicated thread's message loop with no DLL injection.
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            null_mut(),
+            Some(fg_win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        )
+    };
+    if hook.is_null() {
+        FG_CTX.with_borrow_mut(|slot| {
+            *slot = None;
+        });
+        let err = win32_err("SetWinEventHook(EVENT_SYSTEM_FOREGROUND)");
+        on_ready(Err(err));
+        return Ok(());
+    }
+
+    let tid = current_thread_id();
+    on_ready(Ok(ForegroundThreadHandle(tid)));
+
+    let res = loop {
+        // SAFETY: `msg` is a valid stack `MSG`.
+        let ret = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
+        if ret == 0 {
+            break Ok(());
+        }
+        if ret == -1 {
+            break Err(win32_err("GetMessageW(fg)"));
+        }
+        if msg.message == WM_APP_FG_QUIT {
+            break Ok(());
+        }
+        if msg.message == WM_APP_FG_CHECK {
+            check_foreground_and_notify(sink.as_ref(), daemon_priv);
+            sink.ack_foreground_check();
+            continue;
+        }
+        // SAFETY: `msg` was populated by `GetMessageW`.
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    };
+
+    // SAFETY: `hook` was returned by `SetWinEventHook` on this same thread.
+    unsafe {
+        UnhookWinEvent(hook);
+    }
+    FG_CTX.with_borrow_mut(|slot| {
+        *slot = None;
+    });
+    res
 }

@@ -274,5 +274,24 @@ mod tests {
         encode_control_into(&prep, &mut buf).unwrap();
         decode_control_into(&buf, &mut decoded).unwrap();
         assert_eq!(decoded, prep);
+
+        let fret = net::ControlPacket {
+            kind: Some(net::control_packet::Kind::FocusReturn(net::FocusReturn {
+                seq: 12,
+                reason: net::FocusReturnReason::HigherIntegrityForeground as i32,
+            })),
+        };
+        encode_control_into(&fret, &mut buf).unwrap();
+        decode_control_into(&buf, &mut decoded).unwrap();
+        assert_eq!(decoded, fret);
+
+        let fret_ack = net::ControlPacket {
+            kind: Some(net::control_packet::Kind::FocusReturnAck(
+                net::FocusReturnAck { seq: 12 },
+            )),
+        };
+        encode_control_into(&fret_ack, &mut buf).unwrap();
+        decode_control_into(&buf, &mut decoded).unwrap();
+        assert_eq!(decoded, fret_ack);
     }
 }

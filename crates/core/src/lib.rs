@@ -12,8 +12,9 @@
 //!   (`tmtroot/architecture.tmt`).
 //! - **Dedicated OS threads (zero async runtime):**
 //!   - *Capture thread* (`omniput-core-capture`): constructs and owns the `!Send`
-//!     `CaptureBackend + EdgeMonitor`, runs [`EmergencyHomeGuard`]
-//!     (`LeftShift + RightShift + Esc`) strictly before `source_chain` via
+//!     `CaptureBackend + EdgeMonitor`, runs [`EmergencyHomeGuard`] (mouse
+//!     left+right 2 s hold and configurable rapid key presses, default `Esc` x3
+//!     within 600 ms) strictly before `source_chain` via
 //!     [`omniput_backend::run_guarded_with_release_hint`], matches focus hotkeys
 //!     via [`HotkeyDetector`], sends `FocusEnter` / `FocusLeave` over the
 //!     control plane on focus transitions, forwards `ControlledEdgeHit` while
@@ -72,7 +73,10 @@ mod pointer;
 mod sync;
 
 pub use daemon::{CoreDaemon, CoreError, DaemonConfig, FocusTarget};
-pub use pipeline::{EmergencyHomeGuard, HotkeyAction, HotkeyDetector, HotkeyOutcome};
+pub use pipeline::{
+    EmergencyHomeGuard, EmergencyTrigger, HotkeyAction, HotkeyDetector, HotkeyOutcome,
+    MOUSE_EMERGENCY_HOLD,
+};
 
 /// Starts [`CoreDaemon`] with the platform-native capture, emit, and pointer
 /// environment reader backends (`omniput-backend-wayland` on Linux,

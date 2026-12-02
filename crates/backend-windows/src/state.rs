@@ -184,6 +184,74 @@ impl AbsoluteMotionTracker {
     }
 }
 
+/// Windows mandatory integrity RIDs (`winnt.h`).
+pub const SECURITY_MANDATORY_UNTRUSTED_RID: u32 = 0x0000;
+pub const SECURITY_MANDATORY_LOW_RID: u32 = 0x1000;
+pub const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
+pub const SECURITY_MANDATORY_MEDIUM_PLUS_RID: u32 = 0x2100;
+pub const SECURITY_MANDATORY_HIGH_RID: u32 = 0x3000;
+pub const SECURITY_MANDATORY_SYSTEM_RID: u32 = 0x4000;
+
+/// Token privilege attributes of the running omniput daemon process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessPrivilege {
+    /// Mandatory integrity RID (e.g. `0x2000` Medium, `0x3000` High).
+    pub integrity_rid: u32,
+    /// Whether the daemon token carries `TokenUIAccess` (`uiAccess=true`).
+    pub ui_access: bool,
+}
+
+/// Result of attempting to query the foreground process's token integrity level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegrityReadError {
+    /// Process/token open failed with `ERROR_ACCESS_DENIED` (higher privilege or protected process).
+    AccessDenied,
+    /// No foreground window or process exited mid-query.
+    Unavailable,
+}
+
+/// Decision whether `SendInput` from `daemon` can reach the foreground window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForegroundIntegrityVerdict {
+    /// Foreground window is at or below the daemon's UIPI boundary (or vanished mid-check).
+    Allowed,
+    /// Foreground window has a higher integrity level than the daemon (UIPI blocks `SendInput`).
+    BlockedHigherIntegrity {
+        daemon_rid: u32,
+        foreground_rid: Option<u32>,
+    },
+}
+
+/// Evaluates whether a daemon with `daemon` token privileges can inject input
+/// into a foreground window whose integrity query returned `foreground`.
+#[must_use]
+pub const fn evaluate_foreground_integrity(
+    daemon: ProcessPrivilege,
+    foreground: Result<u32, IntegrityReadError>,
+) -> ForegroundIntegrityVerdict {
+    match foreground {
+        Ok(fg_rid) => {
+            if fg_rid > daemon.integrity_rid
+                && !(daemon.ui_access && fg_rid <= SECURITY_MANDATORY_HIGH_RID)
+            {
+                ForegroundIntegrityVerdict::BlockedHigherIntegrity {
+                    daemon_rid: daemon.integrity_rid,
+                    foreground_rid: Some(fg_rid),
+                }
+            } else {
+                ForegroundIntegrityVerdict::Allowed
+            }
+        }
+        Err(IntegrityReadError::AccessDenied) => {
+            ForegroundIntegrityVerdict::BlockedHigherIntegrity {
+                daemon_rid: daemon.integrity_rid,
+                foreground_rid: None,
+            }
+        }
+        Err(IntegrityReadError::Unavailable) => ForegroundIntegrityVerdict::Allowed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,5 +299,81 @@ mod tests {
         assert!(vks.insert(0x12));
         vks.clear();
         assert!(!vks.remove(0x12));
+    }
+
+    #[test]
+    fn foreground_integrity_comparison_enforces_uipi_boundaries() {
+        let medium = ProcessPrivilege {
+            integrity_rid: SECURITY_MANDATORY_MEDIUM_RID,
+            ui_access: false,
+        };
+        let medium_ui_access = ProcessPrivilege {
+            integrity_rid: SECURITY_MANDATORY_MEDIUM_RID,
+            ui_access: true,
+        };
+        let high = ProcessPrivilege {
+            integrity_rid: SECURITY_MANDATORY_HIGH_RID,
+            ui_access: false,
+        };
+
+        assert_eq!(
+            evaluate_foreground_integrity(medium, Ok(SECURITY_MANDATORY_LOW_RID)),
+            ForegroundIntegrityVerdict::Allowed
+        );
+        assert_eq!(
+            evaluate_foreground_integrity(medium, Ok(SECURITY_MANDATORY_MEDIUM_RID)),
+            ForegroundIntegrityVerdict::Allowed
+        );
+        assert_eq!(
+            evaluate_foreground_integrity(medium, Ok(SECURITY_MANDATORY_MEDIUM_PLUS_RID)),
+            ForegroundIntegrityVerdict::BlockedHigherIntegrity {
+                daemon_rid: SECURITY_MANDATORY_MEDIUM_RID,
+                foreground_rid: Some(SECURITY_MANDATORY_MEDIUM_PLUS_RID),
+            }
+        );
+        assert_eq!(
+            evaluate_foreground_integrity(medium, Ok(SECURITY_MANDATORY_HIGH_RID)),
+            ForegroundIntegrityVerdict::BlockedHigherIntegrity {
+                daemon_rid: SECURITY_MANDATORY_MEDIUM_RID,
+                foreground_rid: Some(SECURITY_MANDATORY_HIGH_RID),
+            }
+        );
+        assert_eq!(
+            evaluate_foreground_integrity(medium, Err(IntegrityReadError::AccessDenied)),
+            ForegroundIntegrityVerdict::BlockedHigherIntegrity {
+                daemon_rid: SECURITY_MANDATORY_MEDIUM_RID,
+                foreground_rid: None,
+            }
+        );
+        assert_eq!(
+            evaluate_foreground_integrity(medium, Err(IntegrityReadError::Unavailable)),
+            ForegroundIntegrityVerdict::Allowed
+        );
+
+        // `uiAccess` can cross up to High integrity, but not System.
+        assert_eq!(
+            evaluate_foreground_integrity(medium_ui_access, Ok(SECURITY_MANDATORY_HIGH_RID)),
+            ForegroundIntegrityVerdict::Allowed
+        );
+        assert_eq!(
+            evaluate_foreground_integrity(medium_ui_access, Ok(SECURITY_MANDATORY_SYSTEM_RID)),
+            ForegroundIntegrityVerdict::BlockedHigherIntegrity {
+                daemon_rid: SECURITY_MANDATORY_MEDIUM_RID,
+                foreground_rid: Some(SECURITY_MANDATORY_SYSTEM_RID),
+            }
+        );
+
+        // Elevated daemon can inject into High, blocked on System.
+        assert_eq!(
+            evaluate_foreground_integrity(high, Ok(SECURITY_MANDATORY_HIGH_RID)),
+            ForegroundIntegrityVerdict::Allowed
+        );
+        assert_eq!(
+            evaluate_foreground_integrity(high, Ok(SECURITY_MANDATORY_SYSTEM_RID)),
+            ForegroundIntegrityVerdict::BlockedHigherIntegrity {
+                daemon_rid: SECURITY_MANDATORY_HIGH_RID,
+                foreground_rid: Some(SECURITY_MANDATORY_SYSTEM_RID),
+            }
+        );
     }
 }

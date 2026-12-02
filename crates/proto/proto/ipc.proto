@@ -356,6 +356,32 @@ message GroupMemberRemovedEvent {
   string message = 6;
 }
 
+enum FocusReturnReason {
+  FOCUS_RETURN_REASON_UNSPECIFIED = 0;
+  FOCUS_RETURN_REASON_EDGE_CROSSING = 1;
+  FOCUS_RETURN_REASON_EMERGENCY_MOUSE = 2;
+  FOCUS_RETURN_REASON_EMERGENCY_KEYBOARD = 3;
+  FOCUS_RETURN_REASON_HOTKEY = 4;
+  FOCUS_RETURN_REASON_CLI_OR_IPC = 5;
+  FOCUS_RETURN_REASON_PEER_TIMEOUT = 6;
+  FOCUS_RETURN_REASON_TARGET_HIGHER_INTEGRITY = 7;
+  FOCUS_RETURN_REASON_TARGET_EMIT_FAILED = 8;
+  FOCUS_RETURN_REASON_TARGET_LOCAL_TAKEOVER = 9;
+  FOCUS_RETURN_REASON_TARGET_SHUTDOWN = 10;
+  FOCUS_RETURN_REASON_TARGET_DISCONNECTED = 11;
+  FOCUS_RETURN_REASON_CAPTURE_FAILED = 12;
+  FOCUS_RETURN_REASON_MAX_GRAB = 13;
+  FOCUS_RETURN_REASON_DAEMON_SHUTDOWN = 14;
+}
+
+message FocusReturnedEvent {
+  string from_peer_name = 1;
+  string from_peer_fingerprint = 2;
+  FocusReturnReason reason = 3;
+  string detail = 4;
+  bool centered_cursor = 5;
+}
+
 message IpcEvent {
   oneof kind {
     PairingRequestedEvent pairing_requested = 1;
@@ -367,6 +393,7 @@ message IpcEvent {
     DaemonStoppingEvent daemon_stopping = 7;
     GroupMemberJoinedEvent group_member_joined = 8;
     GroupMemberRemovedEvent group_member_removed = 9;
+    FocusReturnedEvent focus_returned = 10;
   }
 }
 

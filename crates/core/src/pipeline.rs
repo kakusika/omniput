@@ -3,66 +3,232 @@
 //! `omniput-config` rule sets.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use omniput_backend::{GuardVerdict, RawGuard};
 use omniput_config::{
-    Action, Condition, HotkeyConfig, LayoutDirection, RuleSet, Target, UserConfig,
+    Action, Condition, EmergencyConfig, HotkeyConfig, LayoutDirection, MAX_EMERGENCY_COUNT,
+    RuleSet, Target, UserConfig,
 };
 use omniput_net::EvdevBitset;
-use omniput_proto::{Event, KeyCode, KeyState};
+use omniput_proto::{ButtonCode, Event, KeyCode, KeyState};
 use omniput_remap_engine::{ChordMapStage, RemapStage, StageChain, SwapStage};
 
-/// Pre-stage emergency escape guard: `LeftShift + RightShift + Esc`.
+/// Required simultaneous hold duration of left and right pointer buttons to
+/// trigger the mouse-only emergency escape.
+pub const MOUSE_EMERGENCY_HOLD: Duration = Duration::from_secs(2);
+
+/// Which raw emergency escape gesture fired [`EmergencyHomeGuard`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmergencyTrigger {
+    /// Left + Right pointer buttons held simultaneously for 2 seconds.
+    Mouse,
+    /// Configured keyboard emergency key pressed rapidly within its time window.
+    Keyboard,
+}
+
+/// Pre-stage emergency escape guard evaluated on raw input before any remap
+/// stage runs:
 ///
-/// Evaluated on raw events inside [`omniput_backend::run_guarded`] before any
-/// remap stage runs, guaranteeing the user can always release an exclusive grab
-/// regardless of remap rules. Never allocates, blocks, or logs keys.
-#[derive(Debug, Default)]
+/// 1. **Mouse-only emergency:** holding `BTN_LEFT` and `BTN_RIGHT` together
+///    for [`MOUSE_EMERGENCY_HOLD`] (`2 s`).
+/// 2. **Keyboard emergency:** pressing the configured key (`Esc` by default)
+///    `count` times (`3` by default) within `window_ms` (`600 ms` total by
+///    default, presses only).
+///
+/// Never allocates on the hot path, never blocks, and never logs key presses.
+#[derive(Debug)]
 pub struct EmergencyHomeGuard {
-    left_shift_held: bool,
-    right_shift_held: bool,
+    left_held: bool,
+    right_held: bool,
+    both_held_since: Option<Instant>,
+    key: KeyCode,
+    required_count: usize,
+    window: Duration,
+    tap_ring: [Option<Instant>; MAX_EMERGENCY_COUNT as usize],
+    tap_len: usize,
+    last_trigger: Option<EmergencyTrigger>,
+}
+
+impl Default for EmergencyHomeGuard {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl EmergencyHomeGuard {
-    /// Creates a fresh guard with no shift keys held.
+    /// Creates a guard with the default emergency configuration (`Esc` x3 within
+    /// 600 ms, plus mouse Left+Right 2 s hold).
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
+        Self::from_config(&EmergencyConfig::default())
+    }
+
+    /// Creates a guard configured from [`EmergencyConfig`].
+    #[must_use]
+    pub fn from_config(cfg: &EmergencyConfig) -> Self {
+        let count = (cfg.count as usize).clamp(1, MAX_EMERGENCY_COUNT as usize);
+        let window = Duration::from_millis(cfg.window_ms.max(1));
         Self {
-            left_shift_held: false,
-            right_shift_held: false,
+            left_held: false,
+            right_held: false,
+            both_held_since: None,
+            key: cfg.key.code(),
+            required_count: count,
+            window,
+            tap_ring: [None; MAX_EMERGENCY_COUNT as usize],
+            tap_len: 0,
+            last_trigger: None,
         }
     }
 
-    /// Resets held shift tracking when a grab ends.
+    /// Resets transient held-button and tap-sequence state when a grab ends.
     pub fn reset(&mut self) {
-        self.left_shift_held = false;
-        self.right_shift_held = false;
+        self.left_held = false;
+        self.right_held = false;
+        self.both_held_since = None;
+        self.tap_ring = [None; MAX_EMERGENCY_COUNT as usize];
+        self.tap_len = 0;
+        self.last_trigger = None;
+    }
+
+    /// Returns which emergency gesture triggered most recently in this grab
+    /// session, if any.
+    #[must_use]
+    pub const fn last_trigger(&self) -> Option<EmergencyTrigger> {
+        self.last_trigger
+    }
+
+    /// Evaluates a raw [`Event`] at explicit timestamp `now`.
+    pub fn inspect_raw_at(&mut self, event: Event, now: Instant) -> GuardVerdict {
+        match event {
+            Event::Button {
+                code: ButtonCode::LEFT,
+                state,
+            } => {
+                if let Some(since) = self.both_held_since
+                    && now.saturating_duration_since(since) >= MOUSE_EMERGENCY_HOLD
+                {
+                    self.last_trigger = Some(EmergencyTrigger::Mouse);
+                    return GuardVerdict::TriggerHome;
+                }
+                self.left_held = state.is_pressed();
+                self.sync_mouse_hold(now);
+                GuardVerdict::Pass
+            }
+            Event::Button {
+                code: ButtonCode::RIGHT,
+                state,
+            } => {
+                if let Some(since) = self.both_held_since
+                    && now.saturating_duration_since(since) >= MOUSE_EMERGENCY_HOLD
+                {
+                    self.last_trigger = Some(EmergencyTrigger::Mouse);
+                    return GuardVerdict::TriggerHome;
+                }
+                self.right_held = state.is_pressed();
+                self.sync_mouse_hold(now);
+                GuardVerdict::Pass
+            }
+            Event::Key {
+                code,
+                state: KeyState::Press,
+            } => {
+                if code == self.key {
+                    self.record_key_tap(now)
+                } else {
+                    self.tap_len = 0;
+                    GuardVerdict::Pass
+                }
+            }
+            Event::Key {
+                state: KeyState::Release,
+                ..
+            } => GuardVerdict::Pass,
+            _ => GuardVerdict::Pass,
+        }
+    }
+
+    /// Evaluates time-based emergency triggers at explicit timestamp `now`.
+    pub fn on_tick_at(&mut self, now: Instant) -> GuardVerdict {
+        if let Some(since) = self.both_held_since
+            && now.saturating_duration_since(since) >= MOUSE_EMERGENCY_HOLD
+        {
+            self.last_trigger = Some(EmergencyTrigger::Mouse);
+            return GuardVerdict::TriggerHome;
+        }
+        GuardVerdict::Pass
+    }
+
+    /// Returns the next deadline at which the mouse two-button hold will fire.
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.both_held_since
+            .map(|since| since + MOUSE_EMERGENCY_HOLD)
+    }
+
+    fn sync_mouse_hold(&mut self, now: Instant) {
+        if self.left_held && self.right_held {
+            if self.both_held_since.is_none() {
+                self.both_held_since = Some(now);
+            }
+        } else {
+            self.both_held_since = None;
+        }
+    }
+
+    fn record_key_tap(&mut self, now: Instant) -> GuardVerdict {
+        if self.required_count <= 1 {
+            self.tap_len = 0;
+            self.last_trigger = Some(EmergencyTrigger::Keyboard);
+            return GuardVerdict::TriggerHome;
+        }
+
+        // Drop taps outside `self.window` relative to `now`.
+        let mut keep_from = 0usize;
+        while keep_from < self.tap_len {
+            if let Some(ts) = self.tap_ring[keep_from]
+                && now.saturating_duration_since(ts) <= self.window
+            {
+                break;
+            }
+            keep_from += 1;
+        }
+        if keep_from > 0 {
+            let remaining = self.tap_len - keep_from;
+            for i in 0..remaining {
+                self.tap_ring[i] = self.tap_ring[keep_from + i];
+            }
+            for i in remaining..self.tap_len {
+                self.tap_ring[i] = None;
+            }
+            self.tap_len = remaining;
+        }
+
+        if self.tap_len + 1 >= self.required_count {
+            self.tap_len = 0;
+            self.tap_ring = [None; MAX_EMERGENCY_COUNT as usize];
+            self.last_trigger = Some(EmergencyTrigger::Keyboard);
+            return GuardVerdict::TriggerHome;
+        }
+
+        self.tap_ring[self.tap_len] = Some(now);
+        self.tap_len += 1;
+        GuardVerdict::Pass
     }
 }
 
 impl RawGuard for EmergencyHomeGuard {
     fn inspect_raw(&mut self, event: Event) -> GuardVerdict {
-        match event {
-            Event::Key {
-                code: KeyCode::LEFT_SHIFT,
-                state,
-            } => {
-                self.left_shift_held = state.is_pressed();
-                GuardVerdict::Pass
-            }
-            Event::Key {
-                code: KeyCode::RIGHT_SHIFT,
-                state,
-            } => {
-                self.right_shift_held = state.is_pressed();
-                GuardVerdict::Pass
-            }
-            Event::Key {
-                code: KeyCode::ESC,
-                state: KeyState::Press,
-            } if self.left_shift_held && self.right_shift_held => GuardVerdict::TriggerHome,
-            _ => GuardVerdict::Pass,
-        }
+        self.inspect_raw_at(event, Instant::now())
+    }
+
+    fn on_tick(&mut self, now: Instant) -> GuardVerdict {
+        self.on_tick_at(now)
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        Self::next_deadline(self)
     }
 }
 
@@ -292,62 +458,243 @@ mod tests {
     use omniput_remap_engine::{FocusChange, Stage, StageCx};
 
     #[test]
-    fn emergency_guard_requires_both_shifts_and_esc_press() {
+    fn emergency_guard_default_esc_x3_within_window_triggers_and_slower_does_not() {
         let mut guard = EmergencyHomeGuard::new();
+        let t0 = Instant::now();
 
+        // Slow Esc taps (> 600 ms total) must not trigger.
         assert_eq!(
-            guard.inspect_raw(Event::Key {
-                code: KeyCode::ESC,
-                state: KeyState::Press,
-            }),
+            guard.inspect_raw_at(
+                Event::Key {
+                    code: KeyCode::ESC,
+                    state: KeyState::Press,
+                },
+                t0,
+            ),
+            GuardVerdict::Pass
+        );
+        assert_eq!(
+            guard.inspect_raw_at(
+                Event::Key {
+                    code: KeyCode::ESC,
+                    state: KeyState::Release,
+                },
+                t0 + Duration::from_millis(50),
+            ),
+            GuardVerdict::Pass
+        );
+        assert_eq!(
+            guard.inspect_raw_at(
+                Event::Key {
+                    code: KeyCode::ESC,
+                    state: KeyState::Press,
+                },
+                t0 + Duration::from_millis(350),
+            ),
+            GuardVerdict::Pass
+        );
+        assert_eq!(
+            guard.inspect_raw_at(
+                Event::Key {
+                    code: KeyCode::ESC,
+                    state: KeyState::Press,
+                },
+                t0 + Duration::from_millis(650),
+            ),
             GuardVerdict::Pass
         );
 
+        // Quick follow-up within 600 ms of the second tap (350..=900 = 550 ms) triggers!
         assert_eq!(
-            guard.inspect_raw(Event::Key {
-                code: KeyCode::LEFT_SHIFT,
-                state: KeyState::Press,
-            }),
-            GuardVerdict::Pass
-        );
-        assert_eq!(
-            guard.inspect_raw(Event::Key {
-                code: KeyCode::ESC,
-                state: KeyState::Press,
-            }),
-            GuardVerdict::Pass
-        );
-
-        assert_eq!(
-            guard.inspect_raw(Event::Key {
-                code: KeyCode::RIGHT_SHIFT,
-                state: KeyState::Press,
-            }),
-            GuardVerdict::Pass
-        );
-        assert_eq!(
-            guard.inspect_raw(Event::Key {
-                code: KeyCode::ESC,
-                state: KeyState::Press,
-            }),
+            guard.inspect_raw_at(
+                Event::Key {
+                    code: KeyCode::ESC,
+                    state: KeyState::Press,
+                },
+                t0 + Duration::from_millis(900),
+            ),
             GuardVerdict::TriggerHome
         );
+        assert_eq!(guard.last_trigger(), Some(EmergencyTrigger::Keyboard));
 
-        // Releasing one shift disarms the guard.
+        // Legacy LeftShift + RightShift + Esc must NOT trigger anymore.
+        guard.reset();
+        for code in [KeyCode::LEFT_SHIFT, KeyCode::RIGHT_SHIFT, KeyCode::ESC] {
+            assert_eq!(
+                guard.inspect_raw_at(
+                    Event::Key {
+                        code,
+                        state: KeyState::Press,
+                    },
+                    t0,
+                ),
+                GuardVerdict::Pass
+            );
+        }
+    }
+
+    #[test]
+    fn emergency_guard_respects_custom_key_and_count_and_releases_ignore() {
+        let cfg = EmergencyConfig {
+            key: omniput_config::KeyName(KeyCode::F12),
+            count: 2,
+            window_ms: 400,
+        };
+        let mut guard = EmergencyHomeGuard::from_config(&cfg);
+        let t0 = Instant::now();
+
+        // Esc no longer triggers when configured to F12.
+        for i in 0..3 {
+            assert_eq!(
+                guard.inspect_raw_at(
+                    Event::Key {
+                        code: KeyCode::ESC,
+                        state: KeyState::Press,
+                    },
+                    t0 + Duration::from_millis(i * 50),
+                ),
+                GuardVerdict::Pass
+            );
+        }
+
+        // Another key interrupts F12 streak.
         assert_eq!(
-            guard.inspect_raw(Event::Key {
-                code: KeyCode::LEFT_SHIFT,
-                state: KeyState::Release,
-            }),
+            guard.inspect_raw_at(
+                Event::Key {
+                    code: KeyCode::F12,
+                    state: KeyState::Press,
+                },
+                t0 + Duration::from_millis(200),
+            ),
             GuardVerdict::Pass
         );
         assert_eq!(
-            guard.inspect_raw(Event::Key {
-                code: KeyCode::ESC,
-                state: KeyState::Press,
-            }),
+            guard.inspect_raw_at(
+                Event::Key {
+                    code: KeyCode::A,
+                    state: KeyState::Press,
+                },
+                t0 + Duration::from_millis(220),
+            ),
             GuardVerdict::Pass
         );
+        assert_eq!(
+            guard.inspect_raw_at(
+                Event::Key {
+                    code: KeyCode::F12,
+                    state: KeyState::Press,
+                },
+                t0 + Duration::from_millis(250),
+            ),
+            GuardVerdict::Pass
+        );
+        // Releases do not count or break streak.
+        assert_eq!(
+            guard.inspect_raw_at(
+                Event::Key {
+                    code: KeyCode::F12,
+                    state: KeyState::Release,
+                },
+                t0 + Duration::from_millis(280),
+            ),
+            GuardVerdict::Pass
+        );
+        assert_eq!(
+            guard.inspect_raw_at(
+                Event::Key {
+                    code: KeyCode::F12,
+                    state: KeyState::Press,
+                },
+                t0 + Duration::from_millis(350),
+            ),
+            GuardVerdict::TriggerHome
+        );
+        assert_eq!(guard.last_trigger(), Some(EmergencyTrigger::Keyboard));
+    }
+
+    #[test]
+    fn emergency_guard_mouse_two_button_two_second_hold() {
+        let mut guard = EmergencyHomeGuard::new();
+        let t0 = Instant::now();
+
+        // Single button held for 3s does not trigger.
+        assert_eq!(
+            guard.inspect_raw_at(
+                Event::Button {
+                    code: ButtonCode::LEFT,
+                    state: KeyState::Press,
+                },
+                t0,
+            ),
+            GuardVerdict::Pass
+        );
+        assert_eq!(guard.next_deadline(), None);
+        assert_eq!(
+            guard.on_tick_at(t0 + Duration::from_secs(3)),
+            GuardVerdict::Pass
+        );
+
+        // Press RIGHT at t+3s -> deadline at t+5s.
+        assert_eq!(
+            guard.inspect_raw_at(
+                Event::Button {
+                    code: ButtonCode::RIGHT,
+                    state: KeyState::Press,
+                },
+                t0 + Duration::from_secs(3),
+            ),
+            GuardVerdict::Pass
+        );
+        assert_eq!(guard.next_deadline(), Some(t0 + Duration::from_secs(5)));
+
+        // At 1.9s (t+4.9s), does NOT trigger; releasing RIGHT disarms.
+        assert_eq!(
+            guard.on_tick_at(t0 + Duration::from_millis(4900)),
+            GuardVerdict::Pass
+        );
+        assert_eq!(
+            guard.inspect_raw_at(
+                Event::Button {
+                    code: ButtonCode::RIGHT,
+                    state: KeyState::Release,
+                },
+                t0 + Duration::from_millis(4900),
+            ),
+            GuardVerdict::Pass
+        );
+        assert_eq!(guard.next_deadline(), None);
+        assert_eq!(
+            guard.on_tick_at(t0 + Duration::from_secs(6)),
+            GuardVerdict::Pass
+        );
+
+        // Hold both for full 2.0s (even with pointer motion in between) -> triggers!
+        assert_eq!(
+            guard.inspect_raw_at(
+                Event::Button {
+                    code: ButtonCode::RIGHT,
+                    state: KeyState::Press,
+                },
+                t0 + Duration::from_secs(6),
+            ),
+            GuardVerdict::Pass
+        );
+        assert_eq!(
+            guard.inspect_raw_at(
+                Event::PointerMotion { dx: 1, dy: -1 },
+                t0 + Duration::from_millis(7000),
+            ),
+            GuardVerdict::Pass
+        );
+        assert_eq!(
+            guard.on_tick_at(t0 + Duration::from_millis(7900)),
+            GuardVerdict::Pass
+        );
+        assert_eq!(
+            guard.on_tick_at(t0 + Duration::from_secs(8)),
+            GuardVerdict::TriggerHome
+        );
+        assert_eq!(guard.last_trigger(), Some(EmergencyTrigger::Mouse));
     }
 
     #[test]

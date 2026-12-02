@@ -18,7 +18,7 @@ Early workspace: shared protocol (`omniput.input.v1`, `omniput.net.v1`, `omniput
 - **`crates/backend-wayland`**: Wayland / wlroots (Hyprland) synchronous capture and virtual-input emit backend.
 - **`crates/backend-windows`**: Windows low-level hook / Raw Input capture and `SendInput` emit backend.
 - **`crates/ipc`**: Local IPC (`omniput.ipc.v1`) framing, server, and client over user-restricted Unix domain sockets and current-user-DACL Windows named pipes.
-- **`crates/core`**: Core daemon library wiring capture/emit threads, pre-stage Guard (`LeftShift + RightShift + Esc`), focus/layout state machine, group trust and state sync, and hosting the local IPC server (`omniput-ipc`).
+- **`crates/core`**: Core daemon library wiring capture/emit threads, pre-stage Guard (mouse left+right 2 s hold and configurable rapid key presses, default `Esc` x3 within 600 ms), focus/layout state machine, group trust and state sync, and hosting the local IPC server (`omniput-ipc`).
 - **`apps/omniput`**: CLI binary (`daemon`, `status`, `peers`, `pair`, `go`, `home`, `layout`, `remove`, `pointer measure`, `config check`).
 - **`tmtroot`**: Documentation sources exported to Markdown via `just docs`.
 
@@ -30,7 +30,10 @@ Early workspace: shared protocol (`omniput.input.v1`, `omniput.net.v1`, `omniput
 - `omniput pointer measure <pc> [--seconds N]` measures cursor pixels-per-count across input speed buckets (`<0.5`, `0.5-2.0`, `2.0-5.0`, `>=5.0` counts/ms) while driving `<pc>` from this PC over a measuring window (default `10` seconds), excluding edge-clamped moves and reporting whether OS acceleration is applied along with `<pc>`'s screen outputs.
 - **Bidirectional screen-edge crossing**: Moving the cursor across a configured screen edge enters the neighboring PC on its opposite edge at the same relative ratio `[0, 1]`; moving to an outer edge on the controlled PC returns home (placing the local cursor at the matching ratio) or hands off to a third configured PC.
 - **Test-only safety option**: `omniput daemon --max-grab <seconds>` automatically releases any active input grab after `<seconds>` seconds. Use this during initial real-hardware testing.
-- **Emergency escape (Guard)**: While grabbed on any OS, holding `LeftShift + RightShift + Esc` releases the grab immediately before any remap stage runs.
+- **Emergency escapes (Guard)**: While grabbed on any OS, two raw pre-stage escapes release the grab immediately and place the local cursor at the center of its current monitor/output:
+  - **Mouse-only**: Hold the left and right buttons together for 2 seconds.
+  - **Keyboard**: Press `Esc` 3 times quickly (within 600 ms total, presses only; configurable via `emergency: (key: ..., count: ..., window_ms: ...)` in `config.ctmt`).
+- **Automatic & local-takeover return**: Control returns home automatically (centering the local cursor and emitting a typed IPC `FocusReturnedEvent`) when the controlled PC cannot inject (for example, an elevated foreground window on Windows or any emit failure), when a physical input device attached to the controlled PC is used locally, when the target shuts down, or after 2 seconds of peer silence.
 - **Hyprland local switching**: Unprivileged Wayland layer-shell does not observe keystrokes while focus is local, so bind local switching shortcuts in `hyprland.conf` to call `omniput go` / `omniput home`:
 
 ```conf

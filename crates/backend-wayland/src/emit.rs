@@ -5,7 +5,7 @@ use std::os::unix::io::AsFd;
 use std::sync::Arc;
 use std::time::Instant;
 
-use omniput_backend::{Edge, EmitBackend, PointerMeasureTap};
+use omniput_backend::{Edge, EmitAlertSink, EmitBackend, PointerMeasureTap};
 use omniput_proto::{ButtonCode, Event, KeyState};
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
@@ -18,7 +18,9 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 };
 
 use crate::error::WaylandError;
-use crate::hyprland::{HyprlandIpcClient, HyprlandMeasureThread};
+use crate::hyprland::{
+    EmitMotionTap, HyprlandDivergenceThread, HyprlandIpcClient, HyprlandMeasureThread,
+};
 use crate::keymap::{XkbTracker, create_keymap_memfd, read_keymap_fd};
 use crate::math::{
     EvdevBitset, OutputGeometry, ScrollEmitAccumulator, virtual_pointer_edge_coords,
@@ -71,6 +73,9 @@ pub struct WaylandEmitBackend {
     start: Instant,
     measure_tap: Option<Arc<PointerMeasureTap>>,
     hypr_measure: Option<HyprlandMeasureThread>,
+    motion_tap: Arc<EmitMotionTap>,
+    alert_sink: Option<EmitAlertSink>,
+    hypr_divergence: Option<HyprlandDivergenceThread>,
 }
 
 impl WaylandEmitBackend {
@@ -149,6 +154,9 @@ impl WaylandEmitBackend {
             start: Instant::now(),
             measure_tap: None,
             hypr_measure: None,
+            motion_tap: Arc::new(EmitMotionTap::new()),
+            alert_sink: None,
+            hypr_divergence: None,
         })
     }
 
@@ -173,6 +181,9 @@ impl WaylandEmitBackend {
 
 impl Drop for WaylandEmitBackend {
     fn drop(&mut self) {
+        if let Some(mut d) = self.hypr_divergence.take() {
+            d.stop_and_join();
+        }
         if let Some(mut m) = self.hypr_measure.take() {
             m.stop_and_join();
         }
@@ -193,6 +204,7 @@ impl EmitBackend for WaylandEmitBackend {
     type Error = WaylandError;
 
     fn place_cursor(&mut self, edge: Edge, position: f64) -> Result<(), Self::Error> {
+        self.motion_tap.record_place_reset();
         self.sync_pending_events()?;
         let geometries: Vec<OutputGeometry> =
             self.state.outputs.iter().map(|o| o.geometry).collect();
@@ -243,6 +255,7 @@ impl EmitBackend for WaylandEmitBackend {
             }
             Event::PointerMotion { dx, dy } => {
                 if dx != 0 || dy != 0 {
+                    self.motion_tap.record_motion(dx, dy);
                     self.virtual_pointer
                         .motion(time, f64::from(dx), f64::from(dy));
                     self.virtual_pointer.frame();
@@ -324,6 +337,26 @@ impl EmitBackend for WaylandEmitBackend {
             && let Ok(thread) = HyprlandMeasureThread::spawn(client, Arc::clone(tap))
         {
             self.hypr_measure = Some(thread);
+        }
+    }
+
+    fn set_alert_sink(&mut self, sink: Option<EmitAlertSink>) {
+        self.alert_sink = sink;
+    }
+
+    fn set_controlled_mode(&mut self, controlled: bool) {
+        if let Some(mut prev) = self.hypr_divergence.take() {
+            prev.stop_and_join();
+        }
+        if controlled
+            && let (Some(sink), Some(client)) = (&self.alert_sink, HyprlandIpcClient::from_env())
+            && let Ok(thread) = HyprlandDivergenceThread::spawn(
+                client,
+                Arc::clone(&self.motion_tap),
+                Arc::clone(sink),
+            )
+        {
+            self.hypr_divergence = Some(thread);
         }
     }
 }

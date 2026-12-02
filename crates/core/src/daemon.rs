@@ -11,28 +11,31 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use omniput_backend::{
-    CaptureBackend, ControlledState, Edge, EdgeMonitor, EmitBackend, EnvironmentReaderWaker,
-    ExitReason, GrabControl, IdleEvent, PointerEnvironment, PointerEnvironmentReader,
-    PointerMeasureReport, PointerMeasureTap, run_guarded_with_release_hint,
+    CannotInjectReason, CaptureBackend, ControlledState, Edge, EdgeMonitor, EmitAlert, EmitBackend,
+    EnvironmentReaderWaker, ExitReason, GrabControl, IdleEvent, PointerEnvironment,
+    PointerEnvironmentReader, PointerMeasureReport, PointerMeasureTap, ReleaseCursorHint,
+    run_guarded_with_release_hint,
 };
 use omniput_config::{
-    GroupInfo, LayoutAdjacency, LayoutAxis, LayoutDirection, LayoutRelation, ManagedState,
-    TrustMode, TrustScope, UserConfig, default_managed_state_path, default_user_config_path,
+    EmergencyConfig, GroupInfo, LayoutAdjacency, LayoutAxis, LayoutDirection, LayoutRelation,
+    ManagedState, TrustMode, TrustScope, UserConfig, default_managed_state_path,
+    default_user_config_path,
 };
 use omniput_net::discovery::DiscoveryEvent;
 use omniput_net::{
     DisconnectKind, DiscoveredPeer, EvdevBitset, Fingerprint, MdnsDiscovery, NetConfig, NetEdge,
-    NetError, NetEvent, NetNode, PAIRING_WINDOW_DURATION, PairingFailure, PairingId,
-    PairingReplacement, SendScratch, ServiceAdvertisement, TrustStore, default_trust_store_path,
-    derive_group_id,
+    NetError, NetEvent, NetFocusReturnReason, NetNode, PAIRING_WINDOW_DURATION, PairingFailure,
+    PairingId, PairingReplacement, SendScratch, ServiceAdvertisement, TrustStore,
+    default_trust_store_path, derive_group_id,
 };
 use omniput_proto::ipc_wire::ipc::{
     self, AcceptPairingResponse, DaemonResponse, DaemonStoppingEvent, DiscoveredPeerInfo,
     DuplicateMemberCandidate, DuplicateNameWarning, ErrorCode, ErrorResponse, FocusChangedEvent,
-    FocusKind, FocusState, GroupMemberJoinedEvent, GroupMemberRemovedEvent, GroupNotice, IpcEvent,
-    LayoutChangedEvent, ListPeersResponse, OkResponse, PairingFailedEvent, PairingRequestedEvent,
-    PairingSucceededEvent, PeerChangedEvent, PeerStatus, SetLayoutResponse, StartPairingResponse,
-    StatusResponse, SubscribeResponse, TargetCandidate, client_message, daemon_response, ipc_event,
+    FocusKind, FocusReturnReason, FocusReturnedEvent, FocusState, GroupMemberJoinedEvent,
+    GroupMemberRemovedEvent, GroupNotice, IpcEvent, LayoutChangedEvent, ListPeersResponse,
+    OkResponse, PairingFailedEvent, PairingRequestedEvent, PairingSucceededEvent, PeerChangedEvent,
+    PeerStatus, SetLayoutResponse, StartPairingResponse, StatusResponse, SubscribeResponse,
+    TargetCandidate, client_message, daemon_response, ipc_event,
 };
 use omniput_proto::net_wire::net::{GroupStateSync, NetPointerSettings, PointerMeasureResult};
 use omniput_proto::{Event, KeyCode, KeyState};
@@ -40,7 +43,8 @@ use omniput_remap_engine::{FocusChange, Stage, StageChain, StageCx};
 use thiserror::Error;
 
 use crate::pipeline::{
-    EmergencyHomeGuard, HotkeyAction, HotkeyDetector, HotkeyOutcome, load_stage_chains,
+    EmergencyHomeGuard, EmergencyTrigger, HotkeyAction, HotkeyDetector, HotkeyOutcome,
+    load_stage_chains,
 };
 use crate::pointer::{
     MeasureWorkerParams, net_result_to_ipc_response, net_settings_to_ipc, pointer_env_to_ipc,
@@ -166,6 +170,13 @@ impl DaemonConfig {
 
 const ALL_OUTER_EDGES: [Edge; 4] = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom];
 
+#[derive(Debug, Clone)]
+pub(crate) struct FocusReturnInfo {
+    pub reason: FocusReturnReason,
+    pub detail: String,
+    pub centered_cursor: bool,
+}
+
 pub(crate) enum CoreMsg {
     Net(NetEvent),
     Discovery(DiscoveryEvent),
@@ -173,6 +184,7 @@ pub(crate) enum CoreMsg {
     CaptureFocusChanged {
         focus: FocusTarget,
         seq: u64,
+        return_info: Option<FocusReturnInfo>,
     },
     CaptureControlledReady {
         seq: u64,
@@ -180,6 +192,11 @@ pub(crate) enum CoreMsg {
     ControlledEdgeHit {
         edge: Edge,
         position: f64,
+    },
+    ControlledLocalTakeover,
+    ControlledCannotInject {
+        reason: CannotInjectReason,
+        detail: String,
     },
     LocalPointerEnv(PointerEnvironment),
     PointerMeasureCompleted {
@@ -192,6 +209,7 @@ pub(crate) enum CoreMsg {
 }
 
 pub(crate) enum EmitCmd {
+    SetControlled(bool),
     PlaceCursor { edge: Edge, position: f64 },
     Input(Event),
     ReleaseAll,
@@ -241,7 +259,8 @@ struct CaptureSharedState {
     desired_focus: FocusTarget,
     desired_seq: u64,
     entry_hint: Option<(Edge, f64)>,
-    release_hint: Option<(Edge, f64)>,
+    release_hint: Option<ReleaseCursorHint>,
+    return_info: Option<(u64, FocusReturnInfo)>,
     controlled_seq: u64,
     controlled_entry_edge: Option<Edge>,
     routes: CaptureRoutes,
@@ -389,10 +408,18 @@ impl CoreDaemon {
         let (emit_tx, emit_rx) = mpsc::channel::<EmitCmd>();
         let (emit_ready_tx, emit_ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let emit_tap = Arc::clone(&measure_tap);
+        let emit_core_tx = core_tx.clone();
         let emit_thread = thread::Builder::new()
             .name("omniput-core-emit".to_string())
             .spawn(move || {
-                run_emit_thread(make_emit, target_chain, emit_rx, emit_tap, emit_ready_tx);
+                run_emit_thread(
+                    make_emit,
+                    target_chain,
+                    emit_rx,
+                    emit_tap,
+                    emit_core_tx,
+                    emit_ready_tx,
+                );
             })?;
 
         match emit_ready_rx.recv() {
@@ -426,6 +453,7 @@ impl CoreDaemon {
                 desired_seq: 0,
                 entry_hint: None,
                 release_hint: None,
+                return_info: None,
                 controlled_seq: 0,
                 controlled_entry_edge: None,
                 routes: initial_routes,
@@ -438,6 +466,7 @@ impl CoreDaemon {
         let cap_net = Arc::clone(&net_node);
         let cap_core_tx = core_tx.clone();
         let hotkey_cfg = config.user_config.hotkeys.clone();
+        let emergency_cfg = config.user_config.emergency.clone();
         let max_grab = config.max_grab;
         let idle_step = config.idle_dispatch_step;
         let grab_step = config.grab_dispatch_step;
@@ -449,6 +478,7 @@ impl CoreDaemon {
                     make_capture,
                     source_chain,
                     HotkeyDetector::from_config(&hotkey_cfg),
+                    emergency_cfg,
                     cap_ctrl_clone,
                     cap_net,
                     cap_core_tx,
@@ -835,6 +865,23 @@ impl ControlLoop {
                             .send_response(error_resp(pending.req_id, "daemon shutting down"));
                     }
                     self.stop_active_local_measure();
+                    if let FocusTarget::Remote { peer_fp, peer_name } = self.current_focus.clone() {
+                        self.current_focus = FocusTarget::Local;
+                        self.emit_return_telemetry(
+                            &peer_fp,
+                            &peer_name,
+                            &FocusReturnInfo {
+                                reason: FocusReturnReason::DaemonShutdown,
+                                detail: "daemon shutting down".to_string(),
+                                centered_cursor: true,
+                            },
+                        );
+                        self.broadcast_event(&IpcEvent {
+                            kind: Some(ipc_event::Kind::FocusChanged(FocusChangedEvent {
+                                focus: Some(focus_to_proto(&FocusTarget::Local)),
+                            })),
+                        });
+                    }
                     self.broadcast_event(&IpcEvent {
                         kind: Some(ipc_event::Kind::DaemonStopping(DaemonStoppingEvent {})),
                     });
@@ -844,8 +891,18 @@ impl ControlLoop {
                 CoreMsg::Net(ev) => self.handle_net_event(ev),
                 CoreMsg::Discovery(ev) => self.handle_discovery_event(ev),
                 CoreMsg::Ipc(req) => self.handle_ipc_request(req),
-                CoreMsg::CaptureFocusChanged { focus, seq } => {
+                CoreMsg::CaptureFocusChanged {
+                    focus,
+                    seq,
+                    return_info,
+                } => {
                     if seq >= self.focus_seq && focus != self.current_focus {
+                        let prev_remote = match &self.current_focus {
+                            FocusTarget::Remote { peer_fp, peer_name } => {
+                                Some((*peer_fp, peer_name.clone()))
+                            }
+                            FocusTarget::Local => None,
+                        };
                         self.focus_seq = seq;
                         self.current_focus = focus.clone();
                         // Release any held target-side keys on focus transition.
@@ -855,6 +912,16 @@ impl ControlLoop {
                                 focus: Some(focus_to_proto(&focus)),
                             })),
                         });
+                        if focus == FocusTarget::Local
+                            && let Some((peer_fp, peer_name)) = prev_remote
+                        {
+                            let info = return_info.unwrap_or(FocusReturnInfo {
+                                reason: FocusReturnReason::Unspecified,
+                                detail: String::new(),
+                                centered_cursor: false,
+                            });
+                            self.emit_return_telemetry(&peer_fp, &peer_name, &info);
+                        }
                     }
                 }
                 CoreMsg::CaptureControlledReady { seq } => {
@@ -875,6 +942,34 @@ impl ControlLoop {
                             edge_to_net(edge),
                             position,
                         );
+                    }
+                }
+                CoreMsg::ControlledLocalTakeover => {
+                    if let Some(controller_fp) = self.controlled_by {
+                        let name = self.peer_name_for_fp(&controller_fp);
+                        let _ = self
+                            .net_node
+                            .send_focus_return(&controller_fp, NetFocusReturnReason::LocalTakeover);
+                        eprintln!(
+                            "omniput-core: local input takeover detected while controlled by `{name}`; releasing control"
+                        );
+                        self.exit_controlled_mode();
+                    }
+                }
+                CoreMsg::ControlledCannotInject { reason, detail } => {
+                    if let Some(controller_fp) = self.controlled_by {
+                        let name = self.peer_name_for_fp(&controller_fp);
+                        let net_reason = match reason {
+                            CannotInjectReason::HigherIntegrityForeground => {
+                                NetFocusReturnReason::HigherIntegrityForeground
+                            }
+                            CannotInjectReason::EmitFailed => NetFocusReturnReason::EmitFailed,
+                        };
+                        let _ = self.net_node.send_focus_return(&controller_fp, net_reason);
+                        eprintln!(
+                            "omniput-core: cannot inject input while controlled by `{name}` ({reason:?}: {detail}); releasing control"
+                        );
+                        self.exit_controlled_mode();
                     }
                 }
                 CoreMsg::LocalPointerEnv(env) => {
@@ -994,7 +1089,12 @@ impl ControlLoop {
                 }
                 if matches!(&self.current_focus, FocusTarget::Remote { peer_fp, .. } if *peer_fp == peer)
                 {
-                    self.request_capture_focus(FocusTarget::Local, None);
+                    self.request_return_to_local(
+                        FocusReturnReason::PeerTimeout,
+                        "peer silent past liveness timeout".to_string(),
+                        Some(ReleaseCursorHint::Center),
+                        None,
+                    );
                 }
                 self.refresh_capture_routes();
                 let name = self.peer_name_for_fp(&peer);
@@ -1025,7 +1125,18 @@ impl ControlLoop {
                 }
                 if matches!(&self.current_focus, FocusTarget::Remote { peer_fp, .. } if *peer_fp == peer)
                 {
-                    self.request_capture_focus(FocusTarget::Local, None);
+                    let ret_reason = match kind {
+                        DisconnectKind::Shutdown => FocusReturnReason::TargetShutdown,
+                        DisconnectKind::Removed
+                        | DisconnectKind::Explicit
+                        | DisconnectKind::Error => FocusReturnReason::TargetDisconnected,
+                    };
+                    self.request_return_to_local(
+                        ret_reason,
+                        reason.clone(),
+                        Some(ReleaseCursorHint::Center),
+                        None,
+                    );
                 }
                 if kind == DisconnectKind::Removed {
                     self.handle_self_removed_by(peer, &reason);
@@ -1128,6 +1239,35 @@ impl ControlLoop {
                 position,
             } => {
                 self.handle_edge_reached(peer, net_to_edge(edge), position);
+            }
+            NetEvent::FocusReturnReceived { peer, reason } => {
+                if matches!(&self.current_focus, FocusTarget::Remote { peer_fp, .. } if *peer_fp == peer)
+                {
+                    let (ipc_reason, detail) = match reason {
+                        NetFocusReturnReason::HigherIntegrityForeground => (
+                            FocusReturnReason::TargetHigherIntegrity,
+                            "target foreground window has higher integrity level".to_string(),
+                        ),
+                        NetFocusReturnReason::EmitFailed => (
+                            FocusReturnReason::TargetEmitFailed,
+                            "target emit backend failed to inject input".to_string(),
+                        ),
+                        NetFocusReturnReason::LocalTakeover => (
+                            FocusReturnReason::TargetLocalTakeover,
+                            "local input device used on controlled PC".to_string(),
+                        ),
+                        NetFocusReturnReason::Unspecified => (
+                            FocusReturnReason::TargetDisconnected,
+                            "target requested return".to_string(),
+                        ),
+                    };
+                    self.request_return_to_local(
+                        ipc_reason,
+                        detail,
+                        Some(ReleaseCursorHint::Center),
+                        None,
+                    );
+                }
             }
             NetEvent::PointerSettingsReceived { peer, settings } => {
                 self.peer_pointer_settings.insert(peer, settings);
@@ -1323,7 +1463,12 @@ impl ControlLoop {
                     }
                 };
                 if peer.is_local {
-                    self.request_capture_focus(FocusTarget::Local, Some((req_id, client)));
+                    self.request_return_to_local(
+                        FocusReturnReason::CliOrIpc,
+                        "requested via local IPC".to_string(),
+                        None,
+                        Some((req_id, client)),
+                    );
                     return;
                 }
                 if self.net_node.is_peer_connected(&peer.fingerprint) {
@@ -1348,7 +1493,12 @@ impl ControlLoop {
                 }
             }
             client_message::Kind::GoHome(_) => {
-                self.request_capture_focus(FocusTarget::Local, Some((req_id, client)));
+                self.request_return_to_local(
+                    FocusReturnReason::CliOrIpc,
+                    "requested via local IPC".to_string(),
+                    None,
+                    Some((req_id, client)),
+                );
             }
             client_message::Kind::SetLayout(msg) => {
                 let Some(rel) = proto_to_layout_relation(msg.relation) else {
@@ -1445,7 +1595,12 @@ impl ControlLoop {
                             &self.current_focus,
                             FocusTarget::Remote { peer_fp, .. } if *peer_fp == peer.fingerprint
                         ) {
-                            self.request_capture_focus(FocusTarget::Local, None);
+                            self.request_return_to_local(
+                                FocusReturnReason::TargetDisconnected,
+                                "peer removed from group".to_string(),
+                                Some(ReleaseCursorHint::Center),
+                                None,
+                            );
                         }
                         self.refresh_capture_routes();
                         removed_peer_info = Some((peer.fingerprint, peer.name));
@@ -1579,14 +1734,36 @@ impl ControlLoop {
     }
 
     fn request_capture_focus(&mut self, target: FocusTarget, ack: Option<(u64, ClientHandle)>) {
-        self.request_capture_focus_with_hints(target, None, None, ack);
+        self.request_capture_focus_with_hints(target, None, None, None, ack);
+    }
+
+    fn request_return_to_local(
+        &mut self,
+        reason: FocusReturnReason,
+        detail: String,
+        release_hint: Option<ReleaseCursorHint>,
+        ack: Option<(u64, ClientHandle)>,
+    ) {
+        let centered_cursor = matches!(release_hint, Some(ReleaseCursorHint::Center));
+        self.request_capture_focus_with_hints(
+            FocusTarget::Local,
+            None,
+            release_hint,
+            Some(FocusReturnInfo {
+                reason,
+                detail,
+                centered_cursor,
+            }),
+            ack,
+        );
     }
 
     fn request_capture_focus_with_hints(
         &mut self,
         target: FocusTarget,
         entry_hint: Option<(Edge, f64)>,
-        release_hint: Option<(Edge, f64)>,
+        release_hint: Option<ReleaseCursorHint>,
+        return_info: Option<FocusReturnInfo>,
         ack: Option<(u64, ClientHandle)>,
     ) {
         let mut guard = self.capture_ctrl.state.lock().unwrap();
@@ -1595,6 +1772,7 @@ impl ControlLoop {
         guard.desired_focus = target;
         guard.entry_hint = entry_hint;
         guard.release_hint = release_hint;
+        guard.return_info = return_info.map(|info| (seq, info));
         if let Some((req_id, client)) = ack {
             if let Some((_, prev_req, prev_client)) = guard.pending_client_ack.take() {
                 prev_client
@@ -1606,6 +1784,32 @@ impl ControlLoop {
         self.capture_ctrl.dirty.store(true, Ordering::Release);
     }
 
+    fn emit_return_telemetry(
+        &mut self,
+        from_peer_fp: &Fingerprint,
+        from_peer_name: &str,
+        info: &FocusReturnInfo,
+    ) {
+        let label = focus_return_reason_label(info.reason);
+        if info.detail.is_empty() {
+            eprintln!("omniput-core: focus returned home from `{from_peer_name}` ({label})");
+        } else {
+            eprintln!(
+                "omniput-core: focus returned home from `{from_peer_name}` ({label}): {}",
+                info.detail
+            );
+        }
+        self.broadcast_event(&IpcEvent {
+            kind: Some(ipc_event::Kind::FocusReturned(FocusReturnedEvent {
+                from_peer_name: from_peer_name.to_string(),
+                from_peer_fingerprint: from_peer_fp.to_hex(),
+                reason: info.reason as i32,
+                detail: info.detail.clone(),
+                centered_cursor: info.centered_cursor,
+            })),
+        });
+    }
+
     fn enter_controlled_mode(&mut self, peer: Fingerprint, exit_edge: Option<Edge>, position: f64) {
         if self.controlled_by.is_some_and(|p| p != peer)
             || self.active_remote_sender.is_some_and(|p| p != peer)
@@ -1615,6 +1819,7 @@ impl ControlLoop {
         self.controlled_by = Some(peer);
         self.active_remote_sender = Some(peer);
         self.pending_controlled_inputs.clear();
+        let _ = self.emit_tx.send(EmitCmd::SetControlled(true));
 
         let entry_edge = exit_edge.map(Edge::opposite);
         self.capture_ctrl.controlled.store(true, Ordering::Release);
@@ -1624,6 +1829,7 @@ impl ControlLoop {
             guard.desired_focus = FocusTarget::Local;
             guard.entry_hint = None;
             guard.release_hint = None;
+            guard.return_info = None;
             self.controlled_seq += 1;
             guard.controlled_seq = self.controlled_seq;
             guard.controlled_entry_edge = entry_edge;
@@ -1639,6 +1845,7 @@ impl ControlLoop {
         self.pending_controlled_place = None;
         self.pending_controlled_inputs.clear();
         self.active_remote_sender = None;
+        let _ = self.emit_tx.send(EmitCmd::SetControlled(false));
         let _ = self.emit_tx.send(EmitCmd::ReleaseAll);
 
         self.capture_ctrl.controlled.store(false, Ordering::Release);
@@ -1670,10 +1877,13 @@ impl ControlLoop {
 
         if neighbor_name == self.local_name {
             let return_edge = edge.opposite();
-            self.request_capture_focus_with_hints(
-                FocusTarget::Local,
-                None,
-                Some((return_edge, position)),
+            self.request_return_to_local(
+                FocusReturnReason::EdgeCrossing,
+                String::new(),
+                Some(ReleaseCursorHint::Edge {
+                    edge: return_edge,
+                    position,
+                }),
                 None,
             );
             return;
@@ -1696,6 +1906,7 @@ impl ControlLoop {
                     peer_name: next_peer.name,
                 },
                 Some((edge, position)),
+                None,
                 None,
                 None,
             );
@@ -2095,7 +2306,12 @@ impl ControlLoop {
                 &self.current_focus,
                 FocusTarget::Remote { peer_fp, .. } if *peer_fp == old.fingerprint
             ) {
-                self.request_capture_focus(FocusTarget::Local, None);
+                self.request_return_to_local(
+                    FocusReturnReason::TargetDisconnected,
+                    "peer replaced by new pairing".to_string(),
+                    Some(ReleaseCursorHint::Center),
+                    None,
+                );
             }
             let message = format!(
                 "PC `{}` removed from group by `{}` (replaced by new pairing)",
@@ -2328,7 +2544,12 @@ impl ControlLoop {
                     &self.current_focus,
                     FocusTarget::Remote { peer_fp, .. } if *peer_fp == fp
                 ) {
-                    self.request_capture_focus(FocusTarget::Local, None);
+                    self.request_return_to_local(
+                        FocusReturnReason::TargetDisconnected,
+                        "peer removed from group".to_string(),
+                        Some(ReleaseCursorHint::Center),
+                        None,
+                    );
                 }
                 let message = format!("PC `{name}` removed from group");
                 eprintln!("omniput-core: {message}");
@@ -2692,6 +2913,7 @@ fn run_capture_thread<C, CF>(
     make_capture: CF,
     mut source_chain: StageChain,
     mut hotkey: HotkeyDetector,
+    emergency_cfg: EmergencyConfig,
     ctrl: Arc<SharedCaptureCtrl>,
     net_node: Arc<NetNode>,
     core_tx: mpsc::Sender<CoreMsg>,
@@ -2716,7 +2938,7 @@ fn run_capture_thread<C, CF>(
     };
     let _ = ready_tx.send(Ok(()));
 
-    let mut guard = EmergencyHomeGuard::new();
+    let mut guard = EmergencyHomeGuard::from_config(&emergency_cfg);
     let mut scratch = SendScratch::new();
     let mut stage_cx = StageCx::new();
     let mut sent_keys = EvdevBitset::new();
@@ -2726,6 +2948,7 @@ fn run_capture_thread<C, CF>(
     let mut last_seq;
     let mut desired_focus;
     let mut initial_entry_hint: Option<(Edge, f64)> = None;
+    let mut pending_return_info: Option<FocusReturnInfo> = None;
     let mut last_controlled = false;
     let mut last_controlled_seq;
     {
@@ -2747,6 +2970,10 @@ fn run_capture_thread<C, CF>(
                 last_seq = g.desired_seq;
                 desired_focus = g.desired_focus.clone();
                 initial_entry_hint = g.entry_hint.take();
+                pending_return_info = g
+                    .return_info
+                    .take()
+                    .and_then(|(s, info)| (s == last_seq).then_some(info));
             }
             let next_controlled = ctrl.controlled.load(Ordering::Acquire);
             let mut controlled_entry = None;
@@ -2781,7 +3008,28 @@ fn run_capture_thread<C, CF>(
                     });
                 }
                 if let Some(c_seq) = ack_controlled_seq {
-                    let _ = core_tx.send(CoreMsg::CaptureControlledReady { seq: c_seq });
+                    // Drain any immediate grant-time check (e.g. elevated foreground on Windows)
+                    // before confirming readiness to place the cursor.
+                    let mut blocked_at_grant = false;
+                    let _ = backend.dispatch_idle(Some(Duration::ZERO), &mut |ev| match ev {
+                        IdleEvent::LocalTakeover => {
+                            blocked_at_grant = true;
+                            let _ = core_tx.send(CoreMsg::ControlledLocalTakeover);
+                            ControlFlow::Break(())
+                        }
+                        IdleEvent::CannotInject(reason) => {
+                            blocked_at_grant = true;
+                            let _ = core_tx.send(CoreMsg::ControlledCannotInject {
+                                reason,
+                                detail: "blocked at moment control was granted".to_string(),
+                            });
+                            ControlFlow::Break(())
+                        }
+                        IdleEvent::EdgeHit(_) | IdleEvent::Key(_) => ControlFlow::Continue(()),
+                    });
+                    if !blocked_at_grant {
+                        let _ = core_tx.send(CoreMsg::CaptureControlledReady { seq: c_seq });
+                    }
                 }
             } else {
                 if last_controlled {
@@ -2808,6 +3056,8 @@ fn run_capture_thread<C, CF>(
 
         if target_to_grab.is_none() {
             let mut hit_to_report: Option<(Edge, f64)> = None;
+            let mut local_takeover = false;
+            let mut cannot_inject: Option<CannotInjectReason> = None;
             let _ = backend.dispatch_idle(Some(idle_step), &mut |ev| {
                 if ctrl.shutdown.load(Ordering::Acquire) {
                     return ControlFlow::Break(());
@@ -2826,6 +3076,10 @@ fn run_capture_thread<C, CF>(
                         if let Some(hint) = g.entry_hint.take() {
                             initial_entry_hint = Some(hint);
                         }
+                        pending_return_info = g
+                            .return_info
+                            .take()
+                            .and_then(|(s, info)| (s == last_seq).then_some(info));
                     }
                     if desired_focus == FocusTarget::Local
                         && let Some((ack_seq, req_id, client)) = g.pending_client_ack.take()
@@ -2863,6 +3117,18 @@ fn run_capture_thread<C, CF>(
                             return ControlFlow::Break(());
                         }
                     }
+                    IdleEvent::LocalTakeover => {
+                        if ctrl.controlled.load(Ordering::Acquire) {
+                            local_takeover = true;
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    IdleEvent::CannotInject(reason) => {
+                        if ctrl.controlled.load(Ordering::Acquire) {
+                            cannot_inject = Some(reason);
+                            return ControlFlow::Break(());
+                        }
+                    }
                 }
                 if dirty_now || ctrl.dirty.load(Ordering::Acquire) {
                     ControlFlow::Break(())
@@ -2870,7 +3136,14 @@ fn run_capture_thread<C, CF>(
                     ControlFlow::Continue(())
                 }
             });
-            if let Some((edge, position)) = hit_to_report {
+            if let Some(reason) = cannot_inject {
+                let _ = core_tx.send(CoreMsg::ControlledCannotInject {
+                    reason,
+                    detail: "foreground window has higher integrity level".to_string(),
+                });
+            } else if local_takeover {
+                let _ = core_tx.send(CoreMsg::ControlledLocalTakeover);
+            } else if let Some((edge, position)) = hit_to_report {
                 let _ = core_tx.send(CoreMsg::ControlledEdgeHit { edge, position });
             }
         }
@@ -2882,6 +3155,7 @@ fn run_capture_thread<C, CF>(
             continue;
         };
         let entry_hint = initial_entry_hint.take();
+        pending_return_info = None;
 
         // Ensure target peer is still connected before acquiring exclusive grab.
         if !routes.connected_fps.contains(&initial_fp) {
@@ -2901,6 +3175,7 @@ fn run_capture_thread<C, CF>(
             active_name: String,
             announced_grab: bool,
             send_failed: bool,
+            local_return: Option<FocusReturnInfo>,
             focus_gen: &'a mut u64,
             last_seq: &'a mut u64,
             last_controlled_seq: u64,
@@ -2947,6 +3222,7 @@ fn run_capture_thread<C, CF>(
                         peer_name: self.active_name.clone(),
                     },
                     seq: *self.focus_gen,
+                    return_info: None,
                 });
             }
 
@@ -2976,6 +3252,7 @@ fn run_capture_thread<C, CF>(
             active_name: initial_name,
             announced_grab: false,
             send_failed: false,
+            local_return: None,
             focus_gen: &mut focus_gen,
             last_seq: &mut last_seq,
             last_controlled_seq,
@@ -2998,6 +3275,11 @@ fn run_capture_thread<C, CF>(
         let loop_cell = std::cell::RefCell::new(loop_state);
 
         let grab_res = if !pre_send_ok {
+            loop_cell.borrow_mut().local_return = Some(FocusReturnInfo {
+                reason: FocusReturnReason::CaptureFailed,
+                detail: "failed to forward focus-gained input".to_string(),
+                centered_cursor: true,
+            });
             Ok(ExitReason::Stopped)
         } else {
             run_guarded_with_release_hint(
@@ -3019,7 +3301,11 @@ fn run_capture_thread<C, CF>(
                                 peer_name: st.active_name.clone(),
                             },
                             seq: *st.focus_gen,
+                            return_info: None,
                         });
+                    }
+                    if ctrl.dirty.load(Ordering::Acquire) {
+                        return Some(Duration::ZERO);
                     }
                     let mut step = grab_step;
                     if let Some(dl) = grab_deadline {
@@ -3031,27 +3317,42 @@ fn run_capture_thread<C, CF>(
                     Some(step)
                 },
                 |now| {
+                    let mut st = loop_cell.borrow_mut();
                     if ctrl.shutdown.load(Ordering::Acquire) {
-                        return GrabControl::Release;
+                        st.local_return = Some(FocusReturnInfo {
+                            reason: FocusReturnReason::DaemonShutdown,
+                            detail: "daemon shutting down".to_string(),
+                            centered_cursor: true,
+                        });
+                        return GrabControl::ReleaseCenter;
                     }
                     if let Some(dl) = grab_deadline
                         && now >= dl
                     {
-                        return GrabControl::Release;
+                        st.local_return = Some(FocusReturnInfo {
+                            reason: FocusReturnReason::MaxGrab,
+                            detail: "--max-grab timeout reached".to_string(),
+                            centered_cursor: true,
+                        });
+                        return GrabControl::ReleaseCenter;
                     }
 
-                    let mut st = loop_cell.borrow_mut();
                     if ctrl.dirty.swap(false, Ordering::AcqRel) {
                         let mut g = ctrl.state.lock().unwrap();
                         *st.routes = g.routes.clone();
                         let seq_changed = g.desired_seq != *st.last_seq;
                         let mut next_entry_hint = None;
                         let mut release_hint = None;
+                        let mut ret_info = None;
                         if seq_changed {
                             *st.last_seq = g.desired_seq;
                             *st.desired_focus = g.desired_focus.clone();
                             next_entry_hint = g.entry_hint.take();
                             release_hint = g.release_hint.take();
+                            ret_info = g
+                                .return_info
+                                .take()
+                                .and_then(|(s, info)| (s == *st.last_seq).then_some(info));
                         }
                         let controlled_changed = g.controlled_seq != st.last_controlled_seq;
                         if let Some((ack_seq, req_id, client)) = g.pending_client_ack.take() {
@@ -3078,9 +3379,13 @@ fn run_capture_thread<C, CF>(
                             let desired = st.desired_focus.clone();
                             match desired {
                                 FocusTarget::Local => {
+                                    st.local_return = ret_info;
                                     return match release_hint {
-                                        Some((edge, position)) => {
+                                        Some(ReleaseCursorHint::Edge { edge, position }) => {
                                             GrabControl::ReleaseAt { edge, position }
+                                        }
+                                        Some(ReleaseCursorHint::Center) => {
+                                            GrabControl::ReleaseCenter
                                         }
                                         None => GrabControl::Release,
                                     };
@@ -3101,7 +3406,12 @@ fn run_capture_thread<C, CF>(
                     }
 
                     if !st.routes.connected_fps.contains(&st.active_fp) {
-                        return GrabControl::Release;
+                        st.local_return = Some(FocusReturnInfo {
+                            reason: FocusReturnReason::TargetDisconnected,
+                            detail: "peer disconnected".to_string(),
+                            centered_cursor: true,
+                        });
+                        return GrabControl::ReleaseCenter;
                     }
 
                     if let Some(dl) = st.source_chain.next_deadline()
@@ -3111,23 +3421,38 @@ fn run_capture_thread<C, CF>(
                         st.stage_cx.clear();
                         st.source_chain.on_tick(now, st.stage_cx);
                         if !st.forward_stage_output(&net_node) {
-                            return GrabControl::Release;
+                            st.local_return = Some(FocusReturnInfo {
+                                reason: FocusReturnReason::CaptureFailed,
+                                detail: "failed to send input to peer".to_string(),
+                                centered_cursor: true,
+                            });
+                            return GrabControl::ReleaseCenter;
                         }
                     }
                     GrabControl::Continue
                 },
                 |raw| {
+                    let mut st = loop_cell.borrow_mut();
+                    let st = &mut *st;
                     if ctrl.shutdown.load(Ordering::Acquire) {
-                        return GrabControl::Release;
+                        st.local_return = Some(FocusReturnInfo {
+                            reason: FocusReturnReason::DaemonShutdown,
+                            detail: "daemon shutting down".to_string(),
+                            centered_cursor: true,
+                        });
+                        return GrabControl::ReleaseCenter;
                     }
                     if let Some(dl) = grab_deadline
                         && Instant::now() >= dl
                     {
-                        return GrabControl::Release;
+                        st.local_return = Some(FocusReturnInfo {
+                            reason: FocusReturnReason::MaxGrab,
+                            detail: "--max-grab timeout reached".to_string(),
+                            centered_cursor: true,
+                        });
+                        return GrabControl::ReleaseCenter;
                     }
 
-                    let mut st = loop_cell.borrow_mut();
-                    let st = &mut *st;
                     st.stage_cx.clear();
                     st.source_chain.on_event(raw, st.stage_cx);
                     let mut idx = 0usize;
@@ -3136,11 +3461,23 @@ fn run_capture_thread<C, CF>(
                         idx += 1;
                         match st.hotkey.on_event(ev) {
                             HotkeyOutcome::Consumed(Some(HotkeyAction::Home)) => {
+                                st.local_return = Some(FocusReturnInfo {
+                                    reason: FocusReturnReason::Hotkey,
+                                    detail: "focus home hotkey".to_string(),
+                                    centered_cursor: false,
+                                });
                                 return GrabControl::Release;
                             }
                             HotkeyOutcome::Consumed(Some(HotkeyAction::Switch(dir))) => {
                                 match st.routes.connected_neighbor_on(&st.active_name, dir) {
-                                    Some(FocusTarget::Local) => return GrabControl::Release,
+                                    Some(FocusTarget::Local) => {
+                                        st.local_return = Some(FocusReturnInfo {
+                                            reason: FocusReturnReason::Hotkey,
+                                            detail: "focus switch hotkey".to_string(),
+                                            centered_cursor: false,
+                                        });
+                                        return GrabControl::Release;
+                                    }
                                     Some(FocusTarget::Remote { peer_fp, peer_name })
                                         if peer_fp != st.active_fp =>
                                     {
@@ -3156,7 +3493,12 @@ fn run_capture_thread<C, CF>(
                                 track_sent_held(ev, st.sent_keys, st.sent_buttons);
                                 if net_node.send_input(&st.active_fp, ev, st.scratch).is_err() {
                                     st.send_failed = true;
-                                    return GrabControl::Release;
+                                    st.local_return = Some(FocusReturnInfo {
+                                        reason: FocusReturnReason::CaptureFailed,
+                                        detail: "failed to send input to peer".to_string(),
+                                        centered_cursor: true,
+                                    });
+                                    return GrabControl::ReleaseCenter;
                                 }
                             }
                         }
@@ -3170,12 +3512,39 @@ fn run_capture_thread<C, CF>(
         let active_fp = final_state.active_fp;
         let announced_grab = final_state.announced_grab;
         let send_failed = final_state.send_failed;
+        let mut final_return_info = final_state.local_return;
 
-        // GrabGuard has already dropped and released the OS grab here.
-        if let Err(err) = &grab_res {
-            let mut g = ctrl.state.lock().unwrap();
-            if let Some((_, req_id, client)) = g.pending_client_ack.take() {
-                client.send_response(error_resp(req_id, &err.to_string()));
+        match &grab_res {
+            Ok(ExitReason::EmergencyHome) => {
+                final_return_info = Some(match guard.last_trigger() {
+                    Some(EmergencyTrigger::Mouse) => FocusReturnInfo {
+                        reason: FocusReturnReason::EmergencyMouse,
+                        detail: "mouse left+right 2s hold".to_string(),
+                        centered_cursor: true,
+                    },
+                    Some(EmergencyTrigger::Keyboard) | None => FocusReturnInfo {
+                        reason: FocusReturnReason::EmergencyKeyboard,
+                        detail: "keyboard emergency sequence".to_string(),
+                        centered_cursor: true,
+                    },
+                });
+            }
+            Ok(ExitReason::Stopped) => {
+                if final_return_info.is_none() {
+                    final_return_info = pending_return_info.take();
+                }
+            }
+            Err(err) => {
+                // GrabGuard has already dropped and released the OS grab here.
+                final_return_info = Some(FocusReturnInfo {
+                    reason: FocusReturnReason::CaptureFailed,
+                    detail: err.to_string(),
+                    centered_cursor: true,
+                });
+                let mut g = ctrl.state.lock().unwrap();
+                if let Some((_, req_id, client)) = g.pending_client_ack.take() {
+                    client.send_response(error_resp(req_id, &err.to_string()));
+                }
             }
         }
 
@@ -3215,6 +3584,7 @@ fn run_capture_thread<C, CF>(
             let _ = core_tx.send(CoreMsg::CaptureFocusChanged {
                 focus: FocusTarget::Local,
                 seq: focus_gen,
+                return_info: final_return_info,
             });
         }
         if !ctrl.controlled.load(Ordering::Acquire) {
@@ -3336,6 +3706,7 @@ fn run_emit_thread<E, EF>(
     mut target_chain: StageChain,
     rx: mpsc::Receiver<EmitCmd>,
     measure_tap: Arc<PointerMeasureTap>,
+    core_tx: mpsc::Sender<CoreMsg>,
     ready_tx: mpsc::SyncSender<Result<(), String>>,
 ) where
     E: EmitBackend + 'static,
@@ -3344,6 +3715,15 @@ fn run_emit_thread<E, EF>(
     let mut emit = match make_emit() {
         Ok(mut b) => {
             b.set_pointer_measure_tap(Some(Arc::clone(&measure_tap)));
+            let alert_tx = core_tx.clone();
+            b.set_alert_sink(Some(Arc::new(move |alert| match alert {
+                EmitAlert::LocalTakeover => {
+                    let _ = alert_tx.send(CoreMsg::ControlledLocalTakeover);
+                }
+                EmitAlert::CannotInject { reason, detail } => {
+                    let _ = alert_tx.send(CoreMsg::ControlledCannotInject { reason, detail });
+                }
+            })));
             b
         }
         Err(err) => {
@@ -3368,10 +3748,14 @@ fn run_emit_thread<E, EF>(
                             if let Event::PointerMotion { dx, dy } = ev {
                                 measure_tap.push_emit_motion(dx, dy);
                             }
-                            if emit.emit(ev).is_err() {
+                            if let Err(err) = emit.emit(ev) {
                                 let _ = emit.release_all();
                                 let mut tmp = StageCx::new();
                                 target_chain.on_focus_change(FocusChange::Lost, &mut tmp);
+                                let _ = core_tx.send(CoreMsg::ControlledCannotInject {
+                                    reason: CannotInjectReason::EmitFailed,
+                                    detail: err.to_string(),
+                                });
                                 break;
                             }
                         }
@@ -3387,9 +3771,18 @@ fn run_emit_thread<E, EF>(
         };
 
         match cmd {
+            EmitCmd::SetControlled(controlled) => {
+                emit.set_controlled_mode(controlled);
+            }
             EmitCmd::PlaceCursor { edge, position } => {
                 measure_tap.push_emit_reset();
-                let _ = emit.place_cursor(edge, position);
+                if let Err(err) = emit.place_cursor(edge, position) {
+                    let _ = emit.release_all();
+                    let _ = core_tx.send(CoreMsg::ControlledCannotInject {
+                        reason: CannotInjectReason::EmitFailed,
+                        detail: err.to_string(),
+                    });
+                }
             }
             EmitCmd::Input(ev) => {
                 stage_cx.clear();
@@ -3398,11 +3791,15 @@ fn run_emit_thread<E, EF>(
                     if let Event::PointerMotion { dx, dy } = out_ev {
                         measure_tap.push_emit_motion(dx, dy);
                     }
-                    if emit.emit(out_ev).is_err() {
-                        // Release all held keys/buttons on any emit error (e.g. Windows UIPI).
+                    if let Err(err) = emit.emit(out_ev) {
+                        // Release all held keys/buttons and notify controller on any emit error.
                         let _ = emit.release_all();
                         let mut tmp = StageCx::new();
                         target_chain.on_focus_change(FocusChange::Lost, &mut tmp);
+                        let _ = core_tx.send(CoreMsg::ControlledCannotInject {
+                            reason: CannotInjectReason::EmitFailed,
+                            detail: err.to_string(),
+                        });
                         break;
                     }
                 }
@@ -3421,11 +3818,32 @@ fn run_emit_thread<E, EF>(
                 let _ = reply.send(());
             }
             EmitCmd::Shutdown => {
+                emit.set_controlled_mode(false);
                 emit.set_pointer_measuring(false);
                 let _ = emit.release_all();
                 break;
             }
         }
+    }
+}
+
+const fn focus_return_reason_label(reason: FocusReturnReason) -> &'static str {
+    match reason {
+        FocusReturnReason::Unspecified => "unspecified",
+        FocusReturnReason::EdgeCrossing => "edge-crossing",
+        FocusReturnReason::EmergencyMouse => "emergency-mouse",
+        FocusReturnReason::EmergencyKeyboard => "emergency-keyboard",
+        FocusReturnReason::Hotkey => "hotkey",
+        FocusReturnReason::CliOrIpc => "cli-or-ipc",
+        FocusReturnReason::PeerTimeout => "peer-timeout",
+        FocusReturnReason::TargetHigherIntegrity => "target-higher-integrity",
+        FocusReturnReason::TargetEmitFailed => "target-emit-failed",
+        FocusReturnReason::TargetLocalTakeover => "target-local-takeover",
+        FocusReturnReason::TargetShutdown => "target-shutdown",
+        FocusReturnReason::TargetDisconnected => "target-disconnected",
+        FocusReturnReason::CaptureFailed => "capture-failed",
+        FocusReturnReason::MaxGrab => "max-grab",
+        FocusReturnReason::DaemonShutdown => "daemon-shutdown",
     }
 }
 

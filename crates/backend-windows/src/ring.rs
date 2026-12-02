@@ -16,6 +16,7 @@ const TAG_MOUSE_WHEEL: u64 = 4;
 const TAG_KEY: u64 = 5;
 const TAG_DISPLAY_CHANGED: u64 = 6;
 const TAG_HOOK_LOST: u64 = 7;
+const TAG_LOCAL_TAKEOVER: u64 = 8;
 
 /// Raw input event produced on the dedicated Windows hook/Raw-Input thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +40,8 @@ pub enum RawHookEvent {
     DisplayChanged,
     /// A low-level hook was silently removed while grabbed.
     HookLost,
+    /// Physical local input occurred while this PC was remotely controlled.
+    LocalTakeover,
 }
 
 impl RawHookEvent {
@@ -69,6 +72,7 @@ impl RawHookEvent {
             }
             Self::DisplayChanged => (TAG_DISPLAY_CHANGED, 0),
             Self::HookLost => (TAG_HOOK_LOST, 0),
+            Self::LocalTakeover => (TAG_LOCAL_TAKEOVER, 0),
         }
     }
 
@@ -116,6 +120,7 @@ impl RawHookEvent {
             }
             TAG_DISPLAY_CHANGED => Some(Self::DisplayChanged),
             TAG_HOOK_LOST => Some(Self::HookLost),
+            TAG_LOCAL_TAKEOVER => Some(Self::LocalTakeover),
             _ => None,
         }
     }

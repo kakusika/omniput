@@ -11,11 +11,12 @@ use std::time::{Duration, Instant};
 use omniput_config::{GroupInfo, TrustMode, TrustScope};
 use omniput_proto::net_wire::net::{
     ControlPacket, Disconnect, DisconnectReason, EdgeReached, EdgeReachedAck, FocusControlAck,
-    FocusEnter, FocusLeave, GroupStateAck, GroupStateSync, HandshakePacket, HandshakePattern,
-    HandshakeReject, NetEdge, NetPointerSettings, PairConflictMember, PairDecision,
-    PairDecisionAck, PairMetadata, PairPrepare, PairPrepareAck, Ping, PointerMeasureResult,
-    PointerMeasureResultAck, PointerMeasureStart, PointerMeasureStartAck, PointerSettingsAck,
-    PointerSettingsUpdate, Pong, RejectReason, control_packet,
+    FocusEnter, FocusLeave, FocusReturn, FocusReturnAck, FocusReturnReason, GroupStateAck,
+    GroupStateSync, HandshakePacket, HandshakePattern, HandshakeReject, NetEdge,
+    NetPointerSettings, PairConflictMember, PairDecision, PairDecisionAck, PairMetadata,
+    PairPrepare, PairPrepareAck, Ping, PointerMeasureResult, PointerMeasureResultAck,
+    PointerMeasureStart, PointerMeasureStartAck, PointerSettingsAck, PointerSettingsUpdate, Pong,
+    RejectReason, control_packet,
 };
 use omniput_proto::wire::input::{Ack, HeldStateSnapshot, InputEvent, InputPacket, input_packet};
 use omniput_proto::{
@@ -137,6 +138,11 @@ pub enum NetEvent {
         edge: NetEdge,
         position: f64,
     },
+    /// Controlled peer instructed the controlling PC to release control immediately.
+    FocusReturnReceived {
+        peer: Fingerprint,
+        reason: FocusReturnReason,
+    },
     /// Peer went silent past `liveness_timeout`; caller should release all held
     /// keys and buttons immediately.
     PeerLivenessLost { peer: Fingerprint },
@@ -211,6 +217,7 @@ struct RxSession {
     liveness_lost_emitted: bool,
     last_focus_seq: u64,
     last_edge_seq: u64,
+    last_focus_return_seq: u64,
     last_pointer_settings_seq: u64,
     last_measure_start_id: u64,
     last_measure_result_id: u64,
@@ -257,6 +264,12 @@ struct PendingEdgeReached {
     last_sent: Instant,
 }
 
+struct PendingFocusReturn {
+    seq: u64,
+    reason: FocusReturnReason,
+    last_sent: Instant,
+}
+
 struct PendingPointerSettings {
     seq: u64,
     settings: NetPointerSettings,
@@ -282,6 +295,7 @@ struct PeerSlot {
     pending_sync: Option<PendingControlSync>,
     pending_focus: Option<PendingFocusControl>,
     pending_edge_reached: Option<PendingEdgeReached>,
+    pending_focus_return: Option<PendingFocusReturn>,
     pending_pointer_settings: Option<PendingPointerSettings>,
     pending_measure_start: Option<PendingMeasureStart>,
     pending_measure_result: Option<PendingMeasureResult>,
@@ -380,6 +394,7 @@ struct SessionTable {
     next_sync_seq: u64,
     next_focus_seq: u64,
     next_edge_seq: u64,
+    next_focus_return_seq: u64,
     next_pointer_settings_seq: u64,
 }
 
@@ -397,6 +412,7 @@ impl SessionTable {
             next_sync_seq: 1,
             next_focus_seq: 1,
             next_edge_seq: 1,
+            next_focus_return_seq: 1,
             next_pointer_settings_seq: 1,
         }
     }
@@ -808,6 +824,63 @@ impl NetNode {
                 seq,
                 edge,
                 position: pos,
+                last_sent: Instant::now(),
+            });
+            addr
+        };
+        self.inner.send_bytes(&wire_buf, addr);
+        self.inner.wake_timer();
+        Ok(())
+    }
+
+    /// Reliably instructs the controlling peer `controller_fp` to release its
+    /// grab immediately because this controlled PC cannot inject input or its
+    /// local physical devices took over.
+    pub fn send_focus_return(
+        &self,
+        controller_fp: &Fingerprint,
+        reason: FocusReturnReason,
+    ) -> Result<(), NetError> {
+        if reason == FocusReturnReason::Unspecified {
+            return Err(NetError::InvalidFrame(
+                "FocusReturn requires a specific reason",
+            ));
+        }
+        let mut plain_buf = Vec::with_capacity(64);
+        let mut wire_buf = Vec::with_capacity(112);
+        let addr = {
+            let mut table = self.inner.sessions.lock().unwrap();
+            let seq = table.next_focus_return_seq;
+            table.next_focus_return_seq += 1;
+
+            let Some(slot) = table.peers.get_mut(controller_fp) else {
+                return Err(NetError::NotConnected(controller_fp.to_hex()));
+            };
+            let Some(tx) = slot.tx.as_ref() else {
+                return Err(NetError::NotConnected(controller_fp.to_hex()));
+            };
+            let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+            if ctr >= COUNTER_HARD_LIMIT {
+                return Err(NetError::CounterExhausted);
+            }
+            if !encode_control_frame_into(
+                control_packet::Kind::FocusReturn(FocusReturn {
+                    seq,
+                    reason: reason as i32,
+                }),
+                tx.peer_sid,
+                ctr,
+                &tx.cipher,
+                &mut plain_buf,
+                &mut wire_buf,
+            ) {
+                return Err(NetError::InvalidFrame("failed to encode FocusReturn"));
+            }
+            tx.last_tx_ms.store(self.inner.now_ms(), Ordering::Relaxed);
+            let addr = slot.addr;
+            slot.pending_focus_return = Some(PendingFocusReturn {
+                seq,
+                reason,
                 last_sent: Instant::now(),
             });
             addr
@@ -2109,6 +2182,7 @@ fn install_active_session(
         liveness_lost_emitted: false,
         last_focus_seq: 0,
         last_edge_seq: 0,
+        last_focus_return_seq: 0,
         last_pointer_settings_seq: 0,
         last_measure_start_id: 0,
         last_measure_result_id: 0,
@@ -2123,6 +2197,7 @@ fn install_active_session(
             pending_sync: None,
             pending_focus: None,
             pending_edge_reached: None,
+            pending_focus_return: None,
             pending_pointer_settings: None,
             pending_measure_start: None,
             pending_measure_result: None,
@@ -2629,6 +2704,7 @@ fn handle_transport(
                         let is_fresh = seq > rx.last_focus_seq;
                         if is_fresh {
                             rx.last_focus_seq = seq;
+                            slot.pending_focus_return = None;
                         }
                         let mut ack_sent = false;
                         if let Some(tx) = tx_opt {
@@ -2755,6 +2831,53 @@ fn handle_transport(
                             .is_some_and(|p| p.seq == ack.seq) =>
                     {
                         slot.pending_edge_reached = None;
+                    }
+                    Some(control_packet::Kind::FocusReturn(ret)) => {
+                        let seq = ret.seq;
+                        let is_fresh = seq > rx.last_focus_return_seq;
+                        if is_fresh {
+                            rx.last_focus_return_seq = seq;
+                        }
+                        let mut ack_sent = false;
+                        if let Some(tx) = tx_opt {
+                            let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                            if ctr < COUNTER_HARD_LIMIT
+                                && encode_control_frame_into(
+                                    control_packet::Kind::FocusReturnAck(FocusReturnAck { seq }),
+                                    tx.peer_sid,
+                                    ctr,
+                                    &tx.cipher,
+                                    ack_plain_buf,
+                                    ack_wire_buf,
+                                )
+                            {
+                                ack_sent = true;
+                            }
+                        }
+                        drop(table);
+                        if ack_sent {
+                            inner.send_bytes(ack_wire_buf, src_addr);
+                        }
+                        if is_fresh
+                            && let Ok(
+                                reason @ (FocusReturnReason::HigherIntegrityForeground
+                                | FocusReturnReason::EmitFailed
+                                | FocusReturnReason::LocalTakeover),
+                            ) = FocusReturnReason::try_from(ret.reason)
+                        {
+                            inner.emit(NetEvent::FocusReturnReceived {
+                                peer: peer_fp,
+                                reason,
+                            });
+                        }
+                    }
+                    Some(control_packet::Kind::FocusReturnAck(ack))
+                        if slot
+                            .pending_focus_return
+                            .as_ref()
+                            .is_some_and(|p| p.seq == ack.seq) =>
+                    {
+                        slot.pending_focus_return = None;
                     }
                     Some(control_packet::Kind::PointerSettingsUpdate(upd)) => {
                         let seq = upd.seq;
@@ -3704,6 +3827,31 @@ fn timer_loop(inner: &NodeInner) {
                             seq: pending.seq,
                             edge: pending.edge as i32,
                             position: pending.position,
+                        }),
+                        tx.peer_sid,
+                        ctr,
+                        &tx.cipher,
+                        &mut plain_buf,
+                        &mut wire_buf,
+                    ) {
+                        pending.last_sent = now;
+                        tx.last_tx_ms.store(now_ms, Ordering::Relaxed);
+                        outbound.push((wire_buf.clone(), addr));
+                    }
+                }
+
+                // Retransmit unacknowledged FocusReturn control messages.
+                if let Some(pending) = slot.pending_focus_return.as_mut()
+                    && now.saturating_duration_since(pending.last_sent)
+                        >= timing.reliable_retransmit_interval
+                {
+                    let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                    if ctr >= COUNTER_HARD_LIMIT {
+                        rekey_targets.push(Arc::clone(tx));
+                    } else if encode_control_frame_into(
+                        control_packet::Kind::FocusReturn(FocusReturn {
+                            seq: pending.seq,
+                            reason: pending.reason as i32,
                         }),
                         tx.peer_sid,
                         ctr,
@@ -5405,6 +5553,21 @@ mod tests {
         });
         assert!(matches!(ev, NetEvent::FocusLeaveReceived { peer } if peer == fp_a));
 
+        drop_first_ctrl.store(true, Ordering::Release);
+        node_b
+            .send_focus_return(&fp_a, FocusReturnReason::HigherIntegrityForeground)
+            .unwrap();
+        let ev = wait_for_event(&rx_a, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::FocusReturnReceived { .. })
+        });
+        assert!(matches!(
+            ev,
+            NetEvent::FocusReturnReceived {
+                peer,
+                reason: FocusReturnReason::HigherIntegrityForeground,
+            } if peer == fp_b
+        ));
+
         thread::sleep(Duration::from_millis(60));
         assert!(
             node_a
@@ -5415,6 +5578,16 @@ mod tests {
                 .peers
                 .get(&fp_b)
                 .is_some_and(|slot| slot.pending_focus.is_none())
+        );
+        assert!(
+            node_b
+                .inner
+                .sessions
+                .lock()
+                .unwrap()
+                .peers
+                .get(&fp_a)
+                .is_some_and(|slot| slot.pending_focus_return.is_none())
         );
 
         stop.store(true, Ordering::Release);

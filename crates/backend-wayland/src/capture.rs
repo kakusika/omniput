@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use omniput_backend::{
     CaptureBackend, CaptureSession, ControlledState, Edge, EdgeHit, EdgeMonitor, GrabGuard,
-    GrabRelease,
+    GrabRelease, ReleaseCursorHint,
 };
 use omniput_proto::{ButtonCode, Event, KeyCode, KeyState};
 use wayland_client::protocol::{
@@ -30,8 +30,8 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 
 use crate::error::WaylandError;
 use crate::math::{
-    MotionAccumulator, OutputGeometry, ScrollCaptureAccumulator, edge_position_ratio,
-    inward_cursor_hint, is_outer_edge,
+    MotionAccumulator, OutputGeometry, ScrollCaptureAccumulator, center_cursor_hint,
+    edge_position_ratio, inward_cursor_hint, is_outer_edge,
 };
 use crate::wayland_util::{
     GuardTarget, OutputEntry, RetriggerGuard, StripKey, create_solid_shm_buffer, dispatch_until,
@@ -191,7 +191,7 @@ struct CaptureState {
     pending_events: Vec<Event>,
     pending_hits: Vec<EdgeHit>,
     last_hit: Option<EdgeHit>,
-    release_hint: Option<(Edge, f64)>,
+    release_hint: Option<ReleaseCursorHint>,
     pointer_on_strip: Option<StripKey>,
     retrigger_guard: Option<RetriggerGuard>,
     release_sync_seq: u64,
@@ -515,21 +515,47 @@ impl WaylandCaptureBackend {
             return;
         };
 
-        let release_target: Option<(Edge, f64, Option<u32>)> =
-            if let Some((edge, pos)) = self.state.release_hint.take() {
-                Some((edge, pos, None))
-            } else {
-                self.state
-                    .last_hit
-                    .map(|hit| (hit.edge, hit.position, Some(hit.output_id)))
-            };
+        let mut hint = self.state.release_hint.take();
+        let last_hit = self.state.last_hit;
+        if hint.is_none() && grab.closed {
+            hint = Some(ReleaseCursorHint::Center);
+        }
 
-        if let (Some(locked), Some((w, h)), Some((edge, pos, _))) = (
-            grab.locked_pointer.as_ref(),
-            grab.configured_size,
-            release_target,
-        ) {
-            let (hx, hy) = inward_cursor_hint(edge, pos, w, h, self.state.config.unlock_nudge_px);
+        let (unlock_coords, guard_target) = match hint {
+            Some(ReleaseCursorHint::Center) => (
+                grab.configured_size.map(|(w, h)| center_cursor_hint(w, h)),
+                GuardTarget::Any,
+            ),
+            Some(ReleaseCursorHint::Edge { edge, position }) => (
+                grab.configured_size.map(|(w, h)| {
+                    inward_cursor_hint(edge, position, w, h, self.state.config.unlock_nudge_px)
+                }),
+                GuardTarget::Edge(edge),
+            ),
+            None => {
+                if let Some(hit) = last_hit {
+                    (
+                        grab.configured_size.map(|(w, h)| {
+                            inward_cursor_hint(
+                                hit.edge,
+                                hit.position,
+                                w,
+                                h,
+                                self.state.config.unlock_nudge_px,
+                            )
+                        }),
+                        GuardTarget::Strip(StripKey {
+                            output_id: hit.output_id,
+                            edge: hit.edge,
+                        }),
+                    )
+                } else {
+                    (None, GuardTarget::Any)
+                }
+            }
+        };
+
+        if let (Some(locked), Some((hx, hy))) = (grab.locked_pointer.as_ref(), unlock_coords) {
             locked.set_cursor_position_hint(hx, hy);
             grab.surface.commit();
         }
@@ -558,11 +584,6 @@ impl WaylandCaptureBackend {
             .display()
             .sync(&self.qh, SyncKind::PostRelease(seq));
 
-        let guard_target = match release_target {
-            Some((edge, _, Some(output_id))) => GuardTarget::Strip(StripKey { output_id, edge }),
-            Some((edge, _, None)) => GuardTarget::Edge(edge),
-            None => GuardTarget::Any,
-        };
         self.state.retrigger_guard = Some(RetriggerGuard::arm(
             guard_target,
             Instant::now(),
@@ -935,8 +956,8 @@ impl CaptureSession for WaylandCaptureSession<'_> {
         Ok(ControlFlow::Continue(()))
     }
 
-    fn set_release_cursor_hint(&mut self, edge: Edge, position: f64) {
-        self.backend.state.release_hint = Some((edge, position));
+    fn set_release_cursor_hint(&mut self, hint: ReleaseCursorHint) {
+        self.backend.state.release_hint = Some(hint);
     }
 }
 

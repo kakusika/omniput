@@ -15,19 +15,20 @@ use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use omniput_backend::{
-    HyprlandDevicePointer, HyprlandPointerSettings, OsPointerSettings, PointerEnvironment,
-    PointerMeasureTap, ScreenOutput,
+    EmitAlert, EmitAlertSink, HyprlandDevicePointer, HyprlandPointerSettings, OsPointerSettings,
+    PointerEnvironment, PointerMeasureTap, ScreenOutput,
 };
 
 use crate::error::WaylandError;
 
 const IPC_TIMEOUT: Duration = Duration::from_millis(200);
 const MEASURE_SAMPLE_INTERVAL: Duration = Duration::from_millis(15);
+const DIVERGENCE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Synchronous client for Hyprland's command socket (`.socket.sock`).
 #[derive(Debug, Clone)]
@@ -235,6 +236,270 @@ impl HyprlandMeasureThread {
 }
 
 impl Drop for HyprlandMeasureThread {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+/// Lock-free, allocation-free atomic bridge recording injected relative pointer
+/// motion and `place_cursor` resets from [`crate::WaylandEmitBackend`] for
+/// [`HyprlandDivergenceThread`].
+#[derive(Debug, Default)]
+pub struct EmitMotionTap {
+    inj_dx: AtomicI64,
+    inj_dy: AtomicI64,
+    reset_seq: AtomicU64,
+}
+
+impl EmitMotionTap {
+    /// Creates an empty tap.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            inj_dx: AtomicI64::new(0),
+            inj_dy: AtomicI64::new(0),
+            reset_seq: AtomicU64::new(0),
+        }
+    }
+
+    /// Records injected relative motion on the emit hot path (wait-free).
+    pub fn record_motion(&self, dx: i32, dy: i32) {
+        self.inj_dx.fetch_add(i64::from(dx), Ordering::Relaxed);
+        self.inj_dy.fetch_add(i64::from(dy), Ordering::Relaxed);
+    }
+
+    /// Signals a cursor placement warp (`place_cursor`) so divergence detection
+    /// re-anchors after compositor settling.
+    pub fn record_place_reset(&self) {
+        self.inj_dx.store(0, Ordering::Relaxed);
+        self.inj_dy.store(0, Ordering::Relaxed);
+        self.reset_seq.fetch_add(1, Ordering::Release);
+    }
+
+    /// Drains accumulated injected motion deltas since the previous poll.
+    #[must_use]
+    pub fn take_motion(&self) -> (i64, i64) {
+        (
+            self.inj_dx.swap(0, Ordering::AcqRel),
+            self.inj_dy.swap(0, Ordering::AcqRel),
+        )
+    }
+
+    /// Returns the monotonic placement-reset counter.
+    #[must_use]
+    pub fn reset_seq(&self) -> u64 {
+        self.reset_seq.load(Ordering::Acquire)
+    }
+}
+
+/// Tuning parameters for [`CursorDivergenceDetector`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorDivergenceConfig {
+    /// Minimum unexplained cursor motion (pixels) when no injection occurred recently.
+    pub quiet_threshold_px: i32,
+    /// Tolerance margin (pixels) during active injection for sub-pixel rounding / 1-frame lag.
+    pub active_margin_px: i32,
+    /// Generous upper multiplier on injected counts for OS sensitivity scaling.
+    pub max_gain: f64,
+    /// Quiet settle window after the last injection or `place_cursor` reset.
+    pub settle_grace: Duration,
+}
+
+impl Default for CursorDivergenceConfig {
+    fn default() -> Self {
+        Self {
+            quiet_threshold_px: 4,
+            active_margin_px: 28,
+            max_gain: 3.0,
+            settle_grace: Duration::from_millis(80),
+        }
+    }
+}
+
+/// Pure state machine comparing observed Hyprland `cursorpos` positions against
+/// omniput's injected relative motion to detect local physical mouse use while
+/// remotely controlled.
+#[derive(Debug, Clone)]
+pub struct CursorDivergenceDetector {
+    cfg: CursorDivergenceConfig,
+    anchor: Option<(i32, i32)>,
+    recent_inj_dx: i64,
+    recent_inj_dy: i64,
+    last_inject_at: Option<Instant>,
+    reset_until: Option<Instant>,
+}
+
+impl CursorDivergenceDetector {
+    /// Creates a fresh detector with `cfg`.
+    #[must_use]
+    pub const fn new(cfg: CursorDivergenceConfig) -> Self {
+        Self {
+            cfg,
+            anchor: None,
+            recent_inj_dx: 0,
+            recent_inj_dy: 0,
+            last_inject_at: None,
+            reset_until: None,
+        }
+    }
+
+    /// Resets the baseline after `place_cursor` or entering controlled mode.
+    pub fn on_place_reset(&mut self, now: Instant) {
+        self.anchor = None;
+        self.recent_inj_dx = 0;
+        self.recent_inj_dy = 0;
+        self.last_inject_at = None;
+        self.reset_until = Some(now + self.cfg.settle_grace);
+    }
+
+    /// Feeds an observed `cursorpos` and the injected `(inj_dx, inj_dy)` deltas
+    /// accumulated since the previous sample. Returns `true` when cursor motion
+    /// cannot be explained by omniput's injections (indicating local mouse use).
+    pub fn on_sample(&mut self, pos: (i32, i32), inj_dx: i64, inj_dy: i64, now: Instant) -> bool {
+        if self.anchor.is_none() && self.reset_until.is_none() {
+            self.anchor = Some(pos);
+            return false;
+        }
+
+        if inj_dx != 0 || inj_dy != 0 {
+            self.recent_inj_dx = self.recent_inj_dx.saturating_add(inj_dx);
+            self.recent_inj_dy = self.recent_inj_dy.saturating_add(inj_dy);
+            self.last_inject_at = Some(now);
+        }
+
+        if self.reset_until.is_some_and(|dl| now < dl) {
+            self.anchor = Some(pos);
+            return false;
+        }
+        self.reset_until = None;
+
+        let Some((ax, ay)) = self.anchor else {
+            self.anchor = Some(pos);
+            return false;
+        };
+
+        let obs_dx = i64::from(pos.0) - i64::from(ax);
+        let obs_dy = i64::from(pos.1) - i64::from(ay);
+        self.anchor = Some(pos);
+
+        let in_active_window = self
+            .last_inject_at
+            .is_some_and(|t| now.saturating_duration_since(t) < self.cfg.settle_grace);
+
+        if !in_active_window {
+            self.recent_inj_dx = 0;
+            self.recent_inj_dy = 0;
+            let thresh = i64::from(self.cfg.quiet_threshold_px.max(1));
+            return obs_dx.abs() >= thresh || obs_dy.abs() >= thresh;
+        }
+
+        let margin = i64::from(self.cfg.active_margin_px.max(1));
+        let div_x = axis_diverged(obs_dx, self.recent_inj_dx, self.cfg.max_gain, margin);
+        let div_y = axis_diverged(obs_dy, self.recent_inj_dy, self.cfg.max_gain, margin);
+        if div_x || div_y {
+            return true;
+        }
+
+        consume_explained_delta(obs_dx, &mut self.recent_inj_dx);
+        consume_explained_delta(obs_dy, &mut self.recent_inj_dy);
+        false
+    }
+}
+
+fn axis_diverged(obs: i64, inj: i64, max_gain: f64, margin: i64) -> bool {
+    let scaled = (inj as f64 * max_gain).round() as i64;
+    let (min_allowed, max_allowed) = if inj >= 0 {
+        (-margin, scaled.saturating_add(margin))
+    } else {
+        (scaled.saturating_sub(margin), margin)
+    };
+    obs < min_allowed || obs > max_allowed
+}
+
+fn consume_explained_delta(obs: i64, recent: &mut i64) {
+    if obs == 0 || *recent == 0 || obs.signum() != recent.signum() {
+        return;
+    }
+    if obs.abs() < recent.abs() {
+        *recent -= obs;
+    } else {
+        *recent = 0;
+    }
+}
+
+/// Non-hot-path thread active only while Hyprland is remotely controlled,
+/// polling `cursorpos` and invoking `alert_sink(EmitAlert::LocalTakeover)` when
+/// [`CursorDivergenceDetector`] detects unexplained cursor motion.
+pub struct HyprlandDivergenceThread {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl HyprlandDivergenceThread {
+    /// Spawns the non-hot-path divergence watcher thread.
+    pub fn spawn(
+        client: HyprlandIpcClient,
+        tap: Arc<EmitMotionTap>,
+        alert_sink: EmitAlertSink,
+    ) -> io::Result<Self> {
+        Self::spawn_with_interval(client, tap, alert_sink, DIVERGENCE_POLL_INTERVAL)
+    }
+
+    /// Spawns the divergence watcher with a custom poll interval (for testing).
+    pub fn spawn_with_interval(
+        client: HyprlandIpcClient,
+        tap: Arc<EmitMotionTap>,
+        alert_sink: EmitAlertSink,
+        poll_interval: Duration,
+    ) -> io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("omniput-hypr-takeover".to_string())
+            .spawn(move || {
+                let mut detector = CursorDivergenceDetector::new(CursorDivergenceConfig::default());
+                let mut last_reset_seq = tap.reset_seq();
+                let _ = tap.take_motion();
+                if let Ok(pos) = client.cursor_pos() {
+                    let _ = detector.on_sample(pos, 0, 0, Instant::now());
+                }
+
+                while !stop_c.load(Ordering::Acquire) {
+                    thread::sleep(poll_interval);
+                    if stop_c.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let now = Instant::now();
+                    let cur_reset_seq = tap.reset_seq();
+                    if cur_reset_seq != last_reset_seq {
+                        last_reset_seq = cur_reset_seq;
+                        detector.on_place_reset(now);
+                    }
+                    let (dx, dy) = tap.take_motion();
+                    if let Ok(pos) = client.cursor_pos()
+                        && detector.on_sample(pos, dx, dy, now)
+                    {
+                        alert_sink(EmitAlert::LocalTakeover);
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    /// Signals the watcher thread to stop and joins it cleanly.
+    pub fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for HyprlandDivergenceThread {
     fn drop(&mut self) {
         self.stop_and_join();
     }
@@ -849,5 +1114,116 @@ mod tests {
         assert!(!is_hyprland_env_event("activewindow>>kitty,zsh"));
         assert!(!is_hyprland_env_event("workspace>>2"));
         assert!(!is_hyprland_env_event("focusedmon>>DP-1,2"));
+    }
+
+    #[test]
+    fn cursor_divergence_detector_distinguishes_injected_lag_from_local_mouse() {
+        let mut det = CursorDivergenceDetector::new(CursorDivergenceConfig::default());
+        let t0 = Instant::now();
+
+        // Prime baseline at (500, 500).
+        assert!(!det.on_sample((500, 500), 0, 0, t0));
+
+        // 1-frame compositor lag: injection (+40, 0) arrives before cursorpos moves, then settles.
+        assert!(!det.on_sample((500, 500), 40, 0, t0 + Duration::from_millis(20)));
+        assert!(!det.on_sample((540, 500), 0, 0, t0 + Duration::from_millis(45)));
+        assert!(!det.on_sample((540, 500), 0, 0, t0 + Duration::from_millis(120)));
+
+        // Sensitivity scaling (e.g. 2.0x) and edge clamping (0 movement) do not false-trigger.
+        assert!(!det.on_sample((580, 500), 20, 0, t0 + Duration::from_millis(140)));
+        assert!(!det.on_sample((580, 500), 20, 0, t0 + Duration::from_millis(160)));
+
+        // Past settle_grace (80ms), small unexplained local mouse move (>= 4px) triggers takeover.
+        assert!(det.on_sample((585, 500), 0, 0, t0 + Duration::from_millis(260)));
+
+        // Reset after place_cursor absorbs the jump during settle_grace.
+        let t_reset = t0 + Duration::from_millis(300);
+        det.on_place_reset(t_reset);
+        assert!(!det.on_sample((0, 540), 0, 0, t_reset + Duration::from_millis(20)));
+        assert!(!det.on_sample((0, 540), 0, 0, t_reset + Duration::from_millis(90)));
+
+        // Opposite-direction local mouse movement during active remote injection triggers takeover.
+        assert!(!det.on_sample((20, 540), 20, 0, t_reset + Duration::from_millis(110)));
+        assert!(det.on_sample((-30, 540), 20, 0, t_reset + Duration::from_millis(130)));
+    }
+
+    #[test]
+    fn divergence_thread_detects_unexplained_motion_over_fake_socket() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicUsize;
+
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let sock_path = std::env::temp_dir().join(format!(
+            "omniput-hypr-div-{}-{}.sock",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let pos = Arc::new(Mutex::new((500i32, 500i32)));
+        let pos_srv = Arc::clone(&pos);
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let reqs_srv = Arc::clone(&reqs);
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_c = Arc::clone(&stop_srv);
+        listener.set_nonblocking(true).unwrap();
+
+        let srv = thread::spawn(move || {
+            while !stop_srv_c.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 64];
+                        let _ = stream.read(&mut buf);
+                        let (x, y) = *pos_srv.lock().unwrap();
+                        let _ = stream.write_all(format!("{x}, {y}\n").as_bytes());
+                        reqs_srv.fetch_add(1, Ordering::Release);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let tap = Arc::new(EmitMotionTap::new());
+        let alerts = Arc::new(Mutex::new(Vec::<EmitAlert>::new()));
+        let alerts_c = Arc::clone(&alerts);
+        let sink: EmitAlertSink = Arc::new(move |a| {
+            alerts_c.lock().unwrap().push(a);
+        });
+
+        let mut watcher = HyprlandDivergenceThread::spawn_with_interval(
+            HyprlandIpcClient::with_socket_path(sock_path.clone()),
+            Arc::clone(&tap),
+            sink,
+            Duration::from_millis(10),
+        )
+        .unwrap();
+
+        let baseline_deadline = Instant::now() + Duration::from_secs(1);
+        while reqs.load(Ordering::Acquire) < 1 && Instant::now() < baseline_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Inject +30 and update cursorpos to match -> no alert.
+        tap.record_motion(30, 0);
+        *pos.lock().unwrap() = (530, 500);
+        thread::sleep(Duration::from_millis(110));
+        assert!(alerts.lock().unwrap().is_empty());
+
+        // Move local cursor without any injection -> alert fires!
+        *pos.lock().unwrap() = (560, 500);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while alerts.lock().unwrap().is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*alerts.lock().unwrap(), vec![EmitAlert::LocalTakeover]);
+
+        watcher.stop_and_join();
+        stop_srv.store(true, Ordering::Release);
+        let _ = srv.join();
+        let _ = std::fs::remove_file(&sock_path);
     }
 }

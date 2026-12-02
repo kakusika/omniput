@@ -89,6 +89,37 @@ impl Default for HotkeyConfig {
     }
 }
 
+/// Default total window in milliseconds for repeated emergency key presses.
+pub const DEFAULT_EMERGENCY_WINDOW_MS: u64 = 600;
+
+/// Maximum configurable press count for the keyboard emergency escape.
+pub const MAX_EMERGENCY_COUNT: u32 = 16;
+
+/// Configurable keyboard emergency escape (`config.ctmt`).
+///
+/// Defaults to pressing `Esc` 3 times within 600 ms total (presses only).
+/// Evaluated on raw input before any remap stage runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EmergencyConfig {
+    /// Canonical key name (never a numeric keycode).
+    pub key: KeyName,
+    /// Number of presses required within `window_ms` (`1..=16`, default `3`).
+    pub count: u32,
+    /// Total time window in milliseconds from the first press to the `count`-th press (default `600`).
+    pub window_ms: u64,
+}
+
+impl Default for EmergencyConfig {
+    fn default() -> Self {
+        Self {
+            key: KeyName(KeyCode::ESC),
+            count: 3,
+            window_ms: DEFAULT_EMERGENCY_WINDOW_MS,
+        }
+    }
+}
+
 /// User-authored omniput configuration (`config.ctmt`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -99,6 +130,8 @@ pub struct UserConfig {
     pub listen_addr: Option<String>,
     /// Focus-switching hotkeys.
     pub hotkeys: HotkeyConfig,
+    /// Keyboard emergency escape (`Esc` x3 by default).
+    pub emergency: EmergencyConfig,
     /// Paths to remap rule `.ctmt` files (relative paths resolve against the
     /// directory containing `config.ctmt`).
     pub rule_files: Vec<PathBuf>,
@@ -216,6 +249,25 @@ fn validate_user_config(file: Option<&Path>, cfg: &UserConfig) -> Result<(), Con
         }
     }
 
+    if cfg.emergency.count == 0 || cfg.emergency.count > MAX_EMERGENCY_COUNT {
+        return Err(err(
+            "emergency.count",
+            format!(
+                "emergency.count must be between 1 and {MAX_EMERGENCY_COUNT} (got {})",
+                cfg.emergency.count
+            ),
+        ));
+    }
+    if cfg.emergency.window_ms == 0 || cfg.emergency.window_ms > 10_000 {
+        return Err(err(
+            "emergency.window_ms",
+            format!(
+                "emergency.window_ms must be between 1 and 10000 ms (got {})",
+                cfg.emergency.window_ms
+            ),
+        ));
+    }
+
     for path in &cfg.rule_files {
         if path.as_os_str().is_empty() {
             return Err(err(
@@ -291,5 +343,39 @@ rule_files: ("rules/base.ctmt", "/etc/omniput/win.ctmt")
         assert!(parse_user_config(None, "listen_addr: \"not-an-addr\"\n").is_err());
         assert!(parse_user_config(None, "hotkeys: (home: (LeftMeta, 102))\n").is_err());
         assert!(parse_user_config(None, "unknown_key: 1\n").is_err());
+    }
+
+    #[test]
+    fn parses_and_validates_keyboard_emergency_config() {
+        let def = parse_user_config(None, "").unwrap();
+        assert_eq!(def.emergency.key, KeyName(KeyCode::ESC));
+        assert_eq!(def.emergency.count, 3);
+        assert_eq!(def.emergency.window_ms, DEFAULT_EMERGENCY_WINDOW_MS);
+
+        let custom = parse_user_config(
+            None,
+            r#"
+emergency: (
+  key: F12
+  count: 4
+  window_ms: 800
+)
+"#,
+        )
+        .unwrap();
+        assert_eq!(custom.emergency.key, KeyName(KeyCode::F12));
+        assert_eq!(custom.emergency.count, 4);
+        assert_eq!(custom.emergency.window_ms, 800);
+
+        let partial = parse_user_config(None, "emergency: (key: Pause, count: 2)\n").unwrap();
+        assert_eq!(partial.emergency.key, KeyName(KeyCode::PAUSE));
+        assert_eq!(partial.emergency.count, 2);
+        assert_eq!(partial.emergency.window_ms, DEFAULT_EMERGENCY_WINDOW_MS);
+
+        assert!(parse_user_config(None, "emergency: (key: 1, count: 3)\n").is_err());
+        assert!(parse_user_config(None, "emergency: (key: Esc, count: 0)\n").is_err());
+        assert!(parse_user_config(None, "emergency: (key: Esc, count: 17)\n").is_err());
+        assert!(parse_user_config(None, "emergency: (key: Esc, window_ms: 0)\n").is_err());
+        assert!(parse_user_config(None, "emergency: (bogus: 1)\n").is_err());
     }
 }

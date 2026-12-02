@@ -57,7 +57,8 @@ pub use trust::{
     TrustedPeerRecord, parse_trust_store, render_trust_store,
 };
 pub use user::{
-    HotkeyConfig, UserConfig, default_device_name, default_user_config_path, parse_user_config,
+    DEFAULT_EMERGENCY_WINDOW_MS, EmergencyConfig, HotkeyConfig, MAX_EMERGENCY_COUNT, UserConfig,
+    default_device_name, default_user_config_path, parse_user_config,
 };
 
 use std::collections::HashSet;

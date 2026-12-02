@@ -318,6 +318,7 @@ fn run_responder(
                 | NetEvent::GroupStateSyncReceived { .. }
                 | NetEvent::FocusEnterReceived { .. }
                 | NetEvent::FocusLeaveReceived { .. }
+                | NetEvent::FocusReturnReceived { .. }
                 | NetEvent::EdgeReachedReceived { .. }
                 | NetEvent::PointerSettingsReceived { .. }
                 | NetEvent::PointerMeasureStartReceived { .. }

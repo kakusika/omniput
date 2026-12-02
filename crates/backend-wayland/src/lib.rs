@@ -48,15 +48,19 @@
 //!   - *Re-trigger avoidance and bidirectional cursor placement:*
 //!     [`WaylandCaptureSession`] implements [`omniput_backend::GrabRelease`] and
 //!     [`omniput_backend::CaptureSession::set_release_cursor_hint`]. On drop it
-//!     nudges the unlock position 8px inward via
-//!     `zwp_locked_pointer_v1::set_cursor_position_hint` (using the explicit
-//!     return `(edge, ratio)` hint if provided, else the original `last_hit`)
-//!     before destroying all grab objects, restores strip input regions, and
-//!     arms [`RetriggerGuard`] gated by a post-release `wl_display::sync`
-//!     callback plus a cooldown (`250 ms` default). If the compositor still
-//!     leaves the cursor on the 1px strip during that window, re-entry is
-//!     latched until `wl_pointer::leave` fires on that strip; if the cursor
-//!     moved away, the guard expires automatically after the cooldown.
+//!     places the unlock position either 8px inward along the return edge
+//!     ([`omniput_backend::ReleaseCursorHint::Edge`]) or at the center of the
+//!     output under the grab surface ([`omniput_backend::ReleaseCursorHint::Center`],
+//!     used on emergency or automatic returns) via
+//!     `zwp_locked_pointer_v1::set_cursor_position_hint` before destroying all
+//!     grab objects, restores strip input regions, and arms [`RetriggerGuard`]
+//!     gated by a post-release `wl_display::sync` callback plus a cooldown
+//!     (`250 ms` default). If the compositor still leaves the cursor on the 1px
+//!     strip during that window, re-entry is latched until `wl_pointer::leave`
+//!     fires on that strip; if the cursor moved away, the guard expires
+//!     automatically after the cooldown. Nothing persists in compositor state if
+//!     the process is force-killed: closing the Wayland socket destroys all layer
+//!     surfaces, pointer locks, and shortcut inhibitors.
 //!   - *Controlled mode edge watching:* When
 //!     [`omniput_backend::EdgeMonitor::set_controlled_mode`] enters
 //!     `Controlled { entry_edge }`, all outer-edge 1px strips stay active (not
@@ -96,6 +100,17 @@
 //!     pointer measurement, `set_pointer_measuring(true)` spawns
 //!     [`hyprland::HyprlandMeasureThread`], which obtains the initial baseline
 //!     `cursorpos` and subsequent samples on its own thread.
+//!   - *Local takeover detection (Hyprland without `input` group):* While
+//!     remotely controlled (`set_controlled_mode(true)`), `WaylandEmitBackend`
+//!     spawns [`hyprland::HyprlandDivergenceThread`], which compares Hyprland
+//!     `cursorpos` against omniput's injected relative motion (via lock-free
+//!     atomics in [`hyprland::EmitMotionTap`]) and emits
+//!     [`omniput_backend::EmitAlert::LocalTakeover`] on unexplained cursor
+//!     movement. **Detection scope:** local physical mouse motion is detected;
+//!     without `input` group / evdev access, unprivileged Wayland clients
+//!     cannot observe global keystrokes or mouse clicks/scrolls that do not
+//!     move the cursor, so local keyboard use (and motionless clicks) on
+//!     Hyprland are not detected as local takeover.
 //!
 //! - **Pointer environment reader (`WaylandPointerEnvironmentReader`):**
 //!   Implements [`omniput_backend::PointerEnvironmentReader`] on its own

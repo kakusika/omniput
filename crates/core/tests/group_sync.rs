@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use omniput_backend::{
     CaptureBackend, CaptureSession, Edge, EdgeHit, EdgeMonitor, EmitBackend, GrabGuard,
-    GrabRelease, IdleEvent,
+    GrabRelease, IdleEvent, ReleaseCursorHint,
 };
 use omniput_config::{
     GroupInfo, LayoutRelation as CfgLayoutRelation, MANAGED_STATE_HEADER, ManagedState,
@@ -133,7 +133,7 @@ impl CaptureSession for FakeCaptureSession {
         }
     }
 
-    fn set_release_cursor_hint(&mut self, _edge: Edge, _position: f64) {}
+    fn set_release_cursor_hint(&mut self, _hint: ReleaseCursorHint) {}
 }
 
 impl CaptureBackend for FakeCaptureBackend {
@@ -174,7 +174,9 @@ impl EdgeMonitor for FakeCaptureBackend {
     ) -> Result<ControlFlow<()>, Self::Error> {
         self.dispatch_idle(timeout, &mut |ev| match ev {
             IdleEvent::EdgeHit(hit) => on_hit(hit),
-            IdleEvent::Key(_) => ControlFlow::Continue(()),
+            IdleEvent::Key(_) | IdleEvent::LocalTakeover | IdleEvent::CannotInject(_) => {
+                ControlFlow::Continue(())
+            }
         })
     }
 

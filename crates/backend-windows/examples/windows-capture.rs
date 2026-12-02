@@ -6,8 +6,9 @@
 //! 2. On edge hit, acquires an exclusive grab via
 //!    [`omniput_backend::run_guarded`] (suppressing local input in
 //!    `WH_KEYBOARD_LL`/`WH_MOUSE_LL`, reading unaccelerated relative mouse motion
-//!    from Raw Input `WM_INPUT`, and hiding/confining the cursor in a 1×1
-//!    topmost layered tool window with `ClipCursor` + `SetCursor(NULL)`).
+//!    from Raw Input `WM_INPUT`, swallowing `WM_MOUSEMOVE` in `WH_MOUSE_LL`,
+//!    and hiding the parked cursor in a 1×1 topmost layered tool window with
+//!    `SetCursor(NULL)`).
 //! 3. Prints **only event kinds and aggregate counts** (`key`, `button`,
 //!    `motion`, `scroll`) — per `AGENTS.md`, key codes and key names are never
 //!    logged.
@@ -20,7 +21,7 @@
 //! - **Hard 5-second timeout:** enforced directly on the capture thread via
 //!   `run_guarded`'s `next_timeout` / `on_tick` deadline (requires no user
 //!   input to fire), unconditionally dropping `GrabGuard` and releasing
-//!   `ClipCursor` + input suppression.
+//!   input suppression.
 //! - **Emergency way home:** pressing `Esc` triggers `GuardVerdict::TriggerHome`
 //!   in `RawGuard` before any downstream handler and releases immediately.
 //! - **Any error or panic:** `GrabGuard` drops on unwind/return and releases

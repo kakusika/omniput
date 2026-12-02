@@ -129,7 +129,7 @@ pub fn edge_position_ratio(monitor: MonitorRect, edge: Edge, x: i32, y: i32) -> 
     (f64::from(offset) / f64::from(span - 1)).clamp(0.0, 1.0)
 }
 
-/// Computes a 1×1 confinement origin `(cx, cy)` inside a valid monitor (or
+/// Computes a parked cursor origin `(cx, cy)` inside a valid monitor (or
 /// `(cursor_x, cursor_y)` if `monitors` is empty).
 #[must_use]
 pub fn confinement_origin(monitors: &[MonitorRect], cursor_x: i32, cursor_y: i32) -> (i32, i32) {
@@ -137,6 +137,21 @@ pub fn confinement_origin(monitors: &[MonitorRect], cursor_x: i32, cursor_y: i32
         return (cursor_x, cursor_y);
     };
     monitors[idx].clamp_point(cursor_x, cursor_y)
+}
+
+/// Computes the center pixel `(monitor_id, (x, y))` of the monitor containing
+/// `(cursor_x, cursor_y)` (or the nearest valid monitor if outside all bounds).
+#[must_use]
+pub fn monitor_center_for_point(
+    monitors: &[MonitorRect],
+    cursor_x: i32,
+    cursor_y: i32,
+) -> Option<(u32, (i32, i32))> {
+    let idx = find_monitor_for_point(monitors, cursor_x, cursor_y)?;
+    let m = monitors[idx];
+    let cx = m.left + m.width() / 2;
+    let cy = m.top + m.height() / 2;
+    Some((m.id, m.clamp_point(cx, cy)))
 }
 
 /// Computes an inward cursor position nudged `nudge_px` pixels away from the
@@ -704,5 +719,42 @@ mod tests {
                 .on_pointer_move(&mons, 0, 540, t0 + Duration::from_secs(2))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn monitor_center_resolves_multi_monitor_and_negative_layouts() {
+        let mons = [
+            MonitorRect {
+                id: 10,
+                left: -1920,
+                top: 0,
+                right: 0,
+                bottom: 1080,
+                is_primary: false,
+            },
+            MonitorRect {
+                id: 20,
+                left: 0,
+                top: 0,
+                right: 2560,
+                bottom: 1440,
+                is_primary: true,
+            },
+        ];
+
+        assert_eq!(
+            monitor_center_for_point(&mons, -100, 500),
+            Some((10, (-960, 540)))
+        );
+        assert_eq!(
+            monitor_center_for_point(&mons, 2559, 1439),
+            Some((20, (1280, 720)))
+        );
+        // Overshoot past outer right edge resolves to nearest monitor (id=20).
+        assert_eq!(
+            monitor_center_for_point(&mons, 3000, 700),
+            Some((20, (1280, 720)))
+        );
+        assert_eq!(monitor_center_for_point(&[], 0, 0), None);
     }
 }

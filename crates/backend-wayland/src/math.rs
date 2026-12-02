@@ -682,6 +682,15 @@ pub fn inward_cursor_hint(
     }
 }
 
+/// Computes the unlock cursor-position hint at the center of a fullscreen grab
+/// surface of `(width, height)` logical pixels.
+#[must_use]
+pub fn center_cursor_hint(width: u32, height: u32) -> (f64, f64) {
+    let w = f64::from(width.max(1));
+    let h = f64::from(height.max(1));
+    (w * 0.5, h * 0.5)
+}
+
 fn trunc_clamped_i32(value: f64) -> i32 {
     let t = value.trunc();
     if t >= f64::from(i32::MAX) {
@@ -887,5 +896,13 @@ mod tests {
         let lly = (f64::from(ly_i) / f64::from(lye)) * 1440.0;
         assert!((0.0..1.0).contains(&llx));
         assert!((lly - 540.0).abs() < 1.0, "expected y ~ 540, got {lly}");
+    }
+
+    #[test]
+    fn center_cursor_hint_computes_output_midpoint() {
+        assert_eq!(center_cursor_hint(1920, 1080), (960.0, 540.0));
+        assert_eq!(center_cursor_hint(2560, 1440), (1280.0, 720.0));
+        assert_eq!(center_cursor_hint(1366, 768), (683.0, 384.0));
+        assert_eq!(center_cursor_hint(0, 0), (0.5, 0.5));
     }
 }

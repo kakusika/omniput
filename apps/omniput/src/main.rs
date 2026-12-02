@@ -1135,7 +1135,7 @@ mod tests {
             }
             Ok(ControlFlow::Continue(()))
         }
-        fn set_release_cursor_hint(&mut self, _edge: Edge, _position: f64) {}
+        fn set_release_cursor_hint(&mut self, _hint: omniput_backend::ReleaseCursorHint) {}
     }
     impl CaptureBackend for IdleCap {
         type Error = DummyErr;

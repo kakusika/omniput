@@ -10,9 +10,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use omniput_backend::{
-    CaptureBackend, CaptureSession, ControlledState, Edge, EdgeHit, EdgeMonitor, EmitBackend,
-    EnvironmentReaderWaker, GrabGuard, GrabRelease, HyprlandDevicePointer, HyprlandPointerSettings,
-    IdleEvent, OsPointerSettings, PointerEnvironment, PointerEnvironmentReader, PointerMeasureTap,
+    CannotInjectReason, CaptureBackend, CaptureSession, ControlledState, Edge, EdgeHit,
+    EdgeMonitor, EmitAlert, EmitAlertSink, EmitBackend, EnvironmentReaderWaker, GrabGuard,
+    GrabRelease, HyprlandDevicePointer, HyprlandPointerSettings, IdleEvent, OsPointerSettings,
+    PointerEnvironment, PointerEnvironmentReader, PointerMeasureTap, ReleaseCursorHint,
     ScreenOutput, StaticPointerEnvironmentReader, WindowsPointerSettings,
 };
 use omniput_config::{MANAGED_STATE_HEADER, parse_managed_state};
@@ -20,8 +21,8 @@ use omniput_core::{CoreDaemon, DaemonConfig};
 use omniput_ipc::{IpcClient, IpcEndpoint, IpcSubscription};
 use omniput_net::{NetConfig, TimingConfig};
 use omniput_proto::ipc_wire::ipc::{
-    AccelVerdict, AcceptPairingRequest, FocusKind, GetStatusRequest, GoHomeRequest, GoPeerRequest,
-    LayoutRelation, RemovePeerRequest, RespondPairingRequest, SetLayoutRequest,
+    AccelVerdict, AcceptPairingRequest, FocusKind, FocusReturnReason, GetStatusRequest,
+    GoPeerRequest, LayoutRelation, RemovePeerRequest, RespondPairingRequest, SetLayoutRequest,
     StartPairingRequest, client_message, daemon_response, ipc_event,
 };
 use omniput_proto::{ButtonCode, Event, KeyCode, KeyState};
@@ -59,6 +60,7 @@ struct PlacementRecord {
     x: i32,
     y: i32,
     is_release: bool,
+    centered: bool,
 }
 
 struct FakeScreen {
@@ -273,7 +275,7 @@ struct FakeCaptureBackend {
 struct FakeCaptureSession {
     shared: Arc<FakeCaptureState>,
     screen: Arc<FakeScreen>,
-    release_hint: Option<(Edge, f64)>,
+    release_hint: Option<ReleaseCursorHint>,
     released: bool,
 }
 
@@ -281,21 +283,42 @@ impl GrabRelease for FakeCaptureSession {
     fn release(&mut self) {
         if !self.released {
             self.released = true;
-            if let Some((edge, pos)) = self.release_hint.take() {
-                let (nx, ny) = self.screen.edge_point(edge, pos, 8);
-                *self.screen.cursor.lock().unwrap() = (nx, ny);
-                self.screen
-                    .placements
-                    .lock()
-                    .unwrap()
-                    .push(PlacementRecord {
-                        edge,
-                        position: pos,
-                        x: nx,
-                        y: ny,
-                        is_release: true,
-                    });
-                self.screen.arm_guard(Some(edge), false);
+            match self.release_hint.take() {
+                Some(ReleaseCursorHint::Edge { edge, position }) => {
+                    let (nx, ny) = self.screen.edge_point(edge, position, 8);
+                    *self.screen.cursor.lock().unwrap() = (nx, ny);
+                    self.screen
+                        .placements
+                        .lock()
+                        .unwrap()
+                        .push(PlacementRecord {
+                            edge,
+                            position,
+                            x: nx,
+                            y: ny,
+                            is_release: true,
+                            centered: false,
+                        });
+                    self.screen.arm_guard(Some(edge), false);
+                }
+                Some(ReleaseCursorHint::Center) => {
+                    let (cx, cy) = (self.screen.width / 2, self.screen.height / 2);
+                    *self.screen.cursor.lock().unwrap() = (cx, cy);
+                    self.screen
+                        .placements
+                        .lock()
+                        .unwrap()
+                        .push(PlacementRecord {
+                            edge: Edge::Left,
+                            position: 0.5,
+                            x: cx,
+                            y: cy,
+                            is_release: true,
+                            centered: true,
+                        });
+                    self.screen.arm_guard(None, false);
+                }
+                None => {}
             }
             self.shared.grabbed.store(false, Ordering::Release);
             self.shared.release_count.fetch_add(1, Ordering::AcqRel);
@@ -336,8 +359,8 @@ impl CaptureSession for FakeCaptureSession {
         }
     }
 
-    fn set_release_cursor_hint(&mut self, edge: Edge, position: f64) {
-        self.release_hint = Some((edge, position));
+    fn set_release_cursor_hint(&mut self, hint: ReleaseCursorHint) {
+        self.release_hint = Some(hint);
     }
 }
 
@@ -393,7 +416,9 @@ impl EdgeMonitor for FakeCaptureBackend {
     ) -> Result<ControlFlow<()>, Self::Error> {
         self.dispatch_idle(timeout, &mut |ev| match ev {
             IdleEvent::EdgeHit(hit) => on_hit(hit),
-            IdleEvent::Key(_) => ControlFlow::Continue(()),
+            IdleEvent::Key(_) | IdleEvent::LocalTakeover | IdleEvent::CannotInject(_) => {
+                ControlFlow::Continue(())
+            }
         })
     }
 
@@ -433,6 +458,8 @@ struct FakeEmitState {
     emitted: Mutex<Vec<Event>>,
     release_all_count: AtomicUsize,
     fail_next: AtomicBool,
+    controlled: AtomicBool,
+    alert_sink: Mutex<Option<EmitAlertSink>>,
     wake: Condvar,
     accel_curve: Option<MotionCurveFn>,
 }
@@ -443,6 +470,8 @@ impl FakeEmitState {
             emitted: Mutex::new(Vec::new()),
             release_all_count: AtomicUsize::new(0),
             fail_next: AtomicBool::new(false),
+            controlled: AtomicBool::new(false),
+            alert_sink: Mutex::new(None),
             wake: Condvar::new(),
             accel_curve: None,
         })
@@ -453,9 +482,17 @@ impl FakeEmitState {
             emitted: Mutex::new(Vec::new()),
             release_all_count: AtomicUsize::new(0),
             fail_next: AtomicBool::new(false),
+            controlled: AtomicBool::new(false),
+            alert_sink: Mutex::new(None),
             wake: Condvar::new(),
             accel_curve: curve,
         })
+    }
+
+    fn push_alert(&self, alert: EmitAlert) {
+        if let Some(sink) = self.alert_sink.lock().unwrap().as_ref() {
+            sink(alert);
+        }
     }
 
     fn wait_for_event(&self, pred: impl Fn(&Event) -> bool, timeout: Duration) -> Event {
@@ -510,6 +547,7 @@ impl EmitBackend for FakeEmitBackend {
                 x,
                 y,
                 is_release: false,
+                centered: false,
             });
         if !self.cap.is_grabbed() {
             self.screen.eval_cursor_move(x, y, &self.cap);
@@ -575,6 +613,14 @@ impl EmitBackend for FakeEmitBackend {
             let (x, y) = self.screen.cursor();
             tap.push_emit_anchor(x, y);
         }
+    }
+
+    fn set_alert_sink(&mut self, sink: Option<EmitAlertSink>) {
+        *self.shared.alert_sink.lock().unwrap() = sink;
+    }
+
+    fn set_controlled_mode(&mut self, controlled: bool) {
+        self.shared.controlled.store(controlled, Ordering::Release);
     }
 }
 
@@ -909,8 +955,8 @@ fn edge_hit_grabs_and_forwards_events_and_guard_releases_before_stages() {
     let mut cfg_a = test_daemon_config(&dir, "laptop");
     let user_cfg_path = cfg_a.config_path.clone().unwrap();
     // Write a user config with a rule that remaps Esc -> F13 (and CapsLock -> Tab)
-    // and ensure Guard (LeftShift + RightShift + Esc) STILL runs before stages
-    // and that the core NEVER modifies `user_cfg_path`.
+    // and ensure Guard (Esc x3) STILL runs before stages, legacy LeftShift+RightShift+Esc
+    // does NOT trigger, and that the core NEVER modifies `user_cfg_path`.
     let rules_path = dir.0.join("rules.ctmt");
     fs::write(
         &rules_path,
@@ -926,7 +972,7 @@ fn edge_hit_grabs_and_forwards_events_and_guard_releases_before_stages() {
         omniput_config::parse_user_config(Some(&user_cfg_path), &original_user_cfg).unwrap();
 
     let cfg_b = test_daemon_config(&dir, "desktop");
-    let (mut daemon_a, cap_a, _emit_a) = spawn_test_daemon(cfg_a);
+    let (mut daemon_a, cap_a, _emit_a, screen_a) = spawn_test_daemon_screen(cfg_a, 1920, 1080);
     let (mut daemon_b, _cap_b, emit_b) = spawn_test_daemon(cfg_b);
 
     pair_daemons_via_ipc(
@@ -1017,7 +1063,8 @@ fn edge_hit_grabs_and_forwards_events_and_guard_releases_before_stages() {
         Duration::from_secs(2),
     );
 
-    // Guard (LeftShift + RightShift + Esc) must release BEFORE the Esc->F13 stage!
+    // Legacy LeftShift + RightShift + Esc must NOT trigger anymore; LeftShift stays held
+    // and the single Esc passes through remap stage as F13.
     cap_a.push_raw(Event::Key {
         code: KeyCode::LEFT_SHIFT,
         state: KeyState::Press,
@@ -1030,6 +1077,35 @@ fn edge_hit_grabs_and_forwards_events_and_guard_releases_before_stages() {
         code: KeyCode::ESC,
         state: KeyState::Press,
     });
+    emit_b.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::F13,
+                state: KeyState::Press,
+            }
+        },
+        Duration::from_secs(2),
+    );
+    assert!(cap_a.is_grabbed());
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::ESC,
+        state: KeyState::Release,
+    });
+    // Wait > 600ms so the single Esc above does not combine with the Esc x3 burst below.
+    thread::sleep(Duration::from_millis(650));
+
+    let emitted_before_burst = emit_b.emitted.lock().unwrap().len();
+    // Guard (Esc x3 within 600ms) must release BEFORE the Esc->F13 stage on the 3rd press!
+    for _ in 0..3 {
+        cap_a.push_raw(Event::Key {
+            code: KeyCode::ESC,
+            state: KeyState::Press,
+        });
+        cap_a.push_raw(Event::Key {
+            code: KeyCode::ESC,
+            state: KeyState::Release,
+        });
+    }
 
     cap_a.wait_grabbed(false, Duration::from_secs(2));
     wait_ipc_event(&sub_a, Duration::from_secs(2), |e| {
@@ -1039,19 +1115,38 @@ fn edge_hit_grabs_and_forwards_events_and_guard_releases_before_stages() {
                 if fc.focus.as_ref().is_some_and(|f| f.kind == FocusKind::Local as i32)
         )
     });
+    wait_ipc_event(&sub_a, Duration::from_secs(2), |e| {
+        matches!(
+            e,
+            ipc_event::Kind::FocusReturned(fr)
+                if fr.reason == FocusReturnReason::EmergencyKeyboard as i32
+                    && fr.centered_cursor
+                    && fr.from_peer_name == "desktop"
+        )
+    });
 
-    // F13 (remapped Esc) must NEVER have reached B.
+    // Cursor must be placed at the center of the local screen (1920x1080 -> 960x540).
+    let rel_place = screen_a.wait_placement_count(1, Duration::from_secs(2));
+    assert!(rel_place.is_release && rel_place.centered);
+    assert_eq!(screen_a.cursor(), (960, 540));
+
+    // Only 2 F13 presses (from Esc 1 and Esc 2) may appear after the burst; the 3rd Esc
+    // (triggering event) must NEVER pass through the remap stage to B.
     thread::sleep(Duration::from_millis(40));
-    assert!(
-        !emit_b.emitted.lock().unwrap().iter().any(|e| {
-            *e == Event::Key {
+    let f13_presses_in_burst = emit_b.emitted.lock().unwrap()[emitted_before_burst..]
+        .iter()
+        .filter(|e| {
+            **e == Event::Key {
                 code: KeyCode::F13,
                 state: KeyState::Press,
             }
-        }),
-        "Guard Esc must not pass through remap stage to peer"
+        })
+        .count();
+    assert_eq!(
+        f13_presses_in_burst, 2,
+        "3rd Guard Esc must not pass through remap stage to peer"
     );
-    // Held shifts sent before Esc must have been released on B when leaving grab.
+    // Held shifts sent before Esc x3 must have been released on B when leaving grab.
     emit_b.wait_for_event(
         |e| {
             *e == Event::Key {
@@ -1120,7 +1215,12 @@ fn hotkey_switching_ungrabbed_and_grabbed_and_max_grab_and_emit_failure() {
     cap_a.wait_grabbed(true, Duration::from_secs(2));
     cap_a.wait_grabbed(false, Duration::from_secs(2));
 
-    // 4. Emit failure on target (e.g. Windows UIPI) triggers immediate `release_all`.
+    // 4. Emit failure on target (e.g. Windows UIPI) triggers immediate `release_all`
+    //    AND notifies controller so A releases grab automatically and centers cursor.
+    let sub_a = IpcClient::connect(daemon_a.ipc_endpoint())
+        .unwrap()
+        .subscribe()
+        .unwrap();
     client_a
         .request(client_message::Kind::GoPeer(GoPeerRequest {
             target: "winbox".into(),
@@ -1134,11 +1234,14 @@ fn hotkey_switching_ungrabbed_and_grabbed_and_max_grab_and_emit_failure() {
         state: KeyState::Press,
     });
     emit_b.wait_release_all_at_least(before_rel + 1, Duration::from_secs(2));
-
-    client_a
-        .request(client_message::Kind::GoHome(GoHomeRequest {}))
-        .unwrap();
     cap_a.wait_grabbed(false, Duration::from_secs(2));
+    wait_ipc_event(&sub_a, Duration::from_secs(2), |e| {
+        matches!(
+            e,
+            ipc_event::Kind::FocusReturned(fr)
+                if fr.reason == FocusReturnReason::TargetEmitFailed as i32 && fr.centered_cursor
+        )
+    });
 
     daemon_a.shutdown();
     daemon_b.shutdown();
@@ -1208,6 +1311,10 @@ fn graceful_disconnect_and_liveness_loss_release_both_sides() {
         );
 
         let mut client_a = IpcClient::connect(daemon_a.ipc_endpoint()).unwrap();
+        let sub_a = IpcClient::connect(daemon_a.ipc_endpoint())
+            .unwrap()
+            .subscribe()
+            .unwrap();
         client_a
             .request(client_message::Kind::GoPeer(GoPeerRequest {
                 target: "desktop".into(),
@@ -1217,6 +1324,13 @@ fn graceful_disconnect_and_liveness_loss_release_both_sides() {
 
         daemon_b.shutdown();
         cap_a.wait_grabbed(false, Duration::from_secs(1));
+        wait_ipc_event(&sub_a, Duration::from_secs(2), |e| {
+            matches!(
+                e,
+                ipc_event::Kind::FocusReturned(fr)
+                    if fr.reason == FocusReturnReason::TargetShutdown as i32 && fr.centered_cursor
+            )
+        });
         daemon_a.shutdown();
     }
 
@@ -2343,4 +2457,324 @@ fn blocking_env_reader_never_delays_emitted_input_or_status() {
 
     daemon_ctrl.shutdown();
     daemon_target.shutdown();
+}
+
+#[test]
+fn p7_target_cannot_inject_and_local_takeover_release_controller_with_center_cursor() {
+    let dir = TempDir::new("p7-target-returns");
+    let (mut daemon_a, cap_a, _emit_a, screen_a) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "controller"), 1920, 1080);
+    let (mut daemon_b, cap_b, emit_b, _screen_b) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "target"), 2560, 1440);
+
+    pair_daemons_via_ipc(
+        daemon_a.ipc_endpoint(),
+        daemon_b.ipc_endpoint(),
+        daemon_b.local_addr(),
+        None,
+        true,
+    );
+
+    let mut client_a = IpcClient::connect(daemon_a.ipc_endpoint()).unwrap();
+    client_a
+        .request(client_message::Kind::SetLayout(SetLayoutRequest {
+            subject: "controller".into(),
+            relation: LayoutRelation::LeftOf as i32,
+            anchor: "target".into(),
+        }))
+        .unwrap();
+    cap_a.wait_monitored_edge(Edge::Right, Duration::from_secs(2));
+
+    let sub_a = IpcClient::connect(daemon_a.ipc_endpoint())
+        .unwrap()
+        .subscribe()
+        .unwrap();
+
+    // 1. Target reports higher-integrity foreground window -> controller releases & centers.
+    cap_a.push_idle(IdleEvent::EdgeHit(EdgeHit {
+        edge: Edge::Right,
+        position: 0.2,
+        output_id: 1,
+    }));
+    cap_a.wait_grabbed(true, Duration::from_secs(2));
+    cap_b.wait_controlled(true, Duration::from_secs(2));
+
+    cap_b.push_idle(IdleEvent::CannotInject(
+        CannotInjectReason::HigherIntegrityForeground,
+    ));
+    cap_a.wait_grabbed(false, Duration::from_secs(2));
+    cap_b.wait_controlled(false, Duration::from_secs(2));
+    wait_ipc_event(&sub_a, Duration::from_secs(2), |e| {
+        matches!(
+            e,
+            ipc_event::Kind::FocusReturned(fr)
+                if fr.reason == FocusReturnReason::TargetHigherIntegrity as i32
+                    && fr.centered_cursor
+                    && fr.from_peer_name == "target"
+        )
+    });
+    let place1 = screen_a.wait_placement_count(1, Duration::from_secs(2));
+    assert!(place1.is_release && place1.centered);
+    assert_eq!(screen_a.cursor(), (960, 540));
+
+    // When condition clears, nothing automatic happens until user crosses again.
+    thread::sleep(Duration::from_millis(80));
+    assert!(!cap_a.is_grabbed());
+    assert!(!cap_b.is_controlled());
+
+    // 2. Target reports local takeover via IdleEvent (Windows physical input path).
+    thread::sleep(Duration::from_millis(160));
+    cap_a.push_idle(IdleEvent::EdgeHit(EdgeHit {
+        edge: Edge::Right,
+        position: 0.4,
+        output_id: 1,
+    }));
+    cap_a.wait_grabbed(true, Duration::from_secs(2));
+    cap_b.wait_controlled(true, Duration::from_secs(2));
+
+    cap_b.push_idle(IdleEvent::LocalTakeover);
+    cap_a.wait_grabbed(false, Duration::from_secs(2));
+    cap_b.wait_controlled(false, Duration::from_secs(2));
+    wait_ipc_event(&sub_a, Duration::from_secs(2), |e| {
+        matches!(
+            e,
+            ipc_event::Kind::FocusReturned(fr)
+                if fr.reason == FocusReturnReason::TargetLocalTakeover as i32 && fr.centered_cursor
+        )
+    });
+    let place2 = screen_a.wait_placement_count(2, Duration::from_secs(2));
+    assert!(place2.is_release && place2.centered);
+    assert_eq!(screen_a.cursor(), (960, 540));
+
+    // 3. Target reports local takeover via EmitAlert (Hyprland cursor divergence path).
+    thread::sleep(Duration::from_millis(160));
+    cap_a.push_idle(IdleEvent::EdgeHit(EdgeHit {
+        edge: Edge::Right,
+        position: 0.6,
+        output_id: 1,
+    }));
+    cap_a.wait_grabbed(true, Duration::from_secs(2));
+    cap_b.wait_controlled(true, Duration::from_secs(2));
+    while !emit_b.controlled.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    emit_b.push_alert(EmitAlert::LocalTakeover);
+    cap_a.wait_grabbed(false, Duration::from_secs(2));
+    cap_b.wait_controlled(false, Duration::from_secs(2));
+    wait_ipc_event(&sub_a, Duration::from_secs(2), |e| {
+        matches!(
+            e,
+            ipc_event::Kind::FocusReturned(fr)
+                if fr.reason == FocusReturnReason::TargetLocalTakeover as i32 && fr.centered_cursor
+        )
+    });
+    let place3 = screen_a.wait_placement_count(3, Duration::from_secs(2));
+    assert!(place3.is_release && place3.centered);
+    assert_eq!(screen_a.cursor(), (960, 540));
+
+    daemon_a.shutdown();
+    daemon_b.shutdown();
+}
+
+#[test]
+fn p7_mouse_two_button_hold_and_custom_keyboard_emergency_center_cursor_and_release_held() {
+    let dir = TempDir::new("p7-emergencies");
+    let mut cfg_a = test_daemon_config(&dir, "controller");
+    let rules_path = dir.0.join("rules.ctmt");
+    fs::write(
+        &rules_path,
+        "f12-trap: (\n  when: (app: \"*\")\n  do: (\n    (remap: (F12, F14))\n  )\n)\n",
+    )
+    .unwrap();
+    let user_cfg_src = format!(
+        "device_name: \"controller\"\nemergency: (\n  key: F12\n  count: 2\n  window_ms: 400\n)\nrule_files: (\"{}\")\n",
+        rules_path.display()
+    );
+    let user_cfg_path = cfg_a.config_path.clone().unwrap();
+    fs::write(&user_cfg_path, &user_cfg_src).unwrap();
+    cfg_a.user_config =
+        omniput_config::parse_user_config(Some(&user_cfg_path), &user_cfg_src).unwrap();
+
+    let (mut daemon_a, cap_a, _emit_a, screen_a) = spawn_test_daemon_screen(cfg_a, 2560, 1440);
+    let (mut daemon_b, _cap_b, emit_b, _screen_b) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "target"), 1920, 1080);
+
+    pair_daemons_via_ipc(
+        daemon_a.ipc_endpoint(),
+        daemon_b.ipc_endpoint(),
+        daemon_b.local_addr(),
+        None,
+        true,
+    );
+
+    let mut client_a = IpcClient::connect(daemon_a.ipc_endpoint()).unwrap();
+    let sub_a = IpcClient::connect(daemon_a.ipc_endpoint())
+        .unwrap()
+        .subscribe()
+        .unwrap();
+
+    // 1. Custom keyboard emergency (F12 x2 within 400 ms):
+    //    - Esc x3 must NOT trigger when F12 is configured
+    //    - Slow F12 taps (> 400 ms) must NOT trigger
+    //    - Rapid F12 x2 MUST trigger before F12->F14 stage on the 2nd press, and center cursor!
+    client_a
+        .request(client_message::Kind::GoPeer(GoPeerRequest {
+            target: "target".into(),
+        }))
+        .unwrap();
+    cap_a.wait_grabbed(true, Duration::from_secs(2));
+
+    for _ in 0..3 {
+        cap_a.push_raw(Event::Key {
+            code: KeyCode::ESC,
+            state: KeyState::Press,
+        });
+        cap_a.push_raw(Event::Key {
+            code: KeyCode::ESC,
+            state: KeyState::Release,
+        });
+    }
+    emit_b.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::ESC,
+                state: KeyState::Release,
+            }
+        },
+        Duration::from_secs(2),
+    );
+    assert!(
+        cap_a.is_grabbed(),
+        "Esc x3 must not trigger when F12 is configured"
+    );
+
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::F12,
+        state: KeyState::Press,
+    });
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::F12,
+        state: KeyState::Release,
+    });
+    emit_b.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::F14,
+                state: KeyState::Press,
+            }
+        },
+        Duration::from_secs(2),
+    );
+    thread::sleep(Duration::from_millis(450));
+    assert!(cap_a.is_grabbed());
+
+    let before_f12 = emit_b.emitted.lock().unwrap().len();
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::F12,
+        state: KeyState::Press,
+    });
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::F12,
+        state: KeyState::Release,
+    });
+    thread::sleep(Duration::from_millis(80));
+    assert!(
+        cap_a.is_grabbed(),
+        "slow F12 taps (>400ms) must not trigger"
+    );
+
+    // Now tap F12 rapidly -> triggers!
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::F12,
+        state: KeyState::Press,
+    });
+    cap_a.wait_grabbed(false, Duration::from_secs(2));
+    wait_ipc_event(&sub_a, Duration::from_secs(2), |e| {
+        matches!(
+            e,
+            ipc_event::Kind::FocusReturned(fr)
+                if fr.reason == FocusReturnReason::EmergencyKeyboard as i32 && fr.centered_cursor
+        )
+    });
+    let p_kbd = screen_a.wait_placement_count(1, Duration::from_secs(2));
+    assert!(p_kbd.is_release && p_kbd.centered);
+    assert_eq!(screen_a.cursor(), (1280, 720));
+
+    let f14_count = emit_b.emitted.lock().unwrap()[before_f12..]
+        .iter()
+        .filter(|e| {
+            **e == Event::Key {
+                code: KeyCode::F14,
+                state: KeyState::Press,
+            }
+        })
+        .count();
+    assert_eq!(
+        f14_count, 1,
+        "only the first F12 press should remap to F14; the triggering 2nd press must be eaten by Guard"
+    );
+
+    // 2. Mouse-only emergency: holding Left+Right together for 2s returns home,
+    //    releases both held buttons on target, and places cursor at center.
+    client_a
+        .request(client_message::Kind::GoPeer(GoPeerRequest {
+            target: "target".into(),
+        }))
+        .unwrap();
+    cap_a.wait_grabbed(true, Duration::from_secs(2));
+
+    // Hold Left+Right for 1.2s then release Right -> must NOT trigger.
+    cap_a.push_raw(Event::Button {
+        code: ButtonCode::LEFT,
+        state: KeyState::Press,
+    });
+    cap_a.push_raw(Event::Button {
+        code: ButtonCode::RIGHT,
+        state: KeyState::Press,
+    });
+    thread::sleep(Duration::from_millis(1200));
+    assert!(cap_a.is_grabbed());
+    cap_a.push_raw(Event::Button {
+        code: ButtonCode::RIGHT,
+        state: KeyState::Release,
+    });
+    thread::sleep(Duration::from_millis(1000));
+    assert!(
+        cap_a.is_grabbed(),
+        "holding only LEFT after releasing RIGHT must not trigger"
+    );
+
+    // Now press RIGHT again and hold both for 2.0s -> triggers and releases both on target!
+    cap_a.push_raw(Event::Button {
+        code: ButtonCode::RIGHT,
+        state: KeyState::Press,
+    });
+    emit_b.wait_for_event(
+        |e| {
+            *e == Event::Button {
+                code: ButtonCode::RIGHT,
+                state: KeyState::Press,
+            }
+        },
+        Duration::from_secs(2),
+    );
+    let rel_before = emit_b.release_all_count.load(Ordering::Acquire);
+    cap_a.wait_grabbed(false, Duration::from_secs(4));
+    wait_ipc_event(&sub_a, Duration::from_secs(2), |e| {
+        matches!(
+            e,
+            ipc_event::Kind::FocusReturned(fr)
+                if fr.reason == FocusReturnReason::EmergencyMouse as i32 && fr.centered_cursor
+        )
+    });
+    let p_mouse = screen_a.wait_placement_count(2, Duration::from_secs(2));
+    assert!(p_mouse.is_release && p_mouse.centered);
+    assert_eq!(screen_a.cursor(), (1280, 720));
+
+    // Target must have released all held buttons (via explicit release and/or release_all).
+    emit_b.wait_release_all_at_least(rel_before + 1, Duration::from_secs(2));
+
+    daemon_a.shutdown();
+    daemon_b.shutdown();
 }

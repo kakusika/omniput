@@ -136,5 +136,21 @@ mod tests {
         };
         encode_daemon_message_into(&err_resp, &mut buf).unwrap();
         assert_eq!(decode_daemon_message(&buf).unwrap(), err_resp);
+
+        let ret_ev = ipc::DaemonMessage {
+            kind: Some(ipc::daemon_message::Kind::Event(ipc::IpcEvent {
+                kind: Some(ipc::ipc_event::Kind::FocusReturned(
+                    ipc::FocusReturnedEvent {
+                        from_peer_name: "winbox".into(),
+                        from_peer_fingerprint: "cc".repeat(16),
+                        reason: ipc::FocusReturnReason::TargetHigherIntegrity as i32,
+                        detail: "foreground process has higher integrity level".into(),
+                        centered_cursor: true,
+                    },
+                )),
+            })),
+        };
+        encode_daemon_message_into(&ret_ev, &mut buf).unwrap();
+        assert_eq!(decode_daemon_message(&buf).unwrap(), ret_ev);
     }
 }

@@ -119,6 +119,15 @@ pub struct EdgeHit {
     pub output_id: u32,
 }
 
+/// Reason an actively controlled PC detected that it cannot inject input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CannotInjectReason {
+    /// Target foreground window has a higher integrity level than the daemon (e.g. Windows UIPI).
+    HigherIntegrityForeground,
+    /// Target emit backend failed to inject input.
+    EmitFailed,
+}
+
 /// Event surfaced while ungrabbed by [`EdgeMonitor::dispatch_idle`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum IdleEvent {
@@ -129,6 +138,11 @@ pub enum IdleEvent {
     /// ungrabbed keys (such as unprivileged Wayland layer-shell) never emit
     /// this variant.
     Key(Event),
+    /// A physical input device attached to this PC was used locally while
+    /// being controlled remotely.
+    LocalTakeover,
+    /// This controlled PC detected that it cannot inject remote input.
+    CannotInject(CannotInjectReason),
 }
 
 /// Synchronous screen-edge monitor used while input focus is local (ungrabbed).
@@ -187,6 +201,17 @@ pub trait RawGuard {
     /// Inspects a raw [`Event`] prior to any remapping.
     /// Must never block, allocate, or log key presses.
     fn inspect_raw(&mut self, event: Event) -> GuardVerdict;
+
+    /// Periodic timer evaluation for time-based emergency gestures (such as a
+    /// mouse two-button hold). Must never block, allocate, or log key presses.
+    fn on_tick(&mut self, _now: Instant) -> GuardVerdict {
+        GuardVerdict::Pass
+    }
+
+    /// Next deadline at which [`Self::on_tick`] should be evaluated, if any.
+    fn next_deadline(&self) -> Option<Instant> {
+        None
+    }
 }
 
 /// Release hook for an active exclusive input grab.
@@ -225,6 +250,17 @@ impl<R: GrabRelease> Drop for GrabGuard<R> {
     }
 }
 
+/// Cursor placement requested when releasing an active input grab.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ReleaseCursorHint {
+    /// Place near `edge` at normalized `position` (`[0.0, 1.0]`), nudged
+    /// slightly inward (normal screen-edge crossing return).
+    Edge { edge: Edge, position: f64 },
+    /// Place at the center of the local monitor/output the cursor is on
+    /// (emergency or automatic return).
+    Center,
+}
+
 /// Active grabbed capture session owned by a dedicated capture thread.
 pub trait CaptureSession: GrabRelease {
     type Error: std::error::Error + Send + Sync + 'static;
@@ -237,10 +273,9 @@ pub trait CaptureSession: GrabRelease {
         on_raw: &mut dyn FnMut(Event) -> ControlFlow<()>,
     ) -> Result<ControlFlow<()>, Self::Error>;
 
-    /// Overrides the local cursor placement hint `(edge, position)` used when
-    /// this grab session releases (for example, when returning from a remote PC
-    /// across `edge` at normalized ratio `position` in `[0.0, 1.0]`).
-    fn set_release_cursor_hint(&mut self, edge: Edge, position: f64);
+    /// Overrides the local cursor placement hint used when this grab session
+    /// releases.
+    fn set_release_cursor_hint(&mut self, hint: ReleaseCursorHint);
 }
 
 /// Synchronous input capture backend.
@@ -260,6 +295,21 @@ pub trait CaptureBackend {
     /// default no-op implementation.
     fn set_pointer_measure_tap(&mut self, _tap: Option<Arc<PointerMeasureTap>>) {}
 }
+
+/// Non-hot-path alert emitted by an [`EmitBackend`] while remotely controlled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmitAlert {
+    /// Local physical input device use detected while remotely controlled.
+    LocalTakeover,
+    /// Input injection failed or was blocked by OS privilege boundaries.
+    CannotInject {
+        reason: CannotInjectReason,
+        detail: String,
+    },
+}
+
+/// Thread-safe callback invoked by background non-hot-path emit monitors.
+pub type EmitAlertSink = Arc<dyn Fn(EmitAlert) + Send + Sync>;
 
 /// Synchronous input injection backend owned by a dedicated emit thread.
 pub trait EmitBackend {
@@ -282,6 +332,13 @@ pub trait EmitBackend {
     /// Starts or stops backend-managed cursor-position sampling for an active
     /// pointer-speed measurement window.
     fn set_pointer_measuring(&mut self, _active: bool) {}
+
+    /// Registers a callback for non-hot-path emit alerts (such as Hyprland
+    /// cursor-divergence local takeover detection).
+    fn set_alert_sink(&mut self, _sink: Option<EmitAlertSink>) {}
+
+    /// Notifies the emit backend whether this PC is currently remotely controlled.
+    fn set_controlled_mode(&mut self, _controlled: bool) {}
 }
 
 /// Thread-safe handle used to wake a blocked [`PointerEnvironmentReader`]
@@ -394,6 +451,9 @@ pub enum GrabControl {
     Release,
     /// Release the grab and place the local cursor on `edge` at `position` (`[0.0, 1.0]`).
     ReleaseAt { edge: Edge, position: f64 },
+    /// Release the grab and place the local cursor at the center of the local
+    /// monitor/output the cursor is on.
+    ReleaseCenter,
 }
 
 /// Reason [`run_guarded`] exited and released the grab.
@@ -453,14 +513,26 @@ where
 
     loop {
         let now = Instant::now();
-        let timeout = next_timeout(now);
+        if matches!(guard.on_tick(now), GuardVerdict::TriggerHome) {
+            grab.session_mut()
+                .set_release_cursor_hint(ReleaseCursorHint::Center);
+            return Ok(ExitReason::EmergencyHome);
+        }
+
+        let timeout = match (next_timeout(now), guard.next_deadline()) {
+            (Some(a), Some(dl)) => Some(a.min(dl.saturating_duration_since(now))),
+            (Some(a), None) => Some(a),
+            (None, Some(dl)) => Some(dl.saturating_duration_since(now)),
+            (None, None) => None,
+        };
         let mut exit = None;
-        let mut release_hint = None;
+        let mut release_hint: Option<ReleaseCursorHint> = None;
 
         let flow =
             grab.session_mut()
                 .dispatch_raw(timeout, &mut |raw| match guard.inspect_raw(raw) {
                     GuardVerdict::TriggerHome => {
+                        release_hint = Some(ReleaseCursorHint::Center);
                         exit = Some(ExitReason::EmergencyHome);
                         ControlFlow::Break(())
                     }
@@ -471,15 +543,20 @@ where
                             ControlFlow::Break(())
                         }
                         GrabControl::ReleaseAt { edge, position } => {
-                            release_hint = Some((edge, position));
+                            release_hint = Some(ReleaseCursorHint::Edge { edge, position });
+                            exit = Some(ExitReason::Stopped);
+                            ControlFlow::Break(())
+                        }
+                        GrabControl::ReleaseCenter => {
+                            release_hint = Some(ReleaseCursorHint::Center);
                             exit = Some(ExitReason::Stopped);
                             ControlFlow::Break(())
                         }
                     },
                 })?;
 
-        if let Some((edge, position)) = release_hint {
-            grab.session_mut().set_release_cursor_hint(edge, position);
+        if let Some(hint) = release_hint {
+            grab.session_mut().set_release_cursor_hint(hint);
         }
         if let Some(reason) = exit {
             return Ok(reason);
@@ -487,11 +564,23 @@ where
         if flow.is_break() {
             return Ok(ExitReason::Stopped);
         }
-        match on_tick(Instant::now()) {
+        let tick_now = Instant::now();
+        if matches!(guard.on_tick(tick_now), GuardVerdict::TriggerHome) {
+            grab.session_mut()
+                .set_release_cursor_hint(ReleaseCursorHint::Center);
+            return Ok(ExitReason::EmergencyHome);
+        }
+        match on_tick(tick_now) {
             GrabControl::Continue => {}
             GrabControl::Release => return Ok(ExitReason::Stopped),
             GrabControl::ReleaseAt { edge, position } => {
-                grab.session_mut().set_release_cursor_hint(edge, position);
+                grab.session_mut()
+                    .set_release_cursor_hint(ReleaseCursorHint::Edge { edge, position });
+                return Ok(ExitReason::Stopped);
+            }
+            GrabControl::ReleaseCenter => {
+                grab.session_mut()
+                    .set_release_cursor_hint(ReleaseCursorHint::Center);
                 return Ok(ExitReason::Stopped);
             }
         }
@@ -510,6 +599,7 @@ mod tests {
         events: Vec<Event>,
         grabbed: Rc<Cell<bool>>,
         release_count: Rc<Cell<usize>>,
+        release_hint: Rc<Cell<Option<ReleaseCursorHint>>>,
     }
 
     struct MockSession<'a> {
@@ -517,7 +607,7 @@ mod tests {
         cursor: usize,
         grabbed: Rc<Cell<bool>>,
         release_count: Rc<Cell<usize>>,
-        release_hint: Rc<Cell<Option<(Edge, f64)>>>,
+        release_hint: Rc<Cell<Option<ReleaseCursorHint>>>,
     }
 
     impl GrabRelease for MockSession<'_> {
@@ -545,8 +635,8 @@ mod tests {
             Ok(ControlFlow::Break(()))
         }
 
-        fn set_release_cursor_hint(&mut self, edge: Edge, position: f64) {
-            self.release_hint.set(Some((edge, position)));
+        fn set_release_cursor_hint(&mut self, hint: ReleaseCursorHint) {
+            self.release_hint.set(Some(hint));
         }
     }
 
@@ -564,7 +654,7 @@ mod tests {
                 cursor: 0,
                 grabbed: Rc::clone(&self.grabbed),
                 release_count: Rc::clone(&self.release_count),
-                release_hint: Rc::new(Cell::new(None)),
+                release_hint: Rc::clone(&self.release_hint),
             }))
         }
     }
@@ -590,6 +680,7 @@ mod tests {
     fn raw_guard_triggers_before_downstream_and_releases_grab_on_drop() {
         let grabbed = Rc::new(Cell::new(false));
         let release_count = Rc::new(Cell::new(0));
+        let release_hint = Rc::new(Cell::new(None));
 
         let mut backend = MockBackend {
             events: vec![
@@ -608,6 +699,7 @@ mod tests {
             ],
             grabbed: Rc::clone(&grabbed),
             release_count: Rc::clone(&release_count),
+            release_hint: Rc::clone(&release_hint),
         };
 
         let mut forwarded = Vec::new();
@@ -628,6 +720,7 @@ mod tests {
         assert_eq!(reason, ExitReason::EmergencyHome);
         assert!(!grabbed.get());
         assert_eq!(release_count.get(), 1);
+        assert_eq!(release_hint.get(), Some(ReleaseCursorHint::Center));
         // Only `A` passed through; `ESC` (trigger) and `B` (after trigger) were never forwarded.
         assert_eq!(
             forwarded,
@@ -650,6 +743,7 @@ mod tests {
             }],
             grabbed: Rc::clone(&grabbed),
             release_count: Rc::clone(&release_count),
+            release_hint: Rc::new(Cell::new(None)),
         };
 
         let mut guard = HomeOnEscGuard;
@@ -676,7 +770,7 @@ mod tests {
             events: Vec<Event>,
             grabbed: Rc<Cell<bool>>,
             release_count: Rc<Cell<usize>>,
-            release_hint: Rc<Cell<Option<(Edge, f64)>>>,
+            release_hint: Rc<Cell<Option<ReleaseCursorHint>>>,
         }
 
         impl EdgeMonitor for UnifiedMock {
@@ -767,6 +861,7 @@ mod tests {
         assert_eq!(reason, ExitReason::EmergencyHome);
         assert!(!grabbed.get());
         assert_eq!(release_count.get(), 1);
+        assert_eq!(release_hint.get(), Some(ReleaseCursorHint::Center));
 
         // Resuming edge monitoring after GrabGuard drops succeeds cleanly.
         let flow = backend
@@ -779,6 +874,7 @@ mod tests {
             events: Vec::new(),
             grabbed: Rc::clone(&grabbed),
             release_count: Rc::clone(&release_count),
+            release_hint: Rc::new(Cell::new(None)),
         };
         let reason = run_guarded_with_release_hint(
             &mut tick_backend,
@@ -795,5 +891,46 @@ mod tests {
         assert!(!grabbed.get());
         assert_eq!(Edge::Left.opposite(), Edge::Right);
         assert_eq!(Edge::Top.opposite(), Edge::Bottom);
+    }
+
+    #[test]
+    fn raw_guard_on_tick_triggers_emergency_home_with_center_hint() {
+        struct TickGuard;
+        impl RawGuard for TickGuard {
+            fn inspect_raw(&mut self, _event: Event) -> GuardVerdict {
+                GuardVerdict::Pass
+            }
+
+            fn on_tick(&mut self, _now: Instant) -> GuardVerdict {
+                GuardVerdict::TriggerHome
+            }
+
+            fn next_deadline(&self) -> Option<Instant> {
+                Some(Instant::now())
+            }
+        }
+
+        let grabbed = Rc::new(Cell::new(false));
+        let release_count = Rc::new(Cell::new(0));
+        let release_hint = Rc::new(Cell::new(None));
+        let mut backend = MockBackend {
+            events: Vec::new(),
+            grabbed: Rc::clone(&grabbed),
+            release_count: Rc::clone(&release_count),
+            release_hint: Rc::clone(&release_hint),
+        };
+        let mut guard = TickGuard;
+        let reason = run_guarded_with_release_hint(
+            &mut backend,
+            &mut guard,
+            |_| None,
+            |_| GrabControl::Continue,
+            |_| GrabControl::Continue,
+        )
+        .unwrap();
+        assert_eq!(reason, ExitReason::EmergencyHome);
+        assert!(!grabbed.get());
+        assert_eq!(release_count.get(), 1);
+        assert_eq!(release_hint.get(), Some(ReleaseCursorHint::Center));
     }
 }
