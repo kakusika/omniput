@@ -61,7 +61,22 @@
 //!   (which does not synthesize `WH_MOUSE_LL` moves). Tracks held keys/buttons
 //!   in stack [`state::EvdevBitset`]s and returns
 //!   [`WindowsError::SendInputBlocked`] on UIPI / secure desktop rejection so
-//!   the caller releases everything without attempting elevation.
+//!   the caller releases everything without attempting elevation. During an
+//!   active pointer measurement, `set_pointer_measuring(true)` and
+//!   `place_cursor` push the local `GetCursorPos` anchor directly into
+//!   [`omniput_backend::PointerMeasureTap`] (because `GetCursorPos` is a cheap,
+//!   non-blocking Win32 kernel call and `SetCursorPos` does not synthesize a
+//!   `WH_MOUSE_LL` move). `WindowsEmitBackend` never reads OS pointer settings.
+//!
+//! - **Pointer environment reader (`WindowsPointerEnvironmentReader`):**
+//!   Implements [`omniput_backend::PointerEnvironmentReader`] on its own
+//!   dedicated thread, owning a hidden top-level `WS_POPUP` window (not
+//!   `HWND_MESSAGE`, which does not receive `HWND_BROADCAST` notifications)
+//!   with per-monitor DPI v2 awareness so `WM_SETTINGCHANGE` and
+//!   `WM_DISPLAYCHANGE` trigger immediate snapshot refreshes via
+//!   `SystemParametersInfoW` and `EnumDisplayMonitors`, backed by a 30 s
+//!   reader-local `SetTimer` fallback in case a setting is modified without
+//!   `SPIF_SENDCHANGE`.
 //!
 //! - **Strict `unsafe` isolation:**
 //!   The crate sets `unsafe_code = "deny"` and `unsafe_op_in_unsafe_fn = "deny"`
@@ -71,6 +86,8 @@
 pub mod capture;
 #[cfg(target_os = "windows")]
 pub mod emit;
+#[cfg(target_os = "windows")]
+pub mod env;
 pub mod error;
 pub mod geometry;
 pub mod ring;
@@ -84,4 +101,6 @@ mod sys;
 pub use capture::{WindowsCaptureBackend, WindowsCaptureConfig, WindowsCaptureSession};
 #[cfg(target_os = "windows")]
 pub use emit::WindowsEmitBackend;
+#[cfg(target_os = "windows")]
+pub use env::{WindowsEnvWaker, WindowsPointerEnvironmentReader};
 pub use error::WindowsError;

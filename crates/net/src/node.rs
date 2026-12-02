@@ -12,8 +12,10 @@ use omniput_config::{GroupInfo, TrustMode, TrustScope};
 use omniput_proto::net_wire::net::{
     ControlPacket, Disconnect, DisconnectReason, EdgeReached, EdgeReachedAck, FocusControlAck,
     FocusEnter, FocusLeave, GroupStateAck, GroupStateSync, HandshakePacket, HandshakePattern,
-    HandshakeReject, NetEdge, PairDecision, PairDecisionAck, PairMetadata, Ping, Pong,
-    RejectReason, control_packet,
+    HandshakeReject, NetEdge, NetPointerSettings, PairDecision, PairDecisionAck, PairMetadata,
+    Ping, PointerMeasureResult, PointerMeasureResultAck, PointerMeasureStart,
+    PointerMeasureStartAck, PointerSettingsAck, PointerSettingsUpdate, Pong, RejectReason,
+    control_packet,
 };
 use omniput_proto::wire::input::{Ack, HeldStateSnapshot, InputEvent, InputPacket, input_packet};
 use omniput_proto::{
@@ -134,6 +136,22 @@ pub enum NetEvent {
     },
     /// Keepalive RTT sample from a peer `Pong`.
     PongReceived { peer: Fingerprint, rtt: Duration },
+    /// Live read-only OS pointer settings and screen outputs from a peer.
+    PointerSettingsReceived {
+        peer: Fingerprint,
+        settings: NetPointerSettings,
+    },
+    /// Remote controller requested starting a pointer-speed measurement window.
+    PointerMeasureStartReceived {
+        peer: Fingerprint,
+        session_id: u64,
+        duration_ms: u32,
+    },
+    /// Controlled peer returned a completed pointer-speed measurement result.
+    PointerMeasureResultReceived {
+        peer: Fingerprint,
+        result: PointerMeasureResult,
+    },
 }
 
 /// Caller-owned reusable buffers for zero-allocation hot-path sending.
@@ -181,6 +199,9 @@ struct RxSession {
     liveness_lost_emitted: bool,
     last_focus_seq: u64,
     last_edge_seq: u64,
+    last_pointer_settings_seq: u64,
+    last_measure_start_id: u64,
+    last_measure_result_id: u64,
 }
 
 struct PendingControlSync {
@@ -224,6 +245,24 @@ struct PendingEdgeReached {
     last_sent: Instant,
 }
 
+struct PendingPointerSettings {
+    seq: u64,
+    settings: NetPointerSettings,
+    last_sent: Instant,
+}
+
+struct PendingMeasureStart {
+    session_id: u64,
+    duration_ms: u32,
+    last_sent: Instant,
+}
+
+struct PendingMeasureResult {
+    session_id: u64,
+    result: PointerMeasureResult,
+    last_sent: Instant,
+}
+
 struct PeerSlot {
     addr: SocketAddr,
     tx: Option<Arc<TxSession>>,
@@ -231,6 +270,9 @@ struct PeerSlot {
     pending_sync: Option<PendingControlSync>,
     pending_focus: Option<PendingFocusControl>,
     pending_edge_reached: Option<PendingEdgeReached>,
+    pending_pointer_settings: Option<PendingPointerSettings>,
+    pending_measure_start: Option<PendingMeasureStart>,
+    pending_measure_result: Option<PendingMeasureResult>,
 }
 
 struct PendingKk {
@@ -305,6 +347,7 @@ struct SessionTable {
     next_sync_seq: u64,
     next_focus_seq: u64,
     next_edge_seq: u64,
+    next_pointer_settings_seq: u64,
 }
 
 impl SessionTable {
@@ -321,6 +364,7 @@ impl SessionTable {
             next_sync_seq: 1,
             next_focus_seq: 1,
             next_edge_seq: 1,
+            next_pointer_settings_seq: 1,
         }
     }
 
@@ -734,6 +778,110 @@ impl NetNode {
                 last_sent: Instant::now(),
             });
             addr
+        };
+        self.inner.send_bytes(&wire_buf, addr);
+        self.inner.wake_timer();
+        Ok(())
+    }
+
+    /// Reliably sends this PC's live OS pointer settings to `peer_fp` over the
+    /// authenticated Noise control channel.
+    pub fn send_pointer_settings(
+        &self,
+        peer_fp: &Fingerprint,
+        settings: NetPointerSettings,
+    ) -> Result<(), NetError> {
+        self.send_reliable_control_with(peer_fp, |table, slot, now| {
+            let seq = table.next_pointer_settings_seq;
+            table.next_pointer_settings_seq += 1;
+            slot.pending_pointer_settings = Some(PendingPointerSettings {
+                seq,
+                settings: settings.clone(),
+                last_sent: now,
+            });
+            control_packet::Kind::PointerSettingsUpdate(PointerSettingsUpdate {
+                seq,
+                settings: Some(settings),
+            })
+        })
+    }
+
+    /// Reliably instructs controlled peer `peer_fp` to begin a pointer-speed
+    /// measurement window of `duration_ms` over the Noise control channel.
+    pub fn send_pointer_measure_start(
+        &self,
+        peer_fp: &Fingerprint,
+        session_id: u64,
+        duration_ms: u32,
+    ) -> Result<(), NetError> {
+        self.send_reliable_control_with(peer_fp, |_table, slot, now| {
+            slot.pending_measure_start = Some(PendingMeasureStart {
+                session_id,
+                duration_ms,
+                last_sent: now,
+            });
+            control_packet::Kind::PointerMeasureStart(PointerMeasureStart {
+                session_id,
+                duration_ms,
+            })
+        })
+    }
+
+    /// Reliably returns a completed `PointerMeasureResult` to `controller_fp`
+    /// over the Noise control channel.
+    pub fn send_pointer_measure_result(
+        &self,
+        controller_fp: &Fingerprint,
+        result: PointerMeasureResult,
+    ) -> Result<(), NetError> {
+        let session_id = result.session_id;
+        self.send_reliable_control_with(controller_fp, |_table, slot, now| {
+            slot.pending_measure_result = Some(PendingMeasureResult {
+                session_id,
+                result: result.clone(),
+                last_sent: now,
+            });
+            control_packet::Kind::PointerMeasureResult(result)
+        })
+    }
+
+    fn send_reliable_control_with(
+        &self,
+        peer_fp: &Fingerprint,
+        build: impl FnOnce(&mut SessionTable, &mut PeerSlot, Instant) -> control_packet::Kind,
+    ) -> Result<(), NetError> {
+        let mut plain_buf = Vec::with_capacity(256);
+        let mut wire_buf = Vec::with_capacity(320);
+        let addr = {
+            let mut table = self.inner.sessions.lock().unwrap();
+            let now = Instant::now();
+            let Some(mut slot) = table.peers.remove(peer_fp) else {
+                return Err(NetError::NotConnected(peer_fp.to_hex()));
+            };
+            let res = (|| -> Result<SocketAddr, NetError> {
+                let Some(tx) = slot.tx.as_ref().map(Arc::clone) else {
+                    return Err(NetError::NotConnected(peer_fp.to_hex()));
+                };
+                let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                if ctr >= COUNTER_HARD_LIMIT {
+                    return Err(NetError::CounterExhausted);
+                }
+                let kind = build(&mut table, &mut slot, now);
+                if !encode_control_frame_into(
+                    kind,
+                    tx.peer_sid,
+                    ctr,
+                    &tx.cipher,
+                    &mut plain_buf,
+                    &mut wire_buf,
+                ) {
+                    return Err(NetError::InvalidFrame("failed to encode control packet"));
+                }
+                tx.last_tx_ms.store(self.inner.now_ms(), Ordering::Relaxed);
+                Ok(slot.addr)
+            })();
+            table.peers.insert(*peer_fp, slot);
+            res?
         };
         self.inner.send_bytes(&wire_buf, addr);
         self.inner.wake_timer();
@@ -1906,6 +2054,9 @@ fn install_active_session(
         liveness_lost_emitted: false,
         last_focus_seq: 0,
         last_edge_seq: 0,
+        last_pointer_settings_seq: 0,
+        last_measure_start_id: 0,
+        last_measure_result_id: 0,
     };
     table.sid_to_peer.insert(local_sid, peer_fp);
     table.peers.insert(
@@ -1917,6 +2068,9 @@ fn install_active_session(
             pending_sync: None,
             pending_focus: None,
             pending_edge_reached: None,
+            pending_pointer_settings: None,
+            pending_measure_start: None,
+            pending_measure_result: None,
         },
     );
 }
@@ -2417,6 +2571,136 @@ fn handle_transport(
                             .is_some_and(|p| p.seq == ack.seq) =>
                     {
                         slot.pending_edge_reached = None;
+                    }
+                    Some(control_packet::Kind::PointerSettingsUpdate(upd)) => {
+                        let seq = upd.seq;
+                        let is_fresh = seq > rx.last_pointer_settings_seq;
+                        if is_fresh {
+                            rx.last_pointer_settings_seq = seq;
+                        }
+                        let mut ack_sent = false;
+                        if let Some(tx) = tx_opt {
+                            let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                            if ctr < COUNTER_HARD_LIMIT
+                                && encode_control_frame_into(
+                                    control_packet::Kind::PointerSettingsAck(PointerSettingsAck {
+                                        seq,
+                                    }),
+                                    tx.peer_sid,
+                                    ctr,
+                                    &tx.cipher,
+                                    ack_plain_buf,
+                                    ack_wire_buf,
+                                )
+                            {
+                                ack_sent = true;
+                            }
+                        }
+                        drop(table);
+                        if ack_sent {
+                            inner.send_bytes(ack_wire_buf, src_addr);
+                        }
+                        if is_fresh && let Some(settings) = upd.settings {
+                            inner.emit(NetEvent::PointerSettingsReceived {
+                                peer: peer_fp,
+                                settings,
+                            });
+                        }
+                    }
+                    Some(control_packet::Kind::PointerSettingsAck(ack))
+                        if slot
+                            .pending_pointer_settings
+                            .as_ref()
+                            .is_some_and(|p| p.seq == ack.seq) =>
+                    {
+                        slot.pending_pointer_settings = None;
+                    }
+                    Some(control_packet::Kind::PointerMeasureStart(start)) => {
+                        let session_id = start.session_id;
+                        let is_fresh = session_id > rx.last_measure_start_id;
+                        if is_fresh {
+                            rx.last_measure_start_id = session_id;
+                        }
+                        let mut ack_sent = false;
+                        if let Some(tx) = tx_opt {
+                            let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                            if ctr < COUNTER_HARD_LIMIT
+                                && encode_control_frame_into(
+                                    control_packet::Kind::PointerMeasureStartAck(
+                                        PointerMeasureStartAck { session_id },
+                                    ),
+                                    tx.peer_sid,
+                                    ctr,
+                                    &tx.cipher,
+                                    ack_plain_buf,
+                                    ack_wire_buf,
+                                )
+                            {
+                                ack_sent = true;
+                            }
+                        }
+                        drop(table);
+                        if ack_sent {
+                            inner.send_bytes(ack_wire_buf, src_addr);
+                        }
+                        if is_fresh {
+                            inner.emit(NetEvent::PointerMeasureStartReceived {
+                                peer: peer_fp,
+                                session_id,
+                                duration_ms: start.duration_ms,
+                            });
+                        }
+                    }
+                    Some(control_packet::Kind::PointerMeasureStartAck(ack))
+                        if slot
+                            .pending_measure_start
+                            .as_ref()
+                            .is_some_and(|p| p.session_id == ack.session_id) =>
+                    {
+                        slot.pending_measure_start = None;
+                    }
+                    Some(control_packet::Kind::PointerMeasureResult(result)) => {
+                        let session_id = result.session_id;
+                        let is_fresh = session_id > rx.last_measure_result_id;
+                        if is_fresh {
+                            rx.last_measure_result_id = session_id;
+                        }
+                        let mut ack_sent = false;
+                        if let Some(tx) = tx_opt {
+                            let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                            if ctr < COUNTER_HARD_LIMIT
+                                && encode_control_frame_into(
+                                    control_packet::Kind::PointerMeasureResultAck(
+                                        PointerMeasureResultAck { session_id },
+                                    ),
+                                    tx.peer_sid,
+                                    ctr,
+                                    &tx.cipher,
+                                    ack_plain_buf,
+                                    ack_wire_buf,
+                                )
+                            {
+                                ack_sent = true;
+                            }
+                        }
+                        drop(table);
+                        if ack_sent {
+                            inner.send_bytes(ack_wire_buf, src_addr);
+                        }
+                        if is_fresh {
+                            inner.emit(NetEvent::PointerMeasureResultReceived {
+                                peer: peer_fp,
+                                result,
+                            });
+                        }
+                    }
+                    Some(control_packet::Kind::PointerMeasureResultAck(ack))
+                        if slot
+                            .pending_measure_result
+                            .as_ref()
+                            .is_some_and(|p| p.session_id == ack.session_id) =>
+                    {
+                        slot.pending_measure_result = None;
                     }
                     _ => {}
                 }
@@ -2977,6 +3261,78 @@ fn timer_loop(inner: &NodeInner) {
                             edge: pending.edge as i32,
                             position: pending.position,
                         }),
+                        tx.peer_sid,
+                        ctr,
+                        &tx.cipher,
+                        &mut plain_buf,
+                        &mut wire_buf,
+                    ) {
+                        pending.last_sent = now;
+                        tx.last_tx_ms.store(now_ms, Ordering::Relaxed);
+                        outbound.push((wire_buf.clone(), addr));
+                    }
+                }
+
+                // Retransmit unacknowledged PointerSettingsUpdate control messages.
+                if let Some(pending) = slot.pending_pointer_settings.as_mut()
+                    && now.saturating_duration_since(pending.last_sent)
+                        >= timing.handshake_retransmit_interval
+                {
+                    let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                    if ctr >= COUNTER_HARD_LIMIT {
+                        rekey_targets.push(Arc::clone(tx));
+                    } else if encode_control_frame_into(
+                        control_packet::Kind::PointerSettingsUpdate(PointerSettingsUpdate {
+                            seq: pending.seq,
+                            settings: Some(pending.settings.clone()),
+                        }),
+                        tx.peer_sid,
+                        ctr,
+                        &tx.cipher,
+                        &mut plain_buf,
+                        &mut wire_buf,
+                    ) {
+                        pending.last_sent = now;
+                        tx.last_tx_ms.store(now_ms, Ordering::Relaxed);
+                        outbound.push((wire_buf.clone(), addr));
+                    }
+                }
+
+                // Retransmit unacknowledged PointerMeasureStart control messages.
+                if let Some(pending) = slot.pending_measure_start.as_mut()
+                    && now.saturating_duration_since(pending.last_sent)
+                        >= timing.reliable_retransmit_interval
+                {
+                    let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                    if ctr >= COUNTER_HARD_LIMIT {
+                        rekey_targets.push(Arc::clone(tx));
+                    } else if encode_control_frame_into(
+                        control_packet::Kind::PointerMeasureStart(PointerMeasureStart {
+                            session_id: pending.session_id,
+                            duration_ms: pending.duration_ms,
+                        }),
+                        tx.peer_sid,
+                        ctr,
+                        &tx.cipher,
+                        &mut plain_buf,
+                        &mut wire_buf,
+                    ) {
+                        pending.last_sent = now;
+                        tx.last_tx_ms.store(now_ms, Ordering::Relaxed);
+                        outbound.push((wire_buf.clone(), addr));
+                    }
+                }
+
+                // Retransmit unacknowledged PointerMeasureResult control messages.
+                if let Some(pending) = slot.pending_measure_result.as_mut()
+                    && now.saturating_duration_since(pending.last_sent)
+                        >= timing.reliable_retransmit_interval
+                {
+                    let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                    if ctr >= COUNTER_HARD_LIMIT {
+                        rekey_targets.push(Arc::clone(tx));
+                    } else if encode_control_frame_into(
+                        control_packet::Kind::PointerMeasureResult(pending.result.clone()),
                         tx.peer_sid,
                         ctr,
                         &tx.cipher,

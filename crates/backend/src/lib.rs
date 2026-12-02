@@ -44,12 +44,32 @@
 //!   provide [`EmitBackend::place_cursor`] for placing the local cursor on
 //!   the entry edge when remote control begins, and provide
 //!   [`EmitBackend::release_all`] for focus loss, peer timeout, or OS
-//!   privilege boundaries (such as Windows UIPI).
+//!   privilege boundaries (such as Windows UIPI). [`EmitBackend`] strictly
+//!   injects input and never performs blocking OS settings or screen-layout
+//!   queries on the emit thread.
+//! - **Dedicated pointer environment reader:** [`PointerEnvironmentReader`]
+//!   separates OS pointer-settings and screen-layout reading onto its own
+//!   dedicated thread, preferring platform change notifications (falling back
+//!   to reader-local polling only where needed) and publishing
+//!   [`PointerEnvironment`] snapshots to the core asynchronously so neither the
+//!   emit nor capture hot paths ever block.
 
+use std::convert::Infallible;
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use omniput_proto::Event;
+
+pub mod pointer_measure;
+pub use pointer_measure::{
+    ACCEL_FLAT_TOLERANCE, AccelVerdict, EmitSample, HyprlandDevicePointer, HyprlandPointerSettings,
+    MEASURE_RING_CAPACITY, MIN_BUCKET_SAMPLES, OsPointerSettings, PointerEnvironment,
+    PointerMeasureAnalyzer, PointerMeasureReport, PointerMeasureTap, PointerSpeedBucketStats,
+    PosSample, SPEED_BUCKETS, ScreenOutput, SpeedBucketSpec, WindowsPointerSettings,
+    bucket_index_for_speed, is_move_edge_clamped, is_outer_edge_at,
+};
 
 /// Screen edge along which a remote peer screen may be arranged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -233,6 +253,12 @@ pub trait CaptureBackend {
     /// Acquires an exclusive input grab and returns a [`GrabGuard`] that
     /// guarantees release when dropped.
     fn grab(&mut self) -> Result<GrabGuard<Self::Session<'_>>, Self::Error>;
+
+    /// Attaches a cursor-position tap used only while a pointer-speed
+    /// measurement is active (e.g. injected `WH_MOUSE_LL` coordinates on
+    /// Windows). Backends that obtain cursor positions elsewhere keep the
+    /// default no-op implementation.
+    fn set_pointer_measure_tap(&mut self, _tap: Option<Arc<PointerMeasureTap>>) {}
 }
 
 /// Synchronous input injection backend owned by a dedicated emit thread.
@@ -248,6 +274,114 @@ pub trait EmitBackend {
 
     /// Releases all currently held keys and pointer buttons.
     fn release_all(&mut self) -> Result<(), Self::Error>;
+
+    /// Attaches the pointer-measurement tap (used by backends that drive
+    /// dedicated cursor-position sampling or observe resulting positions).
+    fn set_pointer_measure_tap(&mut self, _tap: Option<Arc<PointerMeasureTap>>) {}
+
+    /// Starts or stops backend-managed cursor-position sampling for an active
+    /// pointer-speed measurement window.
+    fn set_pointer_measuring(&mut self, _active: bool) {}
+}
+
+/// Thread-safe handle used to wake a blocked [`PointerEnvironmentReader`]
+/// (for example on daemon shutdown).
+pub trait EnvironmentReaderWaker: Send + Sync {
+    /// Wakes the reader from [`PointerEnvironmentReader::wait_for_change`] so
+    /// it can observe shutdown or re-check state.
+    fn wake(&self);
+}
+
+/// Synchronous OS pointer-settings and screen-layout reader driven from a
+/// dedicated background thread outside the input hot path.
+///
+/// Implementations may be `!Send` (such as a Win32 `HWND` message loop or a
+/// Wayland `EventQueue`) and are constructed directly inside the reader thread.
+pub trait PointerEnvironmentReader {
+    type Error: std::error::Error + Send + Sync + 'static;
+    type Waker: EnvironmentReaderWaker + 'static;
+
+    /// Returns a thread-safe waker capable of unblocking
+    /// [`Self::wait_for_change`] on shutdown.
+    fn waker(&self) -> Self::Waker;
+
+    /// Synchronously reads the current OS pointer settings and screen outputs.
+    fn read_environment(&mut self) -> PointerEnvironment;
+
+    /// Blocks on platform change notifications (or a reader-local fallback
+    /// timer) until the environment may have changed or shutdown is requested.
+    ///
+    /// Returns `ControlFlow::Continue(())` to trigger another
+    /// [`Self::read_environment`] snapshot, or `ControlFlow::Break(())` if the
+    /// notification source closed permanently.
+    fn wait_for_change(&mut self) -> ControlFlow<()>;
+}
+
+#[derive(Default)]
+struct StaticEnvWakeState {
+    stopped: AtomicBool,
+    lock: Mutex<bool>,
+    cv: Condvar,
+}
+
+/// Waker for [`StaticPointerEnvironmentReader`].
+#[derive(Clone)]
+pub struct StaticEnvWaker(Arc<StaticEnvWakeState>);
+
+impl EnvironmentReaderWaker for StaticEnvWaker {
+    fn wake(&self) {
+        self.0.stopped.store(true, Ordering::Release);
+        let mut g = self.0.lock.lock().unwrap();
+        *g = true;
+        self.0.cv.notify_all();
+    }
+}
+
+/// Static [`PointerEnvironmentReader`] that publishes a fixed
+/// [`PointerEnvironment`] once and parks until woken on shutdown.
+///
+/// Useful for tests that do not exercise live OS pointer-settings changes.
+pub struct StaticPointerEnvironmentReader {
+    env: PointerEnvironment,
+    wake: Arc<StaticEnvWakeState>,
+}
+
+impl Default for StaticPointerEnvironmentReader {
+    fn default() -> Self {
+        Self::new(PointerEnvironment::default())
+    }
+}
+
+impl StaticPointerEnvironmentReader {
+    /// Creates a static reader returning `env`.
+    #[must_use]
+    pub fn new(env: PointerEnvironment) -> Self {
+        Self {
+            env,
+            wake: Arc::new(StaticEnvWakeState::default()),
+        }
+    }
+}
+
+impl PointerEnvironmentReader for StaticPointerEnvironmentReader {
+    type Error = Infallible;
+    type Waker = StaticEnvWaker;
+
+    fn waker(&self) -> Self::Waker {
+        StaticEnvWaker(Arc::clone(&self.wake))
+    }
+
+    fn read_environment(&mut self) -> PointerEnvironment {
+        self.env.clone()
+    }
+
+    fn wait_for_change(&mut self) -> ControlFlow<()> {
+        let mut g = self.wake.lock.lock().unwrap();
+        while !*g && !self.wake.stopped.load(Ordering::Acquire) {
+            g = self.wake.cv.wait(g).unwrap();
+        }
+        ControlFlow::Break(())
+    }
 }
 
 /// Control decision returned by `on_tick` / `on_event` inside

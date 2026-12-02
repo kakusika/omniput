@@ -12,13 +12,13 @@
 use std::cell::Cell;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use omniput_backend::{
     CaptureBackend, CaptureSession, ControlledState, Edge, EdgeHit, EdgeMonitor, GrabGuard,
-    GrabRelease, IdleEvent,
+    GrabRelease, IdleEvent, PointerMeasureTap,
 };
 use omniput_proto::{ButtonCode, Event, KeyState};
 
@@ -90,6 +90,7 @@ struct SharedCaptureState {
     abs_span_h: AtomicI32,
 
     abs_tracker: ThreadUnsafeCellGuard,
+    measure_tap: OnceLock<Arc<PointerMeasureTap>>,
 }
 
 /// Safe single-thread-accessed wrapper around [`AbsoluteMotionTracker`] used
@@ -182,6 +183,12 @@ impl CaptureEventSink for SharedCaptureState {
             return !injected;
         }
         if !injected || self.controlled.load(Ordering::Acquire) {
+            if injected
+                && let Some(tap) = self.measure_tap.get()
+                && tap.is_active()
+            {
+                tap.push_position(x, y);
+            }
             self.push_and_wake(RawHookEvent::MouseMove { x, y });
         }
         false
@@ -382,6 +389,7 @@ impl WindowsCaptureBackend {
             abs_span_w: AtomicI32::new(1920),
             abs_span_h: AtomicI32::new(1080),
             abs_tracker: ThreadUnsafeCellGuard::new(),
+            measure_tap: OnceLock::new(),
         });
 
         let mut monitors = Vec::with_capacity(8);
@@ -700,6 +708,12 @@ impl CaptureBackend for WindowsCaptureBackend {
         }
 
         Ok(guard)
+    }
+
+    fn set_pointer_measure_tap(&mut self, tap: Option<Arc<PointerMeasureTap>>) {
+        if let Some(t) = tap {
+            let _ = self.shared.measure_tap.set(t);
+        }
     }
 }
 

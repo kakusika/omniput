@@ -11,14 +11,16 @@ use std::time::{Duration, Instant};
 
 use omniput_backend::{
     CaptureBackend, CaptureSession, ControlledState, Edge, EdgeHit, EdgeMonitor, EmitBackend,
-    GrabGuard, GrabRelease, IdleEvent,
+    EnvironmentReaderWaker, GrabGuard, GrabRelease, HyprlandDevicePointer, HyprlandPointerSettings,
+    IdleEvent, OsPointerSettings, PointerEnvironment, PointerEnvironmentReader, PointerMeasureTap,
+    ScreenOutput, StaticPointerEnvironmentReader, WindowsPointerSettings,
 };
 use omniput_config::{MANAGED_STATE_HEADER, parse_managed_state};
 use omniput_core::{CoreDaemon, DaemonConfig};
 use omniput_ipc::{IpcClient, IpcEndpoint, IpcSubscription};
 use omniput_net::{NetConfig, TimingConfig};
 use omniput_proto::ipc_wire::ipc::{
-    AcceptPairingRequest, FocusKind, GetStatusRequest, GoHomeRequest, GoPeerRequest,
+    AccelVerdict, AcceptPairingRequest, FocusKind, GetStatusRequest, GoHomeRequest, GoPeerRequest,
     LayoutRelation, RemovePeerRequest, RespondPairingRequest, SetLayoutRequest,
     StartPairingRequest, client_message, daemon_response, ipc_event,
 };
@@ -425,11 +427,14 @@ impl EdgeMonitor for FakeCaptureBackend {
     }
 }
 
+type MotionCurveFn = Box<dyn Fn(i32, i32, Duration) -> (i32, i32) + Send + Sync>;
+
 struct FakeEmitState {
     emitted: Mutex<Vec<Event>>,
     release_all_count: AtomicUsize,
     fail_next: AtomicBool,
     wake: Condvar,
+    accel_curve: Option<MotionCurveFn>,
 }
 
 impl FakeEmitState {
@@ -439,6 +444,17 @@ impl FakeEmitState {
             release_all_count: AtomicUsize::new(0),
             fail_next: AtomicBool::new(false),
             wake: Condvar::new(),
+            accel_curve: None,
+        })
+    }
+
+    fn with_curve(curve: Option<MotionCurveFn>) -> Arc<Self> {
+        Arc::new(Self {
+            emitted: Mutex::new(Vec::new()),
+            release_all_count: AtomicUsize::new(0),
+            fail_next: AtomicBool::new(false),
+            wake: Condvar::new(),
+            accel_curve: curve,
         })
     }
 
@@ -473,6 +489,8 @@ struct FakeEmitBackend {
     shared: Arc<FakeEmitState>,
     cap: Arc<FakeCaptureState>,
     screen: Arc<FakeScreen>,
+    measure_tap: Option<Arc<PointerMeasureTap>>,
+    last_motion_at: Option<Instant>,
     _not_send: std::marker::PhantomData<Cell<()>>,
 }
 
@@ -496,6 +514,11 @@ impl EmitBackend for FakeEmitBackend {
         if !self.cap.is_grabbed() {
             self.screen.eval_cursor_move(x, y, &self.cap);
         }
+        if let Some(tap) = &self.measure_tap
+            && tap.is_active()
+        {
+            tap.push_emit_anchor(x, y);
+        }
         self.shared.wake.notify_all();
         Ok(())
     }
@@ -505,12 +528,29 @@ impl EmitBackend for FakeEmitBackend {
             return Err(FakeError("simulated SendInput UIPI block".to_string()));
         }
         if let Event::PointerMotion { dx, dy } = event {
+            let now = Instant::now();
+            let dt = self
+                .last_motion_at
+                .map_or(Duration::from_millis(8), |prev| {
+                    now.saturating_duration_since(prev)
+                })
+                .max(Duration::from_millis(1));
+            self.last_motion_at = Some(now);
+            let (pdx, pdy) = match &self.shared.accel_curve {
+                Some(curve) => curve(dx, dy, dt),
+                None => (dx, dy),
+            };
             let (nx, ny) = {
                 let mut cur = self.screen.cursor.lock().unwrap();
-                cur.0 = (cur.0 + dx).clamp(0, self.screen.width - 1);
-                cur.1 = (cur.1 + dy).clamp(0, self.screen.height - 1);
+                cur.0 = (cur.0 + pdx).clamp(0, self.screen.width - 1);
+                cur.1 = (cur.1 + pdy).clamp(0, self.screen.height - 1);
                 *cur
             };
+            if let Some(tap) = &self.measure_tap
+                && tap.is_active()
+            {
+                tap.push_position(nx, ny);
+            }
             if !self.cap.is_grabbed() {
                 self.screen.eval_cursor_move(nx, ny, &self.cap);
             }
@@ -524,6 +564,121 @@ impl EmitBackend for FakeEmitBackend {
         self.shared.release_all_count.fetch_add(1, Ordering::AcqRel);
         self.shared.wake.notify_all();
         Ok(())
+    }
+
+    fn set_pointer_measure_tap(&mut self, tap: Option<Arc<PointerMeasureTap>>) {
+        self.measure_tap = tap;
+    }
+
+    fn set_pointer_measuring(&mut self, active: bool) {
+        if active && let Some(tap) = &self.measure_tap {
+            let (x, y) = self.screen.cursor();
+            tap.push_emit_anchor(x, y);
+        }
+    }
+}
+
+struct FakeEnvWakeInner {
+    stopped: AtomicBool,
+    rev: Mutex<u64>,
+    cv: Condvar,
+}
+
+#[derive(Clone)]
+struct FakeEnvWaker(Arc<FakeEnvWakeInner>);
+
+impl EnvironmentReaderWaker for FakeEnvWaker {
+    fn wake(&self) {
+        self.0.stopped.store(true, Ordering::Release);
+        let mut g = self.0.rev.lock().unwrap();
+        *g = g.wrapping_add(1);
+        self.0.cv.notify_all();
+    }
+}
+
+struct FakeEnvState {
+    env: Mutex<PointerEnvironment>,
+    read_block_until_released: AtomicBool,
+    read_entered: AtomicBool,
+    wake: Arc<FakeEnvWakeInner>,
+}
+
+impl FakeEnvState {
+    fn new(env: PointerEnvironment, block_reads: bool) -> Arc<Self> {
+        Arc::new(Self {
+            env: Mutex::new(env),
+            read_block_until_released: AtomicBool::new(block_reads),
+            read_entered: AtomicBool::new(false),
+            wake: Arc::new(FakeEnvWakeInner {
+                stopped: AtomicBool::new(false),
+                rev: Mutex::new(0),
+                cv: Condvar::new(),
+            }),
+        })
+    }
+
+    fn release_reads_with_env(&self, env: PointerEnvironment) {
+        *self.env.lock().unwrap() = env;
+        self.read_block_until_released
+            .store(false, Ordering::Release);
+        let mut g = self.wake.rev.lock().unwrap();
+        *g = g.wrapping_add(1);
+        self.wake.cv.notify_all();
+    }
+
+    fn push_env(&self, env: PointerEnvironment) {
+        *self.env.lock().unwrap() = env;
+        let mut g = self.wake.rev.lock().unwrap();
+        *g = g.wrapping_add(1);
+        self.wake.cv.notify_all();
+    }
+}
+
+struct FakePointerEnvironmentReader {
+    shared: Arc<FakeEnvState>,
+    last_seen_rev: u64,
+    _not_send: std::marker::PhantomData<Cell<()>>,
+}
+
+impl PointerEnvironmentReader for FakePointerEnvironmentReader {
+    type Error = FakeError;
+    type Waker = FakeEnvWaker;
+
+    fn waker(&self) -> Self::Waker {
+        FakeEnvWaker(Arc::clone(&self.shared.wake))
+    }
+
+    fn read_environment(&mut self) -> PointerEnvironment {
+        self.shared.read_entered.store(true, Ordering::Release);
+        let mut g = self.shared.wake.rev.lock().unwrap();
+        while self
+            .shared
+            .read_block_until_released
+            .load(Ordering::Acquire)
+            && !self.shared.wake.stopped.load(Ordering::Acquire)
+        {
+            let (next, _) = self
+                .shared
+                .wake
+                .cv
+                .wait_timeout(g, Duration::from_secs(5))
+                .unwrap();
+            g = next;
+        }
+        self.last_seen_rev = *g;
+        self.shared.env.lock().unwrap().clone()
+    }
+
+    fn wait_for_change(&mut self) -> ControlFlow<()> {
+        let mut g = self.shared.wake.rev.lock().unwrap();
+        while *g == self.last_seen_rev && !self.shared.wake.stopped.load(Ordering::Acquire) {
+            g = self.shared.wake.cv.wait(g).unwrap();
+        }
+        if self.shared.wake.stopped.load(Ordering::Acquire) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
     }
 }
 
@@ -612,9 +767,12 @@ fn spawn_test_daemon_screen(
                 shared: emit_c,
                 cap: cap_e,
                 screen: screen_e,
+                measure_tap: None,
+                last_motion_at: None,
                 _not_send: std::marker::PhantomData,
             })
         },
+        || Ok(StaticPointerEnvironmentReader::default()),
     )
     .unwrap();
     (daemon, cap, emit, screen)
@@ -1603,4 +1761,586 @@ fn p6c_three_pc_edge_handoff_forward_and_back_preserves_ratios() {
     daemon_a.shutdown();
     daemon_b.shutdown();
     daemon_c.shutdown();
+}
+
+fn spawn_test_daemon_with_env(
+    cfg: DaemonConfig,
+    width: i32,
+    height: i32,
+    env: PointerEnvironment,
+    curve: Option<MotionCurveFn>,
+) -> (
+    CoreDaemon,
+    Arc<FakeCaptureState>,
+    Arc<FakeEmitState>,
+    Arc<FakeScreen>,
+) {
+    let cap = FakeCaptureState::new();
+    let emit = FakeEmitState::with_curve(curve);
+    let screen = FakeScreen::new(width, height);
+    let cap_c = Arc::clone(&cap);
+    let screen_c = Arc::clone(&screen);
+    let emit_c = Arc::clone(&emit);
+    let cap_e = Arc::clone(&cap);
+    let screen_e = Arc::clone(&screen);
+
+    let daemon = CoreDaemon::start(
+        cfg,
+        move || {
+            Ok(FakeCaptureBackend {
+                shared: cap_c,
+                screen: screen_c,
+                _not_send: std::marker::PhantomData,
+            })
+        },
+        move || {
+            Ok(FakeEmitBackend {
+                shared: emit_c,
+                cap: cap_e,
+                screen: screen_e,
+                measure_tap: None,
+                last_motion_at: None,
+                _not_send: std::marker::PhantomData,
+            })
+        },
+        move || Ok(StaticPointerEnvironmentReader::new(env)),
+    )
+    .unwrap();
+    (daemon, cap, emit, screen)
+}
+
+fn spawn_test_daemon_with_fake_env_reader(
+    cfg: DaemonConfig,
+    width: i32,
+    height: i32,
+    env_state: Arc<FakeEnvState>,
+) -> (
+    CoreDaemon,
+    Arc<FakeCaptureState>,
+    Arc<FakeEmitState>,
+    Arc<FakeScreen>,
+) {
+    let cap = FakeCaptureState::new();
+    let emit = FakeEmitState::new();
+    let screen = FakeScreen::new(width, height);
+    let cap_c = Arc::clone(&cap);
+    let screen_c = Arc::clone(&screen);
+    let emit_c = Arc::clone(&emit);
+    let cap_e = Arc::clone(&cap);
+    let screen_e = Arc::clone(&screen);
+
+    let daemon = CoreDaemon::start(
+        cfg,
+        move || {
+            Ok(FakeCaptureBackend {
+                shared: cap_c,
+                screen: screen_c,
+                _not_send: std::marker::PhantomData,
+            })
+        },
+        move || {
+            Ok(FakeEmitBackend {
+                shared: emit_c,
+                cap: cap_e,
+                screen: screen_e,
+                measure_tap: None,
+                last_motion_at: None,
+                _not_send: std::marker::PhantomData,
+            })
+        },
+        move || {
+            Ok(FakePointerEnvironmentReader {
+                shared: env_state,
+                last_seen_rev: 0,
+                _not_send: std::marker::PhantomData,
+            })
+        },
+    )
+    .unwrap();
+    (daemon, cap, emit, screen)
+}
+
+#[test]
+fn p7a_status_shows_both_pcs_live_pointer_settings() {
+    let dir = TempDir::new("p7a-status-settings");
+
+    let linux_env = PointerEnvironment {
+        settings: OsPointerSettings {
+            os: "hyprland".to_string(),
+            windows: None,
+            hyprland: Some(HyprlandPointerSettings {
+                sensitivity: Some(-0.25),
+                accel_profile: Some("flat".to_string()),
+                devices: vec![HyprlandDevicePointer {
+                    name: "logitech-g-pro".to_string(),
+                    default_speed: Some(0.0),
+                    sensitivity: Some(-0.25),
+                    accel_profile: Some("flat".to_string()),
+                }],
+            }),
+        },
+        outputs: vec![ScreenOutput {
+            name: "DP-1".to_string(),
+            x: 0,
+            y: 0,
+            width: 2048,
+            height: 1152,
+            scale: 1.25,
+            dpi: 120,
+            primary: true,
+        }],
+    };
+    let win_env = PointerEnvironment {
+        settings: OsPointerSettings {
+            os: "windows".to_string(),
+            windows: Some(WindowsPointerSettings {
+                speed: 14,
+                enhance_pointer_precision: true,
+                threshold1: 6,
+                threshold2: 10,
+            }),
+            hyprland: None,
+        },
+        outputs: vec![ScreenOutput {
+            name: "DISPLAY1".to_string(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+            dpi: 96,
+            primary: true,
+        }],
+    };
+
+    let (mut daemon_linux, _, _, _) = spawn_test_daemon_with_env(
+        test_daemon_config(&dir, "linux-pc"),
+        2048,
+        1152,
+        linux_env,
+        None,
+    );
+    let (mut daemon_win, _, _, _) = spawn_test_daemon_with_env(
+        test_daemon_config(&dir, "win-pc"),
+        1920,
+        1080,
+        win_env,
+        None,
+    );
+
+    pair_daemons_via_ipc(
+        daemon_linux.ipc_endpoint(),
+        daemon_win.ipc_endpoint(),
+        daemon_win.local_addr(),
+        None,
+        true,
+    );
+
+    let mut client_linux = IpcClient::connect(daemon_linux.ipc_endpoint()).unwrap();
+    let mut client_win = IpcClient::connect(daemon_win.ipc_endpoint()).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let st_linux = client_linux.status().unwrap();
+        let st_win = client_win.status().unwrap();
+
+        let linux_has_win = st_linux
+            .peers
+            .iter()
+            .find(|p| p.name == "win-pc")
+            .and_then(|p| p.pointer_settings.as_ref())
+            .and_then(|ps| ps.windows.as_ref())
+            .is_some_and(|w| w.speed == 14 && w.enhance_pointer_precision);
+        let win_has_linux = st_win
+            .peers
+            .iter()
+            .find(|p| p.name == "linux-pc")
+            .and_then(|p| p.pointer_settings.as_ref())
+            .and_then(|ps| ps.hyprland.as_ref())
+            .is_some_and(|h| {
+                h.sensitivity_set
+                    && (h.sensitivity - (-0.25)).abs() < 1e-6
+                    && h.accel_profile == "flat"
+            });
+
+        if linux_has_win && win_has_linux {
+            // Also verify local_pointer_settings on both.
+            assert_eq!(
+                st_linux
+                    .local_pointer_settings
+                    .as_ref()
+                    .and_then(|s| s.hyprland.as_ref())
+                    .map(|h| h.devices.len()),
+                Some(1)
+            );
+            assert_eq!(
+                st_win
+                    .local_pointer_settings
+                    .as_ref()
+                    .and_then(|s| s.windows.as_ref())
+                    .map(|w| w.speed),
+                Some(14)
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for peer pointer settings in status"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    daemon_linux.shutdown();
+    daemon_win.shutdown();
+}
+
+#[test]
+fn p7a_pointer_measure_flow_with_synthetic_acceleration_and_edge_clamping() {
+    let dir = TempDir::new("p7a-measure-flow");
+
+    let ctrl_env = PointerEnvironment {
+        settings: OsPointerSettings {
+            os: "hyprland".to_string(),
+            windows: None,
+            hyprland: Some(HyprlandPointerSettings {
+                sensitivity: Some(0.0),
+                accel_profile: Some("flat".to_string()),
+                devices: Vec::new(),
+            }),
+        },
+        outputs: vec![ScreenOutput {
+            name: "DP-1".to_string(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+            dpi: 96,
+            primary: true,
+        }],
+    };
+    let target_env = PointerEnvironment {
+        settings: OsPointerSettings {
+            os: "windows".to_string(),
+            windows: Some(WindowsPointerSettings {
+                speed: 10,
+                enhance_pointer_precision: true,
+                threshold1: 6,
+                threshold2: 10,
+            }),
+            hyprland: None,
+        },
+        outputs: vec![ScreenOutput {
+            name: "DISPLAY1".to_string(),
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            scale: 1.5,
+            dpi: 144,
+            primary: true,
+        }],
+    };
+
+    // Known synthetic acceleration curve on the controlled PC's fake emitter:
+    // - slow (< 0.5 counts/ms): 1.0 px/count
+    // - medium (0.5..2.0 counts/ms): 1.5 px/count
+    // - fast / very fast (>= 2.0 counts/ms): 3.0 px/count
+    let accel_curve: MotionCurveFn = Box::new(|dx, dy, dt| {
+        let dt_ms = (dt.as_secs_f64() * 1000.0).max(0.5);
+        let speed = (f64::from(dx).hypot(f64::from(dy))) / dt_ms;
+        let gain = if speed < 0.5 {
+            1.0
+        } else if speed < 2.0 {
+            1.5
+        } else {
+            3.0
+        };
+        (
+            (f64::from(dx) * gain).round() as i32,
+            (f64::from(dy) * gain).round() as i32,
+        )
+    });
+
+    let (mut daemon_ctrl, cap_ctrl, _, _) = spawn_test_daemon_with_env(
+        test_daemon_config(&dir, "controller"),
+        1920,
+        1080,
+        ctrl_env,
+        None,
+    );
+    let (mut daemon_target, cap_target, emit_target, screen_target) = spawn_test_daemon_with_env(
+        test_daemon_config(&dir, "target"),
+        2560,
+        1440,
+        target_env,
+        Some(accel_curve),
+    );
+
+    pair_daemons_via_ipc(
+        daemon_ctrl.ipc_endpoint(),
+        daemon_target.ipc_endpoint(),
+        daemon_target.local_addr(),
+        None,
+        true,
+    );
+
+    // Switch focus to target via GoPeer so target enters controlled mode.
+    let mut client_ctrl = IpcClient::connect(daemon_ctrl.ipc_endpoint()).unwrap();
+    client_ctrl.go_peer("target").unwrap();
+    cap_ctrl.wait_grabbed(true, Duration::from_secs(2));
+    cap_target.wait_controlled(true, Duration::from_secs(2));
+
+    // Place target cursor near center before starting measurement.
+    *screen_target.cursor.lock().unwrap() = (400, 700);
+
+    // Start a 2-second measurement window via IPC (travels over control channel).
+    let ep_ctrl = daemon_ctrl.ipc_endpoint().clone();
+    let measure_handle = thread::spawn(move || {
+        let mut c = IpcClient::connect(&ep_ctrl).unwrap();
+        c.measure_pointer("target", 2).unwrap()
+    });
+
+    // Give control plane a brief moment to deliver PointerMeasureStart and arm the tap.
+    thread::sleep(Duration::from_millis(120));
+
+    // 1. Slow moves: dx=3 every 20ms (~0.15 counts/ms -> slow bucket, gain = 1.0)
+    for _ in 0..8 {
+        cap_ctrl.push_raw(Event::PointerMotion { dx: 3, dy: 0 });
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // 2. Medium moves: dx=12 every 10ms (~1.2 counts/ms -> medium bucket, gain = 1.5)
+    for _ in 0..8 {
+        cap_ctrl.push_raw(Event::PointerMotion { dx: 12, dy: 0 });
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // 3. Fast moves: dx=35 every 5ms (~7.0 counts/ms -> very fast bucket, gain = 3.0)
+    for _ in 0..8 {
+        cap_ctrl.push_raw(Event::PointerMotion { dx: 35, dy: 0 });
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // 4. Edge-clamped move against Top edge (unlinked in layout): must be excluded!
+    cap_ctrl.push_raw(Event::PointerMotion { dx: 0, dy: -2000 });
+    emit_target.wait_for_event(
+        |e| *e == Event::PointerMotion { dx: 0, dy: -2000 },
+        Duration::from_secs(2),
+    );
+    thread::sleep(Duration::from_millis(20));
+    cap_ctrl.push_raw(Event::PointerMotion { dx: 0, dy: -200 });
+
+    let resp = measure_handle.join().unwrap();
+
+    assert_eq!(resp.peer_name, "target");
+    assert_eq!(
+        AccelVerdict::try_from(resp.verdict).unwrap(),
+        AccelVerdict::AccelerationApplied
+    );
+    assert!(
+        resp.excluded_clamped_samples >= 1,
+        "expected edge-clamped top-edge moves to be excluded, got {}",
+        resp.excluded_clamped_samples
+    );
+    assert_eq!(resp.outputs.len(), 1);
+    assert_eq!(resp.outputs[0].name, "DISPLAY1");
+    assert_eq!(resp.outputs[0].width, 2560);
+    assert_eq!(resp.outputs[0].height, 1440);
+    assert_eq!(resp.outputs[0].dpi, 144);
+    assert!(
+        resp.pointer_settings
+            .as_ref()
+            .and_then(|s| s.windows.as_ref())
+            .is_some_and(|w| w.enhance_pointer_precision)
+    );
+
+    let slow_r = resp.slow_px_per_count;
+    let fast_r = resp.fast_px_per_count;
+    assert!(resp.has_slow_ratio && resp.has_fast_ratio);
+    assert!(
+        (slow_r - 1.0).abs() < 0.25,
+        "expected slow ratio ~1.0, got {slow_r}"
+    );
+    assert!(
+        (fast_r - 3.0).abs() < 0.35,
+        "expected fast ratio ~3.0, got {fast_r}"
+    );
+
+    daemon_ctrl.shutdown();
+    daemon_target.shutdown();
+}
+
+#[test]
+fn blocking_env_reader_never_delays_emitted_input_or_status() {
+    let dir = TempDir::new("blocking-env-reader");
+
+    let initial_env = PointerEnvironment {
+        settings: OsPointerSettings {
+            os: "windows".to_string(),
+            windows: Some(WindowsPointerSettings {
+                speed: 12,
+                enhance_pointer_precision: false,
+                threshold1: 0,
+                threshold2: 0,
+            }),
+            hyprland: None,
+        },
+        outputs: vec![ScreenOutput {
+            name: "DISPLAY1".to_string(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+            dpi: 96,
+            primary: true,
+        }],
+    };
+    let env_state = FakeEnvState::new(initial_env.clone(), true);
+
+    let (mut daemon_ctrl, cap_ctrl, _, _) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "ctrl-pc"), 1920, 1080);
+    let (mut daemon_target, cap_target, emit_target, _) = spawn_test_daemon_with_fake_env_reader(
+        test_daemon_config(&dir, "slow-env-pc"),
+        1920,
+        1080,
+        Arc::clone(&env_state),
+    );
+
+    // Wait until the environment reader thread is actively blocked inside `read_environment()`.
+    let enter_deadline = Instant::now() + Duration::from_secs(2);
+    while !env_state.read_entered.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < enter_deadline,
+            "timed out waiting for env reader thread to enter read_environment"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // `status` must answer immediately from core's latest snapshot without waiting on the reader.
+    let mut client_target = IpcClient::connect(daemon_target.ipc_endpoint()).unwrap();
+    let status_start = Instant::now();
+    let st_while_blocked = client_target.status().unwrap();
+    assert!(
+        status_start.elapsed() < Duration::from_millis(300),
+        "status blocked waiting on env reader: {:?}",
+        status_start.elapsed()
+    );
+    assert_eq!(
+        st_while_blocked
+            .local_pointer_settings
+            .as_ref()
+            .and_then(|s| s.windows.as_ref()),
+        None
+    );
+
+    pair_daemons_via_ipc(
+        daemon_ctrl.ipc_endpoint(),
+        daemon_target.ipc_endpoint(),
+        daemon_target.local_addr(),
+        None,
+        true,
+    );
+
+    let mut client_ctrl = IpcClient::connect(daemon_ctrl.ipc_endpoint()).unwrap();
+    client_ctrl.go_peer("slow-env-pc").unwrap();
+    cap_ctrl.wait_grabbed(true, Duration::from_secs(2));
+    cap_target.wait_controlled(true, Duration::from_secs(2));
+
+    // Injected input must arrive promptly on `slow-env-pc` while `read_environment()` is STILL blocked.
+    let input_start = Instant::now();
+    let motion = Event::PointerMotion { dx: 17, dy: -9 };
+    let key = Event::Key {
+        code: KeyCode::A,
+        state: KeyState::Press,
+    };
+    cap_ctrl.push_raw(motion);
+    cap_ctrl.push_raw(key);
+    emit_target.wait_for_event(|e| *e == motion, Duration::from_millis(400));
+    emit_target.wait_for_event(|e| *e == key, Duration::from_millis(400));
+    assert!(
+        input_start.elapsed() < Duration::from_millis(500),
+        "emitted input was delayed by blocking env reader: {:?}",
+        input_start.elapsed()
+    );
+    assert!(
+        env_state.read_block_until_released.load(Ordering::Acquire),
+        "reader should still have been blocked during input injection"
+    );
+
+    // Unblock the reader and confirm both local status and the connected peer receive the snapshot.
+    env_state.release_reads_with_env(initial_env);
+    let wait_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let st_local = client_target.status().unwrap();
+        let st_peer = client_ctrl.status().unwrap();
+        let local_ok = st_local
+            .local_pointer_settings
+            .as_ref()
+            .and_then(|s| s.windows.as_ref())
+            .is_some_and(|w| w.speed == 12);
+        let peer_ok = st_peer
+            .peers
+            .iter()
+            .find(|p| p.name == "slow-env-pc")
+            .and_then(|p| p.pointer_settings.as_ref())
+            .and_then(|s| s.windows.as_ref())
+            .is_some_and(|w| w.speed == 12);
+        if local_ok && peer_ok {
+            break;
+        }
+        assert!(
+            Instant::now() < wait_deadline,
+            "timed out waiting for initial env snapshot to reach status and peer"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Subsequent change notification pushes the updated settings to connected peers automatically.
+    let updated_env = PointerEnvironment {
+        settings: OsPointerSettings {
+            os: "windows".to_string(),
+            windows: Some(WindowsPointerSettings {
+                speed: 18,
+                enhance_pointer_precision: true,
+                threshold1: 6,
+                threshold2: 10,
+            }),
+            hyprland: None,
+        },
+        outputs: vec![ScreenOutput {
+            name: "DISPLAY1".to_string(),
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            scale: 1.25,
+            dpi: 120,
+            primary: true,
+        }],
+    };
+    env_state.push_env(updated_env);
+    let update_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let st_peer = client_ctrl.status().unwrap();
+        let updated_ok = st_peer
+            .peers
+            .iter()
+            .find(|p| p.name == "slow-env-pc")
+            .and_then(|p| p.pointer_settings.as_ref())
+            .and_then(|s| s.windows.as_ref())
+            .is_some_and(|w| w.speed == 18 && w.enhance_pointer_precision);
+        if updated_ok {
+            break;
+        }
+        assert!(
+            Instant::now() < update_deadline,
+            "timed out waiting for changed env snapshot on peer"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    daemon_ctrl.shutdown();
+    daemon_target.shutdown();
 }

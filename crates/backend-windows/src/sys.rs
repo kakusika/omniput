@@ -7,11 +7,14 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::marker::PhantomData;
 use std::mem::{size_of, size_of_val};
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use omniput_backend::{ScreenOutput, WindowsPointerSettings};
 use omniput_proto::ButtonCode;
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     HID_USAGE_GENERIC_KEYBOARD, HID_USAGE_GENERIC_MOUSE, HID_USAGE_PAGE_GENERIC,
@@ -21,7 +24,7 @@ use windows_sys::Win32::Foundation::{
     WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
@@ -29,7 +32,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-    SetThreadDpiAwarenessContext,
+    GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
@@ -44,17 +47,18 @@ use windows_sys::Win32::UI::Input::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetMessageW, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+    GetCursorPos, GetMessageW, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED,
     LLKHF_LOWER_IL_INJECTED, LLKHF_UP, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, LWA_ALPHA,
-    MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetCursorPos,
-    SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
-    UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PM_REMOVE, PeekMessageW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETMOUSE, SPI_GETMOUSESPEED, SPI_SETMOUSE,
+    SPI_SETMOUSESPEED, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetCursorPos,
+    SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::error::WindowsError;
@@ -67,6 +71,12 @@ const HC_ACTION_I32: i32 = 0;
 pub const WM_APP_GRAB: u32 = WM_APP + 1;
 pub const WM_APP_RELEASE: u32 = WM_APP + 2;
 pub const WM_APP_QUIT: u32 = WM_APP + 3;
+
+/// Custom window message posted to wake/stop the environment-reader window.
+pub const WM_APP_ENV_QUIT: u32 = WM_APP + 10;
+
+const ENV_FALLBACK_TIMER_ID: usize = 1;
+const ENV_FALLBACK_POLL_MS: u32 = 30_000;
 
 /// Safe handle wrapper for a Win32 auto-reset synchronization event.
 pub struct WinEvent {
@@ -270,6 +280,139 @@ pub fn enumerate_monitors(out: &mut Vec<MonitorRect>) -> Result<(), WindowsError
     let mut ctx = EnumCtx {
         monitors: out,
         next_id: 0,
+    };
+    let ctx_ptr: *mut EnumCtx<'_> = &mut ctx;
+    // SAFETY: `enum_proc` reads `ctx_ptr` synchronously before `EnumDisplayMonitors` returns.
+    let ok = unsafe { EnumDisplayMonitors(null_mut(), null(), Some(enum_proc), ctx_ptr as LPARAM) };
+    if ok == 0 {
+        return Err(win32_err("EnumDisplayMonitors"));
+    }
+    Ok(())
+}
+
+/// Reads the Windows OS pointer speed (`1..=20`, `SPI_GETMOUSESPEED`) and
+/// "Enhance pointer precision" acceleration settings (`SPI_GETMOUSE`) read-only.
+pub fn read_pointer_settings() -> Result<WindowsPointerSettings, WindowsError> {
+    let mut speed: u32 = 10;
+    // SAFETY: `speed` is a valid writable `u32` on the stack as required by `SPI_GETMOUSESPEED`.
+    let ok_speed = unsafe {
+        SystemParametersInfoW(
+            SPI_GETMOUSESPEED,
+            0,
+            (&mut speed as *mut u32).cast::<c_void>(),
+            0,
+        )
+    };
+    if ok_speed == 0 {
+        return Err(win32_err("SystemParametersInfoW(SPI_GETMOUSESPEED)"));
+    }
+
+    let mut mouse_params = [0i32; 3];
+    // SAFETY: `mouse_params` is a 3-element `i32` array as required by `SPI_GETMOUSE`.
+    let ok_mouse = unsafe {
+        SystemParametersInfoW(
+            SPI_GETMOUSE,
+            0,
+            mouse_params.as_mut_ptr().cast::<c_void>(),
+            0,
+        )
+    };
+    if ok_mouse == 0 {
+        return Err(win32_err("SystemParametersInfoW(SPI_GETMOUSE)"));
+    }
+
+    Ok(WindowsPointerSettings {
+        speed,
+        enhance_pointer_precision: mouse_params[2] != 0,
+        threshold1: mouse_params[0],
+        threshold2: mouse_params[1],
+    })
+}
+
+/// Enumerates active Windows display monitors with physical bounds and effective DPI.
+pub fn enumerate_monitor_outputs(out: &mut Vec<ScreenOutput>) -> Result<(), WindowsError> {
+    struct EnumCtx<'a> {
+        outputs: &'a mut Vec<ScreenOutput>,
+        next_idx: u32,
+    }
+
+    unsafe extern "system" fn enum_proc(
+        hmonitor: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> i32 {
+        let ctx_ptr = lparam as *mut EnumCtx<'_>;
+        if ctx_ptr.is_null() {
+            return 0;
+        }
+        let mut mi = MONITORINFOEXW {
+            monitorInfo: MONITORINFO {
+                cbSize: size_of::<MONITORINFOEXW>() as u32,
+                rcMonitor: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                rcWork: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                dwFlags: 0,
+            },
+            szDevice: [0u16; 32],
+        };
+        // SAFETY: `hmonitor` is supplied by `EnumDisplayMonitors` and `mi.monitorInfo.cbSize` is initialized for `MONITORINFOEXW`.
+        if unsafe { GetMonitorInfoW(hmonitor, (&mut mi as *mut MONITORINFOEXW).cast()) } != 0 {
+            // SAFETY: `ctx_ptr` points to the live stack `EnumCtx` inside `enumerate_monitor_outputs`.
+            let ctx = unsafe { &mut *ctx_ptr };
+            ctx.next_idx = ctx.next_idx.wrapping_add(1);
+
+            let nul_pos = mi
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(mi.szDevice.len());
+            let raw_name = String::from_utf16_lossy(&mi.szDevice[..nul_pos]);
+            let name = raw_name
+                .strip_prefix(r"\\.\")
+                .unwrap_or(&raw_name)
+                .to_string();
+            let name = if name.is_empty() {
+                format!("DISPLAY{}", ctx.next_idx)
+            } else {
+                name
+            };
+
+            let mut dpi_x: u32 = 96;
+            let mut dpi_y: u32 = 96;
+            // SAFETY: `hmonitor` is a valid monitor handle and `dpi_x`/`dpi_y` are writable stack `u32`s.
+            let hr =
+                unsafe { GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+            let dpi = if hr == 0 && dpi_x > 0 { dpi_x } else { 96 };
+
+            let rc = mi.monitorInfo.rcMonitor;
+            ctx.outputs.push(ScreenOutput {
+                name,
+                x: rc.left,
+                y: rc.top,
+                width: (rc.right - rc.left).max(0),
+                height: (rc.bottom - rc.top).max(0),
+                scale: f64::from(dpi) / 96.0,
+                dpi,
+                primary: (mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0,
+            });
+        }
+        1
+    }
+
+    out.clear();
+    let mut ctx = EnumCtx {
+        outputs: out,
+        next_idx: 0,
     };
     let ctx_ptr: *mut EnumCtx<'_> = &mut ctx;
     // SAFETY: `enum_proc` reads `ctx_ptr` synchronously before `EnumDisplayMonitors` returns.
@@ -981,4 +1124,208 @@ fn win32_err(api: &'static str) -> WindowsError {
         api,
         source: std::io::Error::last_os_error(),
     }
+}
+
+/// Thread-affine hidden top-level Win32 window listening for
+/// `WM_SETTINGCHANGE`, `WM_DISPLAYCHANGE`, and a fallback `WM_TIMER` on the
+/// dedicated pointer-environment reader thread.
+pub struct EnvWindow {
+    hwnd: HWND,
+    class_name_wide: Vec<u16>,
+    hinstance: HMODULE,
+    _not_send: PhantomData<Cell<()>>,
+}
+
+impl EnvWindow {
+    /// Initializes per-monitor DPI v2 awareness and creates the hidden top-level
+    /// notification window on the calling thread (`HWND_MESSAGE` cannot receive
+    /// broadcast `WM_SETTINGCHANGE`/`WM_DISPLAYCHANGE`, so a top-level `WS_POPUP`
+    /// window without `WS_VISIBLE` is used).
+    pub fn create() -> Result<Self, WindowsError> {
+        enable_per_monitor_dpi();
+
+        let hinstance = current_hinstance()?;
+        let tid = current_thread_id();
+        let class_name_wide: Vec<u16> = format!("omniput_win_env_{tid}\0").encode_utf16().collect();
+
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(env_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: class_name_wide.as_ptr(),
+            hIconSm: null_mut(),
+        };
+
+        // SAFETY: `wc` is fully initialized and `class_name_wide` is NUL-terminated.
+        if unsafe { RegisterClassExW(&wc) } == 0 {
+            return Err(win32_err("RegisterClassExW(env)"));
+        }
+
+        let empty_title: [u16; 1] = [0];
+        // SAFETY: Valid registered class name; invisible unactivated top-level popup owned by this thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class_name_wide.as_ptr(),
+                empty_title.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                hinstance,
+                null(),
+            )
+        };
+        if hwnd.is_null() {
+            let err = win32_err("CreateWindowExW(env)");
+            // SAFETY: Window creation failed; unregister the class we just registered.
+            unsafe {
+                UnregisterClassW(class_name_wide.as_ptr(), hinstance);
+            }
+            return Err(err);
+        }
+
+        // SAFETY: `hwnd` is a valid window owned by the calling thread; installs a 30s fallback timer.
+        unsafe {
+            SetTimer(hwnd, ENV_FALLBACK_TIMER_ID, ENV_FALLBACK_POLL_MS, None);
+        }
+
+        Ok(Self {
+            hwnd,
+            class_name_wide,
+            hinstance,
+            _not_send: PhantomData,
+        })
+    }
+
+    /// Returns a thread-safe [`WindowHandle`] for posting `WM_APP_ENV_QUIT`.
+    #[must_use]
+    pub fn handle(&self) -> WindowHandle {
+        WindowHandle(self.hwnd as usize)
+    }
+
+    /// Blocks in `GetMessageW` until a setting/display change, fallback timer,
+    /// or `WM_APP_ENV_QUIT` arrives. Returns `Ok(true)` to trigger a re-read,
+    /// or `Ok(false)` to exit.
+    pub fn wait_for_change(&self, stopped: &AtomicBool) -> Result<bool, WindowsError> {
+        if stopped.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+
+        let mut msg = MSG {
+            hwnd: null_mut(),
+            message: 0,
+            wParam: 0,
+            lParam: 0,
+            time: 0,
+            pt: POINT { x: 0, y: 0 },
+        };
+
+        loop {
+            // SAFETY: `msg` is a valid stack `MSG`; receives all messages queued for this thread.
+            let ret = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
+            if ret == 0 {
+                return Ok(false);
+            }
+            if ret == -1 {
+                return Err(win32_err("GetMessageW(env)"));
+            }
+            if msg.message == WM_APP_ENV_QUIT || stopped.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+
+            let changed = is_env_change_msg(msg.message, msg.wParam);
+            // SAFETY: `msg` was populated by `GetMessageW`.
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            if changed {
+                // Coalesce bursts of WM_SETTINGCHANGE / WM_DISPLAYCHANGE.
+                loop {
+                    // SAFETY: `msg` is a valid stack `MSG`; `PM_REMOVE` pops any queued burst message.
+                    let has_more = unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) };
+                    if has_more == 0 {
+                        break;
+                    }
+                    if msg.message == WM_QUIT
+                        || msg.message == WM_APP_ENV_QUIT
+                        || stopped.load(Ordering::Acquire)
+                    {
+                        return Ok(false);
+                    }
+                    // SAFETY: `msg` was populated by `PeekMessageW`.
+                    unsafe {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                return Ok(true);
+            }
+        }
+    }
+}
+
+impl Drop for EnvWindow {
+    fn drop(&mut self) {
+        if !self.hwnd.is_null() {
+            // SAFETY: `self.hwnd` is owned by the current thread and destroyed once on drop.
+            unsafe {
+                KillTimer(self.hwnd, ENV_FALLBACK_TIMER_ID);
+                DestroyWindow(self.hwnd);
+                UnregisterClassW(self.class_name_wide.as_ptr(), self.hinstance);
+            }
+            self.hwnd = null_mut();
+        }
+    }
+}
+
+fn is_env_change_msg(message: u32, w_param: WPARAM) -> bool {
+    match message {
+        WM_DISPLAYCHANGE | WM_TIMER => true,
+        WM_SETTINGCHANGE => {
+            w_param == 0
+                || w_param == SPI_SETMOUSE as usize
+                || w_param == SPI_SETMOUSESPEED as usize
+        }
+        _ => false,
+    }
+}
+
+unsafe extern "system" fn env_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CLOSE => {
+            // SAFETY: Destroys the reader's own hidden window on close.
+            unsafe {
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        }
+        WM_DESTROY => {
+            // SAFETY: Signals the reader's `GetMessageW` loop to exit cleanly.
+            unsafe {
+                PostQuitMessage(0);
+            }
+            return 0;
+        }
+        _ => {}
+    }
+    // SAFETY: Standard fallback window procedure for unhandled messages.
+    unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
 }

@@ -328,6 +328,7 @@ fn spawn_test_daemon(cfg: DaemonConfig) -> (CoreDaemon, Arc<FakeCaptureState>, A
                 _not_send: std::marker::PhantomData,
             })
         },
+        || Ok(omniput_backend::StaticPointerEnvironmentReader::default()),
     )
     .unwrap();
     (daemon, cap, emit)

@@ -16,7 +16,10 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use omniput_config::{UserConfig, default_user_config_path, parse_user_config};
 use omniput_core::{DaemonConfig, start_platform_daemon};
 use omniput_ipc::{IpcClient, IpcEndpoint, default_ipc_endpoint};
-use omniput_proto::ipc_wire::ipc::{FocusKind, LayoutAxis, LayoutRelation, ipc_event};
+use omniput_proto::ipc_wire::ipc::{
+    AccelVerdict, FocusKind, LayoutAxis, LayoutRelation, PointerSettingsInfo, ScreenOutputInfo,
+    ipc_event,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -65,6 +68,11 @@ enum Command {
     Remove {
         /// Peer name or fingerprint to remove.
         pc: String,
+    },
+    /// Pointer diagnostic commands.
+    Pointer {
+        #[command(subcommand)]
+        command: PointerCommand,
     },
     /// Configuration tools.
     Config {
@@ -138,6 +146,18 @@ impl From<CliLayoutRelation> for LayoutRelation {
             CliLayoutRelation::Below => Self::Below,
         }
     }
+}
+
+#[derive(Debug, Subcommand)]
+enum PointerCommand {
+    /// Measure cursor speed (px/count across speed buckets) on `<pc>` while driving it from this PC.
+    Measure {
+        /// Target peer PC name or fingerprint.
+        pc: String,
+        /// Measuring window duration in seconds (default 10).
+        #[arg(long, default_value_t = 10, value_name = "N")]
+        seconds: u32,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -286,6 +306,9 @@ fn run_status(endpoint: &IpcEndpoint, out: &mut dyn Write) -> Result<(), String>
     } else {
         let _ = writeln!(out, "Pairing    : closed");
     }
+    if let Some(ps) = &st.local_pointer_settings {
+        write_pointer_settings_lines("Pointer    :", "  ", ps, out);
+    }
 
     let _ = writeln!(out, "Peers ({}):", st.peers.len());
     for p in &st.peers {
@@ -307,6 +330,11 @@ fn run_status(endpoint: &IpcEndpoint, out: &mut dyn Write) -> Result<(), String>
             "  - {} [{}] addr={} fp={}{}{}",
             p.name, state, p.last_addr, p.fingerprint, scope, rtt
         );
+        if p.connected
+            && let Some(ps) = &p.pointer_settings
+        {
+            write_pointer_settings_lines("    pointer:", "      ", ps, out);
+        }
     }
 
     let _ = writeln!(out, "Layout ({}):", st.adjacencies.len());
@@ -492,6 +520,190 @@ fn run_remove(endpoint: &IpcEndpoint, pc: String, out: &mut dyn Write) -> Result
     Ok(())
 }
 
+fn format_pointer_summary(ps: &PointerSettingsInfo) -> String {
+    if let Some(win) = &ps.windows {
+        return format!(
+            "windows speed={}/20 enhance_pointer_precision={} (thresholds={}/{})",
+            win.speed,
+            if win.enhance_pointer_precision {
+                "on"
+            } else {
+                "off"
+            },
+            win.threshold1,
+            win.threshold2
+        );
+    }
+    if let Some(hypr) = &ps.hyprland {
+        let sens = if hypr.sensitivity_set {
+            format!("{:.3}", hypr.sensitivity)
+        } else {
+            "unset".to_string()
+        };
+        let prof = if hypr.accel_profile_set && !hypr.accel_profile.is_empty() {
+            hypr.accel_profile.clone()
+        } else {
+            "default".to_string()
+        };
+        return format!("hyprland input:sensitivity={sens} input:accel_profile={prof}");
+    }
+    if ps.os.is_empty() {
+        "unknown".to_string()
+    } else {
+        ps.os.clone()
+    }
+}
+
+fn format_outputs_inline(outputs: &[ScreenOutputInfo]) -> String {
+    outputs
+        .iter()
+        .map(|o| {
+            let pri = if o.primary { "*" } else { "" };
+            format!(
+                "{}{} {}x{}@({},{}) scale={:.2} dpi={}",
+                o.name, pri, o.width, o.height, o.x, o.y, o.scale, o.dpi
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn write_pointer_settings_lines(
+    label: &str,
+    indent: &str,
+    ps: &PointerSettingsInfo,
+    out: &mut dyn Write,
+) {
+    let summary = format_pointer_summary(ps);
+    let _ = writeln!(out, "{label} {summary}");
+    if let Some(hypr) = &ps.hyprland {
+        for dev in &hypr.devices {
+            let mut parts = Vec::new();
+            if dev.has_default_speed {
+                parts.push(format!("defaultSpeed={:.3}", dev.default_speed));
+            }
+            if dev.sensitivity_set {
+                parts.push(format!("sensitivity={:.3}", dev.sensitivity));
+            }
+            if dev.accel_profile_set && !dev.accel_profile.is_empty() {
+                parts.push(format!("accel_profile={}", dev.accel_profile));
+            }
+            if !parts.is_empty() {
+                let _ = writeln!(out, "{indent}device `{}`: {}", dev.name, parts.join(" "));
+            }
+        }
+    }
+    if !ps.outputs.is_empty() {
+        let _ = writeln!(
+            out,
+            "{indent}outputs: {}",
+            format_outputs_inline(&ps.outputs)
+        );
+    }
+}
+
+fn run_pointer_measure(
+    endpoint: &IpcEndpoint,
+    pc: String,
+    seconds: u32,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    if seconds == 0 {
+        return Err("--seconds must be at least 1".to_string());
+    }
+    let mut client = IpcClient::connect(endpoint).map_err(|e| e.to_string())?;
+    let _ = writeln!(
+        out,
+        "Measuring pointer on `{pc}` for {seconds}s — drive `{pc}` from this PC at both slow and fast speeds..."
+    );
+    let _ = out.flush();
+
+    let resp = client
+        .measure_pointer(&pc, seconds)
+        .map_err(|e| e.to_string())?;
+
+    let _ = writeln!(
+        out,
+        "Peer       : {} ({})",
+        resp.peer_name, resp.peer_fingerprint
+    );
+    let _ = writeln!(out, "Duration   : {} ms", resp.duration_ms);
+    let _ = writeln!(
+        out,
+        "Samples    : {} valid ({} edge-clamped excluded)",
+        resp.total_samples, resp.excluded_clamped_samples
+    );
+    if let Some(ps) = &resp.pointer_settings {
+        write_pointer_settings_lines("OS Settings:", "  ", ps, out);
+    }
+    let _ = writeln!(out, "Outputs ({}):", resp.outputs.len());
+    for o in &resp.outputs {
+        let pri = if o.primary { " [primary]" } else { "" };
+        let _ = writeln!(
+            out,
+            "  - {}: {}x{} at ({}, {}) scale={:.2} dpi={}{}",
+            o.name, o.width, o.height, o.x, o.y, o.scale, o.dpi, pri
+        );
+    }
+    let _ = writeln!(out, "Speed buckets (counts/ms):");
+    for b in &resp.buckets {
+        let x_str = if b.has_x_ratio {
+            format!("{:.3}", b.x_px_per_count)
+        } else {
+            "-".to_string()
+        };
+        let y_str = if b.has_y_ratio {
+            format!("{:.3}", b.y_px_per_count)
+        } else {
+            "-".to_string()
+        };
+        let all_str = if b.has_overall_ratio {
+            format!("{:.3}", b.overall_px_per_count)
+        } else {
+            "-".to_string()
+        };
+        let _ = writeln!(
+            out,
+            "  - {:<18} samples={:<4} (x={}, y={})  x={:<7} y={:<7} overall={} px/count",
+            b.label, b.sample_count, b.x_samples, b.y_samples, x_str, y_str, all_str
+        );
+    }
+
+    let tol_pct = (resp.tolerance_ratio * 100.0).round();
+    let slow_s = if resp.has_slow_ratio {
+        format!("{:.3}", resp.slow_px_per_count)
+    } else {
+        "n/a".to_string()
+    };
+    let fast_s = if resp.has_fast_ratio {
+        format!("{:.3}", resp.fast_px_per_count)
+    } else {
+        "n/a".to_string()
+    };
+
+    match AccelVerdict::try_from(resp.verdict) {
+        Ok(AccelVerdict::NoAcceleration) => {
+            let _ = writeln!(
+                out,
+                "Verdict    : no acceleration (flat within +/-{tol_pct:.0}% across speed buckets; slow={slow_s}, fast={fast_s} px/count)"
+            );
+        }
+        Ok(AccelVerdict::AccelerationApplied) => {
+            let _ = writeln!(
+                out,
+                "Verdict    : acceleration applied (slow={slow_s} px/count, fast={fast_s} px/count; tolerance +/-{tol_pct:.0}%)"
+            );
+        }
+        _ => {
+            let _ = writeln!(
+                out,
+                "Verdict    : insufficient data (move the cursor at both slow and fast speeds across at least two speed buckets)"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn check_single_file(path: &Path, out: &mut dyn Write, err_out: &mut dyn Write) -> bool {
     let src = match fs::read_to_string(path) {
         Ok(s) => s,
@@ -600,8 +812,17 @@ fn main() -> ExitCode {
 
     let res: Result<(), String> = match cli.command {
         Command::Daemon(args) => {
+            // The daemon writes from many threads; holding either stdio lock
+            // for its lifetime would deadlock every other writer.
             drop(stdout);
-            run_daemon(args, cli.ipc)
+            drop(stderr);
+            return match run_daemon(args, cli.ipc) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            };
         }
         Command::Config {
             command: ConfigCommand::Check { files },
@@ -643,6 +864,9 @@ fn main() -> ExitCode {
                         anchor,
                     } => run_layout(&ep, pc, relation, anchor, &mut stdout),
                     Command::Remove { pc } => run_remove(&ep, pc, &mut stdout),
+                    Command::Pointer {
+                        command: PointerCommand::Measure { pc, seconds },
+                    } => run_pointer_measure(&ep, pc, seconds, &mut stdout),
                     Command::Daemon(_) | Command::Config { .. } => unreachable!(),
                 },
             }
@@ -750,6 +974,22 @@ mod tests {
             Command::Config {
                 command: ConfigCommand::Check { ref files }
             } if files.is_empty()
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["omniput", "pointer", "measure", "desktop"])
+                .unwrap()
+                .command,
+            Command::Pointer {
+                command: PointerCommand::Measure { ref pc, seconds: 10 }
+            } if pc == "desktop"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["omniput", "pointer", "measure", "desktop", "--seconds", "5"])
+                .unwrap()
+                .command,
+            Command::Pointer {
+                command: PointerCommand::Measure { ref pc, seconds: 5 }
+            } if pc == "desktop"
         ));
     }
 
@@ -933,12 +1173,14 @@ mod tests {
             make_cfg("laptop"),
             || Ok(IdleCap(std::marker::PhantomData)),
             || Ok(IdleEmit(std::marker::PhantomData)),
+            || Ok(omniput_backend::StaticPointerEnvironmentReader::default()),
         )
         .unwrap();
         let mut daemon_b = CoreDaemon::start(
             make_cfg("desktop"),
             || Ok(IdleCap(std::marker::PhantomData)),
             || Ok(IdleEmit(std::marker::PhantomData)),
+            || Ok(omniput_backend::StaticPointerEnvironmentReader::default()),
         )
         .unwrap();
 
@@ -995,6 +1237,201 @@ mod tests {
 
         daemon_a.shutdown();
         daemon_b.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_formats_status_pointer_settings_and_pointer_measure_output() {
+        use omniput_ipc::{IncomingRequest, IpcServer};
+        use omniput_proto::ipc_wire::ipc::{
+            FocusState, HyprlandDevicePointerInfo, HyprlandPointerSettingsInfo,
+            MeasurePointerResponse, PeerStatus, PointerSpeedBucket, StatusResponse,
+            WindowsPointerSettingsInfo, client_message, daemon_response,
+        };
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "omniput-cli-p7a-fmt-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let ep = {
+            #[cfg(unix)]
+            {
+                IpcEndpoint::from_path(dir.join("fmt.sock"))
+            }
+            #[cfg(target_os = "windows")]
+            {
+                IpcEndpoint::from_path(format!(r"\\.\pipe\omniput-cli-fmt-{}", std::process::id()))
+            }
+        };
+
+        let (req_tx, req_rx) = mpsc::channel::<IncomingRequest>();
+        let mut srv = IpcServer::bind(ep.clone(), req_tx).unwrap();
+        let handler = std::thread::spawn(move || {
+            while let Ok(req) = req_rx.recv() {
+                let id = req.message.request_id;
+                match req.message.kind {
+                    Some(client_message::Kind::GetStatus(_)) => {
+                        req.reply.send_result(
+                            id,
+                            daemon_response::Result::Status(StatusResponse {
+                                local_name: "laptop".into(),
+                                local_fingerprint: "11".repeat(16),
+                                listen_addr: "127.0.0.1:24950".into(),
+                                focus: Some(FocusState {
+                                    kind: FocusKind::Local as i32,
+                                    peer_name: String::new(),
+                                    peer_fingerprint: String::new(),
+                                }),
+                                local_pointer_settings: Some(PointerSettingsInfo {
+                                    os: "hyprland".into(),
+                                    windows: None,
+                                    hyprland: Some(HyprlandPointerSettingsInfo {
+                                        sensitivity: -0.2,
+                                        sensitivity_set: true,
+                                        accel_profile: "flat".into(),
+                                        accel_profile_set: true,
+                                        devices: vec![HyprlandDevicePointerInfo {
+                                            name: "mouse0".into(),
+                                            default_speed: 0.0,
+                                            has_default_speed: true,
+                                            sensitivity: 0.0,
+                                            sensitivity_set: false,
+                                            accel_profile: String::new(),
+                                            accel_profile_set: false,
+                                        }],
+                                    }),
+                                    outputs: vec![ScreenOutputInfo {
+                                        name: "eDP-1".into(),
+                                        x: 0,
+                                        y: 0,
+                                        width: 1920,
+                                        height: 1200,
+                                        scale: 1.5,
+                                        dpi: 144,
+                                        primary: true,
+                                    }],
+                                }),
+                                peers: vec![PeerStatus {
+                                    name: "desktop".into(),
+                                    fingerprint: "22".repeat(16),
+                                    trusted: true,
+                                    connected: true,
+                                    last_addr: "127.0.0.1:24951".into(),
+                                    discovered: true,
+                                    rtt_ms: 2,
+                                    has_rtt: true,
+                                    trust_scope: "group".into(),
+                                    introduced_by_name: String::new(),
+                                    introduced_by_fingerprint: String::new(),
+                                    pointer_settings: Some(PointerSettingsInfo {
+                                        os: "windows".into(),
+                                        windows: Some(WindowsPointerSettingsInfo {
+                                            speed: 12,
+                                            enhance_pointer_precision: true,
+                                            threshold1: 6,
+                                            threshold2: 10,
+                                        }),
+                                        hyprland: None,
+                                        outputs: vec![ScreenOutputInfo {
+                                            name: "DISPLAY1".into(),
+                                            x: 0,
+                                            y: 0,
+                                            width: 2560,
+                                            height: 1440,
+                                            scale: 1.0,
+                                            dpi: 96,
+                                            primary: true,
+                                        }],
+                                    }),
+                                }],
+                                ..Default::default()
+                            }),
+                        );
+                    }
+                    Some(client_message::Kind::MeasurePointer(_)) => {
+                        req.reply.send_result(
+                            id,
+                            daemon_response::Result::MeasurePointer(MeasurePointerResponse {
+                                peer_name: "desktop".into(),
+                                peer_fingerprint: "22".repeat(16),
+                                duration_ms: 2000,
+                                total_samples: 20,
+                                excluded_clamped_samples: 2,
+                                buckets: vec![
+                                    PointerSpeedBucket {
+                                        label: "slow (<0.5)".into(),
+                                        min_cps: 0.0,
+                                        max_cps: 0.5,
+                                        has_max: true,
+                                        sample_count: 10,
+                                        x_samples: 10,
+                                        y_samples: 0,
+                                        x_px_per_count: 0.8,
+                                        has_x_ratio: true,
+                                        y_px_per_count: 0.0,
+                                        has_y_ratio: false,
+                                        overall_px_per_count: 0.8,
+                                        has_overall_ratio: true,
+                                    },
+                                    PointerSpeedBucket {
+                                        label: "fast (2.0-5.0)".into(),
+                                        min_cps: 2.0,
+                                        max_cps: 5.0,
+                                        has_max: true,
+                                        sample_count: 10,
+                                        x_samples: 10,
+                                        y_samples: 0,
+                                        x_px_per_count: 2.4,
+                                        has_x_ratio: true,
+                                        y_px_per_count: 0.0,
+                                        has_y_ratio: false,
+                                        overall_px_per_count: 2.4,
+                                        has_overall_ratio: true,
+                                    },
+                                ],
+                                verdict: AccelVerdict::AccelerationApplied as i32,
+                                slow_px_per_count: 0.8,
+                                has_slow_ratio: true,
+                                fast_px_per_count: 2.4,
+                                has_fast_ratio: true,
+                                tolerance_ratio: 0.15,
+                                outputs: vec![ScreenOutputInfo {
+                                    name: "DISPLAY1".into(),
+                                    x: 0,
+                                    y: 0,
+                                    width: 2560,
+                                    height: 1440,
+                                    scale: 1.0,
+                                    dpi: 96,
+                                    primary: true,
+                                }],
+                                pointer_settings: None,
+                            }),
+                        );
+                    }
+                    _ => req.reply.send_ok(id),
+                }
+            }
+        });
+
+        let mut st_out = Vec::new();
+        run_status(&ep, &mut st_out).unwrap();
+        let st_str = String::from_utf8(st_out).unwrap();
+        assert!(st_str.contains("hyprland input:sensitivity=-0.200 input:accel_profile=flat"));
+        assert!(st_str.contains("windows speed=12/20 enhance_pointer_precision=on"));
+
+        let mut m_out = Vec::new();
+        run_pointer_measure(&ep, "desktop".into(), 2, &mut m_out).unwrap();
+        let m_str = String::from_utf8(m_out).unwrap();
+        assert!(m_str.contains("20 valid (2 edge-clamped excluded)"));
+        assert!(m_str.contains("DISPLAY1: 2560x1440"));
+        assert!(m_str.contains("acceleration applied (slow=0.800 px/count, fast=2.400 px/count"));
+
+        srv.shutdown();
+        let _ = handler.join();
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -317,7 +317,10 @@ fn run_responder(
                 | NetEvent::GroupStateSyncReceived { .. }
                 | NetEvent::FocusEnterReceived { .. }
                 | NetEvent::FocusLeaveReceived { .. }
-                | NetEvent::EdgeReachedReceived { .. },
+                | NetEvent::EdgeReachedReceived { .. }
+                | NetEvent::PointerSettingsReceived { .. }
+                | NetEvent::PointerMeasureStartReceived { .. }
+                | NetEvent::PointerMeasureResultReceived { .. },
             ) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,

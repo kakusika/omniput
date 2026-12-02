@@ -2,9 +2,10 @@
 //! `zwlr_virtual_pointer_v1` and `zwp_virtual_keyboard_v1`.
 
 use std::os::unix::io::AsFd;
+use std::sync::Arc;
 use std::time::Instant;
 
-use omniput_backend::{Edge, EmitBackend};
+use omniput_backend::{Edge, EmitBackend, PointerMeasureTap};
 use omniput_proto::{ButtonCode, Event, KeyState};
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
@@ -17,6 +18,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 };
 
 use crate::error::WaylandError;
+use crate::hyprland::{HyprlandIpcClient, HyprlandMeasureThread};
 use crate::keymap::{XkbTracker, create_keymap_memfd, read_keymap_fd};
 use crate::math::{
     EvdevBitset, OutputGeometry, ScrollEmitAccumulator, virtual_pointer_edge_coords,
@@ -67,6 +69,8 @@ pub struct WaylandEmitBackend {
     virtual_pointer: zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
     virtual_keyboard: zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
     start: Instant,
+    measure_tap: Option<Arc<PointerMeasureTap>>,
+    hypr_measure: Option<HyprlandMeasureThread>,
 }
 
 impl WaylandEmitBackend {
@@ -143,6 +147,8 @@ impl WaylandEmitBackend {
             virtual_pointer,
             virtual_keyboard,
             start: Instant::now(),
+            measure_tap: None,
+            hypr_measure: None,
         })
     }
 
@@ -167,6 +173,9 @@ impl WaylandEmitBackend {
 
 impl Drop for WaylandEmitBackend {
     fn drop(&mut self) {
+        if let Some(mut m) = self.hypr_measure.take() {
+            m.stop_and_join();
+        }
         let _ = self.release_all();
         if let Some(kbd) = self.state.seat_keyboard.take() {
             kbd.release();
@@ -300,6 +309,22 @@ impl EmitBackend for WaylandEmitBackend {
         self.state.scroll_acc.reset();
         self.queue.flush()?;
         Ok(())
+    }
+
+    fn set_pointer_measure_tap(&mut self, tap: Option<Arc<PointerMeasureTap>>) {
+        self.measure_tap = tap;
+    }
+
+    fn set_pointer_measuring(&mut self, active: bool) {
+        if let Some(mut prev) = self.hypr_measure.take() {
+            prev.stop_and_join();
+        }
+        if active
+            && let (Some(tap), Some(client)) = (&self.measure_tap, HyprlandIpcClient::from_env())
+            && let Ok(thread) = HyprlandMeasureThread::spawn(client, Arc::clone(tap))
+        {
+            self.hypr_measure = Some(thread);
+        }
     }
 }
 

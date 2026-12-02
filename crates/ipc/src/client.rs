@@ -10,9 +10,9 @@ use omniput_proto::decode_daemon_message;
 use omniput_proto::ipc_wire::ipc::{
     AcceptPairingRequest, AcceptPairingResponse, ClientMessage, DaemonResponse, GetStatusRequest,
     GoHomeRequest, GoPeerRequest, IpcEvent, LayoutRelation, ListPeersRequest, ListPeersResponse,
-    RemovePeerRequest, RespondPairingRequest, SetLayoutRequest, SetLayoutResponse,
-    StartPairingRequest, StartPairingResponse, StatusResponse, client_message, daemon_message,
-    daemon_response,
+    MeasurePointerRequest, MeasurePointerResponse, RemovePeerRequest, RespondPairingRequest,
+    SetLayoutRequest, SetLayoutResponse, StartPairingRequest, StartPairingResponse, StatusResponse,
+    client_message, daemon_message, daemon_response,
 };
 
 use crate::endpoint::{IpcEndpoint, IpcError};
@@ -163,6 +163,22 @@ mod ops {
             _ => Err(IpcError::UnexpectedResponse),
         }
     }
+
+    pub(super) fn measure_pointer(
+        send: impl FnOnce(client_message::Kind) -> Result<daemon_response::Result, IpcError>,
+        target: impl Into<String>,
+        duration_secs: u32,
+    ) -> Result<MeasurePointerResponse, IpcError> {
+        match send(client_message::Kind::MeasurePointer(
+            MeasurePointerRequest {
+                target: target.into(),
+                duration_secs,
+            },
+        ))? {
+            daemon_response::Result::MeasurePointer(resp) => Ok(resp),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
 }
 
 /// Synchronous local IPC client used by `apps/omniput`, future GUIs, and modules.
@@ -284,6 +300,16 @@ impl IpcClient {
     /// Removes `target` from the trust store and layout.
     pub fn remove_peer(&mut self, target: impl Into<String>) -> Result<(), IpcError> {
         ops::remove_peer(|k| self.request(k), target)
+    }
+
+    /// Runs a pointer-speed measurement window on `target` (`duration_secs == 0`
+    /// uses the daemon default of 10s).
+    pub fn measure_pointer(
+        &mut self,
+        target: impl Into<String>,
+        duration_secs: u32,
+    ) -> Result<MeasurePointerResponse, IpcError> {
+        ops::measure_pointer(|k| self.request(k), target, duration_secs)
     }
 
     /// Subscribes to daemon [`IpcEvent`] notifications, spawning a background
@@ -464,6 +490,16 @@ impl IpcClientWriter {
     pub fn remove_peer(&self, target: impl Into<String>) -> Result<(), IpcError> {
         ops::remove_peer(|k| self.request(k), target)
     }
+
+    /// Runs a pointer-speed measurement window on `target` (`duration_secs == 0`
+    /// uses the daemon default of 10s).
+    pub fn measure_pointer(
+        &self,
+        target: impl Into<String>,
+        duration_secs: u32,
+    ) -> Result<MeasurePointerResponse, IpcError> {
+        ops::measure_pointer(|k| self.request(k), target, duration_secs)
+    }
 }
 
 /// Event stream half of a subscribed IPC connection.
@@ -583,6 +619,16 @@ impl IpcSubscription {
     /// Removes `target` from the trust store and layout.
     pub fn remove_peer(&self, target: impl Into<String>) -> Result<(), IpcError> {
         self.writer.remove_peer(target)
+    }
+
+    /// Runs a pointer-speed measurement window on `target` (`duration_secs == 0`
+    /// uses the daemon default of 10s).
+    pub fn measure_pointer(
+        &self,
+        target: impl Into<String>,
+        duration_secs: u32,
+    ) -> Result<MeasurePointerResponse, IpcError> {
+        self.writer.measure_pointer(target, duration_secs)
     }
 
     /// Blocks until the next [`IpcEvent`] arrives or the daemon disconnects.

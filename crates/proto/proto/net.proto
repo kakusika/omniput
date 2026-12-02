@@ -66,6 +66,12 @@ message ControlPacket {
     FocusControlAck focus_control_ack = 11;
     EdgeReached edge_reached = 12;
     EdgeReachedAck edge_reached_ack = 13;
+    PointerSettingsUpdate pointer_settings_update = 14;
+    PointerSettingsAck pointer_settings_ack = 15;
+    PointerMeasureStart pointer_measure_start = 16;
+    PointerMeasureStartAck pointer_measure_start_ack = 17;
+    PointerMeasureResult pointer_measure_result = 18;
+    PointerMeasureResultAck pointer_measure_result_ack = 19;
   }
 }
 
@@ -189,4 +195,123 @@ message EdgeReached {
 // Acknowledges receipt of an `EdgeReached` message.
 message EdgeReachedAck {
   uint64 seq = 1;
+}
+
+// Screen output / monitor geometry and scaling snapshot for a PC.
+message NetScreenOutput {
+  string name = 1;
+  int32 x = 2;
+  int32 y = 3;
+  int32 width = 4;
+  int32 height = 5;
+  double scale = 6;
+  uint32 dpi = 7;
+  bool primary = 8;
+}
+
+// Per-device Hyprland pointer settings (read-only).
+message NetHyprlandDevicePointer {
+  string name = 1;
+  double default_speed = 2;
+  bool has_default_speed = 3;
+  double sensitivity = 4;
+  bool sensitivity_set = 5;
+  string accel_profile = 6;
+  bool accel_profile_set = 7;
+}
+
+// Hyprland pointer settings (read-only).
+message NetHyprlandPointerSettings {
+  double sensitivity = 1;
+  bool sensitivity_set = 2;
+  string accel_profile = 3;
+  bool accel_profile_set = 4;
+  repeated NetHyprlandDevicePointer devices = 5;
+}
+
+// Windows pointer settings (read-only).
+message NetWindowsPointerSettings {
+  uint32 speed = 1;
+  bool enhance_pointer_precision = 2;
+  int32 threshold1 = 3;
+  int32 threshold2 = 4;
+}
+
+// Live read-only OS pointer settings and screen outputs reported by a peer.
+message NetPointerSettings {
+  string os = 1;
+  NetWindowsPointerSettings windows = 2;
+  NetHyprlandPointerSettings hyprland = 3;
+  repeated NetScreenOutput outputs = 4;
+}
+
+// Reliably reports a PC's live OS pointer settings over the control plane.
+message PointerSettingsUpdate {
+  uint64 seq = 1;
+  NetPointerSettings settings = 2;
+}
+
+// Acknowledges receipt of a `PointerSettingsUpdate`.
+message PointerSettingsAck {
+  uint64 seq = 1;
+}
+
+// Sent by the controlling PC to start a pointer speed measurement window on
+// the controlled PC over the control plane.
+message PointerMeasureStart {
+  uint64 session_id = 1;
+  uint32 duration_ms = 2;
+}
+
+// Acknowledges receipt of `PointerMeasureStart`.
+message PointerMeasureStartAck {
+  uint64 session_id = 1;
+}
+
+// One speed bucket in a pointer measurement result.
+message NetPointerSpeedBucket {
+  string label = 1;
+  double min_cps = 2;
+  double max_cps = 3;
+  bool has_max = 4;
+  uint64 sample_count = 5;
+  uint64 x_samples = 6;
+  uint64 y_samples = 7;
+  double x_px_per_count = 8;
+  bool has_x_ratio = 9;
+  double y_px_per_count = 10;
+  bool has_y_ratio = 11;
+  double overall_px_per_count = 12;
+  bool has_overall_ratio = 13;
+}
+
+enum NetAccelVerdict {
+  NET_ACCEL_VERDICT_UNSPECIFIED = 0;
+  NET_ACCEL_VERDICT_NO_ACCELERATION = 1;
+  NET_ACCEL_VERDICT_ACCELERATION_APPLIED = 2;
+  NET_ACCEL_VERDICT_INSUFFICIENT_DATA = 3;
+}
+
+// Sent by the controlled PC back to the controller when the measurement window finishes.
+message PointerMeasureResult {
+  uint64 session_id = 1;
+  bool ok = 2;
+  string error = 3;
+  uint32 duration_ms = 4;
+  uint64 total_samples = 5;
+  uint64 excluded_clamped_samples = 6;
+  repeated NetPointerSpeedBucket buckets = 7;
+  NetAccelVerdict verdict = 8;
+  double slow_px_per_count = 9;
+  bool has_slow_ratio = 10;
+  double fast_px_per_count = 11;
+  bool has_fast_ratio = 12;
+  double tolerance_ratio = 13;
+  repeated NetScreenOutput outputs = 14;
+  NetPointerSettings settings = 15;
+}
+
+// Acknowledges receipt of `PointerMeasureResult`.
+message PointerMeasureResultAck {
+  uint64 session_id = 1;
 }

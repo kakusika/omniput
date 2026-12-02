@@ -74,5 +74,43 @@ mod tests {
         };
         encode_daemon_message_into(&resp, &mut buf).unwrap();
         assert_eq!(decode_daemon_message(&buf).unwrap(), resp);
+
+        let mreq = ipc::ClientMessage {
+            request_id: 99,
+            kind: Some(ipc::client_message::Kind::MeasurePointer(
+                ipc::MeasurePointerRequest {
+                    target: "desktop".into(),
+                    duration_secs: 10,
+                },
+            )),
+        };
+        encode_client_message_into(&mreq, &mut buf).unwrap();
+        assert_eq!(decode_client_message(&buf).unwrap(), mreq);
+
+        let mresp = ipc::DaemonMessage {
+            kind: Some(ipc::daemon_message::Kind::Response(ipc::DaemonResponse {
+                request_id: 99,
+                result: Some(ipc::daemon_response::Result::MeasurePointer(
+                    ipc::MeasurePointerResponse {
+                        peer_name: "desktop".into(),
+                        peer_fingerprint: "bb".repeat(16),
+                        duration_ms: 10_000,
+                        total_samples: 25,
+                        excluded_clamped_samples: 1,
+                        buckets: Vec::new(),
+                        verdict: ipc::AccelVerdict::AccelerationApplied as i32,
+                        slow_px_per_count: 0.8,
+                        has_slow_ratio: true,
+                        fast_px_per_count: 2.1,
+                        has_fast_ratio: true,
+                        tolerance_ratio: 0.15,
+                        outputs: Vec::new(),
+                        pointer_settings: None,
+                    },
+                )),
+            })),
+        };
+        encode_daemon_message_into(&mresp, &mut buf).unwrap();
+        assert_eq!(decode_daemon_message(&buf).unwrap(), mresp);
     }
 }

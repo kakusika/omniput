@@ -180,5 +180,84 @@ mod tests {
         encode_control_into(&reached, &mut buf).unwrap();
         decode_control_into(&buf, &mut decoded).unwrap();
         assert_eq!(decoded, reached);
+
+        let ptr_settings = net::ControlPacket {
+            kind: Some(net::control_packet::Kind::PointerSettingsUpdate(
+                net::PointerSettingsUpdate {
+                    seq: 3,
+                    settings: Some(net::NetPointerSettings {
+                        os: "hyprland".to_string(),
+                        windows: None,
+                        hyprland: Some(net::NetHyprlandPointerSettings {
+                            sensitivity: -0.25,
+                            sensitivity_set: true,
+                            accel_profile: "flat".to_string(),
+                            accel_profile_set: true,
+                            devices: vec![net::NetHyprlandDevicePointer {
+                                name: "logitech-mouse".to_string(),
+                                default_speed: 0.0,
+                                has_default_speed: true,
+                                sensitivity: 0.1,
+                                sensitivity_set: true,
+                                accel_profile: "flat".to_string(),
+                                accel_profile_set: true,
+                            }],
+                        }),
+                        outputs: vec![net::NetScreenOutput {
+                            name: "DP-1".to_string(),
+                            x: 0,
+                            y: 0,
+                            width: 2560,
+                            height: 1440,
+                            scale: 1.25,
+                            dpi: 120,
+                            primary: true,
+                        }],
+                    }),
+                },
+            )),
+        };
+        encode_control_into(&ptr_settings, &mut buf).unwrap();
+        decode_control_into(&buf, &mut decoded).unwrap();
+        assert_eq!(decoded, ptr_settings);
+
+        let measure_res = net::ControlPacket {
+            kind: Some(net::control_packet::Kind::PointerMeasureResult(
+                net::PointerMeasureResult {
+                    session_id: 9,
+                    ok: true,
+                    error: String::new(),
+                    duration_ms: 10_000,
+                    total_samples: 42,
+                    excluded_clamped_samples: 2,
+                    buckets: vec![net::NetPointerSpeedBucket {
+                        label: "slow (<0.5)".to_string(),
+                        min_cps: 0.0,
+                        max_cps: 0.5,
+                        has_max: true,
+                        sample_count: 10,
+                        x_samples: 10,
+                        y_samples: 4,
+                        x_px_per_count: 1.0,
+                        has_x_ratio: true,
+                        y_px_per_count: 1.0,
+                        has_y_ratio: true,
+                        overall_px_per_count: 1.0,
+                        has_overall_ratio: true,
+                    }],
+                    verdict: net::NetAccelVerdict::NoAcceleration as i32,
+                    slow_px_per_count: 1.0,
+                    has_slow_ratio: true,
+                    fast_px_per_count: 1.02,
+                    has_fast_ratio: true,
+                    tolerance_ratio: 0.15,
+                    outputs: Vec::new(),
+                    settings: None,
+                },
+            )),
+        };
+        encode_control_into(&measure_res, &mut buf).unwrap();
+        decode_control_into(&buf, &mut decoded).unwrap();
+        assert_eq!(decoded, measure_res);
     }
 }

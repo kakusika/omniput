@@ -46,6 +46,50 @@ message PeerStatus {
   string trust_scope = 9;
   string introduced_by_name = 10;
   string introduced_by_fingerprint = 11;
+  PointerSettingsInfo pointer_settings = 12;
+}
+
+message ScreenOutputInfo {
+  string name = 1;
+  int32 x = 2;
+  int32 y = 3;
+  int32 width = 4;
+  int32 height = 5;
+  double scale = 6;
+  uint32 dpi = 7;
+  bool primary = 8;
+}
+
+message HyprlandDevicePointerInfo {
+  string name = 1;
+  double default_speed = 2;
+  bool has_default_speed = 3;
+  double sensitivity = 4;
+  bool sensitivity_set = 5;
+  string accel_profile = 6;
+  bool accel_profile_set = 7;
+}
+
+message HyprlandPointerSettingsInfo {
+  double sensitivity = 1;
+  bool sensitivity_set = 2;
+  string accel_profile = 3;
+  bool accel_profile_set = 4;
+  repeated HyprlandDevicePointerInfo devices = 5;
+}
+
+message WindowsPointerSettingsInfo {
+  uint32 speed = 1;
+  bool enhance_pointer_precision = 2;
+  int32 threshold1 = 3;
+  int32 threshold2 = 4;
+}
+
+message PointerSettingsInfo {
+  string os = 1;
+  WindowsPointerSettingsInfo windows = 2;
+  HyprlandPointerSettingsInfo hyprland = 3;
+  repeated ScreenOutputInfo outputs = 4;
 }
 
 message GroupNotice {
@@ -99,6 +143,11 @@ message RemovePeerRequest {
 
 message SubscribeRequest {}
 
+message MeasurePointerRequest {
+  string target = 1;
+  uint32 duration_secs = 2;
+}
+
 message ClientMessage {
   uint64 request_id = 1;
   oneof kind {
@@ -112,6 +161,7 @@ message ClientMessage {
     SetLayoutRequest set_layout = 9;
     RemovePeerRequest remove_peer = 10;
     SubscribeRequest subscribe = 11;
+    MeasurePointerRequest measure_pointer = 12;
   }
 }
 
@@ -133,6 +183,47 @@ message StatusResponse {
   string group_id = 9;
   string group_name = 10;
   repeated GroupNotice notices = 11;
+  PointerSettingsInfo local_pointer_settings = 12;
+}
+
+enum AccelVerdict {
+  ACCEL_VERDICT_UNSPECIFIED = 0;
+  ACCEL_VERDICT_NO_ACCELERATION = 1;
+  ACCEL_VERDICT_ACCELERATION_APPLIED = 2;
+  ACCEL_VERDICT_INSUFFICIENT_DATA = 3;
+}
+
+message PointerSpeedBucket {
+  string label = 1;
+  double min_cps = 2;
+  double max_cps = 3;
+  bool has_max = 4;
+  uint64 sample_count = 5;
+  uint64 x_samples = 6;
+  uint64 y_samples = 7;
+  double x_px_per_count = 8;
+  bool has_x_ratio = 9;
+  double y_px_per_count = 10;
+  bool has_y_ratio = 11;
+  double overall_px_per_count = 12;
+  bool has_overall_ratio = 13;
+}
+
+message MeasurePointerResponse {
+  string peer_name = 1;
+  string peer_fingerprint = 2;
+  uint32 duration_ms = 3;
+  uint64 total_samples = 4;
+  uint64 excluded_clamped_samples = 5;
+  repeated PointerSpeedBucket buckets = 6;
+  AccelVerdict verdict = 7;
+  double slow_px_per_count = 8;
+  bool has_slow_ratio = 9;
+  double fast_px_per_count = 10;
+  bool has_fast_ratio = 11;
+  double tolerance_ratio = 12;
+  repeated ScreenOutputInfo outputs = 13;
+  PointerSettingsInfo pointer_settings = 14;
 }
 
 message ListPeersResponse {
@@ -166,6 +257,7 @@ message DaemonResponse {
     StartPairingResponse start_pairing = 7;
     SetLayoutResponse set_layout = 8;
     SubscribeResponse subscribe = 9;
+    MeasurePointerResponse measure_pointer = 10;
   }
 }
 

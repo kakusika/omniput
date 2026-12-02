@@ -91,6 +91,21 @@
 //!     detents) whenever the signed 1/120-unit accumulator reaches `±120`, so
 //!     smooth-scrolling clients receive every increment without double-counting
 //!     while discrete clients receive detent ticks.
+//!   - *No blocking IPC on the emit thread:* `WaylandEmitBackend` never reads
+//!     Hyprland settings or cursor positions on the emit thread. During an active
+//!     pointer measurement, `set_pointer_measuring(true)` spawns
+//!     [`hyprland::HyprlandMeasureThread`], which obtains the initial baseline
+//!     `cursorpos` and subsequent samples on its own thread.
+//!
+//! - **Pointer environment reader (`WaylandPointerEnvironmentReader`):**
+//!   Implements [`omniput_backend::PointerEnvironmentReader`] on its own
+//!   dedicated thread, completely separate from capture and emit. On Hyprland it
+//!   listens on `.socket2.sock` for `configreloaded` and
+//!   `monitoradded`/`monitorremoved` notifications (with a 15 s reader-local
+//!   fallback poll for runtime `hyprctl keyword` or hotplugged mice), and on
+//!   non-Hyprland wlroots compositors (or as output fallback) it watches
+//!   `wl_registry`, `wl_output`, and `zxdg_output_v1` events on its own
+//!   `EventQueue` without polling.
 //!
 //! - **Zero `unsafe`:**
 //!   Keymap descriptors from `wl_keyboard::keymap` are read via safe
@@ -104,7 +119,11 @@ pub mod capture;
 #[cfg(target_os = "linux")]
 pub mod emit;
 #[cfg(target_os = "linux")]
+pub mod env;
+#[cfg(target_os = "linux")]
 pub mod error;
+#[cfg(target_os = "linux")]
+pub mod hyprland;
 #[cfg(target_os = "linux")]
 pub mod keymap;
 pub mod math;
@@ -117,5 +136,7 @@ pub use capture::{
 };
 #[cfg(target_os = "linux")]
 pub use emit::WaylandEmitBackend;
+#[cfg(target_os = "linux")]
+pub use env::{WaylandEnvWaker, WaylandPointerEnvironmentReader};
 #[cfg(target_os = "linux")]
 pub use error::WaylandError;

@@ -2,8 +2,9 @@
 //! Win32 `SendInput`.
 
 use std::cell::Cell;
+use std::sync::Arc;
 
-use omniput_backend::{Edge, EmitBackend};
+use omniput_backend::{Edge, EmitBackend, PointerMeasureTap};
 use omniput_proto::{ButtonCode, Event, KeyCode, KeyState};
 
 use crate::error::WindowsError;
@@ -22,6 +23,7 @@ pub struct WindowsEmitBackend {
     monitors: Vec<MonitorRect>,
     held_keys: EvdevBitset,
     held_buttons: EvdevBitset,
+    measure_tap: Option<Arc<PointerMeasureTap>>,
     _not_send: std::marker::PhantomData<Cell<()>>,
 }
 
@@ -35,6 +37,7 @@ impl WindowsEmitBackend {
             monitors,
             held_keys: EvdevBitset::new(),
             held_buttons: EvdevBitset::new(),
+            measure_tap: None,
             _not_send: std::marker::PhantomData,
         })
     }
@@ -60,6 +63,12 @@ impl EmitBackend for WindowsEmitBackend {
         sys::enumerate_monitors(&mut self.monitors)?;
         if let Some((_, (x, y))) = edge_placement_point(&self.monitors, edge, position) {
             sys::set_cursor_pos(x, y)?;
+            if let Some(tap) = &self.measure_tap
+                && tap.is_active()
+                && let Ok((cx, cy)) = sys::cursor_pos()
+            {
+                tap.push_emit_anchor(cx, cy);
+            }
         }
         Ok(())
     }
@@ -184,6 +193,19 @@ impl EmitBackend for WindowsEmitBackend {
         match first_err {
             Some(err) => Err(err),
             None => Ok(()),
+        }
+    }
+
+    fn set_pointer_measure_tap(&mut self, tap: Option<Arc<PointerMeasureTap>>) {
+        self.measure_tap = tap;
+    }
+
+    fn set_pointer_measuring(&mut self, active: bool) {
+        if active
+            && let Some(tap) = &self.measure_tap
+            && let Ok((x, y)) = sys::cursor_pos()
+        {
+            tap.push_emit_anchor(x, y);
         }
     }
 }

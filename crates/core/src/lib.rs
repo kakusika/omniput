@@ -26,13 +26,21 @@
 //!     [`omniput_backend::EmitBackend::place_cursor`] upon `FocusEnter`, applies
 //!     `target_chain`, and calls `release_all()` on peer liveness loss, peer
 //!     disconnect, focus transitions, and any emit error (the MVP policy for
-//!     Windows UIPI).
+//!     Windows UIPI). Strictly injects input and never performs blocking OS
+//!     settings or screen-layout queries.
+//!   - *Environment reader thread* (`omniput-core-env`): constructs and owns the
+//!     `!Send` [`omniput_backend::PointerEnvironmentReader`], reads OS pointer
+//!     settings and screen outputs off the input hot path using platform change
+//!     notifications (with reader-local fallback polling only where needed),
+//!     and publishes [`omniput_backend::PointerEnvironment`] snapshots to the
+//!     control thread via `CoreMsg`.
 //!   - *Control thread* (`omniput-core-control`): multiplexes `NetEvent`
 //!     (including `FocusEnterReceived`, `FocusLeaveReceived`, and
 //!     `EdgeReachedReceived` routing for return-to-self vs. third-PC hand-off),
-//!     `DiscoveryEvent`, capture focus/edge events, and
-//!     `omniput_ipc::IncomingRequest` over a single `mpsc` channel without
-//!     polling.
+//!     `DiscoveryEvent`, capture focus/edge events, `LocalPointerEnv` snapshots
+//!     (answering `status` immediately from the latest snapshot and pushing
+//!     changes to connected peers), and `omniput_ipc::IncomingRequest` over a
+//!     single `mpsc` channel without polling.
 //!   - *IPC server* (`omniput_ipc::IpcServer`): serves length-prefixed
 //!     `omniput.ipc.v1` frames over a user-only Unix domain socket (`0o700` dir,
 //!     `0o600` socket) or a Windows named pipe protected by a current-user SID
@@ -60,29 +68,34 @@
 
 pub mod daemon;
 pub mod pipeline;
+mod pointer;
 mod sync;
 
 pub use daemon::{CoreDaemon, CoreError, DaemonConfig, FocusTarget};
 pub use pipeline::{EmergencyHomeGuard, HotkeyAction, HotkeyDetector, HotkeyOutcome};
 
-/// Starts [`CoreDaemon`] with the platform-native capture and emit backends
-/// (`omniput-backend-wayland` on Linux, `omniput-backend-windows` on Windows).
+/// Starts [`CoreDaemon`] with the platform-native capture, emit, and pointer
+/// environment reader backends (`omniput-backend-wayland` on Linux,
+/// `omniput-backend-windows` on Windows).
 pub fn start_platform_daemon(config: DaemonConfig) -> Result<CoreDaemon, CoreError> {
     #[cfg(target_os = "linux")]
     {
         use omniput_backend_wayland::{
             WaylandCaptureBackend, WaylandCaptureConfig, WaylandEmitBackend,
+            WaylandPointerEnvironmentReader,
         };
         CoreDaemon::start(
             config,
             || WaylandCaptureBackend::connect(WaylandCaptureConfig::default()),
             WaylandEmitBackend::connect,
+            WaylandPointerEnvironmentReader::connect,
         )
     }
     #[cfg(target_os = "windows")]
     {
         use omniput_backend_windows::{
             WindowsCaptureBackend, WindowsCaptureConfig, WindowsEmitBackend,
+            WindowsPointerEnvironmentReader,
         };
         CoreDaemon::start(
             config,
@@ -93,6 +106,7 @@ pub fn start_platform_daemon(config: DaemonConfig) -> Result<CoreDaemon, CoreErr
                 })
             },
             WindowsEmitBackend::connect,
+            WindowsPointerEnvironmentReader::connect,
         )
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]

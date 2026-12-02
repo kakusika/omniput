@@ -11,8 +11,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use omniput_backend::{
-    CaptureBackend, ControlledState, Edge, EdgeMonitor, EmitBackend, ExitReason, GrabControl,
-    IdleEvent, run_guarded_with_release_hint,
+    CaptureBackend, ControlledState, Edge, EdgeMonitor, EmitBackend, EnvironmentReaderWaker,
+    ExitReason, GrabControl, IdleEvent, PointerEnvironment, PointerEnvironmentReader,
+    PointerMeasureReport, PointerMeasureTap, run_guarded_with_release_hint,
 };
 use omniput_config::{
     GroupInfo, LayoutAdjacency, LayoutAxis, LayoutDirection, LayoutRelation, ManagedState,
@@ -32,13 +33,17 @@ use omniput_proto::ipc_wire::ipc::{
     PeerStatus, SetLayoutResponse, StartPairingResponse, StatusResponse, SubscribeResponse,
     client_message, daemon_response, ipc_event,
 };
-use omniput_proto::net_wire::net::GroupStateSync;
+use omniput_proto::net_wire::net::{GroupStateSync, NetPointerSettings, PointerMeasureResult};
 use omniput_proto::{Event, KeyCode, KeyState};
 use omniput_remap_engine::{FocusChange, Stage, StageChain, StageCx};
 use thiserror::Error;
 
 use crate::pipeline::{
     EmergencyHomeGuard, HotkeyAction, HotkeyDetector, HotkeyOutcome, load_stage_chains,
+};
+use crate::pointer::{
+    MeasureWorkerParams, net_result_to_ipc_response, net_settings_to_ipc, pointer_env_to_ipc,
+    pointer_env_to_net, report_to_net_result, spawn_measure_worker,
 };
 use crate::sync::{
     decode_hex_32, encode_hex_32, managed_state_to_proto, proto_to_managed_state, states_equivalent,
@@ -52,6 +57,9 @@ const DEFAULT_GRAB_STEP: Duration = Duration::from_millis(25);
 const MAX_GROUP_NOTICES: usize = 32;
 const MAX_RECONNECT_ATTEMPTS: u32 = 6;
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(60);
+const DEFAULT_MEASURE_SECS: u32 = 10;
+const MAX_MEASURE_SECS: u32 = 300;
+const MEASURE_RESULT_GRACE: Duration = Duration::from_secs(5);
 
 /// Errors returned by [`CoreDaemon`].
 #[derive(Debug, Error)]
@@ -157,20 +165,37 @@ impl DaemonConfig {
 
 const ALL_OUTER_EDGES: [Edge; 4] = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom];
 
-enum CoreMsg {
+pub(crate) enum CoreMsg {
     Net(NetEvent),
     Discovery(DiscoveryEvent),
     Ipc(IncomingRequest),
-    CaptureFocusChanged { focus: FocusTarget, seq: u64 },
-    CaptureControlledReady { seq: u64 },
-    ControlledEdgeHit { edge: Edge, position: f64 },
+    CaptureFocusChanged {
+        focus: FocusTarget,
+        seq: u64,
+    },
+    CaptureControlledReady {
+        seq: u64,
+    },
+    ControlledEdgeHit {
+        edge: Edge,
+        position: f64,
+    },
+    LocalPointerEnv(PointerEnvironment),
+    PointerMeasureCompleted {
+        controller_fp: Fingerprint,
+        session_id: u64,
+        report: PointerMeasureReport,
+        settings: omniput_backend::OsPointerSettings,
+    },
     Shutdown,
 }
 
-enum EmitCmd {
+pub(crate) enum EmitCmd {
     PlaceCursor { edge: Edge, position: f64 },
     Input(Event),
     ReleaseAll,
+    StartPointerMeasure(mpsc::Sender<()>),
+    StopPointerMeasure(mpsc::Sender<()>),
     Shutdown,
 }
 
@@ -230,11 +255,14 @@ pub struct CoreDaemon {
     ipc_endpoint: IpcEndpoint,
     core_tx: mpsc::Sender<CoreMsg>,
     capture_ctrl: Arc<SharedCaptureCtrl>,
+    env_shutdown: Arc<AtomicBool>,
+    env_waker: Option<Arc<dyn EnvironmentReaderWaker>>,
     net_node: Option<Arc<NetNode>>,
     mdns: Option<MdnsCleanup>,
     ipc_server: Option<IpcServer>,
     capture_thread: Option<JoinHandle<()>>,
     emit_thread: Option<JoinHandle<()>>,
+    env_thread: Option<JoinHandle<()>>,
     control_thread: Option<JoinHandle<()>>,
     bridge_threads: Vec<JoinHandle<()>>,
     stopped: bool,
@@ -246,18 +274,22 @@ struct MdnsCleanup {
 }
 
 impl CoreDaemon {
-    /// Starts the daemon using factory closures so `!Send` platform capture
-    /// and emit backends are constructed directly on their dedicated OS threads.
-    pub fn start<C, E, CF, EF>(
+    /// Starts the daemon using factory closures so `!Send` platform capture,
+    /// emit, and pointer-environment reader backends are constructed directly on
+    /// their dedicated OS threads.
+    pub fn start<C, E, R, CF, EF, RF>(
         config: DaemonConfig,
         make_capture: CF,
         make_emit: EF,
+        make_env_reader: RF,
     ) -> Result<Self, CoreError>
     where
         C: CaptureBackend + EdgeMonitor + 'static,
         E: EmitBackend + 'static,
+        R: PointerEnvironmentReader + 'static,
         CF: FnOnce() -> Result<C, <C as CaptureBackend>::Error> + Send + 'static,
         EF: FnOnce() -> Result<E, <E as EmitBackend>::Error> + Send + 'static,
+        RF: FnOnce() -> Result<R, <R as PointerEnvironmentReader>::Error> + Send + 'static,
     {
         let mut trust = TrustStore::load_or_create(config.trust_path.clone(), &config.device_name)?;
         let mut managed_state = ManagedState::load_or_default(&config.state_path)?;
@@ -333,13 +365,16 @@ impl CoreDaemon {
             }
         }
 
+        let measure_tap = Arc::new(PointerMeasureTap::new());
+
         // Start dedicated Emit thread.
         let (emit_tx, emit_rx) = mpsc::channel::<EmitCmd>();
         let (emit_ready_tx, emit_ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let emit_tap = Arc::clone(&measure_tap);
         let emit_thread = thread::Builder::new()
             .name("omniput-core-emit".to_string())
             .spawn(move || {
-                run_emit_thread(make_emit, target_chain, emit_rx, emit_ready_tx);
+                run_emit_thread(make_emit, target_chain, emit_rx, emit_tap, emit_ready_tx);
             })?;
 
         match emit_ready_rx.recv() {
@@ -387,6 +422,7 @@ impl CoreDaemon {
         let max_grab = config.max_grab;
         let idle_step = config.idle_dispatch_step;
         let grab_step = config.grab_dispatch_step;
+        let cap_tap = Arc::clone(&measure_tap);
         let capture_thread = thread::Builder::new()
             .name("omniput-core-capture".to_string())
             .spawn(move || {
@@ -397,6 +433,7 @@ impl CoreDaemon {
                     cap_ctrl_clone,
                     cap_net,
                     cap_core_tx,
+                    cap_tap,
                     max_grab,
                     idle_step,
                     grab_step,
@@ -423,6 +460,42 @@ impl CoreDaemon {
                 ));
             }
         }
+
+        // Start dedicated Pointer Environment Reader thread.
+        let env_shutdown = Arc::new(AtomicBool::new(false));
+        let (env_ready_tx, env_ready_rx) =
+            mpsc::sync_channel::<Result<Arc<dyn EnvironmentReaderWaker>, String>>(1);
+        let env_shutdown_c = Arc::clone(&env_shutdown);
+        let env_core_tx = core_tx.clone();
+        let env_thread = thread::Builder::new()
+            .name("omniput-core-env".to_string())
+            .spawn(move || {
+                run_env_thread(make_env_reader, env_shutdown_c, env_core_tx, env_ready_tx);
+            })?;
+
+        let env_waker = match env_ready_rx.recv() {
+            Ok(Ok(waker)) => waker,
+            Ok(Err(err)) => {
+                env_shutdown.store(true, Ordering::Release);
+                capture_ctrl.shutdown.store(true, Ordering::Release);
+                let _ = emit_tx.send(EmitCmd::Shutdown);
+                let _ = env_thread.join();
+                let _ = capture_thread.join();
+                let _ = emit_thread.join();
+                return Err(CoreError::Backend(err));
+            }
+            Err(_) => {
+                env_shutdown.store(true, Ordering::Release);
+                capture_ctrl.shutdown.store(true, Ordering::Release);
+                let _ = emit_tx.send(EmitCmd::Shutdown);
+                let _ = env_thread.join();
+                let _ = capture_thread.join();
+                let _ = emit_thread.join();
+                return Err(CoreError::Backend(
+                    "environment reader thread exited during startup".into(),
+                ));
+            }
+        };
 
         // Spawn small forwarder threads for NetNode, mDNS, and IPC into core_tx.
         let mut bridge_threads = Vec::new();
@@ -499,6 +572,8 @@ impl CoreDaemon {
         let ctrl_cap = Arc::clone(&capture_ctrl);
         let ctrl_state_path = config.state_path.clone();
         let ctrl_device_name = config.device_name.clone();
+        let ctrl_tap = Arc::clone(&measure_tap);
+        let ctrl_core_tx = core_tx.clone();
         let control_thread = thread::Builder::new()
             .name("omniput-core-control".to_string())
             .spawn(move || {
@@ -511,9 +586,17 @@ impl CoreDaemon {
                     net_node: ctrl_net,
                     capture_ctrl: ctrl_cap,
                     emit_tx,
+                    core_tx: ctrl_core_tx,
                     core_rx,
+                    measure_tap: ctrl_tap,
                     discovered: HashMap::new(),
                     peer_rtts_ms: HashMap::new(),
+                    local_env: PointerEnvironment::default(),
+                    has_local_env: false,
+                    peer_pointer_settings: HashMap::new(),
+                    next_measure_session_id: 0,
+                    pending_measure: None,
+                    active_local_measure: None,
                     pairing_window_deadline: None,
                     current_focus: FocusTarget::Local,
                     focus_seq: 0,
@@ -536,11 +619,14 @@ impl CoreDaemon {
             ipc_endpoint,
             core_tx,
             capture_ctrl,
+            env_shutdown,
+            env_waker: Some(env_waker),
             net_node: Some(net_node),
             mdns: mdns_cleanup,
             ipc_server: Some(ipc_server),
             capture_thread: Some(capture_thread),
             emit_thread: Some(emit_thread),
+            env_thread: Some(env_thread),
             control_thread: Some(control_thread),
             bridge_threads,
             stopped: false,
@@ -569,8 +655,14 @@ impl CoreDaemon {
     pub fn shutdown_signal(&self) -> impl Fn() + Send + Sync + 'static {
         let tx = self.core_tx.clone();
         let cap = Arc::clone(&self.capture_ctrl);
+        let env_shutdown = Arc::clone(&self.env_shutdown);
+        let env_waker = self.env_waker.clone();
         move || {
             cap.shutdown.store(true, Ordering::Release);
+            env_shutdown.store(true, Ordering::Release);
+            if let Some(w) = &env_waker {
+                w.wake();
+            }
             let _ = tx.send(CoreMsg::Shutdown);
         }
     }
@@ -584,6 +676,10 @@ impl CoreDaemon {
         self.stopped = true;
 
         self.capture_ctrl.shutdown.store(true, Ordering::Release);
+        self.env_shutdown.store(true, Ordering::Release);
+        if let Some(waker) = self.env_waker.take() {
+            waker.wake();
+        }
         let _ = self.core_tx.send(CoreMsg::Shutdown);
 
         if let Some(h) = self.capture_thread.take() {
@@ -593,6 +689,9 @@ impl CoreDaemon {
             let _ = h.join();
         }
         if let Some(h) = self.emit_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.env_thread.take() {
             let _ = h.join();
         }
         if let Some(mut srv) = self.ipc_server.take() {
@@ -627,6 +726,22 @@ struct ReconnectBackoff {
     attempts: u32,
 }
 
+struct PendingMeasure {
+    session_id: u64,
+    peer_fp: Fingerprint,
+    peer_name: String,
+    req_id: u64,
+    client: ClientHandle,
+    deadline: Instant,
+}
+
+struct ActiveLocalMeasure {
+    session_id: u64,
+    controller_fp: Fingerprint,
+    cancel: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
 struct ControlLoop {
     local_name: String,
     local_addr: SocketAddr,
@@ -636,9 +751,17 @@ struct ControlLoop {
     net_node: Arc<NetNode>,
     capture_ctrl: Arc<SharedCaptureCtrl>,
     emit_tx: mpsc::Sender<EmitCmd>,
+    core_tx: mpsc::Sender<CoreMsg>,
     core_rx: mpsc::Receiver<CoreMsg>,
+    measure_tap: Arc<PointerMeasureTap>,
     discovered: HashMap<Fingerprint, DiscoveredPeer>,
     peer_rtts_ms: HashMap<Fingerprint, u32>,
+    local_env: PointerEnvironment,
+    has_local_env: bool,
+    peer_pointer_settings: HashMap<Fingerprint, NetPointerSettings>,
+    next_measure_session_id: u64,
+    pending_measure: Option<PendingMeasure>,
+    active_local_measure: Option<ActiveLocalMeasure>,
     pairing_window_deadline: Option<Instant>,
     current_focus: FocusTarget,
     focus_seq: u64,
@@ -654,15 +777,27 @@ struct ControlLoop {
 }
 
 impl ControlLoop {
+    fn next_deadline(&self) -> Option<Instant> {
+        [
+            self.next_reconnect_deadline(),
+            self.pending_measure.as_ref().map(|m| m.deadline),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
     fn run(&mut self) {
         loop {
-            let msg = match self.next_reconnect_deadline() {
+            let msg = match self.next_deadline() {
                 Some(dl) => {
                     let rem = dl.saturating_duration_since(Instant::now());
                     match self.core_rx.recv_timeout(rem) {
                         Ok(m) => m,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
+                            let now = Instant::now();
                             self.drive_reconnects();
+                            self.check_pending_measure_timeout(now);
                             continue;
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -675,6 +810,12 @@ impl ControlLoop {
             };
             match msg {
                 CoreMsg::Shutdown => {
+                    if let Some(pending) = self.pending_measure.take() {
+                        pending
+                            .client
+                            .send_response(error_resp(pending.req_id, "daemon shutting down"));
+                    }
+                    self.stop_active_local_measure();
                     self.broadcast_event(&IpcEvent {
                         kind: Some(ipc_event::Kind::DaemonStopping(DaemonStoppingEvent {})),
                     });
@@ -717,6 +858,39 @@ impl ControlLoop {
                         );
                     }
                 }
+                CoreMsg::LocalPointerEnv(env) => {
+                    let changed = !self.has_local_env || env != self.local_env;
+                    self.has_local_env = true;
+                    self.local_env = env;
+                    if changed {
+                        let net_settings = pointer_env_to_net(&self.local_env);
+                        for (fp, _) in self.net_node.connected_peers() {
+                            let _ = self
+                                .net_node
+                                .send_pointer_settings(&fp, net_settings.clone());
+                        }
+                    }
+                }
+                CoreMsg::PointerMeasureCompleted {
+                    controller_fp,
+                    session_id,
+                    report,
+                    settings,
+                } => {
+                    if let Some(mut active) = self.active_local_measure.take() {
+                        if active.session_id == session_id {
+                            if let Some(h) = active.handle.take() {
+                                let _ = h.join();
+                            }
+                        } else {
+                            self.active_local_measure = Some(active);
+                        }
+                    }
+                    let res = report_to_net_result(session_id, &report, &settings);
+                    let _ = self
+                        .net_node
+                        .send_pointer_measure_result(&controller_fp, res);
+                }
             }
         }
     }
@@ -752,6 +926,10 @@ impl ControlLoop {
                     }
                 }
                 self.refresh_capture_routes();
+                if self.has_local_env && self.net_node.is_peer_connected(&peer) {
+                    let net_settings = pointer_env_to_net(&self.local_env);
+                    let _ = self.net_node.send_pointer_settings(&peer, net_settings);
+                }
                 if self.managed_state.group.is_some()
                     && self.managed_state.is_active_member(&peer.to_hex())
                 {
@@ -787,6 +965,8 @@ impl ControlLoop {
             }
             NetEvent::PeerLivenessLost { peer } => {
                 let _ = self.emit_tx.send(EmitCmd::ReleaseAll);
+                self.peer_pointer_settings.remove(&peer);
+                self.fail_pending_measure_for_peer(peer, "peer liveness lost during measurement");
                 if self.active_remote_sender == Some(peer) {
                     self.active_remote_sender = None;
                 }
@@ -810,6 +990,11 @@ impl ControlLoop {
             }
             NetEvent::PeerDisconnected { peer, kind, reason } => {
                 let _ = self.emit_tx.send(EmitCmd::ReleaseAll);
+                self.peer_pointer_settings.remove(&peer);
+                self.fail_pending_measure_for_peer(
+                    peer,
+                    &format!("peer disconnected during measurement: {reason}"),
+                );
                 if self.active_remote_sender == Some(peer) {
                     self.active_remote_sender = None;
                 }
@@ -914,6 +1099,85 @@ impl ControlLoop {
                 position,
             } => {
                 self.handle_edge_reached(peer, net_to_edge(edge), position);
+            }
+            NetEvent::PointerSettingsReceived { peer, settings } => {
+                self.peer_pointer_settings.insert(peer, settings);
+            }
+            NetEvent::PointerMeasureStartReceived {
+                peer,
+                session_id,
+                duration_ms,
+            } => {
+                if let Some(active) = &self.active_local_measure {
+                    let msg = format!(
+                        "pointer measurement {} already running on `{}`",
+                        active.session_id, self.local_name
+                    );
+                    let _ = self.net_node.send_pointer_measure_result(
+                        &peer,
+                        PointerMeasureResult {
+                            session_id,
+                            ok: false,
+                            error: msg,
+                            ..Default::default()
+                        },
+                    );
+                    return;
+                }
+                let cancel = Arc::new(AtomicBool::new(false));
+                match spawn_measure_worker(MeasureWorkerParams {
+                    controller_fp: peer,
+                    session_id,
+                    duration_ms,
+                    env: self.local_env.clone(),
+                    tap: Arc::clone(&self.measure_tap),
+                    emit_tx: self.emit_tx.clone(),
+                    core_tx: self.core_tx.clone(),
+                    cancel: Arc::clone(&cancel),
+                }) {
+                    Ok(handle) => {
+                        self.active_local_measure = Some(ActiveLocalMeasure {
+                            session_id,
+                            controller_fp: peer,
+                            cancel,
+                            handle: Some(handle),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = self.net_node.send_pointer_measure_result(
+                            &peer,
+                            PointerMeasureResult {
+                                session_id,
+                                ok: false,
+                                error: format!("failed to start measurement worker: {err}"),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+            }
+            NetEvent::PointerMeasureResultReceived { peer, result } => {
+                let matches = self
+                    .pending_measure
+                    .as_ref()
+                    .is_some_and(|p| p.peer_fp == peer && p.session_id == result.session_id);
+                if matches && let Some(pending) = self.pending_measure.take() {
+                    if result.ok {
+                        let resp = net_result_to_ipc_response(
+                            pending.peer_name,
+                            pending.peer_fp.to_hex(),
+                            result,
+                        );
+                        pending.client.send_response(DaemonResponse {
+                            request_id: pending.req_id,
+                            result: Some(daemon_response::Result::MeasurePointer(resp)),
+                        });
+                    } else {
+                        pending
+                            .client
+                            .send_response(error_resp(pending.req_id, &result.error));
+                    }
+                }
             }
         }
     }
@@ -1196,6 +1460,63 @@ impl ControlLoop {
                     result: Some(daemon_response::Result::Subscribe(SubscribeResponse {})),
                 });
             }
+            client_message::Kind::MeasurePointer(msg) => {
+                let target = msg.target.trim();
+                if target == self.local_name {
+                    client.send_response(error_resp(
+                        req_id,
+                        "specify a connected remote peer to measure while driving it from this PC",
+                    ));
+                    return;
+                }
+                let Some(peer) = self.find_trusted_peer(target) else {
+                    client.send_response(error_resp(
+                        req_id,
+                        &format!("unknown peer `{target}` (pair first)"),
+                    ));
+                    return;
+                };
+                if !self.net_node.is_peer_connected(&peer.fingerprint) {
+                    client.send_response(error_resp(
+                        req_id,
+                        &format!("peer `{}` is offline", peer.name),
+                    ));
+                    return;
+                }
+                if self.pending_measure.is_some() {
+                    client.send_response(error_resp(
+                        req_id,
+                        "a pointer measurement is already in progress",
+                    ));
+                    return;
+                }
+                let duration_secs = if msg.duration_secs == 0 {
+                    DEFAULT_MEASURE_SECS
+                } else {
+                    msg.duration_secs.clamp(1, MAX_MEASURE_SECS)
+                };
+                let duration_ms = duration_secs.saturating_mul(1000);
+                self.next_measure_session_id += 1;
+                let session_id = self.next_measure_session_id;
+                if let Err(err) = self.net_node.send_pointer_measure_start(
+                    &peer.fingerprint,
+                    session_id,
+                    duration_ms,
+                ) {
+                    client.send_response(error_resp(req_id, &err.to_string()));
+                    return;
+                }
+                self.pending_measure = Some(PendingMeasure {
+                    session_id,
+                    peer_fp: peer.fingerprint,
+                    peer_name: peer.name,
+                    req_id,
+                    client,
+                    deadline: Instant::now()
+                        + Duration::from_millis(u64::from(duration_ms))
+                        + MEASURE_RESULT_GRACE,
+                });
+            }
         }
     }
 
@@ -1369,6 +1690,7 @@ impl ControlLoop {
             group_id,
             group_name,
             notices: self.notices.clone(),
+            local_pointer_settings: Some(pointer_env_to_ipc(&self.local_env)),
         }
     }
 
@@ -1432,6 +1754,13 @@ impl ControlLoop {
                     trust_scope,
                     introduced_by_name,
                     introduced_by_fingerprint,
+                    pointer_settings: if connected {
+                        self.peer_pointer_settings
+                            .get(&p.fingerprint)
+                            .map(net_settings_to_ipc)
+                    } else {
+                        None
+                    },
                 }
             })
             .collect();
@@ -2066,6 +2395,47 @@ impl ControlLoop {
     fn broadcast_event(&mut self, ev: &IpcEvent) {
         self.subscribers.retain(|sub| sub.send_event(ev));
     }
+
+    fn check_pending_measure_timeout(&mut self, now: Instant) {
+        if let Some(pending) = &self.pending_measure
+            && now >= pending.deadline
+            && let Some(pending) = self.pending_measure.take()
+        {
+            pending.client.send_response(error_resp(
+                pending.req_id,
+                "pointer measurement timed out waiting for peer response",
+            ));
+        }
+    }
+
+    fn fail_pending_measure_for_peer(&mut self, peer: Fingerprint, reason: &str) {
+        if self
+            .pending_measure
+            .as_ref()
+            .is_some_and(|p| p.peer_fp == peer)
+            && let Some(pending) = self.pending_measure.take()
+        {
+            pending
+                .client
+                .send_response(error_resp(pending.req_id, reason));
+        }
+        if self
+            .active_local_measure
+            .as_ref()
+            .is_some_and(|a| a.controller_fp == peer)
+        {
+            self.stop_active_local_measure();
+        }
+    }
+
+    fn stop_active_local_measure(&mut self) {
+        if let Some(mut active) = self.active_local_measure.take() {
+            active.cancel.store(true, Ordering::Release);
+            if let Some(h) = active.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
 }
 
 fn reconcile_trust_and_state_on_startup(
@@ -2129,6 +2499,7 @@ fn run_capture_thread<C, CF>(
     ctrl: Arc<SharedCaptureCtrl>,
     net_node: Arc<NetNode>,
     core_tx: mpsc::Sender<CoreMsg>,
+    measure_tap: Arc<PointerMeasureTap>,
     max_grab: Option<Duration>,
     idle_step: Duration,
     grab_step: Duration,
@@ -2138,7 +2509,10 @@ fn run_capture_thread<C, CF>(
     CF: FnOnce() -> Result<C, <C as CaptureBackend>::Error>,
 {
     let mut backend = match make_capture() {
-        Ok(b) => b,
+        Ok(mut b) => {
+            b.set_pointer_measure_tap(Some(measure_tap));
+            b
+        }
         Err(err) => {
             let _ = ready_tx.send(Err(err.to_string()));
             return;
@@ -2239,8 +2613,33 @@ fn run_capture_thread<C, CF>(
         if target_to_grab.is_none() {
             let mut hit_to_report: Option<(Edge, f64)> = None;
             let _ = backend.dispatch_idle(Some(idle_step), &mut |ev| {
-                if ctrl.shutdown.load(Ordering::Acquire) || ctrl.dirty.load(Ordering::Acquire) {
+                if ctrl.shutdown.load(Ordering::Acquire) {
                     return ControlFlow::Break(());
+                }
+                // `dispatch_idle` already popped `ev` from the backend queue,
+                // so never discard it when `ctrl.dirty` is set; refresh `routes`
+                // and break after handling `ev` so the outer loop applies the
+                // remaining dirty state (`set_monitored_edges`, `controlled_mode`, etc.).
+                let dirty_now = ctrl.dirty.load(Ordering::Acquire);
+                if dirty_now {
+                    let mut g = ctrl.state.lock().unwrap();
+                    routes = g.routes.clone();
+                    if g.desired_seq != last_seq {
+                        last_seq = g.desired_seq;
+                        desired_focus = g.desired_focus.clone();
+                        if let Some(hint) = g.entry_hint.take() {
+                            initial_entry_hint = Some(hint);
+                        }
+                    }
+                    if desired_focus == FocusTarget::Local
+                        && let Some((ack_seq, req_id, client)) = g.pending_client_ack.take()
+                    {
+                        if ack_seq == last_seq {
+                            client.send_response(ok_resp(req_id));
+                        } else {
+                            g.pending_client_ack = Some((ack_seq, req_id, client));
+                        }
+                    }
                 }
                 match ev {
                     IdleEvent::EdgeHit(hit) => {
@@ -2269,13 +2668,20 @@ fn run_capture_thread<C, CF>(
                         }
                     }
                 }
-                ControlFlow::Continue(())
+                if dirty_now || ctrl.dirty.load(Ordering::Acquire) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
             });
             if let Some((edge, position)) = hit_to_report {
                 let _ = core_tx.send(CoreMsg::ControlledEdgeHit { edge, position });
             }
         }
 
+        if ctrl.controlled.load(Ordering::Acquire) {
+            continue;
+        }
         let Some((initial_fp, initial_name)) = target_to_grab else {
             continue;
         };
@@ -2691,17 +3097,59 @@ fn release_held_to_target(
     sent_buttons.clear();
 }
 
+fn run_env_thread<R, RF>(
+    make_reader: RF,
+    shutdown: Arc<AtomicBool>,
+    core_tx: mpsc::Sender<CoreMsg>,
+    ready_tx: mpsc::SyncSender<Result<Arc<dyn EnvironmentReaderWaker>, String>>,
+) where
+    R: PointerEnvironmentReader + 'static,
+    RF: FnOnce() -> Result<R, <R as PointerEnvironmentReader>::Error>,
+{
+    let mut reader = match make_reader() {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = ready_tx.send(Err(err.to_string()));
+            return;
+        }
+    };
+    let waker: Arc<dyn EnvironmentReaderWaker> = Arc::new(reader.waker());
+    let _ = ready_tx.send(Ok(waker));
+
+    let mut last_sent: Option<PointerEnvironment> = None;
+
+    while !shutdown.load(Ordering::Acquire) {
+        let env = reader.read_environment();
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        if last_sent.as_ref() != Some(&env) {
+            last_sent = Some(env.clone());
+            if core_tx.send(CoreMsg::LocalPointerEnv(env)).is_err() {
+                break;
+            }
+        }
+        if reader.wait_for_change().is_break() {
+            break;
+        }
+    }
+}
+
 fn run_emit_thread<E, EF>(
     make_emit: EF,
     mut target_chain: StageChain,
     rx: mpsc::Receiver<EmitCmd>,
+    measure_tap: Arc<PointerMeasureTap>,
     ready_tx: mpsc::SyncSender<Result<(), String>>,
 ) where
     E: EmitBackend + 'static,
     EF: FnOnce() -> Result<E, <E as EmitBackend>::Error>,
 {
     let mut emit = match make_emit() {
-        Ok(b) => b,
+        Ok(mut b) => {
+            b.set_pointer_measure_tap(Some(Arc::clone(&measure_tap)));
+            b
+        }
         Err(err) => {
             let _ = ready_tx.send(Err(err.to_string()));
             return;
@@ -2721,6 +3169,9 @@ fn run_emit_thread<E, EF>(
                         stage_cx.clear();
                         target_chain.on_tick(Instant::now(), &mut stage_cx);
                         for &ev in stage_cx.as_slice() {
+                            if let Event::PointerMotion { dx, dy } = ev {
+                                measure_tap.push_emit_motion(dx, dy);
+                            }
                             if emit.emit(ev).is_err() {
                                 let _ = emit.release_all();
                                 let mut tmp = StageCx::new();
@@ -2741,12 +3192,16 @@ fn run_emit_thread<E, EF>(
 
         match cmd {
             EmitCmd::PlaceCursor { edge, position } => {
+                measure_tap.push_emit_reset();
                 let _ = emit.place_cursor(edge, position);
             }
             EmitCmd::Input(ev) => {
                 stage_cx.clear();
                 target_chain.on_event(ev, &mut stage_cx);
                 for &out_ev in stage_cx.as_slice() {
+                    if let Event::PointerMotion { dx, dy } = out_ev {
+                        measure_tap.push_emit_motion(dx, dy);
+                    }
                     if emit.emit(out_ev).is_err() {
                         // Release all held keys/buttons on any emit error (e.g. Windows UIPI).
                         let _ = emit.release_all();
@@ -2761,7 +3216,16 @@ fn run_emit_thread<E, EF>(
                 target_chain.on_focus_change(FocusChange::Lost, &mut stage_cx);
                 let _ = emit.release_all();
             }
+            EmitCmd::StartPointerMeasure(reply) => {
+                emit.set_pointer_measuring(true);
+                let _ = reply.send(());
+            }
+            EmitCmd::StopPointerMeasure(reply) => {
+                emit.set_pointer_measuring(false);
+                let _ = reply.send(());
+            }
             EmitCmd::Shutdown => {
+                emit.set_pointer_measuring(false);
                 let _ = emit.release_all();
                 break;
             }
