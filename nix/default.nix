@@ -1,5 +1,6 @@
 {
   flake-parts,
+  self,
   ...
 }@inputs:
 flake-parts.lib.mkFlake { inherit inputs; } {
@@ -7,6 +8,43 @@ flake-parts.lib.mkFlake { inherit inputs; } {
     ./base.nix
   ];
 
-  # No packages yet: the workspace has no crates until the design in
-  # tmtroot/architecture.tmt settles. The dev shell comes from base.nix.
+  perSystem =
+    {
+      lib,
+      pkgs,
+      craneLib,
+      ...
+    }:
+    let
+      # Not a package: shared crane arguments and dependency artifacts.
+      omniput-deps = pkgs.callPackage ./pkgs/omniput-deps.nix { inherit craneLib; };
+    in
+    {
+      packages = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux rec {
+        omniput-cli = pkgs.callPackage ./pkgs/omniput-cli.nix { inherit craneLib omniput-deps; };
+        omniput-daemon = pkgs.callPackage ./pkgs/omniput-daemon.nix { inherit craneLib omniput-deps; };
+        omniput = pkgs.symlinkJoin {
+          name = "omniput-${omniput-cli.version}";
+          paths = [
+            omniput-cli
+            omniput-daemon
+          ];
+          meta = omniput-cli.meta // {
+            description = "Share keyboard and mouse between Linux and Windows";
+          };
+        };
+        default = omniput;
+      };
+    };
+
+  flake = {
+    nixosModules = rec {
+      omniput = import ./modules/nixos.nix self;
+      default = omniput;
+    };
+    homeManagerModules = rec {
+      omniput = import ./modules/home-manager.nix self;
+      default = omniput;
+    };
+  };
 }
