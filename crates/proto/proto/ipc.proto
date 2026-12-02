@@ -1,0 +1,213 @@
+syntax = "proto3";
+
+package omniput.ipc.v1;
+
+enum FocusKind {
+  FOCUS_KIND_UNSPECIFIED = 0;
+  FOCUS_KIND_LOCAL = 1;
+  FOCUS_KIND_REMOTE = 2;
+}
+
+message FocusState {
+  FocusKind kind = 1;
+  string peer_name = 2;
+  string peer_fingerprint = 3;
+}
+
+enum LayoutRelation {
+  LAYOUT_RELATION_UNSPECIFIED = 0;
+  LAYOUT_RELATION_LEFT_OF = 1;
+  LAYOUT_RELATION_RIGHT_OF = 2;
+  LAYOUT_RELATION_ABOVE = 3;
+  LAYOUT_RELATION_BELOW = 4;
+}
+
+enum LayoutAxis {
+  LAYOUT_AXIS_UNSPECIFIED = 0;
+  LAYOUT_AXIS_HORIZONTAL = 1;
+  LAYOUT_AXIS_VERTICAL = 2;
+}
+
+message LayoutAdjacency {
+  string first = 1;
+  LayoutAxis axis = 2;
+  string second = 3;
+}
+
+message PeerStatus {
+  string name = 1;
+  string fingerprint = 2;
+  bool trusted = 3;
+  bool connected = 4;
+  string last_addr = 5;
+  bool discovered = 6;
+  uint32 rtt_ms = 7;
+  bool has_rtt = 8;
+}
+
+message DiscoveredPeerInfo {
+  string name = 1;
+  string fingerprint = 2;
+  string addr = 3;
+  bool trusted = 4;
+}
+
+message GetStatusRequest {}
+
+message ListPeersRequest {}
+
+message AcceptPairingRequest {
+  uint32 duration_secs = 1;
+}
+
+message StartPairingRequest {
+  string target = 1;
+}
+
+message RespondPairingRequest {
+  uint64 pairing_id = 1;
+  bool accept = 2;
+}
+
+message GoPeerRequest {
+  string target = 1;
+}
+
+message GoHomeRequest {}
+
+message SetLayoutRequest {
+  string subject = 1;
+  LayoutRelation relation = 2;
+  string anchor = 3;
+}
+
+message RemovePeerRequest {
+  string target = 1;
+}
+
+message SubscribeRequest {}
+
+message ClientMessage {
+  uint64 request_id = 1;
+  oneof kind {
+    GetStatusRequest get_status = 2;
+    ListPeersRequest list_peers = 3;
+    AcceptPairingRequest accept_pairing = 4;
+    StartPairingRequest start_pairing = 5;
+    RespondPairingRequest respond_pairing = 6;
+    GoPeerRequest go_peer = 7;
+    GoHomeRequest go_home = 8;
+    SetLayoutRequest set_layout = 9;
+    RemovePeerRequest remove_peer = 10;
+    SubscribeRequest subscribe = 11;
+  }
+}
+
+message ErrorResponse {
+  string message = 1;
+}
+
+message OkResponse {}
+
+message StatusResponse {
+  string local_name = 1;
+  string local_fingerprint = 2;
+  string listen_addr = 3;
+  FocusState focus = 4;
+  bool pairing_window_open = 5;
+  uint32 pairing_window_remaining_secs = 6;
+  repeated PeerStatus peers = 7;
+  repeated LayoutAdjacency adjacencies = 8;
+}
+
+message ListPeersResponse {
+  repeated PeerStatus trusted = 1;
+  repeated DiscoveredPeerInfo discovered = 2;
+}
+
+message AcceptPairingResponse {
+  uint32 expires_in_secs = 1;
+}
+
+message StartPairingResponse {
+  uint64 pairing_id = 1;
+  string target_addr = 2;
+}
+
+message SetLayoutResponse {
+  repeated LayoutAdjacency adjacencies = 1;
+}
+
+message SubscribeResponse {}
+
+message DaemonResponse {
+  uint64 request_id = 1;
+  oneof result {
+    ErrorResponse error = 2;
+    OkResponse ok = 3;
+    StatusResponse status = 4;
+    ListPeersResponse peers = 5;
+    AcceptPairingResponse accept_pairing = 6;
+    StartPairingResponse start_pairing = 7;
+    SetLayoutResponse set_layout = 8;
+    SubscribeResponse subscribe = 9;
+  }
+}
+
+message PairingRequestedEvent {
+  uint64 pairing_id = 1;
+  string peer_name = 2;
+  string peer_fingerprint = 3;
+  string addr = 4;
+  string code = 5;
+}
+
+message PairingSucceededEvent {
+  uint64 pairing_id = 1;
+  string peer_name = 2;
+  string peer_fingerprint = 3;
+  string addr = 4;
+}
+
+message PairingFailedEvent {
+  uint64 pairing_id = 1;
+  bool has_pairing_id = 2;
+  string addr = 3;
+  string reason = 4;
+}
+
+message FocusChangedEvent {
+  FocusState focus = 1;
+}
+
+message PeerChangedEvent {
+  string peer_name = 1;
+  string peer_fingerprint = 2;
+  bool connected = 3;
+  string reason = 4;
+}
+
+message LayoutChangedEvent {
+  repeated LayoutAdjacency adjacencies = 1;
+}
+
+message DaemonStoppingEvent {}
+
+message IpcEvent {
+  oneof kind {
+    PairingRequestedEvent pairing_requested = 1;
+    PairingSucceededEvent pairing_succeeded = 2;
+    PairingFailedEvent pairing_failed = 3;
+    FocusChangedEvent focus_changed = 4;
+    PeerChangedEvent peer_changed = 5;
+    LayoutChangedEvent layout_changed = 6;
+    DaemonStoppingEvent daemon_stopping = 7;
+  }
+}
+
+message DaemonMessage {
+  oneof kind {
+    DaemonResponse response = 1;
+    IpcEvent event = 2;
+  }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "omniput-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+omniput-backend.workspace = true
+omniput-config.workspace = true
+omniput-ipc.workspace = true
+omniput-net.workspace = true
+omniput-proto.workspace = true
+omniput-remap-engine.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+omniput-backend-wayland = { path = "../backend-wayland" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+omniput-backend-windows = { path = "../backend-windows" }

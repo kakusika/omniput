@@ -1,0 +1,1780 @@
+//! Core daemon runtime: synchronous capture/emit threads, focus state machine,
+//! mDNS/KK peer lifecycle, and local IPC request/subscription routing.
+
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::ops::ControlFlow;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use omniput_backend::{
+    CaptureBackend, Edge, EdgeMonitor, EmitBackend, ExitReason, IdleEvent, run_guarded,
+};
+use omniput_config::{
+    LayoutAdjacency, LayoutAxis, LayoutDirection, LayoutRelation, ManagedState, UserConfig,
+    default_managed_state_path, default_user_config_path,
+};
+use omniput_net::discovery::DiscoveryEvent;
+use omniput_net::{
+    DisconnectKind, DiscoveredPeer, EvdevBitset, Fingerprint, MdnsDiscovery, NetConfig, NetError,
+    NetEvent, NetNode, PAIRING_WINDOW_DURATION, PairingFailure, PairingId, SendScratch,
+    ServiceAdvertisement, TrustStore, default_trust_store_path,
+};
+use omniput_proto::ipc_wire::ipc::{
+    self, AcceptPairingResponse, DaemonResponse, DaemonStoppingEvent, DiscoveredPeerInfo,
+    ErrorResponse, FocusChangedEvent, FocusKind, FocusState, IpcEvent, LayoutChangedEvent,
+    ListPeersResponse, OkResponse, PairingFailedEvent, PairingRequestedEvent,
+    PairingSucceededEvent, PeerChangedEvent, PeerStatus, SetLayoutResponse, StartPairingResponse,
+    StatusResponse, SubscribeResponse, client_message, daemon_response, ipc_event,
+};
+use omniput_proto::{Event, KeyCode, KeyState};
+use omniput_remap_engine::{FocusChange, Stage, StageChain, StageCx};
+use thiserror::Error;
+
+use crate::pipeline::{
+    EmergencyHomeGuard, HotkeyAction, HotkeyDetector, HotkeyOutcome, load_stage_chains,
+};
+use omniput_ipc::{
+    ClientHandle, IncomingRequest, IpcEndpoint, IpcError, IpcServer, default_ipc_endpoint,
+};
+
+const DEFAULT_IDLE_STEP: Duration = Duration::from_millis(25);
+const DEFAULT_GRAB_STEP: Duration = Duration::from_millis(25);
+
+/// Errors returned by [`CoreDaemon`].
+#[derive(Debug, Error)]
+pub enum CoreError {
+    #[error("configuration error: {0}")]
+    Config(#[from] omniput_config::ConfigError),
+    #[error("network error: {0}")]
+    Net(#[from] NetError),
+    #[error("local IPC error: {0}")]
+    Ipc(#[from] IpcError),
+    #[error("backend initialization failed: {0}")]
+    Backend(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Active focus destination on the local daemon's capture pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FocusTarget {
+    Local,
+    Remote {
+        peer_fp: Fingerprint,
+        peer_name: String,
+    },
+}
+
+/// Configuration used to start [`CoreDaemon`].
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub device_name: String,
+    pub net: NetConfig,
+    pub user_config: UserConfig,
+    pub config_path: Option<PathBuf>,
+    pub state_path: PathBuf,
+    pub trust_path: PathBuf,
+    pub ipc_endpoint: IpcEndpoint,
+    pub enable_mdns: bool,
+    /// Optional test safety limit: automatically releases any active grab after
+    /// this duration (`--max-grab <seconds>`).
+    pub max_grab: Option<Duration>,
+    pub idle_dispatch_step: Duration,
+    pub grab_dispatch_step: Duration,
+}
+
+impl DaemonConfig {
+    /// Loads read-only `UserConfig` (if present) and resolves default or
+    /// overridden paths for `state.ctmt`, `trust.ctmt`, and the local IPC endpoint.
+    pub fn load(
+        config_path: Option<PathBuf>,
+        state_path: Option<PathBuf>,
+        trust_path: Option<PathBuf>,
+        ipc_endpoint: Option<IpcEndpoint>,
+        name_override: Option<String>,
+        listen_override: Option<SocketAddr>,
+    ) -> Result<Self, CoreError> {
+        let resolved_config_path = match config_path {
+            Some(p) => Some(p),
+            None => default_user_config_path().ok(),
+        };
+        let user_config = match &resolved_config_path {
+            Some(p) => UserConfig::load_optional(p)?.unwrap_or_default(),
+            None => UserConfig::default(),
+        };
+
+        let device_name = name_override
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| user_config.effective_device_name());
+        let mut net = NetConfig::new(device_name.clone());
+        if let Some(addr) = listen_override {
+            net.listen_addr = addr;
+        } else if let Some(addr) = user_config.parsed_listen_addr()? {
+            net.listen_addr = addr;
+        }
+
+        let state_path = match state_path {
+            Some(p) => p,
+            None => default_managed_state_path()?,
+        };
+        let trust_path = match trust_path {
+            Some(p) => p,
+            None => default_trust_store_path()?,
+        };
+        let ipc_endpoint = match ipc_endpoint {
+            Some(ep) => ep,
+            None => default_ipc_endpoint()?,
+        };
+
+        Ok(Self {
+            device_name,
+            net,
+            user_config,
+            config_path: resolved_config_path,
+            state_path,
+            trust_path,
+            ipc_endpoint,
+            enable_mdns: true,
+            max_grab: None,
+            idle_dispatch_step: DEFAULT_IDLE_STEP,
+            grab_dispatch_step: DEFAULT_GRAB_STEP,
+        })
+    }
+}
+
+enum CoreMsg {
+    Net(NetEvent),
+    Discovery(DiscoveryEvent),
+    Ipc(IncomingRequest),
+    CaptureFocusChanged { focus: FocusTarget, seq: u64 },
+    Shutdown,
+}
+
+enum EmitCmd {
+    Input(Event),
+    ReleaseAll,
+    Shutdown,
+}
+
+#[derive(Clone)]
+struct CaptureRoutes {
+    local_name: String,
+    layout: ManagedState,
+    connected_by_name: HashMap<String, Fingerprint>,
+    connected_fps: HashSet<Fingerprint>,
+}
+
+impl CaptureRoutes {
+    fn monitored_edges(&self) -> Vec<Edge> {
+        self.layout
+            .monitored_directions(&self.local_name)
+            .into_iter()
+            .map(dir_to_edge)
+            .collect()
+    }
+
+    fn connected_neighbor_on(&self, pc: &str, dir: LayoutDirection) -> Option<FocusTarget> {
+        let neighbor = self.layout.neighbor_on(pc, dir)?;
+        if neighbor == self.local_name {
+            return Some(FocusTarget::Local);
+        }
+        let &fp = self.connected_by_name.get(neighbor)?;
+        Some(FocusTarget::Remote {
+            peer_fp: fp,
+            peer_name: neighbor.to_string(),
+        })
+    }
+}
+
+struct CaptureSharedState {
+    desired_focus: FocusTarget,
+    desired_seq: u64,
+    routes: CaptureRoutes,
+    pending_client_ack: Option<(u64, u64, ClientHandle)>,
+}
+
+struct SharedCaptureCtrl {
+    shutdown: AtomicBool,
+    dirty: AtomicBool,
+    state: Mutex<CaptureSharedState>,
+}
+
+/// Running omniput core daemon owning the input pipeline, peer networking,
+/// managed state, and local IPC server.
+pub struct CoreDaemon {
+    local_addr: SocketAddr,
+    local_fingerprint: Fingerprint,
+    ipc_endpoint: IpcEndpoint,
+    core_tx: mpsc::Sender<CoreMsg>,
+    capture_ctrl: Arc<SharedCaptureCtrl>,
+    net_node: Option<Arc<NetNode>>,
+    mdns: Option<MdnsCleanup>,
+    ipc_server: Option<IpcServer>,
+    capture_thread: Option<JoinHandle<()>>,
+    emit_thread: Option<JoinHandle<()>>,
+    control_thread: Option<JoinHandle<()>>,
+    bridge_threads: Vec<JoinHandle<()>>,
+    stopped: bool,
+}
+
+struct MdnsCleanup {
+    daemon: MdnsDiscovery,
+    fullname: String,
+}
+
+impl CoreDaemon {
+    /// Starts the daemon using factory closures so `!Send` platform capture
+    /// and emit backends are constructed directly on their dedicated OS threads.
+    pub fn start<C, E, CF, EF>(
+        config: DaemonConfig,
+        make_capture: CF,
+        make_emit: EF,
+    ) -> Result<Self, CoreError>
+    where
+        C: CaptureBackend + EdgeMonitor + 'static,
+        E: EmitBackend + 'static,
+        CF: FnOnce() -> Result<C, <C as CaptureBackend>::Error> + Send + 'static,
+        EF: FnOnce() -> Result<E, <E as EmitBackend>::Error> + Send + 'static,
+    {
+        let trust = TrustStore::load_or_create(config.trust_path.clone(), &config.device_name)?;
+        let managed_state = ManagedState::load_or_default(&config.state_path)?;
+        if !config.state_path.exists() {
+            managed_state.save_atomic(&config.state_path)?;
+        }
+
+        let (net_node_raw, net_rx) = NetNode::bind(config.net.clone(), trust)?;
+        let local_addr = net_node_raw.local_addr();
+        let local_fingerprint = net_node_raw.local_fingerprint();
+        let net_node = Arc::new(net_node_raw);
+
+        let (source_chain, target_chain) = load_stage_chains(
+            &config.device_name,
+            &config.user_config,
+            config.config_path.as_deref(),
+        );
+
+        let (core_tx, core_rx) = mpsc::channel::<CoreMsg>();
+        let (ipc_tx, ipc_rx) = mpsc::channel::<IncomingRequest>();
+        let ipc_server = IpcServer::bind(config.ipc_endpoint.clone(), ipc_tx)?;
+        let ipc_endpoint = ipc_server.endpoint().clone();
+
+        // Start mDNS advertisement & browse if enabled.
+        let mut mdns_cleanup = None;
+        let mut mdns_rx = None;
+        if config.enable_mdns {
+            match MdnsDiscovery::new() {
+                Ok(daemon) => {
+                    match ServiceAdvertisement::new(
+                        config.device_name.clone(),
+                        local_addr.port(),
+                        local_fingerprint,
+                        Vec::new(),
+                    )
+                    .map(|adv| (adv, daemon.browse()))
+                    {
+                        Ok((adv, Ok(browse_rx))) => match daemon.advertise(&adv) {
+                            Ok(fullname) => {
+                                mdns_cleanup = Some(MdnsCleanup { daemon, fullname });
+                                mdns_rx = Some(browse_rx);
+                            }
+                            Err(err) => {
+                                let _ = daemon.shutdown();
+                                eprintln!("omniput-core: mDNS advertise disabled: {err}");
+                            }
+                        },
+                        Ok((_, Err(err))) => {
+                            let _ = daemon.shutdown();
+                            eprintln!("omniput-core: mDNS browse disabled: {err}");
+                        }
+                        Err(err) => {
+                            let _ = daemon.shutdown();
+                            eprintln!("omniput-core: mDNS init disabled: {err}");
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("omniput-core: mDNS daemon unavailable: {err}");
+                }
+            }
+        }
+
+        // Start dedicated Emit thread.
+        let (emit_tx, emit_rx) = mpsc::channel::<EmitCmd>();
+        let (emit_ready_tx, emit_ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let emit_thread = thread::Builder::new()
+            .name("omniput-core-emit".to_string())
+            .spawn(move || {
+                run_emit_thread(make_emit, target_chain, emit_rx, emit_ready_tx);
+            })?;
+
+        match emit_ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                let _ = emit_thread.join();
+                return Err(CoreError::Backend(err));
+            }
+            Err(_) => {
+                let _ = emit_thread.join();
+                return Err(CoreError::Backend(
+                    "emit thread exited during startup".into(),
+                ));
+            }
+        }
+
+        // Start dedicated Capture thread.
+        let initial_routes = CaptureRoutes {
+            local_name: config.device_name.clone(),
+            layout: managed_state.clone(),
+            connected_by_name: HashMap::new(),
+            connected_fps: HashSet::new(),
+        };
+        let capture_ctrl = Arc::new(SharedCaptureCtrl {
+            shutdown: AtomicBool::new(false),
+            dirty: AtomicBool::new(true),
+            state: Mutex::new(CaptureSharedState {
+                desired_focus: FocusTarget::Local,
+                desired_seq: 0,
+                routes: initial_routes,
+                pending_client_ack: None,
+            }),
+        });
+
+        let (cap_ready_tx, cap_ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let cap_ctrl_clone = Arc::clone(&capture_ctrl);
+        let cap_net = Arc::clone(&net_node);
+        let cap_core_tx = core_tx.clone();
+        let hotkey_cfg = config.user_config.hotkeys.clone();
+        let max_grab = config.max_grab;
+        let idle_step = config.idle_dispatch_step;
+        let grab_step = config.grab_dispatch_step;
+        let capture_thread = thread::Builder::new()
+            .name("omniput-core-capture".to_string())
+            .spawn(move || {
+                run_capture_thread(
+                    make_capture,
+                    source_chain,
+                    HotkeyDetector::from_config(&hotkey_cfg),
+                    cap_ctrl_clone,
+                    cap_net,
+                    cap_core_tx,
+                    max_grab,
+                    idle_step,
+                    grab_step,
+                    cap_ready_tx,
+                );
+            })?;
+
+        match cap_ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                capture_ctrl.shutdown.store(true, Ordering::Release);
+                let _ = emit_tx.send(EmitCmd::Shutdown);
+                let _ = capture_thread.join();
+                let _ = emit_thread.join();
+                return Err(CoreError::Backend(err));
+            }
+            Err(_) => {
+                capture_ctrl.shutdown.store(true, Ordering::Release);
+                let _ = emit_tx.send(EmitCmd::Shutdown);
+                let _ = capture_thread.join();
+                let _ = emit_thread.join();
+                return Err(CoreError::Backend(
+                    "capture thread exited during startup".into(),
+                ));
+            }
+        }
+
+        // Spawn small forwarder threads for NetNode, mDNS, and IPC into core_tx.
+        let mut bridge_threads = Vec::new();
+        {
+            let tx = core_tx.clone();
+            bridge_threads.push(
+                thread::Builder::new()
+                    .name("omniput-bridge-net".to_string())
+                    .spawn(move || {
+                        while let Ok(ev) = net_rx.recv() {
+                            if tx.send(CoreMsg::Net(ev)).is_err() {
+                                break;
+                            }
+                        }
+                    })?,
+            );
+        }
+        {
+            let tx = core_tx.clone();
+            bridge_threads.push(
+                thread::Builder::new()
+                    .name("omniput-bridge-ipc".to_string())
+                    .spawn(move || {
+                        while let Ok(req) = ipc_rx.recv() {
+                            if tx.send(CoreMsg::Ipc(req)).is_err() {
+                                break;
+                            }
+                        }
+                    })?,
+            );
+        }
+        if let Some(rx) = mdns_rx {
+            let tx = core_tx.clone();
+            bridge_threads.push(
+                thread::Builder::new()
+                    .name("omniput-bridge-mdns".to_string())
+                    .spawn(move || {
+                        while let Ok(ev) = rx.recv() {
+                            if tx.send(CoreMsg::Discovery(ev)).is_err() {
+                                break;
+                            }
+                        }
+                    })?,
+            );
+        }
+
+        // Initiate Noise KK connections to any trusted peers with known last_addr
+        // (respecting deterministic tie-breaking when both peers boot together).
+        for peer in net_node.trusted_peers() {
+            if let Some(addr) = peer.last_addr
+                && local_fingerprint < peer.fingerprint
+            {
+                let _ = net_node.connect_peer(&peer.fingerprint, addr);
+            }
+        }
+
+        // Start Control thread.
+        let ctrl_net = Arc::clone(&net_node);
+        let ctrl_cap = Arc::clone(&capture_ctrl);
+        let ctrl_state_path = config.state_path.clone();
+        let ctrl_device_name = config.device_name.clone();
+        let control_thread = thread::Builder::new()
+            .name("omniput-core-control".to_string())
+            .spawn(move || {
+                let mut ctl = ControlLoop {
+                    local_name: ctrl_device_name,
+                    local_addr,
+                    local_fingerprint,
+                    state_path: ctrl_state_path,
+                    managed_state,
+                    net_node: ctrl_net,
+                    capture_ctrl: ctrl_cap,
+                    emit_tx,
+                    core_rx,
+                    discovered: HashMap::new(),
+                    peer_rtts_ms: HashMap::new(),
+                    pairing_window_deadline: None,
+                    current_focus: FocusTarget::Local,
+                    focus_seq: 0,
+                    active_remote_sender: None,
+                    subscribers: Vec::new(),
+                    pending_go: HashMap::new(),
+                };
+                ctl.run();
+            })?;
+
+        Ok(Self {
+            local_addr,
+            local_fingerprint,
+            ipc_endpoint,
+            core_tx,
+            capture_ctrl,
+            net_node: Some(net_node),
+            mdns: mdns_cleanup,
+            ipc_server: Some(ipc_server),
+            capture_thread: Some(capture_thread),
+            emit_thread: Some(emit_thread),
+            control_thread: Some(control_thread),
+            bridge_threads,
+            stopped: false,
+        })
+    }
+
+    /// Actual UDP socket address the daemon is listening on.
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Local static Curve25519 public-key fingerprint.
+    #[must_use]
+    pub const fn local_fingerprint(&self) -> Fingerprint {
+        self.local_fingerprint
+    }
+
+    /// Local IPC endpoint path / pipe name.
+    #[must_use]
+    pub const fn ipc_endpoint(&self) -> &IpcEndpoint {
+        &self.ipc_endpoint
+    }
+
+    /// Returns a thread-safe shutdown trigger closure (useful for signal handlers).
+    pub fn shutdown_signal(&self) -> impl Fn() + Send + Sync + 'static {
+        let tx = self.core_tx.clone();
+        let cap = Arc::clone(&self.capture_ctrl);
+        move || {
+            cap.shutdown.store(true, Ordering::Release);
+            let _ = tx.send(CoreMsg::Shutdown);
+        }
+    }
+
+    /// Gracefully stops capture (releasing any active grab), emit (`release_all`),
+    /// IPC server, mDNS, and sends graceful `Disconnect` packets to all peers.
+    pub fn shutdown(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+
+        self.capture_ctrl.shutdown.store(true, Ordering::Release);
+        let _ = self.core_tx.send(CoreMsg::Shutdown);
+
+        if let Some(h) = self.capture_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.control_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.emit_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(mut srv) = self.ipc_server.take() {
+            srv.shutdown();
+        }
+        if let Some(mdns) = self.mdns.take() {
+            let _ = mdns.daemon.unadvertise(&mdns.fullname);
+            let _ = mdns.daemon.shutdown();
+        }
+        // Gracefully notify all connected peers, stop NetNode threads, and drop
+        // the Arc so `event_tx` closes and wakes `omniput-bridge-net`.
+        if let Some(mut node_arc) = self.net_node.take() {
+            if let Some(node) = Arc::get_mut(&mut node_arc) {
+                node.shutdown();
+            }
+            drop(node_arc);
+        }
+        for h in self.bridge_threads.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for CoreDaemon {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct ControlLoop {
+    local_name: String,
+    local_addr: SocketAddr,
+    local_fingerprint: Fingerprint,
+    state_path: PathBuf,
+    managed_state: ManagedState,
+    net_node: Arc<NetNode>,
+    capture_ctrl: Arc<SharedCaptureCtrl>,
+    emit_tx: mpsc::Sender<EmitCmd>,
+    core_rx: mpsc::Receiver<CoreMsg>,
+    discovered: HashMap<Fingerprint, DiscoveredPeer>,
+    peer_rtts_ms: HashMap<Fingerprint, u32>,
+    pairing_window_deadline: Option<Instant>,
+    current_focus: FocusTarget,
+    focus_seq: u64,
+    active_remote_sender: Option<Fingerprint>,
+    subscribers: Vec<ClientHandle>,
+    pending_go: HashMap<Fingerprint, (u64, ClientHandle)>,
+}
+
+impl ControlLoop {
+    fn run(&mut self) {
+        while let Ok(msg) = self.core_rx.recv() {
+            match msg {
+                CoreMsg::Shutdown => {
+                    self.broadcast_event(&IpcEvent {
+                        kind: Some(ipc_event::Kind::DaemonStopping(DaemonStoppingEvent {})),
+                    });
+                    let _ = self.emit_tx.send(EmitCmd::Shutdown);
+                    break;
+                }
+                CoreMsg::Net(ev) => self.handle_net_event(ev),
+                CoreMsg::Discovery(ev) => self.handle_discovery_event(ev),
+                CoreMsg::Ipc(req) => self.handle_ipc_request(req),
+                CoreMsg::CaptureFocusChanged { focus, seq } => {
+                    if seq >= self.focus_seq && focus != self.current_focus {
+                        self.focus_seq = seq;
+                        self.current_focus = focus.clone();
+                        // Release any held target-side keys on focus transition.
+                        let _ = self.emit_tx.send(EmitCmd::ReleaseAll);
+                        self.broadcast_event(&IpcEvent {
+                            kind: Some(ipc_event::Kind::FocusChanged(FocusChangedEvent {
+                                focus: Some(focus_to_proto(&focus)),
+                            })),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_net_event(&mut self, ev: NetEvent) {
+        match ev {
+            NetEvent::InputReceived { peer, event } => {
+                if self.active_remote_sender != Some(peer) {
+                    if self.active_remote_sender.is_some() {
+                        let _ = self.emit_tx.send(EmitCmd::ReleaseAll);
+                    }
+                    self.active_remote_sender = Some(peer);
+                }
+                let _ = self.emit_tx.send(EmitCmd::Input(event));
+            }
+            NetEvent::PeerConnected { peer, addr: _ } => {
+                self.refresh_capture_routes();
+                if let Some((req_id, client)) = self.pending_go.remove(&peer) {
+                    if let Some(p) = self
+                        .net_node
+                        .trusted_peers()
+                        .into_iter()
+                        .find(|t| t.fingerprint == peer)
+                    {
+                        self.request_capture_focus(
+                            FocusTarget::Remote {
+                                peer_fp: peer,
+                                peer_name: p.name,
+                            },
+                            Some((req_id, client)),
+                        );
+                    } else {
+                        client.send_response(error_resp(req_id, "peer no longer trusted"));
+                    }
+                }
+                let name = self.peer_name_for_fp(&peer);
+                self.broadcast_event(&IpcEvent {
+                    kind: Some(ipc_event::Kind::PeerChanged(PeerChangedEvent {
+                        peer_name: name,
+                        peer_fingerprint: peer.to_hex(),
+                        connected: true,
+                        reason: "connected".to_string(),
+                    })),
+                });
+            }
+            NetEvent::PeerLivenessLost { peer } => {
+                let _ = self.emit_tx.send(EmitCmd::ReleaseAll);
+                if self.active_remote_sender == Some(peer) {
+                    self.active_remote_sender = None;
+                }
+                if matches!(&self.current_focus, FocusTarget::Remote { peer_fp, .. } if *peer_fp == peer)
+                {
+                    self.request_capture_focus(FocusTarget::Local, None);
+                }
+                self.refresh_capture_routes();
+                let name = self.peer_name_for_fp(&peer);
+                self.broadcast_event(&IpcEvent {
+                    kind: Some(ipc_event::Kind::PeerChanged(PeerChangedEvent {
+                        peer_name: name,
+                        peer_fingerprint: peer.to_hex(),
+                        connected: false,
+                        reason: "liveness lost".to_string(),
+                    })),
+                });
+            }
+            NetEvent::PeerDisconnected { peer, kind, reason } => {
+                let _ = self.emit_tx.send(EmitCmd::ReleaseAll);
+                if self.active_remote_sender == Some(peer) {
+                    self.active_remote_sender = None;
+                }
+                if let Some((req_id, client)) = self.pending_go.remove(&peer) {
+                    client.send_response(error_resp(req_id, &reason));
+                }
+                if matches!(&self.current_focus, FocusTarget::Remote { peer_fp, .. } if *peer_fp == peer)
+                {
+                    self.request_capture_focus(FocusTarget::Local, None);
+                }
+                self.refresh_capture_routes();
+                let label = match kind {
+                    DisconnectKind::Shutdown => format!("peer left: {reason}"),
+                    DisconnectKind::Removed => format!("peer removed us: {reason}"),
+                    DisconnectKind::Explicit => format!("disconnected: {reason}"),
+                    DisconnectKind::Error => format!("error: {reason}"),
+                };
+                let name = self.peer_name_for_fp(&peer);
+                self.broadcast_event(&IpcEvent {
+                    kind: Some(ipc_event::Kind::PeerChanged(PeerChangedEvent {
+                        peer_name: name,
+                        peer_fingerprint: peer.to_hex(),
+                        connected: false,
+                        reason: label,
+                    })),
+                });
+            }
+            NetEvent::PairingRequested {
+                id,
+                addr,
+                peer_name,
+                peer_fingerprint,
+                code,
+            } => {
+                self.broadcast_event(&IpcEvent {
+                    kind: Some(ipc_event::Kind::PairingRequested(PairingRequestedEvent {
+                        pairing_id: id.0,
+                        peer_name,
+                        peer_fingerprint: peer_fingerprint.to_hex(),
+                        addr: addr.to_string(),
+                        code,
+                    })),
+                });
+            }
+            NetEvent::PairingSucceeded { id, peer, addr } => {
+                self.pairing_window_deadline = None;
+                self.refresh_capture_routes();
+                self.broadcast_event(&IpcEvent {
+                    kind: Some(ipc_event::Kind::PairingSucceeded(PairingSucceededEvent {
+                        pairing_id: id.0,
+                        peer_name: peer.name,
+                        peer_fingerprint: peer.fingerprint.to_hex(),
+                        addr: addr.to_string(),
+                    })),
+                });
+            }
+            NetEvent::PairingFailed { id, addr, reason } => {
+                self.broadcast_event(&IpcEvent {
+                    kind: Some(ipc_event::Kind::PairingFailed(PairingFailedEvent {
+                        pairing_id: id.map_or(0, |i| i.0),
+                        has_pairing_id: id.is_some(),
+                        addr: addr.to_string(),
+                        reason: format_pairing_failure(&reason),
+                    })),
+                });
+            }
+            NetEvent::PongReceived { peer, rtt } => {
+                self.peer_rtts_ms.insert(peer, rtt.as_millis() as u32);
+            }
+        }
+    }
+
+    fn handle_discovery_event(&mut self, ev: DiscoveryEvent) {
+        match ev {
+            DiscoveryEvent::PeerDiscovered(peer) => {
+                if peer.fingerprint == self.local_fingerprint {
+                    return;
+                }
+                let fp = peer.fingerprint;
+                let addr = peer.preferred_addr();
+                self.discovered.insert(fp, peer);
+
+                let is_trusted = self
+                    .net_node
+                    .trusted_peers()
+                    .iter()
+                    .any(|t| t.fingerprint == fp);
+                if is_trusted
+                    && !self.net_node.is_peer_connected(&fp)
+                    && let Some(addr) = addr
+                    && self.local_fingerprint < fp
+                {
+                    let _ = self.net_node.connect_peer(&fp, addr);
+                }
+            }
+            DiscoveryEvent::PeerRemoved { fullname } => {
+                self.discovered.retain(|_, p| p.fullname != fullname);
+            }
+        }
+    }
+
+    fn handle_ipc_request(&mut self, req: IncomingRequest) {
+        let req_id = req.message.request_id;
+        let client = req.reply;
+        let Some(kind) = req.message.kind else {
+            client.send_response(error_resp(req_id, "empty IPC request"));
+            return;
+        };
+
+        match kind {
+            client_message::Kind::GetStatus(_) => {
+                let status = self.build_status_response();
+                client.send_response(DaemonResponse {
+                    request_id: req_id,
+                    result: Some(daemon_response::Result::Status(status)),
+                });
+            }
+            client_message::Kind::ListPeers(_) => {
+                let resp = self.build_list_peers_response();
+                client.send_response(DaemonResponse {
+                    request_id: req_id,
+                    result: Some(daemon_response::Result::Peers(resp)),
+                });
+            }
+            client_message::Kind::AcceptPairing(msg) => {
+                let dur = if msg.duration_secs == 0 {
+                    PAIRING_WINDOW_DURATION
+                } else {
+                    Duration::from_secs(u64::from(msg.duration_secs))
+                };
+                self.net_node.open_pairing_window(dur);
+                self.pairing_window_deadline = Some(Instant::now() + dur);
+                client.send_response(DaemonResponse {
+                    request_id: req_id,
+                    result: Some(daemon_response::Result::AcceptPairing(
+                        AcceptPairingResponse {
+                            expires_in_secs: dur.as_secs() as u32,
+                        },
+                    )),
+                });
+            }
+            client_message::Kind::StartPairing(msg) => {
+                match self.resolve_pairing_addr(&msg.target) {
+                    Ok(addr) => match self.net_node.start_pairing(addr) {
+                        Ok(id) => {
+                            client.send_response(DaemonResponse {
+                                request_id: req_id,
+                                result: Some(daemon_response::Result::StartPairing(
+                                    StartPairingResponse {
+                                        pairing_id: id.0,
+                                        target_addr: addr.to_string(),
+                                    },
+                                )),
+                            });
+                        }
+                        Err(err) => client.send_response(error_resp(req_id, &err.to_string())),
+                    },
+                    Err(err) => client.send_response(error_resp(req_id, &err)),
+                }
+            }
+            client_message::Kind::RespondPairing(msg) => {
+                match self
+                    .net_node
+                    .respond_pairing(PairingId(msg.pairing_id), msg.accept)
+                {
+                    Ok(()) => client.send_response(ok_resp(req_id)),
+                    Err(err) => client.send_response(error_resp(req_id, &err.to_string())),
+                }
+            }
+            client_message::Kind::GoPeer(msg) => {
+                let target = msg.target.trim();
+                if target == self.local_name {
+                    self.request_capture_focus(FocusTarget::Local, Some((req_id, client)));
+                    return;
+                }
+                let Some(peer) = self.find_trusted_peer(target) else {
+                    client.send_response(error_resp(
+                        req_id,
+                        &format!("unknown peer `{target}` (pair first)"),
+                    ));
+                    return;
+                };
+                if self.net_node.is_peer_connected(&peer.fingerprint) {
+                    self.request_capture_focus(
+                        FocusTarget::Remote {
+                            peer_fp: peer.fingerprint,
+                            peer_name: peer.name,
+                        },
+                        Some((req_id, client)),
+                    );
+                } else if let Some(addr) = self
+                    .discovered
+                    .get(&peer.fingerprint)
+                    .and_then(DiscoveredPeer::preferred_addr)
+                    .or(peer.last_addr)
+                {
+                    if let Err(err) = self.net_node.connect_peer(&peer.fingerprint, addr) {
+                        client.send_response(error_resp(req_id, &err.to_string()));
+                    } else {
+                        self.pending_go.insert(peer.fingerprint, (req_id, client));
+                    }
+                } else {
+                    client.send_response(error_resp(
+                        req_id,
+                        &format!("peer `{}` is offline with no known address", peer.name),
+                    ));
+                }
+            }
+            client_message::Kind::GoHome(_) => {
+                self.request_capture_focus(FocusTarget::Local, Some((req_id, client)));
+            }
+            client_message::Kind::SetLayout(msg) => {
+                let Some(rel) = proto_to_layout_relation(msg.relation) else {
+                    client.send_response(error_resp(req_id, "invalid layout relation"));
+                    return;
+                };
+                let mut next = self.managed_state.clone();
+                if let Err(err) = next.set_layout(&msg.subject, rel, &msg.anchor) {
+                    client.send_response(error_resp(req_id, &err.to_string()));
+                    return;
+                }
+                if let Err(err) = next.save_atomic(&self.state_path) {
+                    client.send_response(error_resp(req_id, &err.to_string()));
+                    return;
+                }
+                self.managed_state = next;
+                self.refresh_capture_routes();
+
+                let proto_adj: Vec<_> = self
+                    .managed_state
+                    .adjacencies
+                    .iter()
+                    .map(adj_to_proto)
+                    .collect();
+                self.broadcast_event(&IpcEvent {
+                    kind: Some(ipc_event::Kind::LayoutChanged(LayoutChangedEvent {
+                        adjacencies: proto_adj.clone(),
+                    })),
+                });
+                client.send_response(DaemonResponse {
+                    request_id: req_id,
+                    result: Some(daemon_response::Result::SetLayout(SetLayoutResponse {
+                        adjacencies: proto_adj,
+                    })),
+                });
+            }
+            client_message::Kind::RemovePeer(msg) => {
+                let target = msg.target.trim();
+                let mut changed = false;
+                if let Some(peer) = self.find_trusted_peer(target) {
+                    if let Err(err) = self.net_node.remove_peer(&peer.fingerprint) {
+                        client.send_response(error_resp(req_id, &err.to_string()));
+                        return;
+                    }
+                    if matches!(
+                        &self.current_focus,
+                        FocusTarget::Remote { peer_fp, .. } if *peer_fp == peer.fingerprint
+                    ) {
+                        self.request_capture_focus(FocusTarget::Local, None);
+                    }
+                    if self.managed_state.remove_pc(&peer.name) {
+                        let _ = self.managed_state.save_atomic(&self.state_path);
+                    }
+                    self.refresh_capture_routes();
+                    changed = true;
+                } else if self.managed_state.remove_pc(target) {
+                    if let Err(err) = self.managed_state.save_atomic(&self.state_path) {
+                        client.send_response(error_resp(req_id, &err.to_string()));
+                        return;
+                    }
+                    self.refresh_capture_routes();
+                    changed = true;
+                }
+
+                if changed {
+                    let proto_adj: Vec<_> = self
+                        .managed_state
+                        .adjacencies
+                        .iter()
+                        .map(adj_to_proto)
+                        .collect();
+                    self.broadcast_event(&IpcEvent {
+                        kind: Some(ipc_event::Kind::LayoutChanged(LayoutChangedEvent {
+                            adjacencies: proto_adj,
+                        })),
+                    });
+                    client.send_response(ok_resp(req_id));
+                } else {
+                    client.send_response(error_resp(
+                        req_id,
+                        &format!("no peer or layout entry matching `{target}`"),
+                    ));
+                }
+            }
+            client_message::Kind::Subscribe(_) => {
+                self.subscribers.push(client.clone());
+                client.send_response(DaemonResponse {
+                    request_id: req_id,
+                    result: Some(daemon_response::Result::Subscribe(SubscribeResponse {})),
+                });
+            }
+        }
+    }
+
+    fn request_capture_focus(&mut self, target: FocusTarget, ack: Option<(u64, ClientHandle)>) {
+        let mut guard = self.capture_ctrl.state.lock().unwrap();
+        guard.desired_seq += 1;
+        let seq = guard.desired_seq;
+        guard.desired_focus = target;
+        if let Some((req_id, client)) = ack {
+            if let Some((_, prev_req, prev_client)) = guard.pending_client_ack.take() {
+                prev_client
+                    .send_response(error_resp(prev_req, "superseded by newer focus request"));
+            }
+            guard.pending_client_ack = Some((seq, req_id, client));
+        }
+        drop(guard);
+        self.capture_ctrl.dirty.store(true, Ordering::Release);
+    }
+
+    fn refresh_capture_routes(&self) {
+        let mut connected_by_name = HashMap::new();
+        let mut connected_fps = HashSet::new();
+        for peer in self.net_node.trusted_peers() {
+            if self.net_node.is_peer_connected(&peer.fingerprint) {
+                connected_by_name.insert(peer.name.clone(), peer.fingerprint);
+                connected_fps.insert(peer.fingerprint);
+            }
+        }
+        let mut guard = self.capture_ctrl.state.lock().unwrap();
+        guard.routes = CaptureRoutes {
+            local_name: self.local_name.clone(),
+            layout: self.managed_state.clone(),
+            connected_by_name,
+            connected_fps,
+        };
+        drop(guard);
+        self.capture_ctrl.dirty.store(true, Ordering::Release);
+    }
+
+    fn build_status_response(&self) -> StatusResponse {
+        let window_open = self.net_node.is_pairing_window_open();
+        let remaining_secs = if window_open {
+            self.pairing_window_deadline
+                .and_then(|d| d.checked_duration_since(Instant::now()))
+                .map_or(0, |d| d.as_secs() as u32)
+        } else {
+            0
+        };
+
+        StatusResponse {
+            local_name: self.local_name.clone(),
+            local_fingerprint: self.local_fingerprint.to_hex(),
+            listen_addr: self.local_addr.to_string(),
+            focus: Some(focus_to_proto(&self.current_focus)),
+            pairing_window_open: window_open,
+            pairing_window_remaining_secs: remaining_secs,
+            peers: self.collect_peer_statuses(),
+            adjacencies: self
+                .managed_state
+                .adjacencies
+                .iter()
+                .map(adj_to_proto)
+                .collect(),
+        }
+    }
+
+    fn build_list_peers_response(&self) -> ListPeersResponse {
+        let trusted_peers = self.net_node.trusted_peers();
+        let trusted_fps: HashSet<Fingerprint> =
+            trusted_peers.iter().map(|p| p.fingerprint).collect();
+        let mut discovered: Vec<DiscoveredPeerInfo> = self
+            .discovered
+            .values()
+            .filter_map(|d| {
+                let addr = d.preferred_addr()?;
+                Some(DiscoveredPeerInfo {
+                    name: d.device_name.clone(),
+                    fingerprint: d.fingerprint.to_hex(),
+                    addr: addr.to_string(),
+                    trusted: trusted_fps.contains(&d.fingerprint),
+                })
+            })
+            .collect();
+        discovered.sort_by(|a, b| a.name.cmp(&b.name));
+
+        ListPeersResponse {
+            trusted: self.collect_peer_statuses(),
+            discovered,
+        }
+    }
+
+    fn collect_peer_statuses(&self) -> Vec<PeerStatus> {
+        let mut list: Vec<PeerStatus> = self
+            .net_node
+            .trusted_peers()
+            .into_iter()
+            .map(|p| {
+                let connected = self.net_node.is_peer_connected(&p.fingerprint);
+                let discovered = self.discovered.contains_key(&p.fingerprint);
+                let rtt = self.peer_rtts_ms.get(&p.fingerprint).copied();
+                PeerStatus {
+                    name: p.name,
+                    fingerprint: p.fingerprint.to_hex(),
+                    trusted: true,
+                    connected,
+                    last_addr: p.last_addr.map_or_else(String::new, |a| a.to_string()),
+                    discovered,
+                    rtt_ms: rtt.unwrap_or(0),
+                    has_rtt: rtt.is_some(),
+                }
+            })
+            .collect();
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        list
+    }
+
+    fn find_trusted_peer(&self, target: &str) -> Option<omniput_net::TrustedPeer> {
+        let peers = self.net_node.trusted_peers();
+        if let Ok(fp) = Fingerprint::from_hex(target)
+            && let Some(p) = peers.iter().find(|p| p.fingerprint == fp)
+        {
+            return Some(p.clone());
+        }
+        peers
+            .iter()
+            .find(|p| p.name == target)
+            .or_else(|| peers.iter().find(|p| p.name.eq_ignore_ascii_case(target)))
+            .cloned()
+    }
+
+    fn resolve_pairing_addr(&self, target: &str) -> Result<SocketAddr, String> {
+        let target = target.trim();
+        if let Ok(addr) = target.parse::<SocketAddr>() {
+            return Ok(addr);
+        }
+        if let Some(peer) = self
+            .discovered
+            .values()
+            .find(|p| p.device_name == target)
+            .or_else(|| {
+                self.discovered
+                    .values()
+                    .find(|p| p.device_name.eq_ignore_ascii_case(target))
+            })
+            && let Some(addr) = peer.preferred_addr()
+        {
+            return Ok(addr);
+        }
+        if let Some(trusted) = self.find_trusted_peer(target)
+            && let Some(addr) = trusted.last_addr
+        {
+            return Ok(addr);
+        }
+        Err(format!(
+            "could not resolve `{target}` as <ip:port> or discovered peer name"
+        ))
+    }
+
+    fn peer_name_for_fp(&self, fp: &Fingerprint) -> String {
+        self.net_node
+            .trusted_peers()
+            .into_iter()
+            .find(|p| &p.fingerprint == fp)
+            .map_or_else(|| fp.to_hex(), |p| p.name)
+    }
+
+    fn broadcast_event(&mut self, ev: &IpcEvent) {
+        self.subscribers.retain(|sub| sub.send_event(ev));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_capture_thread<C, CF>(
+    make_capture: CF,
+    mut source_chain: StageChain,
+    mut hotkey: HotkeyDetector,
+    ctrl: Arc<SharedCaptureCtrl>,
+    net_node: Arc<NetNode>,
+    core_tx: mpsc::Sender<CoreMsg>,
+    max_grab: Option<Duration>,
+    idle_step: Duration,
+    grab_step: Duration,
+    ready_tx: mpsc::SyncSender<Result<(), String>>,
+) where
+    C: CaptureBackend + EdgeMonitor + 'static,
+    CF: FnOnce() -> Result<C, <C as CaptureBackend>::Error>,
+{
+    let mut backend = match make_capture() {
+        Ok(b) => b,
+        Err(err) => {
+            let _ = ready_tx.send(Err(err.to_string()));
+            return;
+        }
+    };
+    let _ = ready_tx.send(Ok(()));
+
+    let mut guard = EmergencyHomeGuard::new();
+    let mut scratch = SendScratch::new();
+    let mut stage_cx = StageCx::new();
+    let mut sent_keys = EvdevBitset::new();
+    let mut sent_buttons = EvdevBitset::new();
+
+    let mut routes;
+    let mut last_seq;
+    let mut desired_focus;
+    {
+        let g = ctrl.state.lock().unwrap();
+        routes = g.routes.clone();
+        last_seq = g.desired_seq;
+        desired_focus = g.desired_focus.clone();
+    }
+    let mut last_monitored = routes.monitored_edges();
+    let _ = backend.set_monitored_edges(&last_monitored);
+    let mut focus_gen = 0u64;
+
+    while !ctrl.shutdown.load(Ordering::Acquire) {
+        if ctrl.dirty.swap(false, Ordering::AcqRel) {
+            let mut g = ctrl.state.lock().unwrap();
+            routes = g.routes.clone();
+            if g.desired_seq != last_seq {
+                last_seq = g.desired_seq;
+                desired_focus = g.desired_focus.clone();
+            }
+            if desired_focus == FocusTarget::Local
+                && let Some((ack_seq, req_id, client)) = g.pending_client_ack.take()
+            {
+                if ack_seq == last_seq {
+                    client.send_response(ok_resp(req_id));
+                } else {
+                    g.pending_client_ack = Some((ack_seq, req_id, client));
+                }
+            }
+            drop(g);
+            let next_edges = routes.monitored_edges();
+            if next_edges != last_monitored {
+                last_monitored = next_edges;
+                let _ = backend.set_monitored_edges(&last_monitored);
+            }
+        }
+
+        let mut target_to_grab = match &desired_focus {
+            FocusTarget::Remote { peer_fp, peer_name } => Some((*peer_fp, peer_name.clone())),
+            FocusTarget::Local => None,
+        };
+
+        if target_to_grab.is_none() {
+            let _ = backend.dispatch_idle(Some(idle_step), &mut |ev| {
+                if ctrl.shutdown.load(Ordering::Acquire) || ctrl.dirty.load(Ordering::Acquire) {
+                    return ControlFlow::Break(());
+                }
+                match ev {
+                    IdleEvent::EdgeHit(hit) => {
+                        if let Some(FocusTarget::Remote { peer_fp, peer_name }) =
+                            routes.connected_neighbor_on(&routes.local_name, edge_to_dir(hit.edge))
+                        {
+                            target_to_grab = Some((peer_fp, peer_name));
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    IdleEvent::Key(key_ev) => {
+                        if let HotkeyOutcome::Consumed(Some(HotkeyAction::Switch(dir))) =
+                            hotkey.on_event(key_ev)
+                            && let Some(FocusTarget::Remote { peer_fp, peer_name }) =
+                                routes.connected_neighbor_on(&routes.local_name, dir)
+                        {
+                            target_to_grab = Some((peer_fp, peer_name));
+                            return ControlFlow::Break(());
+                        }
+                    }
+                }
+                ControlFlow::Continue(())
+            });
+        }
+
+        let Some((initial_fp, initial_name)) = target_to_grab else {
+            continue;
+        };
+
+        // Ensure target peer is still connected before acquiring exclusive grab.
+        if !routes.connected_fps.contains(&initial_fp) {
+            let mut g = ctrl.state.lock().unwrap();
+            if let Some((_, req_id, client)) = g.pending_client_ack.take() {
+                client.send_response(error_resp(req_id, "target peer is not connected"));
+            }
+            g.desired_focus = FocusTarget::Local;
+            desired_focus = FocusTarget::Local;
+            continue;
+        }
+
+        let grab_deadline = max_grab.map(|d| Instant::now() + d);
+
+        struct GrabLoopState<'a> {
+            active_fp: Fingerprint,
+            active_name: String,
+            announced_grab: bool,
+            send_failed: bool,
+            focus_gen: &'a mut u64,
+            last_seq: &'a mut u64,
+            desired_focus: &'a mut FocusTarget,
+            routes: &'a mut CaptureRoutes,
+            last_monitored: &'a mut Vec<Edge>,
+            source_chain: &'a mut StageChain,
+            hotkey: &'a mut HotkeyDetector,
+            stage_cx: &'a mut StageCx,
+            sent_keys: &'a mut EvdevBitset,
+            sent_buttons: &'a mut EvdevBitset,
+            scratch: &'a mut SendScratch,
+        }
+
+        impl GrabLoopState<'_> {
+            fn switch_target(
+                &mut self,
+                net_node: &NetNode,
+                core_tx: &mpsc::Sender<CoreMsg>,
+                new_fp: Fingerprint,
+                new_name: String,
+            ) {
+                release_held_to_target(
+                    net_node,
+                    self.active_fp,
+                    self.source_chain,
+                    self.sent_keys,
+                    self.sent_buttons,
+                    self.scratch,
+                );
+                self.active_fp = new_fp;
+                self.active_name = new_name;
+                *self.focus_gen += 1;
+                let _ = core_tx.send(CoreMsg::CaptureFocusChanged {
+                    focus: FocusTarget::Remote {
+                        peer_fp: self.active_fp,
+                        peer_name: self.active_name.clone(),
+                    },
+                    seq: *self.focus_gen,
+                });
+            }
+
+            fn forward_stage_output(&mut self, net_node: &NetNode) -> bool {
+                for &ev in self.stage_cx.as_slice() {
+                    track_sent_held(ev, self.sent_keys, self.sent_buttons);
+                    if net_node
+                        .send_input(&self.active_fp, ev, self.scratch)
+                        .is_err()
+                    {
+                        self.send_failed = true;
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+
+        let mut loop_state = GrabLoopState {
+            active_fp: initial_fp,
+            active_name: initial_name,
+            announced_grab: false,
+            send_failed: false,
+            focus_gen: &mut focus_gen,
+            last_seq: &mut last_seq,
+            desired_focus: &mut desired_focus,
+            routes: &mut routes,
+            last_monitored: &mut last_monitored,
+            source_chain: &mut source_chain,
+            hotkey: &mut hotkey,
+            stage_cx: &mut stage_cx,
+            sent_keys: &mut sent_keys,
+            sent_buttons: &mut sent_buttons,
+            scratch: &mut scratch,
+        };
+
+        loop_state.stage_cx.clear();
+        loop_state
+            .source_chain
+            .on_focus_change(FocusChange::Gained, loop_state.stage_cx);
+        let pre_send_ok = loop_state.forward_stage_output(&net_node);
+        let loop_cell = std::cell::RefCell::new(loop_state);
+
+        let grab_res = if !pre_send_ok {
+            Ok(ExitReason::Stopped)
+        } else {
+            run_guarded(
+                &mut backend,
+                &mut guard,
+                |now| {
+                    let mut st = loop_cell.borrow_mut();
+                    if !st.announced_grab {
+                        st.announced_grab = true;
+                        *st.focus_gen += 1;
+                        let mut g = ctrl.state.lock().unwrap();
+                        if let Some((_, req_id, client)) = g.pending_client_ack.take() {
+                            client.send_response(ok_resp(req_id));
+                        }
+                        drop(g);
+                        let _ = core_tx.send(CoreMsg::CaptureFocusChanged {
+                            focus: FocusTarget::Remote {
+                                peer_fp: st.active_fp,
+                                peer_name: st.active_name.clone(),
+                            },
+                            seq: *st.focus_gen,
+                        });
+                    }
+                    let mut step = grab_step;
+                    if let Some(dl) = grab_deadline {
+                        step = step.min(dl.saturating_duration_since(now));
+                    }
+                    if let Some(stage_dl) = st.source_chain.next_deadline() {
+                        step = step.min(stage_dl.saturating_duration_since(now));
+                    }
+                    Some(step)
+                },
+                |now| {
+                    if ctrl.shutdown.load(Ordering::Acquire) {
+                        return ControlFlow::Break(());
+                    }
+                    if let Some(dl) = grab_deadline
+                        && now >= dl
+                    {
+                        return ControlFlow::Break(());
+                    }
+
+                    let mut st = loop_cell.borrow_mut();
+                    if ctrl.dirty.swap(false, Ordering::AcqRel) {
+                        let mut g = ctrl.state.lock().unwrap();
+                        *st.routes = g.routes.clone();
+                        let seq_changed = g.desired_seq != *st.last_seq;
+                        if seq_changed {
+                            *st.last_seq = g.desired_seq;
+                            *st.desired_focus = g.desired_focus.clone();
+                        }
+                        if let Some((ack_seq, req_id, client)) = g.pending_client_ack.take() {
+                            if ack_seq == *st.last_seq {
+                                client.send_response(ok_resp(req_id));
+                            } else {
+                                g.pending_client_ack = Some((ack_seq, req_id, client));
+                            }
+                        }
+                        drop(g);
+
+                        let next_edges = st.routes.monitored_edges();
+                        if next_edges != *st.last_monitored {
+                            *st.last_monitored = next_edges;
+                        }
+
+                        if seq_changed {
+                            let desired = st.desired_focus.clone();
+                            match desired {
+                                FocusTarget::Local => return ControlFlow::Break(()),
+                                FocusTarget::Remote { peer_fp, peer_name } => {
+                                    if peer_fp != st.active_fp {
+                                        st.switch_target(&net_node, &core_tx, peer_fp, peer_name);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if !st.routes.connected_fps.contains(&st.active_fp) {
+                        return ControlFlow::Break(());
+                    }
+
+                    if let Some(dl) = st.source_chain.next_deadline()
+                        && now >= dl
+                    {
+                        let st = &mut *st;
+                        st.stage_cx.clear();
+                        st.source_chain.on_tick(now, st.stage_cx);
+                        if !st.forward_stage_output(&net_node) {
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    ControlFlow::Continue(())
+                },
+                |raw| {
+                    if ctrl.shutdown.load(Ordering::Acquire) {
+                        return ControlFlow::Break(());
+                    }
+                    if let Some(dl) = grab_deadline
+                        && Instant::now() >= dl
+                    {
+                        return ControlFlow::Break(());
+                    }
+
+                    let mut st = loop_cell.borrow_mut();
+                    let st = &mut *st;
+                    st.stage_cx.clear();
+                    st.source_chain.on_event(raw, st.stage_cx);
+                    let mut idx = 0usize;
+                    while idx < st.stage_cx.len() {
+                        let ev = st.stage_cx.as_slice()[idx];
+                        idx += 1;
+                        match st.hotkey.on_event(ev) {
+                            HotkeyOutcome::Consumed(Some(HotkeyAction::Home)) => {
+                                return ControlFlow::Break(());
+                            }
+                            HotkeyOutcome::Consumed(Some(HotkeyAction::Switch(dir))) => {
+                                match st.routes.connected_neighbor_on(&st.active_name, dir) {
+                                    Some(FocusTarget::Local) => return ControlFlow::Break(()),
+                                    Some(FocusTarget::Remote { peer_fp, peer_name })
+                                        if peer_fp != st.active_fp =>
+                                    {
+                                        st.switch_target(&net_node, &core_tx, peer_fp, peer_name);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            HotkeyOutcome::Consumed(None) => {}
+                            HotkeyOutcome::Pass => {
+                                track_sent_held(ev, st.sent_keys, st.sent_buttons);
+                                if net_node.send_input(&st.active_fp, ev, st.scratch).is_err() {
+                                    st.send_failed = true;
+                                    return ControlFlow::Break(());
+                                }
+                            }
+                        }
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+        };
+
+        let final_state = loop_cell.into_inner();
+        let active_fp = final_state.active_fp;
+        let announced_grab = final_state.announced_grab;
+        let send_failed = final_state.send_failed;
+
+        // GrabGuard has already dropped and released the OS grab here.
+        if let Err(err) = &grab_res {
+            let mut g = ctrl.state.lock().unwrap();
+            if let Some((_, req_id, client)) = g.pending_client_ack.take() {
+                client.send_response(error_resp(req_id, &err.to_string()));
+            }
+        }
+
+        guard.reset();
+        hotkey.reset();
+        if !send_failed && routes.connected_fps.contains(&active_fp) {
+            release_held_to_target(
+                &net_node,
+                active_fp,
+                &mut source_chain,
+                &mut sent_keys,
+                &mut sent_buttons,
+                &mut scratch,
+            );
+        } else {
+            sent_keys.clear();
+            sent_buttons.clear();
+            stage_cx.clear();
+            source_chain.on_focus_change(FocusChange::Lost, &mut stage_cx);
+        }
+
+        // Return desired_focus to Local unless a newer GoPeer command superseded it.
+        {
+            let mut g = ctrl.state.lock().unwrap();
+            if g.desired_seq == last_seq {
+                g.desired_focus = FocusTarget::Local;
+                desired_focus = FocusTarget::Local;
+            }
+            if let Some((_, req_id, client)) = g.pending_client_ack.take() {
+                client.send_response(ok_resp(req_id));
+            }
+        }
+
+        if announced_grab {
+            focus_gen += 1;
+            let _ = core_tx.send(CoreMsg::CaptureFocusChanged {
+                focus: FocusTarget::Local,
+                seq: focus_gen,
+            });
+        }
+        let _ = backend.set_monitored_edges(&last_monitored);
+    }
+
+    // Flush any pending ack if shutting down.
+    let mut g = ctrl.state.lock().unwrap();
+    if let Some((_, req_id, client)) = g.pending_client_ack.take() {
+        client.send_response(error_resp(req_id, "daemon shutting down"));
+    }
+}
+
+fn track_sent_held(ev: Event, keys: &mut EvdevBitset, buttons: &mut EvdevBitset) {
+    match ev {
+        Event::Key {
+            code,
+            state: KeyState::Press,
+        } => keys.insert(code.raw()),
+        Event::Key {
+            code,
+            state: KeyState::Release,
+        } => keys.remove(code.raw()),
+        Event::Button {
+            code,
+            state: KeyState::Press,
+        } => buttons.insert(code.raw()),
+        Event::Button {
+            code,
+            state: KeyState::Release,
+        } => buttons.remove(code.raw()),
+        Event::PointerMotion { .. } | Event::Scroll { .. } => {}
+    }
+}
+
+fn release_held_to_target(
+    net_node: &NetNode,
+    peer_fp: Fingerprint,
+    source_chain: &mut StageChain,
+    sent_keys: &mut EvdevBitset,
+    sent_buttons: &mut EvdevBitset,
+    scratch: &mut SendScratch,
+) {
+    let mut cx = StageCx::new();
+    source_chain.on_focus_change(FocusChange::Lost, &mut cx);
+    for &ev in cx.as_slice() {
+        track_sent_held(ev, sent_keys, sent_buttons);
+        let _ = net_node.send_input(&peer_fp, ev, scratch);
+    }
+
+    let mut codes = Vec::with_capacity(16);
+    sent_keys.collect_u32_into(&mut codes);
+    for code in codes.drain(..) {
+        let _ = net_node.send_input(
+            &peer_fp,
+            Event::Key {
+                code: KeyCode::from_raw(code as u16),
+                state: KeyState::Release,
+            },
+            scratch,
+        );
+    }
+    sent_buttons.collect_u32_into(&mut codes);
+    for code in codes.drain(..) {
+        let _ = net_node.send_input(
+            &peer_fp,
+            Event::Button {
+                code: omniput_proto::ButtonCode::from_raw(code as u16),
+                state: KeyState::Release,
+            },
+            scratch,
+        );
+    }
+    sent_keys.clear();
+    sent_buttons.clear();
+}
+
+fn run_emit_thread<E, EF>(
+    make_emit: EF,
+    mut target_chain: StageChain,
+    rx: mpsc::Receiver<EmitCmd>,
+    ready_tx: mpsc::SyncSender<Result<(), String>>,
+) where
+    E: EmitBackend + 'static,
+    EF: FnOnce() -> Result<E, <E as EmitBackend>::Error>,
+{
+    let mut emit = match make_emit() {
+        Ok(b) => b,
+        Err(err) => {
+            let _ = ready_tx.send(Err(err.to_string()));
+            return;
+        }
+    };
+    let _ = ready_tx.send(Ok(()));
+
+    let mut stage_cx = StageCx::new();
+
+    loop {
+        let cmd = match target_chain.next_deadline() {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(rem) {
+                    Ok(c) => c,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        stage_cx.clear();
+                        target_chain.on_tick(Instant::now(), &mut stage_cx);
+                        for &ev in stage_cx.as_slice() {
+                            if emit.emit(ev).is_err() {
+                                let _ = emit.release_all();
+                                let mut tmp = StageCx::new();
+                                target_chain.on_focus_change(FocusChange::Lost, &mut tmp);
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            None => match rx.recv() {
+                Ok(c) => c,
+                Err(_) => break,
+            },
+        };
+
+        match cmd {
+            EmitCmd::Input(ev) => {
+                stage_cx.clear();
+                target_chain.on_event(ev, &mut stage_cx);
+                for &out_ev in stage_cx.as_slice() {
+                    if emit.emit(out_ev).is_err() {
+                        // Release all held keys/buttons on any emit error (e.g. Windows UIPI).
+                        let _ = emit.release_all();
+                        let mut tmp = StageCx::new();
+                        target_chain.on_focus_change(FocusChange::Lost, &mut tmp);
+                        break;
+                    }
+                }
+            }
+            EmitCmd::ReleaseAll => {
+                stage_cx.clear();
+                target_chain.on_focus_change(FocusChange::Lost, &mut stage_cx);
+                let _ = emit.release_all();
+            }
+            EmitCmd::Shutdown => {
+                let _ = emit.release_all();
+                break;
+            }
+        }
+    }
+}
+
+const fn dir_to_edge(dir: LayoutDirection) -> Edge {
+    match dir {
+        LayoutDirection::Left => Edge::Left,
+        LayoutDirection::Right => Edge::Right,
+        LayoutDirection::Up => Edge::Top,
+        LayoutDirection::Down => Edge::Bottom,
+    }
+}
+
+const fn edge_to_dir(edge: Edge) -> LayoutDirection {
+    match edge {
+        Edge::Left => LayoutDirection::Left,
+        Edge::Right => LayoutDirection::Right,
+        Edge::Top => LayoutDirection::Up,
+        Edge::Bottom => LayoutDirection::Down,
+    }
+}
+
+fn focus_to_proto(focus: &FocusTarget) -> FocusState {
+    match focus {
+        FocusTarget::Local => FocusState {
+            kind: FocusKind::Local as i32,
+            peer_name: String::new(),
+            peer_fingerprint: String::new(),
+        },
+        FocusTarget::Remote { peer_fp, peer_name } => FocusState {
+            kind: FocusKind::Remote as i32,
+            peer_name: peer_name.clone(),
+            peer_fingerprint: peer_fp.to_hex(),
+        },
+    }
+}
+
+fn adj_to_proto(adj: &LayoutAdjacency) -> ipc::LayoutAdjacency {
+    ipc::LayoutAdjacency {
+        first: adj.first.clone(),
+        axis: match adj.axis {
+            LayoutAxis::Horizontal => ipc::LayoutAxis::Horizontal as i32,
+            LayoutAxis::Vertical => ipc::LayoutAxis::Vertical as i32,
+        },
+        second: adj.second.clone(),
+    }
+}
+
+fn proto_to_layout_relation(raw: i32) -> Option<LayoutRelation> {
+    match ipc::LayoutRelation::try_from(raw) {
+        Ok(ipc::LayoutRelation::LeftOf) => Some(LayoutRelation::LeftOf),
+        Ok(ipc::LayoutRelation::RightOf) => Some(LayoutRelation::RightOf),
+        Ok(ipc::LayoutRelation::Above) => Some(LayoutRelation::Above),
+        Ok(ipc::LayoutRelation::Below) => Some(LayoutRelation::Below),
+        _ => None,
+    }
+}
+
+fn ok_resp(request_id: u64) -> DaemonResponse {
+    DaemonResponse {
+        request_id,
+        result: Some(daemon_response::Result::Ok(OkResponse {})),
+    }
+}
+
+fn error_resp(request_id: u64, message: &str) -> DaemonResponse {
+    DaemonResponse {
+        request_id,
+        result: Some(daemon_response::Result::Error(ErrorResponse {
+            message: message.to_string(),
+        })),
+    }
+}
+
+fn format_pairing_failure(reason: &PairingFailure) -> String {
+    match reason {
+        PairingFailure::PairingWindowClosed => "pairing window is closed on peer".to_string(),
+        PairingFailure::LocalRejected => "rejected locally".to_string(),
+        PairingFailure::RemoteRejected => "rejected by remote peer".to_string(),
+        PairingFailure::TimedOut => "pairing timed out".to_string(),
+        PairingFailure::ProtocolError(msg) => format!("protocol error: {msg}"),
+    }
+}

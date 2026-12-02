@@ -78,8 +78,16 @@ message PairDecisionAck {
   bool accepted = 1;
 }
 
+// Reason a peer explicitly terminated a session.
+enum DisconnectReason {
+  DISCONNECT_REASON_UNSPECIFIED = 0;
+  DISCONNECT_REASON_SHUTDOWN = 1;
+  DISCONNECT_REASON_REMOVED = 2;
+}
+
 message Disconnect {
   string reason = 1;
+  DisconnectReason code = 2;
 }
 
 message RekeyRequest {

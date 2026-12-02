@@ -66,6 +66,18 @@ pub struct EdgeHit {
     pub output_id: u32,
 }
 
+/// Event surfaced while ungrabbed by [`EdgeMonitor::dispatch_idle`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum IdleEvent {
+    /// Pointer entered a monitored screen edge.
+    EdgeHit(EdgeHit),
+    /// Non-suppressed local key transition observed while ungrabbed (e.g.
+    /// Windows global hotkey detection). Backends that cannot observe
+    /// ungrabbed keys (such as unprivileged Wayland layer-shell) never emit
+    /// this variant.
+    Key(Event),
+}
+
 /// Synchronous screen-edge monitor used while input focus is local (ungrabbed).
 ///
 /// Implementations watch configured screen edges without grabbing keyboard or
@@ -90,6 +102,18 @@ pub trait EdgeMonitor {
         timeout: Option<Duration>,
         on_hit: &mut dyn FnMut(EdgeHit) -> ControlFlow<()>,
     ) -> Result<ControlFlow<()>, Self::Error>;
+
+    /// Waits up to `timeout` for monitored screen-edge hits and (on backends
+    /// that support it) non-suppressed local key transitions while ungrabbed.
+    ///
+    /// Default implementation delegates to [`EdgeMonitor::dispatch_edges`].
+    fn dispatch_idle(
+        &mut self,
+        timeout: Option<Duration>,
+        on_event: &mut dyn FnMut(IdleEvent) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>, Self::Error> {
+        self.dispatch_edges(timeout, &mut |hit| on_event(IdleEvent::EdgeHit(hit)))
+    }
 }
 
 /// Verdict returned by [`RawGuard::inspect_raw`] on each unremapped event.

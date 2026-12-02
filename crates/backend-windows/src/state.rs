@@ -1,5 +1,60 @@
-//! Allocation-free held key/button bitset and absolute-to-relative mouse delta
-//! fallback tracker.
+//! Allocation-free held key/button bitset, atomic Win32 VK bitset, and
+//! absolute-to-relative mouse delta fallback tracker.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Fixed-capacity lock-free bitset covering Win32 virtual-key codes `0..256`.
+///
+/// Tracks keys pressed while ungrabbed so their releases pass through to the
+/// local OS if an ungrabbed hotkey transitions directly into a grab.
+#[derive(Debug, Default)]
+pub struct AtomicVkBitset {
+    words: [AtomicU64; 4],
+}
+
+impl AtomicVkBitset {
+    /// Creates an empty virtual-key bitset.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            words: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+        }
+    }
+
+    /// Marks `vk` as pressed. Returns `true` if it transitioned from unset to set.
+    pub fn insert(&self, vk: u32) -> bool {
+        let idx = vk as usize;
+        if idx >= 256 {
+            return false;
+        }
+        let mask = 1u64 << (idx % 64);
+        let prev = self.words[idx / 64].fetch_or(mask, Ordering::AcqRel);
+        (prev & mask) == 0
+    }
+
+    /// Clears `vk`. Returns `true` if it had been set.
+    pub fn remove(&self, vk: u32) -> bool {
+        let idx = vk as usize;
+        if idx >= 256 {
+            return false;
+        }
+        let mask = 1u64 << (idx % 64);
+        let prev = self.words[idx / 64].fetch_and(!mask, Ordering::AcqRel);
+        (prev & mask) != 0
+    }
+
+    /// Clears all recorded virtual keys.
+    pub fn clear(&self) {
+        for w in &self.words {
+            w.store(0, Ordering::Release);
+        }
+    }
+}
 
 /// Fixed-capacity stack bitset covering Linux evdev codes `0..1024`
 /// (`KEY_MAX` is `767` and `BTN_*` codes sit in `0x100..=0x15f`).
@@ -161,5 +216,20 @@ mod tests {
         assert!(dx > 0 && dy < 0);
         tracker.reset();
         assert_eq!(tracker.push_absolute(1000, 1000, 1920, 1080), (0, 0));
+    }
+
+    #[test]
+    fn atomic_vk_bitset_tracks_insert_remove_and_bounds() {
+        let vks = AtomicVkBitset::new();
+        assert!(vks.insert(0x5B)); // VK_LWIN
+        assert!(!vks.insert(0x5B));
+        assert!(vks.remove(0x5B));
+        assert!(!vks.remove(0x5B));
+        assert!(!vks.insert(256));
+        assert!(!vks.remove(256));
+
+        assert!(vks.insert(0x12));
+        vks.clear();
+        assert!(!vks.remove(0x12));
     }
 }

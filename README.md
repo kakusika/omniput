@@ -6,19 +6,35 @@ Share keyboard, mouse and sound between Linux and Windows PCs, and remap any inp
 
 ## Status
 
-Early workspace: shared protocol, configuration types, Noise-encrypted UDP networking and pairing, remap engine, backend traits, Wayland/wlroots and Windows capture & emit backends, and `omniput config check` CLI. The architecture design lives in `tmtroot/architecture.tmt`.
+Early workspace: shared protocol (`omniput.input.v1`, `omniput.net.v1`, `omniput.ipc.v1`), declarative configuration and core-managed state, Noise-encrypted UDP networking and pairing, remap engine, backend traits, Wayland/wlroots and Windows capture & emit backends, local IPC (`crates/ipc`), the core daemon (`crates/core`), and the `omniput` CLI. The architecture design lives in `tmtroot/architecture.tmt`.
 
 ## Repository layout
 
-- **`crates/proto`**: Shared hot-path input events, Linux evdev key/button names, and protobuf wire encoding (`prost`) for `omniput.input.v1` and `omniput.net.v1`.
-- **`crates/config`**: Declarative `.ctmt` configuration types, trust-store schema, and validation via `cotomet` (`serde_cotomet`).
+- **`crates/proto`**: Shared hot-path input events, Linux evdev key/button names, and protobuf wire encoding (`prost`) for `omniput.input.v1`, `omniput.net.v1`, and `omniput.ipc.v1`.
+- **`crates/config`**: Declarative `.ctmt` user config (`config.ctmt`), core-managed layout state (`state.ctmt`), trust-store schema, and validation via `cotomet` (`serde_cotomet`).
 - **`crates/net`**: Noise-encrypted UDP transport (`snow`), reliable key/button delivery, XX/KK pairing, cotomet trust store, and mDNS/DNS-SD peer discovery.
 - **`crates/remap-engine`**: Pure `Stage` trait, panic-isolating `StageChain` runner, and `remap`/`swap`/`map` stages.
 - **`crates/backend`**: Synchronous edge-monitor, capture, and emit traits with RAII grab release and pre-stage `RawGuard`.
 - **`crates/backend-wayland`**: Wayland / wlroots (Hyprland) synchronous capture and virtual-input emit backend.
 - **`crates/backend-windows`**: Windows low-level hook / Raw Input capture and `SendInput` emit backend.
-- **`apps/omniput`**: CLI binary (`omniput config check <files...>`).
+- **`crates/ipc`**: Local IPC (`omniput.ipc.v1`) framing, server, and client over user-restricted Unix domain sockets and current-user-DACL Windows named pipes.
+- **`crates/core`**: Core daemon library wiring capture/emit threads, pre-stage Guard (`LeftShift + RightShift + Esc`), focus/layout state machine, and hosting the local IPC server (`omniput-ipc`).
+- **`apps/omniput`**: CLI binary (`daemon`, `status`, `peers`, `pair`, `go`, `home`, `layout`, `remove`, `config check`).
 - **`tmtroot`**: Documentation sources exported to Markdown via `just docs`.
+
+## CLI & Safety Options
+
+- `omniput daemon` starts the core daemon (`config.ctmt` is read-only; `state.ctmt` and `trust.ctmt` are managed by the core).
+- **Test-only safety option**: `omniput daemon --max-grab <seconds>` automatically releases any active input grab after `<seconds>` seconds. Use this during initial real-hardware testing.
+- **Emergency escape (Guard)**: While grabbed on any OS, holding `LeftShift + RightShift + Esc` releases the grab immediately before any remap stage runs.
+- **Hyprland local switching**: Unprivileged Wayland layer-shell does not observe keystrokes while focus is local, so bind local switching shortcuts in `hyprland.conf` to call `omniput go` / `omniput home`:
+
+```conf
+bind = SUPER ALT, Right, exec, omniput go desktop
+bind = SUPER ALT, Home,  exec, omniput home
+```
+
+On Windows, configured hotkeys (default `Super + Alt + Left/Right/Home`) are observed both while grabbed and while ungrabbed without suppressing local keys.
 
 ## Principles
 

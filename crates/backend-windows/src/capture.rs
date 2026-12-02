@@ -17,7 +17,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use omniput_backend::{
-    CaptureBackend, CaptureSession, Edge, EdgeHit, EdgeMonitor, GrabGuard, GrabRelease,
+    CaptureBackend, CaptureSession, Edge, EdgeHit, EdgeMonitor, GrabGuard, GrabRelease, IdleEvent,
 };
 use omniput_proto::{ButtonCode, Event, KeyState};
 
@@ -25,7 +25,7 @@ use crate::error::WindowsError;
 use crate::geometry::{EdgeTracker, MonitorRect, confinement_origin, inward_nudge_point};
 use crate::ring::{HookEventRing, RawHookEvent};
 use crate::scancode::ll_hook_to_evdev;
-use crate::state::{AbsoluteMotionTracker, EvdevBitset};
+use crate::state::{AbsoluteMotionTracker, AtomicVkBitset, EvdevBitset};
 use crate::sys::{
     self, CaptureEventSink, WM_APP_GRAB, WM_APP_QUIT, WM_APP_RELEASE, WinEvent, WindowHandle,
 };
@@ -44,6 +44,9 @@ pub struct WindowsCaptureConfig {
     pub retrigger_cooldown: Duration,
     /// Distance in physical pixels nudged inward on grab release (`SetCursorPos`).
     pub unlock_nudge_px: i32,
+    /// When `true`, observe (never suppress, never log) local key transitions
+    /// while ungrabbed so [`EdgeMonitor::dispatch_idle`] can drive global hotkeys.
+    pub observe_ungrabbed_keys: bool,
 }
 
 impl Default for WindowsCaptureConfig {
@@ -51,6 +54,7 @@ impl Default for WindowsCaptureConfig {
         Self {
             retrigger_cooldown: DEFAULT_RETRIGGER_COOLDOWN,
             unlock_nudge_px: DEFAULT_UNLOCK_NUDGE_PX,
+            observe_ungrabbed_keys: false,
         }
     }
 }
@@ -62,9 +66,12 @@ struct SharedCaptureState {
     start: Instant,
 
     grabbed: AtomicBool,
+    observe_ungrabbed_keys: AtomicBool,
     hook_lost: AtomicBool,
     reinstall_needed: AtomicBool,
     thread_exited: AtomicBool,
+
+    ungrabbed_vks: AtomicVkBitset,
 
     raw_mouse_since_hook: AtomicU32,
     raw_kbd_since_hook: AtomicU32,
@@ -126,6 +133,26 @@ impl CaptureEventSink for SharedCaptureState {
             .store(self.elapsed_ms(), Ordering::Relaxed);
 
         if !self.grabbed.load(Ordering::Acquire) {
+            let edge_transition = if pressed {
+                self.ungrabbed_vks.insert(vk)
+            } else {
+                self.ungrabbed_vks.remove(vk);
+                true
+            };
+            if edge_transition && self.observe_ungrabbed_keys.load(Ordering::Acquire) {
+                self.push_and_wake(RawHookEvent::Key {
+                    scan,
+                    flags,
+                    vk,
+                    pressed,
+                });
+            }
+            // Never suppress local key events while ungrabbed.
+            return false;
+        }
+        if !pressed && self.ungrabbed_vks.remove(vk) {
+            // Key was pressed locally before the grab began; let its release
+            // reach local Windows so modifiers do not stick locally.
             return false;
         }
         self.push_and_wake(RawHookEvent::Key {
@@ -308,6 +335,7 @@ pub struct WindowsCaptureBackend {
     monitors: Vec<MonitorRect>,
     edge_tracker: EdgeTracker,
     held_captured_keys: EvdevBitset,
+    held_ungrabbed_keys: EvdevBitset,
     _not_send: std::marker::PhantomData<Cell<()>>,
 }
 
@@ -323,9 +351,11 @@ impl WindowsCaptureBackend {
             ack_event: WinEvent::new_auto_reset()?,
             start: Instant::now(),
             grabbed: AtomicBool::new(false),
+            observe_ungrabbed_keys: AtomicBool::new(config.observe_ungrabbed_keys),
             hook_lost: AtomicBool::new(false),
             reinstall_needed: AtomicBool::new(false),
             thread_exited: AtomicBool::new(false),
+            ungrabbed_vks: AtomicVkBitset::new(),
             raw_mouse_since_hook: AtomicU32::new(0),
             raw_kbd_since_hook: AtomicU32::new(0),
             last_mouse_hook_ms: AtomicU64::new(0),
@@ -386,8 +416,16 @@ impl WindowsCaptureBackend {
             monitors,
             edge_tracker: EdgeTracker::new(config.retrigger_cooldown),
             held_captured_keys: EvdevBitset::new(),
+            held_ungrabbed_keys: EvdevBitset::new(),
             _not_send: std::marker::PhantomData,
         })
+    }
+
+    /// Enables or disables ungrabbed local key observation for global hotkeys.
+    pub fn set_observe_ungrabbed_keys(&self, enabled: bool) {
+        self.shared
+            .observe_ungrabbed_keys
+            .store(enabled, Ordering::Release);
     }
 
     /// Returns a snapshot of currently detected physical monitor rectangles.
@@ -443,8 +481,80 @@ impl WindowsCaptureBackend {
         }
 
         self.held_captured_keys.clear();
+        self.held_ungrabbed_keys.clear();
         self.shared.ring.clear();
         self.edge_tracker.arm_retrigger_guard(hit, Instant::now());
+    }
+    fn dispatch_ring_idle(
+        &mut self,
+        timeout: Option<Duration>,
+        mut on_event: impl FnMut(IdleEvent) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>, WindowsError> {
+        let deadline = timeout.map(|d| Instant::now() + d);
+
+        loop {
+            if self.shared.thread_exited.load(Ordering::Acquire) {
+                return Err(WindowsError::ThreadExited);
+            }
+
+            while let Some(raw) = self.shared.ring.pop() {
+                match raw {
+                    RawHookEvent::MouseMove { x, y } => {
+                        if let Some(hit) =
+                            self.edge_tracker
+                                .on_pointer_move(&self.monitors, x, y, Instant::now())
+                            && on_event(IdleEvent::EdgeHit(hit)).is_break()
+                        {
+                            return Ok(ControlFlow::Break(()));
+                        }
+                    }
+                    RawHookEvent::Key {
+                        scan,
+                        flags,
+                        vk,
+                        pressed,
+                    } if self.shared.observe_ungrabbed_keys.load(Ordering::Acquire) => {
+                        if let Some(code) = ll_hook_to_evdev(scan, flags, vk) {
+                            let should_emit = if pressed {
+                                self.held_ungrabbed_keys.insert(code.raw())
+                            } else {
+                                self.held_ungrabbed_keys.remove(code.raw());
+                                true
+                            };
+                            if should_emit {
+                                let state = if pressed {
+                                    KeyState::Press
+                                } else {
+                                    KeyState::Release
+                                };
+                                if on_event(IdleEvent::Key(Event::Key { code, state })).is_break() {
+                                    return Ok(ControlFlow::Break(()));
+                                }
+                            }
+                        }
+                    }
+                    RawHookEvent::DisplayChanged => {
+                        self.refresh_monitors()?;
+                    }
+                    _ => {}
+                }
+            }
+
+            let wait_dur = match deadline {
+                None => None,
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                    Some(rem)
+                }
+            };
+
+            if !self.shared.wake_event.wait(wait_dur)? {
+                return Ok(ControlFlow::Continue(()));
+            }
+        }
     }
 }
 
@@ -475,46 +585,19 @@ impl EdgeMonitor for WindowsCaptureBackend {
         timeout: Option<Duration>,
         on_hit: &mut dyn FnMut(EdgeHit) -> ControlFlow<()>,
     ) -> Result<ControlFlow<()>, Self::Error> {
-        let deadline = timeout.map(|d| Instant::now() + d);
+        self.dispatch_ring_idle(timeout, |ev| match ev {
+            IdleEvent::EdgeHit(hit) => on_hit(hit),
+            IdleEvent::Key(_) => ControlFlow::Continue(()),
+        })
+    }
 
-        loop {
-            if self.shared.thread_exited.load(Ordering::Acquire) {
-                return Err(WindowsError::ThreadExited);
-            }
-
-            while let Some(raw) = self.shared.ring.pop() {
-                match raw {
-                    RawHookEvent::MouseMove { x, y } => {
-                        if let Some(hit) =
-                            self.edge_tracker
-                                .on_pointer_move(&self.monitors, x, y, Instant::now())
-                            && on_hit(hit).is_break()
-                        {
-                            return Ok(ControlFlow::Break(()));
-                        }
-                    }
-                    RawHookEvent::DisplayChanged => {
-                        self.refresh_monitors()?;
-                    }
-                    _ => {}
-                }
-            }
-
-            let wait_dur = match deadline {
-                None => None,
-                Some(dl) => {
-                    let rem = dl.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        return Ok(ControlFlow::Continue(()));
-                    }
-                    Some(rem)
-                }
-            };
-
-            if !self.shared.wake_event.wait(wait_dur)? {
-                return Ok(ControlFlow::Continue(()));
-            }
-        }
+    fn dispatch_idle(
+        &mut self,
+        timeout: Option<Duration>,
+        on_event: &mut dyn FnMut(IdleEvent) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>, Self::Error> {
+        self.set_observe_ungrabbed_keys(true);
+        self.dispatch_ring_idle(timeout, on_event)
     }
 }
 
@@ -534,6 +617,7 @@ impl CaptureBackend for WindowsCaptureBackend {
         let (cx, cy) = confinement_origin(&self.monitors, px, py);
 
         self.held_captured_keys.clear();
+        self.held_ungrabbed_keys.clear();
         self.shared.ring.clear();
         self.shared.cmd_x.store(cx, Ordering::Release);
         self.shared.cmd_y.store(cy, Ordering::Release);

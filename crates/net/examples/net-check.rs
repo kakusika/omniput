@@ -306,7 +306,7 @@ fn run_responder(
                     break;
                 }
             }
-            Ok(NetEvent::PeerDisconnected { peer, reason }) => {
+            Ok(NetEvent::PeerDisconnected { peer, reason, .. }) => {
                 println!("Peer {peer} disconnected: {reason}");
                 if active_peer == Some(peer) {
                     break;
@@ -483,7 +483,7 @@ fn wait_connected(
         let rem = deadline.saturating_duration_since(Instant::now());
         match events.recv_timeout(rem)? {
             NetEvent::PeerConnected { peer, .. } if peer == expected => return Ok(peer),
-            NetEvent::PeerDisconnected { peer, reason } if peer == expected => {
+            NetEvent::PeerDisconnected { peer, reason, .. } if peer == expected => {
                 return Err(format!("connection failed: {reason}").into());
             }
             _ => {}

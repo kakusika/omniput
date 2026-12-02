@@ -1,0 +1,86 @@
+//! `omniput-core`: the small core daemon owning the synchronous input
+//! pipeline, peer trust/discovery/pairing, declarative configuration loading,
+//! managed layout state, and hosting the local IPC server (`omniput-ipc`).
+//!
+//! # Architecture & Design Decisions
+//!
+//! - **Small core boundary:** `omniput-core` owns only the input pipeline,
+//!   peer trust/session lifecycle, config/state management, and dispatching
+//!   requests received over `omniput-ipc` (`omniput.ipc.v1`). GUI, tray,
+//!   audio, and clipboard remain external modules talking directly to
+//!   `omniput-ipc` + `omniput-proto` without depending on `omniput-core`
+//!   (`tmtroot/architecture.tmt`).
+//! - **Dedicated OS threads (zero async runtime):**
+//!   - *Capture thread* (`omniput-core-capture`): constructs and owns the `!Send`
+//!     `CaptureBackend + EdgeMonitor`, runs [`EmergencyHomeGuard`]
+//!     (`LeftShift + RightShift + Esc`) strictly before `source_chain` via
+//!     [`omniput_backend::run_guarded`], matches focus hotkeys via
+//!     [`HotkeyDetector`], and calls [`omniput_net::NetNode::send_input`] using
+//!     preallocated [`omniput_net::SendScratch`] buffers without per-event heap
+//!     allocation or network blocking.
+//!   - *Emit thread* (`omniput-core-emit`): constructs and owns the `!Send`
+//!     `EmitBackend`, applies `target_chain`, and calls `release_all()` on peer
+//!     liveness loss, peer disconnect, focus transitions, and any emit error
+//!     (the MVP policy for Windows UIPI).
+//!   - *Control thread* (`omniput-core-control`): multiplexes `NetEvent`,
+//!     `DiscoveryEvent`, capture focus changes, and `omniput_ipc::IncomingRequest`
+//!     over a single `mpsc` channel without polling.
+//!   - *IPC server* (`omniput_ipc::IpcServer`): serves length-prefixed
+//!     `omniput.ipc.v1` frames over a user-only Unix domain socket (`0o700` dir,
+//!     `0o600` socket) or a Windows named pipe protected by a current-user SID
+//!     DACL.
+//! - **Two separate `.ctmt` files:**
+//!   - User-authored `config.ctmt` is strictly read-only for the core.
+//!   - Core-managed `state.ctmt` stores N-PC screen adjacency using map-only
+//!     cotomet syntax, prepended with a managed-by-omniput header and written
+//!     atomically (`tmp` + `fsync` + `rename`).
+//! - **Rule chain limitation:** Remap chains are built from whatever parses via
+//!   `omniput_config::check_str`; rule files written with cotomet call syntax
+//!   cannot be deserialized until upstream `tomet` supports `Value::Call` serde
+//!   mapping (`crates/config`), and are skipped with a warning rather than
+//!   worked around.
+
+pub mod daemon;
+pub mod pipeline;
+
+pub use daemon::{CoreDaemon, CoreError, DaemonConfig, FocusTarget};
+pub use pipeline::{EmergencyHomeGuard, HotkeyAction, HotkeyDetector, HotkeyOutcome};
+
+/// Starts [`CoreDaemon`] with the platform-native capture and emit backends
+/// (`omniput-backend-wayland` on Linux, `omniput-backend-windows` on Windows).
+pub fn start_platform_daemon(config: DaemonConfig) -> Result<CoreDaemon, CoreError> {
+    #[cfg(target_os = "linux")]
+    {
+        use omniput_backend_wayland::{
+            WaylandCaptureBackend, WaylandCaptureConfig, WaylandEmitBackend,
+        };
+        CoreDaemon::start(
+            config,
+            || WaylandCaptureBackend::connect(WaylandCaptureConfig::default()),
+            WaylandEmitBackend::connect,
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use omniput_backend_windows::{
+            WindowsCaptureBackend, WindowsCaptureConfig, WindowsEmitBackend,
+        };
+        CoreDaemon::start(
+            config,
+            || {
+                WindowsCaptureBackend::connect(WindowsCaptureConfig {
+                    observe_ungrabbed_keys: true,
+                    ..WindowsCaptureConfig::default()
+                })
+            },
+            WindowsEmitBackend::connect,
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = config;
+        Err(CoreError::Backend(
+            "no platform input backend available on this OS".to_string(),
+        ))
+    }
+}

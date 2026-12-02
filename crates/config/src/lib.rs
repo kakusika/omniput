@@ -42,11 +42,21 @@
 //! awaiting upstream `tomet` support for `Value::Call` serde mapping and
 //! span-bearing data errors.
 
+pub mod state;
 pub mod trust;
+pub mod user;
 
+pub use state::{
+    LayoutAdjacency, LayoutAxis, LayoutDirection, LayoutRelation, MANAGED_STATE_HEADER,
+    ManagedState, STATE_VERSION, default_managed_state_path, parse_managed_state,
+    render_managed_state,
+};
 pub use trust::{
     GroupInfo, LocalIdentityData, TRUST_STORE_VERSION, TrustMode, TrustScope, TrustStoreData,
     TrustedPeerRecord, parse_trust_store, render_trust_store,
+};
+pub use user::{
+    HotkeyConfig, UserConfig, default_device_name, default_user_config_path, parse_user_config,
 };
 
 use std::collections::HashSet;
@@ -333,6 +343,15 @@ pub fn parse_rules(src: &str) -> Result<RuleSet, ConfigError> {
 
 /// Parses and validates a `.ctmt` rule configuration string, attaching `file` to any error.
 pub fn check_str(file: Option<&Path>, src: &str) -> Result<RuleSet, ConfigError> {
+    let ruleset: RuleSet = from_cotomet_str(file, src)?;
+    validate_ruleset(file, &ruleset)?;
+    Ok(ruleset)
+}
+
+pub(crate) fn from_cotomet_str<T: serde::de::DeserializeOwned>(
+    file: Option<&Path>,
+    src: &str,
+) -> Result<T, ConfigError> {
     let parsed = cotomet::parse_file(src).map_err(|err| ConfigError::Syntax {
         file: file.map(Path::to_path_buf),
         line: err.line,
@@ -341,7 +360,7 @@ pub fn check_str(file: Option<&Path>, src: &str) -> Result<RuleSet, ConfigError>
         message: err.message,
     })?;
 
-    let ruleset: RuleSet = cotomet::from_value(parsed.body).map_err(|err| match err {
+    cotomet::from_value(parsed.body).map_err(|err| match err {
         cotomet::SerdeError::Syntax(syn) => ConfigError::Syntax {
             file: file.map(Path::to_path_buf),
             line: syn.line,
@@ -368,10 +387,7 @@ pub fn check_str(file: Option<&Path>, src: &str) -> Result<RuleSet, ConfigError>
                 message,
             }
         }
-    })?;
-
-    validate_ruleset(file, &ruleset)?;
-    Ok(ruleset)
+    })
 }
 
 fn validate_ruleset(file: Option<&Path>, ruleset: &RuleSet) -> Result<(), ConfigError> {

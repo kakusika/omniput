@@ -236,7 +236,7 @@ pub use discovery::{
     DiscoveredPeer, DiscoveryError, MdnsDiscovery, PROTOCOL_VERSION_STR, SERVICE_TYPE,
     ServiceAdvertisement, parse_discovered_peer, validate_device_name,
 };
-pub use node::{NetEvent, NetNode, PairingFailure, PairingId, SendScratch};
+pub use node::{DisconnectKind, NetEvent, NetNode, PairingFailure, PairingId, SendScratch};
 pub use pairing::{Fingerprint, derive_pairing_code, fingerprint_from_pubkey};
 pub use reliable::{EvdevBitset, ReliableReceiver, ReliableSender};
 pub use replay::{REPLAY_WINDOW_BITS, ReplayError, ReplayWindow};

@@ -10,7 +10,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ConfigError;
+use crate::{ConfigError, from_cotomet_str};
 
 /// Current trust-store schema version.
 pub const TRUST_STORE_VERSION: u32 = 1;
@@ -78,43 +78,7 @@ pub struct TrustStoreData {
 
 /// Parses and validates a `.ctmt` trust store document.
 pub fn parse_trust_store(file: Option<&Path>, src: &str) -> Result<TrustStoreData, ConfigError> {
-    let parsed = cotomet::parse_file(src).map_err(|err| ConfigError::Syntax {
-        file: file.map(Path::to_path_buf),
-        line: err.line,
-        column: err.column,
-        offset: err.offset,
-        message: err.message,
-    })?;
-
-    let data: TrustStoreData = cotomet::from_value(parsed.body).map_err(|err| match err {
-        cotomet::SerdeError::Syntax(syn) => ConfigError::Syntax {
-            file: file.map(Path::to_path_buf),
-            line: syn.line,
-            column: syn.column,
-            offset: syn.offset,
-            message: syn.message,
-        },
-        cotomet::SerdeError::Data { message, path } => {
-            let full_display = cotomet::SerdeError::Data {
-                message: message.clone(),
-                path: path.clone(),
-            }
-            .to_string();
-            let key_path = if path.is_empty() {
-                None
-            } else {
-                full_display
-                    .strip_suffix(&format!(": {message}"))
-                    .map(str::to_string)
-            };
-            ConfigError::Data {
-                file: file.map(Path::to_path_buf),
-                key_path,
-                message,
-            }
-        }
-    })?;
-
+    let data: TrustStoreData = from_cotomet_str(file, src)?;
     validate_trust_store(file, &data)?;
     Ok(data)
 }

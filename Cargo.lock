@@ -792,7 +792,12 @@ name = "omniput"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "omniput-backend",
  "omniput-config",
+ "omniput-core",
+ "omniput-ipc",
+ "omniput-net",
+ "omniput-proto",
 ]
 
 [[package]]
@@ -833,9 +838,36 @@ name = "omniput-config"
 version = "0.1.0"
 dependencies = [
  "cotomet",
+ "directories",
  "omniput-proto",
  "serde",
  "thiserror",
+]
+
+[[package]]
+name = "omniput-core"
+version = "0.1.0"
+dependencies = [
+ "omniput-backend",
+ "omniput-backend-wayland",
+ "omniput-backend-windows",
+ "omniput-config",
+ "omniput-ipc",
+ "omniput-net",
+ "omniput-proto",
+ "omniput-remap-engine",
+ "thiserror",
+]
+
+[[package]]
+name = "omniput-ipc"
+version = "0.1.0"
+dependencies = [
+ "directories",
+ "omniput-proto",
+ "prost",
+ "thiserror",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

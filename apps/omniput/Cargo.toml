@@ -10,3 +10,10 @@ workspace = true
 [dependencies]
 clap.workspace = true
 omniput-config.workspace = true
+omniput-core.workspace = true
+omniput-ipc.workspace = true
+omniput-proto.workspace = true
+
+[dev-dependencies]
+omniput-backend.workspace = true
+omniput-net.workspace = true

@@ -9,8 +9,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use omniput_proto::net_wire::net::{
-    ControlPacket, HandshakePacket, HandshakePattern, HandshakeReject, PairDecision,
-    PairDecisionAck, PairMetadata, Ping, Pong, RejectReason, control_packet,
+    ControlPacket, Disconnect, DisconnectReason, HandshakePacket, HandshakePattern,
+    HandshakeReject, PairDecision, PairDecisionAck, PairMetadata, Ping, Pong, RejectReason,
+    control_packet,
 };
 use omniput_proto::wire::input::{Ack, HeldStateSnapshot, InputEvent, InputPacket, input_packet};
 use omniput_proto::{
@@ -57,6 +58,19 @@ pub enum PairingFailure {
     ProtocolError(String),
 }
 
+/// Distinguishes a graceful peer departure from an error or failed handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisconnectKind {
+    /// Peer cleanly shut down and notified us.
+    Shutdown,
+    /// Peer removed this node from its trust store and notified us.
+    Removed,
+    /// Peer sent an explicit disconnect without a specific code.
+    Explicit,
+    /// Session or handshake failed due to rejection or timeout.
+    Error,
+}
+
 /// High-level events emitted by [`NetNode`] for the core daemon or CLI/UI.
 #[derive(Debug, Clone)]
 pub enum NetEvent {
@@ -89,7 +103,11 @@ pub enum NetEvent {
     /// keys and buttons immediately.
     PeerLivenessLost { peer: Fingerprint },
     /// Peer explicitly disconnected or experienced a fatal session error.
-    PeerDisconnected { peer: Fingerprint, reason: String },
+    PeerDisconnected {
+        peer: Fingerprint,
+        kind: DisconnectKind,
+        reason: String,
+    },
     /// Keepalive RTT sample from a peer `Pong`.
     PongReceived { peer: Fingerprint, rtt: Duration },
 }
@@ -415,7 +433,26 @@ impl NetNode {
         self.inner.trust.lock().unwrap().peers()
     }
 
-    /// Removes a trusted peer from the trust store and tears down its active session.
+    /// Returns `true` if `fp` currently has an active encrypted transport session.
+    #[must_use]
+    pub fn is_peer_connected(&self, fp: &Fingerprint) -> bool {
+        let table = self.inner.sessions.lock().unwrap();
+        table.peers.get(fp).is_some_and(|slot| slot.tx.is_some())
+    }
+
+    /// Returns a snapshot of currently connected peers and their active addresses.
+    #[must_use]
+    pub fn connected_peers(&self) -> Vec<(Fingerprint, SocketAddr)> {
+        let table = self.inner.sessions.lock().unwrap();
+        table
+            .peers
+            .iter()
+            .filter_map(|(&fp, slot)| slot.tx.as_ref().map(|_| (fp, slot.addr)))
+            .collect()
+    }
+
+    /// Removes a trusted peer from the trust store and tears down its active session,
+    /// sending a graceful [`DisconnectReason::Removed`] notice if currently connected.
     pub fn remove_peer(&self, fp: &Fingerprint) -> Result<bool, NetError> {
         let removed = {
             let mut trust = self.inner.trust.lock().unwrap();
@@ -426,11 +463,25 @@ impl NetNode {
             existed
         };
         if removed {
-            let mut table = self.inner.sessions.lock().unwrap();
-            if let Some(slot) = table.peers.remove(fp)
-                && let Some(rx) = slot.rx
+            let mut outbound = None;
             {
-                table.sid_to_peer.remove(&rx.local_sid);
+                let mut table = self.inner.sessions.lock().unwrap();
+                if let Some(slot) = table.peers.remove(fp) {
+                    if let Some(tx) = slot.tx.as_ref() {
+                        outbound = build_disconnect_frame(
+                            tx,
+                            slot.addr,
+                            DisconnectReason::Removed,
+                            "removed from trust store",
+                        );
+                    }
+                    if let Some(rx) = slot.rx {
+                        table.sid_to_peer.remove(&rx.local_sid);
+                    }
+                }
+            }
+            if let Some((wire, addr)) = outbound {
+                self.inner.send_bytes(&wire, addr);
             }
         }
         Ok(removed)
@@ -666,8 +717,38 @@ impl NetNode {
         Ok(())
     }
 
-    /// Shuts down the receive and timer threads and releases the UDP socket.
+    /// Notifies all active peers of an orderly shutdown, then stops the receive
+    /// and timer threads and releases the UDP socket.
     pub fn shutdown(&mut self) {
+        if !self.inner.shutdown.load(Ordering::Acquire) {
+            self.send_disconnect_all(DisconnectReason::Shutdown, "daemon shutdown");
+        }
+        self.stop_threads();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shutdown_silent(&mut self) {
+        self.stop_threads();
+    }
+
+    fn send_disconnect_all(&self, code: DisconnectReason, reason: &str) {
+        let frames: Vec<(Vec<u8>, SocketAddr)> = {
+            let table = self.inner.sessions.lock().unwrap();
+            table
+                .peers
+                .values()
+                .filter_map(|slot| {
+                    let tx = slot.tx.as_ref()?;
+                    build_disconnect_frame(tx, slot.addr, code, reason)
+                })
+                .collect()
+        };
+        for (wire, addr) in frames {
+            self.inner.send_bytes(&wire, addr);
+        }
+    }
+
+    fn stop_threads(&mut self) {
         if self.inner.shutdown.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -865,6 +946,7 @@ fn handle_handshake_reject(inner: &NodeInner, rej: HandshakeReject, src_addr: So
         drop(table);
         inner.emit(NetEvent::PeerDisconnected {
             peer: peer_fp,
+            kind: DisconnectKind::Error,
             reason: format!("KK handshake rejected from {src_addr}"),
         });
     }
@@ -1475,6 +1557,32 @@ fn install_active_session(
     );
 }
 
+fn build_disconnect_frame(
+    tx: &TxSession,
+    addr: SocketAddr,
+    code: DisconnectReason,
+    reason: &str,
+) -> Option<(Vec<u8>, SocketAddr)> {
+    let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+    if ctr >= COUNTER_HARD_LIMIT {
+        return None;
+    }
+    let mut plain_buf = Vec::with_capacity(64);
+    let mut wire_buf = Vec::with_capacity(128);
+    let ok = encode_control_frame_into(
+        control_packet::Kind::Disconnect(Disconnect {
+            reason: reason.to_string(),
+            code: code as i32,
+        }),
+        tx.peer_sid,
+        ctr,
+        &tx.cipher,
+        &mut plain_buf,
+        &mut wire_buf,
+    );
+    ok.then_some((wire_buf, addr))
+}
+
 fn encode_control_frame_into(
     kind: control_packet::Kind,
     remote_sid: u32,
@@ -1759,9 +1867,15 @@ fn handle_transport(
                         {
                             table.sid_to_peer.remove(&rx.local_sid);
                         }
+                        let kind = match DisconnectReason::try_from(disc.code) {
+                            Ok(DisconnectReason::Shutdown) => DisconnectKind::Shutdown,
+                            Ok(DisconnectReason::Removed) => DisconnectKind::Removed,
+                            _ => DisconnectKind::Explicit,
+                        };
                         drop(table);
                         inner.emit(NetEvent::PeerDisconnected {
                             peer: peer_fp,
+                            kind,
                             reason: disc.reason,
                         });
                     }
@@ -2063,6 +2177,7 @@ fn timer_loop(inner: &NodeInner) {
                 if let Some(kk) = table.kk_handshakes.remove(&sid) {
                     inner.emit(NetEvent::PeerDisconnected {
                         peer: kk.peer_fp,
+                        kind: DisconnectKind::Error,
                         reason: "KK handshake timed out".to_string(),
                     });
                 }
@@ -2439,8 +2554,14 @@ mod tests {
         wait_for_event(rx_a, Duration::from_secs(3), |e| {
             matches!(e, NetEvent::PairingSucceeded { .. })
         });
+        wait_for_event(rx_a, Duration::from_secs(3), |e| {
+            matches!(e, NetEvent::PeerConnected { .. })
+        });
         wait_for_event(rx_b, Duration::from_secs(3), |e| {
             matches!(e, NetEvent::PairingSucceeded { .. })
+        });
+        wait_for_event(rx_b, Duration::from_secs(3), |e| {
+            matches!(e, NetEvent::PeerConnected { .. })
         });
     }
 
@@ -3065,11 +3186,45 @@ mod tests {
             )
         });
 
-        // Shut down A -> B must emit PeerLivenessLost within liveness_timeout so held keys can be released.
-        node_a.shutdown();
+        // Simulate silent peer loss (no Disconnect packet) -> B must emit PeerLivenessLost within liveness_timeout.
+        node_a.shutdown_silent();
         wait_for_event(&rx_b, Duration::from_secs(2), |e| {
             matches!(e, NetEvent::PeerLivenessLost { .. })
         });
+
+        node_b.shutdown();
+    }
+
+    #[test]
+    fn graceful_shutdown_notifies_peer_immediately_without_liveness_loss() {
+        let dir = TempDir::new("graceful-disconnect");
+        let trust_a = TrustStore::load_or_create(dir.0.join("a.ctmt"), "node-a").unwrap();
+        let trust_b = TrustStore::load_or_create(dir.0.join("b.ctmt"), "node-b").unwrap();
+
+        let (mut node_a, rx_a) = NetNode::bind(fast_config("node-a"), trust_a).unwrap();
+        let (mut node_b, rx_b) = NetNode::bind(fast_config("node-b"), trust_b).unwrap();
+
+        pair_two_nodes(&node_a, &rx_a, &node_b, &rx_b, node_b.local_addr());
+        let fp_a = node_a.local_fingerprint();
+        assert!(node_b.is_peer_connected(&fp_a));
+
+        while rx_b.try_recv().is_ok() {}
+
+        node_a.shutdown();
+
+        let ev = wait_for_event(&rx_b, Duration::from_secs(1), |e| {
+            matches!(e, NetEvent::PeerDisconnected { .. })
+        });
+        assert!(matches!(
+            ev,
+            NetEvent::PeerDisconnected {
+                peer,
+                kind: DisconnectKind::Shutdown,
+                ..
+            } if peer == fp_a
+        ));
+        assert!(!node_b.is_peer_connected(&fp_a));
+        drain_and_assert_no_liveness_lost(&rx_b, "graceful-shutdown");
 
         node_b.shutdown();
     }

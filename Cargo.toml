@@ -8,6 +8,8 @@ members = [
   "crates/backend",
   "crates/backend-wayland",
   "crates/backend-windows",
+  "crates/ipc",
+  "crates/core",
   "apps/omniput",
 ]
 
@@ -22,7 +24,11 @@ unsafe_code = "forbid"
 [workspace.dependencies]
 omniput-proto = { path = "crates/proto" }
 omniput-config = { path = "crates/config" }
+omniput-net = { path = "crates/net" }
+omniput-remap-engine = { path = "crates/remap-engine" }
 omniput-backend = { path = "crates/backend" }
+omniput-ipc = { path = "crates/ipc" }
+omniput-core = { path = "crates/core" }
 
 clap = { version = "4.6", features = ["derive"] }
 cotomet = { git = "https://github.com/tomet-lang/tomet.git", package = "cotomet" }

@@ -20,15 +20,23 @@
 //!   control-plane messages from `proto/net.proto` (`omniput.net.v1`), kept
 //!   strictly separate from `omniput.input.v1` so the input hot path can be
 //!   swapped to a fixed binary layout later without disturbing control messages.
+//! - [`ipc_wire`] contains `prost`-generated local IPC messages from
+//!   `proto/ipc.proto` (`omniput.ipc.v1`). Length-prefixed framing and
+//!   transports live in `omniput-ipc`.
 //! - All hot-path encoding functions write into a caller-provided `&mut Vec<u8>`
 //!   (`clear()` + encode), avoiding per-event heap allocation.
 
 pub mod event;
+pub mod ipc_wire;
 pub mod key;
 pub mod net_wire;
 pub mod wire;
 
 pub use event::{Event, KeyState, SCROLL_DETENT};
+pub use ipc_wire::{
+    decode_client_message, decode_daemon_message, encode_client_message_into,
+    encode_daemon_message_into,
+};
 pub use key::{ButtonCode, KeyCode};
 pub use net_wire::{
     decode_control, decode_control_into, decode_handshake, decode_handshake_reject,
