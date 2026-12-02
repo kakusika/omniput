@@ -6,7 +6,8 @@ use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use omniput_backend::{
-    CaptureBackend, CaptureSession, Edge, EdgeHit, EdgeMonitor, GrabGuard, GrabRelease,
+    CaptureBackend, CaptureSession, ControlledState, Edge, EdgeHit, EdgeMonitor, GrabGuard,
+    GrabRelease,
 };
 use omniput_proto::{ButtonCode, Event, KeyCode, KeyState};
 use wayland_client::protocol::{
@@ -32,7 +33,9 @@ use crate::math::{
     MotionAccumulator, OutputGeometry, ScrollCaptureAccumulator, edge_position_ratio,
     inward_cursor_hint, is_outer_edge,
 };
-use crate::wayland_util::{RetriggerGuard, StripKey, create_solid_shm_buffer, dispatch_until};
+use crate::wayland_util::{
+    GuardTarget, OutputEntry, RetriggerGuard, StripKey, create_solid_shm_buffer, dispatch_until,
+};
 
 const DEFAULT_RETRIGGER_COOLDOWN: Duration = Duration::from_millis(250);
 const DEFAULT_UNLOCK_NUDGE_PX: f64 = 8.0;
@@ -106,97 +109,6 @@ enum LayerSurfaceKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SyncKind {
     PostRelease(u64),
-}
-
-struct OutputEntry {
-    id: u32,
-    wl_output: wl_output::WlOutput,
-    xdg_output: Option<zxdg_output_v1::ZxdgOutputV1>,
-    name: Option<String>,
-    wl_x: i32,
-    wl_y: i32,
-    wl_pos_known: bool,
-    mode_w: i32,
-    mode_h: i32,
-    scale: i32,
-    transform_swaps_axes: bool,
-    xdg_x: Option<i32>,
-    xdg_y: Option<i32>,
-    xdg_w: Option<i32>,
-    xdg_h: Option<i32>,
-    geometry: OutputGeometry,
-}
-
-impl OutputEntry {
-    fn new(
-        id: u32,
-        wl_output: wl_output::WlOutput,
-        xdg_output: Option<zxdg_output_v1::ZxdgOutputV1>,
-    ) -> Self {
-        Self {
-            id,
-            wl_output,
-            xdg_output,
-            name: None,
-            wl_x: 0,
-            wl_y: 0,
-            wl_pos_known: false,
-            mode_w: 0,
-            mode_h: 0,
-            scale: 1,
-            transform_swaps_axes: false,
-            xdg_x: None,
-            xdg_y: None,
-            xdg_w: None,
-            xdg_h: None,
-            geometry: OutputGeometry {
-                id,
-                x: 0,
-                y: 0,
-                width: 0,
-                height: 0,
-                position_known: false,
-            },
-        }
-    }
-
-    fn recompute_geometry(&mut self) {
-        let (w, h) = if let (Some(xw), Some(xh)) = (self.xdg_w, self.xdg_h) {
-            (xw, xh)
-        } else {
-            let scale = self.scale.max(1);
-            let (raw_w, raw_h) = if self.transform_swaps_axes {
-                (self.mode_h, self.mode_w)
-            } else {
-                (self.mode_w, self.mode_h)
-            };
-            (raw_w / scale, raw_h / scale)
-        };
-
-        let (x, y, pos_known) = if let (Some(xx), Some(xy)) = (self.xdg_x, self.xdg_y) {
-            (xx, xy, true)
-        } else {
-            (self.wl_x, self.wl_y, self.wl_pos_known)
-        };
-
-        self.geometry = OutputGeometry {
-            id: self.id,
-            x,
-            y,
-            width: w,
-            height: h,
-            position_known: pos_known,
-        };
-    }
-
-    fn destroy_proxies(&self) {
-        if let Some(xdg) = &self.xdg_output {
-            xdg.destroy();
-        }
-        if self.wl_output.version() >= 3 {
-            self.wl_output.release();
-        }
-    }
 }
 
 #[derive(Default)]
@@ -273,11 +185,14 @@ struct CaptureState {
     strips_suppressed: bool,
 
     grab: Option<ActiveGrab>,
+    controlled: bool,
     motion_acc: MotionAccumulator,
     scroll_acc: ScrollCaptureAccumulator,
     pending_events: Vec<Event>,
     pending_hits: Vec<EdgeHit>,
     last_hit: Option<EdgeHit>,
+    release_hint: Option<(Edge, f64)>,
+    pointer_on_strip: Option<StripKey>,
     retrigger_guard: Option<RetriggerGuard>,
     release_sync_seq: u64,
 }
@@ -305,11 +220,14 @@ impl CaptureState {
             strips_dirty: false,
             strips_suppressed: false,
             grab: None,
+            controlled: false,
             motion_acc: MotionAccumulator::new(),
             scroll_acc: ScrollCaptureAccumulator::new(),
             pending_events: Vec::with_capacity(128),
             pending_hits: Vec::with_capacity(16),
             last_hit: None,
+            release_hint: None,
+            pointer_on_strip: None,
             retrigger_guard: None,
             release_sync_seq: 0,
         }
@@ -350,6 +268,9 @@ impl CaptureState {
                 i += 1;
             } else {
                 let removed = self.strips.swap_remove(i);
+                if self.pointer_on_strip == Some(removed.key) {
+                    self.pointer_on_strip = None;
+                }
                 removed.destroy();
             }
         }
@@ -594,18 +515,21 @@ impl WaylandCaptureBackend {
             return;
         };
 
-        if let (Some(locked), Some((w, h)), Some(hit)) = (
+        let release_target: Option<(Edge, f64, Option<u32>)> =
+            if let Some((edge, pos)) = self.state.release_hint.take() {
+                Some((edge, pos, None))
+            } else {
+                self.state
+                    .last_hit
+                    .map(|hit| (hit.edge, hit.position, Some(hit.output_id)))
+            };
+
+        if let (Some(locked), Some((w, h)), Some((edge, pos, _))) = (
             grab.locked_pointer.as_ref(),
             grab.configured_size,
-            self.state.last_hit,
+            release_target,
         ) {
-            let (hx, hy) = inward_cursor_hint(
-                hit.edge,
-                hit.position,
-                w,
-                h,
-                self.state.config.unlock_nudge_px,
-            );
+            let (hx, hy) = inward_cursor_hint(edge, pos, w, h, self.state.config.unlock_nudge_px);
             locked.set_cursor_position_hint(hx, hy);
             grab.surface.commit();
         }
@@ -634,17 +558,20 @@ impl WaylandCaptureBackend {
             .display()
             .sync(&self.qh, SyncKind::PostRelease(seq));
 
-        let guarded_strip = self.state.last_hit.map(|hit| StripKey {
-            output_id: hit.output_id,
-            edge: hit.edge,
-        });
+        let guard_target = match release_target {
+            Some((edge, _, Some(output_id))) => GuardTarget::Strip(StripKey { output_id, edge }),
+            Some((edge, _, None)) => GuardTarget::Edge(edge),
+            None => GuardTarget::Any,
+        };
         self.state.retrigger_guard = Some(RetriggerGuard::arm(
-            guarded_strip,
+            guard_target,
             Instant::now(),
             self.state.config.retrigger_cooldown,
             true,
+            false,
         ));
 
+        self.state.pointer_on_strip = None;
         self.state.motion_acc.reset();
         self.state.scroll_acc.reset();
         self.state.pending_events.clear();
@@ -683,6 +610,60 @@ impl EdgeMonitor for WaylandCaptureBackend {
         }
         self.state.sync_strips(&self.qh)?;
         self.queue.flush()?;
+        Ok(())
+    }
+
+    fn set_controlled_mode(&mut self, state: ControlledState) -> Result<(), Self::Error> {
+        let now = Instant::now();
+        match state {
+            ControlledState::Controlled { entry_edge } => {
+                self.state.controlled = true;
+                self.state.pending_hits.clear();
+                self.state.last_hit = None;
+                self.state.sync_strips(&self.qh)?;
+                if self.state.strips.iter().any(|s| !s.configured) {
+                    self.queue.roundtrip(&mut self.state)?;
+                } else {
+                    self.queue.flush()?;
+                }
+                if let Some(edge) = entry_edge {
+                    let already_on_edge =
+                        self.state.pointer_on_strip.is_some_and(|k| k.edge == edge);
+                    self.state.retrigger_guard = Some(RetriggerGuard::arm(
+                        GuardTarget::Edge(edge),
+                        now,
+                        self.state.config.retrigger_cooldown,
+                        false,
+                        already_on_edge,
+                    ));
+                }
+            }
+            ControlledState::Local => {
+                self.state.controlled = false;
+                self.state.pending_hits.clear();
+                if let Some(hit) = self.state.last_hit.take() {
+                    let key = StripKey {
+                        output_id: hit.output_id,
+                        edge: hit.edge,
+                    };
+                    let latched = self.state.pointer_on_strip == Some(key);
+                    self.state.retrigger_guard = Some(RetriggerGuard::arm(
+                        GuardTarget::Strip(key),
+                        now,
+                        self.state.config.retrigger_cooldown,
+                        false,
+                        latched,
+                    ));
+                } else if self
+                    .state
+                    .retrigger_guard
+                    .as_ref()
+                    .is_some_and(|g| g.is_expired(now))
+                {
+                    self.state.retrigger_guard = None;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -782,6 +763,8 @@ impl CaptureBackend for WaylandCaptureBackend {
         });
 
         self.state.set_strips_suppressed(true, &self.qh);
+        self.state.pointer_on_strip = None;
+        self.state.release_hint = None;
 
         let surface = compositor.create_surface(&self.qh, ());
         let layer_surface = layer_shell.get_layer_surface(
@@ -951,6 +934,10 @@ impl CaptureSession for WaylandCaptureSession<'_> {
 
         Ok(ControlFlow::Continue(()))
     }
+
+    fn set_release_cursor_hint(&mut self, edge: Edge, position: f64) {
+        self.backend.state.release_hint = Some((edge, position));
+    }
 }
 
 // ============================================================================
@@ -1051,55 +1038,10 @@ impl Dispatch<wl_output::WlOutput, u32> for CaptureState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        let Some(entry) = state.outputs.iter_mut().find(|o| o.id == *output_id) else {
-            return;
-        };
-        match event {
-            wl_output::Event::Geometry {
-                x, y, transform, ..
-            } => {
-                entry.wl_x = x;
-                entry.wl_y = y;
-                entry.wl_pos_known = true;
-                entry.transform_swaps_axes = matches!(
-                    transform,
-                    WEnum::Value(
-                        wl_output::Transform::_90
-                            | wl_output::Transform::_270
-                            | wl_output::Transform::Flipped90
-                            | wl_output::Transform::Flipped270
-                    )
-                );
-            }
-            wl_output::Event::Mode {
-                flags,
-                width,
-                height,
-                ..
-            } => {
-                if let WEnum::Value(mode_flags) = flags
-                    && mode_flags.contains(wl_output::Mode::Current)
-                {
-                    entry.mode_w = width;
-                    entry.mode_h = height;
-                }
-            }
-            wl_output::Event::Scale { factor } => {
-                entry.scale = factor;
-            }
-            wl_output::Event::Name { name } => {
-                if entry.name.is_none() {
-                    entry.name = Some(name);
-                }
-            }
-            wl_output::Event::Done => {
-                let prev = entry.geometry;
-                entry.recompute_geometry();
-                if entry.geometry != prev {
-                    state.strips_dirty = true;
-                }
-            }
-            _ => {}
+        if let Some(entry) = state.outputs.iter_mut().find(|o| o.id == *output_id)
+            && entry.apply_wl_event(event)
+        {
+            state.strips_dirty = true;
         }
     }
 }
@@ -1113,29 +1055,10 @@ impl Dispatch<zxdg_output_v1::ZxdgOutputV1, u32> for CaptureState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        let Some(entry) = state.outputs.iter_mut().find(|o| o.id == *output_id) else {
-            return;
-        };
-        match event {
-            zxdg_output_v1::Event::LogicalPosition { x, y } => {
-                entry.xdg_x = Some(x);
-                entry.xdg_y = Some(y);
-            }
-            zxdg_output_v1::Event::LogicalSize { width, height } => {
-                entry.xdg_w = Some(width);
-                entry.xdg_h = Some(height);
-            }
-            zxdg_output_v1::Event::Name { name } => {
-                entry.name = Some(name);
-            }
-            zxdg_output_v1::Event::Done => {
-                let prev = entry.geometry;
-                entry.recompute_geometry();
-                if entry.geometry != prev {
-                    state.strips_dirty = true;
-                }
-            }
-            _ => {}
+        if let Some(entry) = state.outputs.iter_mut().find(|o| o.id == *output_id)
+            && entry.apply_xdg_event(event)
+        {
+            state.strips_dirty = true;
         }
     }
 }
@@ -1287,6 +1210,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for CaptureState {
                 else {
                     return;
                 };
+                state.pointer_on_strip = Some(strip.key);
 
                 let now = Instant::now();
                 if let Some(guard) = &mut state.retrigger_guard {
@@ -1325,6 +1249,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for CaptureState {
                 else {
                     return;
                 };
+                if state.pointer_on_strip == Some(strip_key) {
+                    state.pointer_on_strip = None;
+                }
                 if let Some(guard) = &mut state.retrigger_guard {
                     guard.on_leave(strip_key);
                     if guard.is_expired(Instant::now()) {

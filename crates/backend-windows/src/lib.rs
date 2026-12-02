@@ -35,17 +35,30 @@
 //!   pointer inward via `SetCursorPos`, and arms a post-release re-trigger
 //!   guard mirroring `omniput-backend-wayland`.
 //!
-//! - **Edge detection (`EdgeMonitor`) & DPI awareness:**
+//! - **Edge detection (`EdgeMonitor`), controlled return-edge watching & DPI awareness:**
 //!   The capture thread sets `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` so
 //!   `EnumDisplayMonitors`, `ClipCursor`, `SetWindowPos`, and `SetCursorPos`
 //!   match `MSLLHOOKSTRUCT::pt` in physical coordinates, follows
 //!   `WM_DISPLAYCHANGE`, and triggers only on outer desktop perimeter edges.
+//!   While remotely controlled (`EdgeMonitor::set_controlled_mode` = `Controlled`)
+//!   and ungrabbed, `WH_MOUSE_LL` forwards injected `WM_MOUSEMOVE` hook
+//!   coordinates (`LLMHF_INJECTED`) to [`geometry::EdgeTracker`] without
+//!   touching hardware hook-loss counters, while keeping all injected events
+//!   ignored during active capture (`grabbed`) and for keys/buttons/wheel. Hook
+//!   coordinates of injected moves are chosen over polling `GetCursorPos` after
+//!   `SendInput` because `SetCursorPos`/`SendInput` apply OS acceleration and
+//!   queue asynchronously on the emitter thread, whereas `WH_MOUSE_LL` delivers
+//!   the exact post-acceleration physical coordinates directly into the existing
+//!   multi-monitor [`geometry::EdgeTracker`] without duplicating monitor state
+//!   or `WM_DISPLAYCHANGE` tracking on the emit thread.
 //!
 //! - **Emit (`WindowsEmitBackend`):**
 //!   Uses `SendInput` with `KEYEVENTF_SCANCODE` (+ `KEYEVENTF_EXTENDEDKEY`),
 //!   `VK_PAUSE` without `KEYEVENTF_SCANCODE` for `KeyCode::PAUSE`, relative
 //!   `MOUSEEVENTF_MOVE`, buttons, and `MOUSEEVENTF_WHEEL`/`HWHEEL` in 120 units
-//!   (matching `omniput_proto::SCROLL_DETENT` signs). Tracks held keys/buttons
+//!   (matching `omniput_proto::SCROLL_DETENT` signs), and `SetCursorPos` in
+//!   physical virtual-screen coordinates for [`omniput_backend::EmitBackend::place_cursor`]
+//!   (which does not synthesize `WH_MOUSE_LL` moves). Tracks held keys/buttons
 //!   in stack [`state::EvdevBitset`]s and returns
 //!   [`WindowsError::SendInputBlocked`] on UIPI / secure desktop rejection so
 //!   the caller releases everything without attempting elevation.

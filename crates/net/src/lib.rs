@@ -51,6 +51,12 @@
 //!   [`NetNode::send_group_sync`] reliably delivers `GroupStateSync` snapshots
 //!   over the authenticated Noise control channel with `GroupStateAck`
 //!   retransmission on the background timer thread.
+//! - **Bidirectional edge-crossing control:** [`NetNode::send_focus_enter`],
+//!   [`NetNode::send_focus_leave`], and [`NetNode::send_edge_reached`] reliably
+//!   deliver `FocusEnter`, `FocusLeave`, and `EdgeReached` control messages over
+//!   the authenticated Noise control channel (retransmitted at
+//!   `reliable_retransmit_interval` until acknowledged via `FocusControlAck` /
+//!   `EdgeReachedAck`, with per-session sequence deduplication).
 //! - **Discovery:** Uses `mdns-sd` (`default-features = false`, zero async
 //!   runtime) to advertise/discover `_omniput._udp.local.` with protocol version,
 //!   device name, and public-key fingerprint in TXT records. Pure record
@@ -245,6 +251,7 @@ pub use discovery::{
 };
 pub use node::{DisconnectKind, NetEvent, NetNode, PairingFailure, PairingId, SendScratch};
 pub use omniput_config::{GroupInfo, TrustMode, TrustScope};
+pub use omniput_proto::net_wire::net::NetEdge;
 pub use pairing::{Fingerprint, derive_group_id, derive_pairing_code, fingerprint_from_pubkey};
 pub use reliable::{EvdevBitset, ReliableReceiver, ReliableSender};
 pub use replay::{REPLAY_WINDOW_BITS, ReplayError, ReplayWindow};

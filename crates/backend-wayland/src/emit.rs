@@ -4,10 +4,11 @@
 use std::os::unix::io::AsFd;
 use std::time::Instant;
 
-use omniput_backend::EmitBackend;
+use omniput_backend::{Edge, EmitBackend};
 use omniput_proto::{ButtonCode, Event, KeyState};
-use wayland_client::protocol::{wl_keyboard, wl_pointer, wl_registry, wl_seat};
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1,
 };
@@ -17,15 +18,19 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 
 use crate::error::WaylandError;
 use crate::keymap::{XkbTracker, create_keymap_memfd, read_keymap_fd};
-use crate::math::{EvdevBitset, ScrollEmitAccumulator};
-use crate::wayland_util::dispatch_nonblocking;
+use crate::math::{
+    EvdevBitset, OutputGeometry, ScrollEmitAccumulator, virtual_pointer_edge_coords,
+};
+use crate::wayland_util::{OutputEntry, dispatch_nonblocking};
 
 struct EmitState {
     seat: Option<wl_seat::WlSeat>,
     virtual_pointer_manager: Option<zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1>,
     virtual_keyboard_manager: Option<zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1>,
+    xdg_output_manager: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
     seat_keyboard: Option<wl_keyboard::WlKeyboard>,
     virtual_keyboard: Option<zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1>,
+    outputs: Vec<OutputEntry>,
 
     xkb: XkbTracker,
     keymap_mirrored_from_seat: bool,
@@ -78,8 +83,10 @@ impl WaylandEmitBackend {
             seat: None,
             virtual_pointer_manager: None,
             virtual_keyboard_manager: None,
+            xdg_output_manager: None,
             seat_keyboard: None,
             virtual_keyboard: None,
+            outputs: Vec::new(),
             xkb: fallback_xkb,
             keymap_mirrored_from_seat: false,
             held_buttons: EvdevBitset::new(),
@@ -164,6 +171,9 @@ impl Drop for WaylandEmitBackend {
         if let Some(kbd) = self.state.seat_keyboard.take() {
             kbd.release();
         }
+        for output in &self.state.outputs {
+            output.destroy_proxies();
+        }
         self.virtual_pointer.destroy();
         self.virtual_keyboard.destroy();
         let _ = self.queue.flush();
@@ -172,6 +182,19 @@ impl Drop for WaylandEmitBackend {
 
 impl EmitBackend for WaylandEmitBackend {
     type Error = WaylandError;
+
+    fn place_cursor(&mut self, edge: Edge, position: f64) -> Result<(), Self::Error> {
+        self.sync_pending_events()?;
+        let geometries: Vec<OutputGeometry> =
+            self.state.outputs.iter().map(|o| o.geometry).collect();
+        let (x, y, x_extent, y_extent) = virtual_pointer_edge_coords(&geometries, edge, position);
+        let time = self.timestamp_ms();
+        self.virtual_pointer
+            .motion_absolute(time, x, y, x_extent, y_extent);
+        self.virtual_pointer.frame();
+        self.queue.flush()?;
+        Ok(())
+    }
 
     fn emit(&mut self, event: Event) -> Result<(), Self::Error> {
         self.sync_pending_events()?;
@@ -306,13 +329,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for EmitState {
         _conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            match interface.as_str() {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => match interface.as_str() {
                 "wl_seat" if state.seat.is_none() => {
                     state.seat = Some(registry.bind(name, version.clamp(5, 9), qh, ()));
                 }
@@ -324,8 +346,34 @@ impl Dispatch<wl_registry::WlRegistry, ()> for EmitState {
                     state.virtual_keyboard_manager =
                         Some(registry.bind(name, version.min(1), qh, ()));
                 }
+                "zxdg_output_manager_v1" if state.xdg_output_manager.is_none() => {
+                    let mgr: zxdg_output_manager_v1::ZxdgOutputManagerV1 =
+                        registry.bind(name, version.min(3), qh, ());
+                    for output in &mut state.outputs {
+                        if output.xdg_output.is_none() {
+                            output.xdg_output =
+                                Some(mgr.get_xdg_output(&output.wl_output, qh, output.id));
+                        }
+                    }
+                    state.xdg_output_manager = Some(mgr);
+                }
+                "wl_output" => {
+                    let wl_out: wl_output::WlOutput = registry.bind(name, version.min(4), qh, name);
+                    let xdg_out = state
+                        .xdg_output_manager
+                        .as_ref()
+                        .map(|mgr| mgr.get_xdg_output(&wl_out, qh, name));
+                    state.outputs.push(OutputEntry::new(name, wl_out, xdg_out));
+                }
                 _ => {}
+            },
+            wl_registry::Event::GlobalRemove { name } => {
+                if let Some(pos) = state.outputs.iter().position(|o| o.id == name) {
+                    let removed = state.outputs.swap_remove(pos);
+                    removed.destroy_proxies();
+                }
             }
+            _ => {}
         }
     }
 }
@@ -400,7 +448,38 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for EmitState {
     }
 }
 
+impl Dispatch<wl_output::WlOutput, u32> for EmitState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_output::WlOutput,
+        event: wl_output::Event,
+        output_id: &u32,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let Some(entry) = state.outputs.iter_mut().find(|o| o.id == *output_id) {
+            entry.apply_wl_event(event);
+        }
+    }
+}
+
+impl Dispatch<zxdg_output_v1::ZxdgOutputV1, u32> for EmitState {
+    fn event(
+        state: &mut Self,
+        _proxy: &zxdg_output_v1::ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        output_id: &u32,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let Some(entry) = state.outputs.iter_mut().find(|o| o.id == *output_id) {
+            entry.apply_xdg_event(event);
+        }
+    }
+}
+
 delegate_noop!(EmitState: ignore zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1);
 delegate_noop!(EmitState: ignore zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1);
 delegate_noop!(EmitState: ignore zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1);
 delegate_noop!(EmitState: ignore zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1);
+delegate_noop!(EmitState: ignore zxdg_output_manager_v1::ZxdgOutputManagerV1);

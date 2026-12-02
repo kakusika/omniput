@@ -17,12 +17,15 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use omniput_backend::{
-    CaptureBackend, CaptureSession, Edge, EdgeHit, EdgeMonitor, GrabGuard, GrabRelease, IdleEvent,
+    CaptureBackend, CaptureSession, ControlledState, Edge, EdgeHit, EdgeMonitor, GrabGuard,
+    GrabRelease, IdleEvent,
 };
 use omniput_proto::{ButtonCode, Event, KeyState};
 
 use crate::error::WindowsError;
-use crate::geometry::{EdgeTracker, MonitorRect, confinement_origin, inward_nudge_point};
+use crate::geometry::{
+    EdgeTracker, MonitorRect, confinement_origin, inward_nudge_for_edge, inward_nudge_point,
+};
 use crate::ring::{HookEventRing, RawHookEvent};
 use crate::scancode::ll_hook_to_evdev;
 use crate::state::{AbsoluteMotionTracker, AtomicVkBitset, EvdevBitset};
@@ -66,6 +69,7 @@ struct SharedCaptureState {
     start: Instant,
 
     grabbed: AtomicBool,
+    controlled: AtomicBool,
     observe_ungrabbed_keys: AtomicBool,
     hook_lost: AtomicBool,
     reinstall_needed: AtomicBool,
@@ -164,17 +168,22 @@ impl CaptureEventSink for SharedCaptureState {
         true
     }
 
-    fn on_ll_mouse_move(&self, x: i32, y: i32) -> bool {
-        self.raw_mouse_since_hook.store(0, Ordering::Relaxed);
-        self.last_mouse_hook_ms
-            .store(self.elapsed_ms(), Ordering::Relaxed);
+    fn on_ll_mouse_move(&self, x: i32, y: i32, injected: bool) -> bool {
+        if !injected {
+            self.raw_mouse_since_hook.store(0, Ordering::Relaxed);
+            self.last_mouse_hook_ms
+                .store(self.elapsed_ms(), Ordering::Relaxed);
+        }
 
         if self.grabbed.load(Ordering::Acquire) {
             // While grabbed, motion deltas come from Raw Input (WM_INPUT), and
-            // WH_MOUSE_LL suppresses local pointer movement.
-            return true;
+            // WH_MOUSE_LL suppresses hardware pointer movement (injected events
+            // remain ignored for capture).
+            return !injected;
         }
-        self.push_and_wake(RawHookEvent::MouseMove { x, y });
+        if !injected || self.controlled.load(Ordering::Acquire) {
+            self.push_and_wake(RawHookEvent::MouseMove { x, y });
+        }
         false
     }
 
@@ -279,6 +288,10 @@ impl CaptureEventSink for SharedCaptureState {
         self.grabbed.load(Ordering::Acquire)
     }
 
+    fn is_controlled(&self) -> bool {
+        self.controlled.load(Ordering::Acquire)
+    }
+
     fn take_grab_request(&self) -> (i32, i32) {
         self.abs_tracker.reset();
         self.hook_lost.store(false, Ordering::Release);
@@ -334,6 +347,7 @@ pub struct WindowsCaptureBackend {
     thread: Option<JoinHandle<()>>,
     monitors: Vec<MonitorRect>,
     edge_tracker: EdgeTracker,
+    release_hint: Option<(Edge, f64)>,
     held_captured_keys: EvdevBitset,
     held_ungrabbed_keys: EvdevBitset,
     _not_send: std::marker::PhantomData<Cell<()>>,
@@ -351,6 +365,7 @@ impl WindowsCaptureBackend {
             ack_event: WinEvent::new_auto_reset()?,
             start: Instant::now(),
             grabbed: AtomicBool::new(false),
+            controlled: AtomicBool::new(false),
             observe_ungrabbed_keys: AtomicBool::new(config.observe_ungrabbed_keys),
             hook_lost: AtomicBool::new(false),
             reinstall_needed: AtomicBool::new(false),
@@ -415,6 +430,7 @@ impl WindowsCaptureBackend {
             thread: Some(handle),
             monitors,
             edge_tracker: EdgeTracker::new(config.retrigger_cooldown),
+            release_hint: None,
             held_captured_keys: EvdevBitset::new(),
             held_ungrabbed_keys: EvdevBitset::new(),
             _not_send: std::marker::PhantomData,
@@ -457,9 +473,28 @@ impl WindowsCaptureBackend {
     }
 
     fn release_grab_internal(&mut self) {
-        let hit = self.edge_tracker.take_last_hit();
-        let nudge =
-            hit.and_then(|h| inward_nudge_point(&self.monitors, h, self.config.unlock_nudge_px));
+        let now = Instant::now();
+        let last_hit = self.edge_tracker.take_last_hit();
+        let release_hint = self.release_hint.take();
+
+        let (nudge, guard_monitor, guard_edge) = if let Some((edge, pos)) = release_hint {
+            let preferred = last_hit.map(|h| h.output_id);
+            let res = inward_nudge_for_edge(
+                &self.monitors,
+                edge,
+                pos,
+                preferred,
+                self.config.unlock_nudge_px,
+            );
+            match res {
+                Some((mon_id, pt)) => (Some(pt), Some(mon_id), Some(edge)),
+                None => (None, None, Some(edge)),
+            }
+        } else {
+            let pt = last_hit
+                .and_then(|h| inward_nudge_point(&self.monitors, h, self.config.unlock_nudge_px));
+            (pt, last_hit.map(|h| h.output_id), last_hit.map(|h| h.edge))
+        };
 
         match nudge {
             Some((nx, ny)) => {
@@ -482,8 +517,14 @@ impl WindowsCaptureBackend {
 
         self.held_captured_keys.clear();
         self.held_ungrabbed_keys.clear();
+        self.release_hint = None;
         self.shared.ring.clear();
-        self.edge_tracker.arm_retrigger_guard(hit, Instant::now());
+        if let Some(edge) = guard_edge {
+            self.edge_tracker
+                .arm_retrigger_guard_for_edge(guard_monitor, edge, now);
+        } else {
+            self.edge_tracker.arm_retrigger_guard(None, now);
+        }
     }
     fn dispatch_ring_idle(
         &mut self,
@@ -580,6 +621,21 @@ impl EdgeMonitor for WindowsCaptureBackend {
         Ok(())
     }
 
+    fn set_controlled_mode(&mut self, state: ControlledState) -> Result<(), Self::Error> {
+        let now = Instant::now();
+        match state {
+            ControlledState::Controlled { entry_edge } => {
+                self.shared.controlled.store(true, Ordering::Release);
+                self.edge_tracker.enter_controlled(entry_edge, now);
+            }
+            ControlledState::Local => {
+                self.shared.controlled.store(false, Ordering::Release);
+                self.edge_tracker.exit_controlled(now);
+            }
+        }
+        Ok(())
+    }
+
     fn dispatch_edges(
         &mut self,
         timeout: Option<Duration>,
@@ -618,6 +674,7 @@ impl CaptureBackend for WindowsCaptureBackend {
 
         self.held_captured_keys.clear();
         self.held_ungrabbed_keys.clear();
+        self.release_hint = None;
         self.shared.ring.clear();
         self.shared.cmd_x.store(cx, Ordering::Release);
         self.shared.cmd_y.store(cy, Ordering::Release);
@@ -761,5 +818,9 @@ impl CaptureSession for WindowsCaptureSession<'_> {
                 return Ok(ControlFlow::Continue(()));
             }
         }
+    }
+
+    fn set_release_cursor_hint(&mut self, edge: Edge, position: f64) {
+        self.backend.release_hint = Some((edge, position));
     }
 }

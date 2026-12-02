@@ -150,7 +150,7 @@ pub trait CaptureEventSink: Send + Sync {
     /// Handles a non-injected `WH_KEYBOARD_LL` event; returns `true` to suppress.
     fn on_ll_key(&self, scan: u32, flags: u32, vk: u32, pressed: bool) -> bool;
     /// Handles a `WH_MOUSE_LL` `WM_MOUSEMOVE`; returns `true` to suppress.
-    fn on_ll_mouse_move(&self, x: i32, y: i32) -> bool;
+    fn on_ll_mouse_move(&self, x: i32, y: i32, injected: bool) -> bool;
     /// Handles a `WH_MOUSE_LL` button event; returns `true` to suppress.
     fn on_ll_mouse_button(&self, button: ButtonCode, pressed: bool) -> bool;
     /// Handles a `WH_MOUSE_LL` wheel event; returns `true` to suppress.
@@ -163,6 +163,9 @@ pub trait CaptureEventSink: Send + Sync {
     fn on_display_changed(&self);
     /// Returns `true` when an exclusive grab is active.
     fn is_grabbed(&self) -> bool;
+    /// Returns `true` when this PC is remotely controlled (injected moves should
+    /// feed return-edge detection while ungrabbed).
+    fn is_controlled(&self) -> bool;
     /// Reads grab confinement coordinates `(cx, cy)` and updates grab state.
     fn take_grab_request(&self) -> (i32, i32);
     /// Reads release nudge coordinates, clears grab state, and returns optional `(nx, ny)`.
@@ -200,6 +203,15 @@ pub fn cursor_pos() -> Result<(i32, i32), WindowsError> {
         return Err(win32_err("GetCursorPos"));
     }
     Ok((pt.x, pt.y))
+}
+
+/// Moves the cursor to `(x, y)` in physical virtual-screen coordinates via `SetCursorPos`.
+pub fn set_cursor_pos(x: i32, y: i32) -> Result<(), WindowsError> {
+    // SAFETY: `SetCursorPos` takes integer virtual-screen coordinates with no pointer parameters.
+    if unsafe { SetCursorPos(x, y) } == 0 {
+        return Err(win32_err("SetCursorPos"));
+    }
+    Ok(())
 }
 
 /// Enumerates all active display monitors into `out`.
@@ -617,42 +629,49 @@ unsafe extern "system" fn ll_mouse_proc(n_code: i32, w_param: WPARAM, l_param: L
         // SAFETY: When `n_code == HC_ACTION`, Windows guarantees `l_param` points to a valid `MSLLHOOKSTRUCT`.
         let ms = unsafe { *(l_param as *const MSLLHOOKSTRUCT) };
         let injected = (ms.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0;
-        if !injected {
-            let msg = w_param as u32;
-            let suppress = SINK.with_borrow(|slot| {
-                let Some(sink) = slot.as_ref() else {
-                    return false;
-                };
-                match msg {
-                    WM_MOUSEMOVE => sink.on_ll_mouse_move(ms.pt.x, ms.pt.y),
-                    WM_LBUTTONDOWN => sink.on_ll_mouse_button(ButtonCode::LEFT, true),
-                    WM_LBUTTONUP => sink.on_ll_mouse_button(ButtonCode::LEFT, false),
-                    WM_RBUTTONDOWN => sink.on_ll_mouse_button(ButtonCode::RIGHT, true),
-                    WM_RBUTTONUP => sink.on_ll_mouse_button(ButtonCode::RIGHT, false),
-                    WM_MBUTTONDOWN => sink.on_ll_mouse_button(ButtonCode::MIDDLE, true),
-                    WM_MBUTTONUP => sink.on_ll_mouse_button(ButtonCode::MIDDLE, false),
-                    WM_XBUTTONDOWN | WM_XBUTTONUP => {
-                        let xbtn = ((ms.mouseData >> 16) & 0xFFFF) as u16;
-                        if let Some(btn) = xbutton_to_evdev(xbtn) {
-                            sink.on_ll_mouse_button(btn, msg == WM_XBUTTONDOWN)
-                        } else {
-                            sink.is_grabbed()
-                        }
-                    }
-                    WM_MOUSEWHEEL => {
-                        let delta = i32::from(((ms.mouseData >> 16) & 0xFFFF) as i16);
-                        sink.on_ll_mouse_wheel(delta, 0)
-                    }
-                    WM_MOUSEHWHEEL => {
-                        let delta = i32::from(((ms.mouseData >> 16) & 0xFFFF) as i16);
-                        sink.on_ll_mouse_wheel(0, delta)
-                    }
-                    _ => sink.is_grabbed(),
+        let msg = w_param as u32;
+        let suppress = SINK.with_borrow(|slot| {
+            let Some(sink) = slot.as_ref() else {
+                return false;
+            };
+            if injected {
+                // Keep injected events ignored for capture (when grabbed) and for
+                // non-motion events; observe injected WM_MOUSEMOVE only while
+                // controlled and ungrabbed so return-edge detection sees SendInput moves.
+                if msg == WM_MOUSEMOVE && !sink.is_grabbed() && sink.is_controlled() {
+                    return sink.on_ll_mouse_move(ms.pt.x, ms.pt.y, true);
                 }
-            });
-            if suppress {
-                return 1;
+                return false;
             }
+            match msg {
+                WM_MOUSEMOVE => sink.on_ll_mouse_move(ms.pt.x, ms.pt.y, false),
+                WM_LBUTTONDOWN => sink.on_ll_mouse_button(ButtonCode::LEFT, true),
+                WM_LBUTTONUP => sink.on_ll_mouse_button(ButtonCode::LEFT, false),
+                WM_RBUTTONDOWN => sink.on_ll_mouse_button(ButtonCode::RIGHT, true),
+                WM_RBUTTONUP => sink.on_ll_mouse_button(ButtonCode::RIGHT, false),
+                WM_MBUTTONDOWN => sink.on_ll_mouse_button(ButtonCode::MIDDLE, true),
+                WM_MBUTTONUP => sink.on_ll_mouse_button(ButtonCode::MIDDLE, false),
+                WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                    let xbtn = ((ms.mouseData >> 16) & 0xFFFF) as u16;
+                    if let Some(btn) = xbutton_to_evdev(xbtn) {
+                        sink.on_ll_mouse_button(btn, msg == WM_XBUTTONDOWN)
+                    } else {
+                        sink.is_grabbed()
+                    }
+                }
+                WM_MOUSEWHEEL => {
+                    let delta = i32::from(((ms.mouseData >> 16) & 0xFFFF) as i16);
+                    sink.on_ll_mouse_wheel(delta, 0)
+                }
+                WM_MOUSEHWHEEL => {
+                    let delta = i32::from(((ms.mouseData >> 16) & 0xFFFF) as i16);
+                    sink.on_ll_mouse_wheel(0, delta)
+                }
+                _ => sink.is_grabbed(),
+            }
+        });
+        if suppress {
+            return 1;
         }
     }
     // SAFETY: Forward unhandled or unsuppressed hook events down the chain.

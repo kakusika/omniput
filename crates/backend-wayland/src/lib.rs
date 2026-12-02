@@ -45,20 +45,41 @@
 //!     `wl_pointer::axis_value120` over `axis_discrete` over continuous `axis`
 //!     within each `wl_pointer::frame`, inverting the vertical axis sign to
 //!     match [`omniput_proto::Event::Scroll`] (`+vertical` = up/away).
-//!   - *Re-trigger avoidance on release:* [`WaylandCaptureSession`] implements
-//!     [`omniput_backend::GrabRelease`]. On drop it nudges the unlock position
-//!     8px inward via `zwp_locked_pointer_v1::set_cursor_position_hint` before
-//!     destroying all grab objects, restores strip input regions, and arms
-//!     [`RetriggerGuard`] gated by a post-release `wl_display::sync` callback
-//!     plus a cooldown (`250 ms` default). If the compositor still leaves the
-//!     cursor on the 1px strip during that window, re-entry is latched until
-//!     `wl_pointer::leave` fires on that strip; if the cursor moved away, the
-//!     guard expires automatically after the cooldown.
+//!   - *Re-trigger avoidance and bidirectional cursor placement:*
+//!     [`WaylandCaptureSession`] implements [`omniput_backend::GrabRelease`] and
+//!     [`omniput_backend::CaptureSession::set_release_cursor_hint`]. On drop it
+//!     nudges the unlock position 8px inward via
+//!     `zwp_locked_pointer_v1::set_cursor_position_hint` (using the explicit
+//!     return `(edge, ratio)` hint if provided, else the original `last_hit`)
+//!     before destroying all grab objects, restores strip input regions, and
+//!     arms [`RetriggerGuard`] gated by a post-release `wl_display::sync`
+//!     callback plus a cooldown (`250 ms` default). If the compositor still
+//!     leaves the cursor on the 1px strip during that window, re-entry is
+//!     latched until `wl_pointer::leave` fires on that strip; if the cursor
+//!     moved away, the guard expires automatically after the cooldown.
+//!   - *Controlled mode edge watching:* When
+//!     [`omniput_backend::EdgeMonitor::set_controlled_mode`] enters
+//!     `Controlled { entry_edge }`, all outer-edge 1px strips stay active (not
+//!     suppressed) so `wl_pointer::enter` detects when the virtual-pointer-driven
+//!     cursor reaches an outer return/hand-off edge, while arming
+//!     [`RetriggerGuard`] on `entry_edge` (and on the last hit strip upon
+//!     returning to `Local`) to prevent flapping.
 //!
 //! - **Emit (`WaylandEmitBackend`):**
-//!   - Keeps one long-lived `zwlr_virtual_pointer_v1` and one long-lived
-//!     `zwp_virtual_keyboard_v1` across the entire session (never recreated per
-//!     event).
+//!   - Keeps one long-lived `zwlr_virtual_pointer_v1` (created via
+//!     `create_virtual_pointer(Some(&seat), ...)` without binding a single
+//!     output) and one long-lived `zwp_virtual_keyboard_v1` across the entire
+//!     session (never recreated per event).
+//!   - *Entry cursor placement (`place_cursor`):* Binds `wl_output` and
+//!     `zxdg_output_v1` to track every output's logical position and size.
+//!     Because an unbound `zwlr_virtual_pointer_v1` on Hyprland normalizes
+//!     `motion_absolute(time, x, y, x_extent, y_extent)` as `(x / x_extent, y / y_extent)`
+//!     across the **combined global bounding box** `[min_x, max_x) × [min_y, max_y)`
+//!     of all active outputs, [`math::virtual_pointer_edge_coords`] resolves the
+//!     target pixel along the specific outer edge segment of the multi-output
+//!     desktop and maps it into global bounding-box coordinates scaled by `256`
+//!     so placement stays inside the target output rather than landing in dead
+//!     bounding-box gaps.
 //!   - Mirrors the seat's `wl_keyboard::keymap` (with an `"us"` fallback if the
 //!     seat has no physical keyboard yet) and ignores identical keymap updates to
 //!     prevent compositor broadcast loops. Uses `xkbcommon` (`XkbTracker`) with

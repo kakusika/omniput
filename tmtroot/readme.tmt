@@ -34,6 +34,7 @@ Early workspace: shared protocol (`omniput.input.v1`, `omniput.net.v1`, `omniput
 ==[ CLI & Safety Options ]
 
 - `omniput daemon` starts the core daemon (`config.ctmt` is read-only; `state.ctmt` and `trust.ctmt` are managed by the core).
+- **Bidirectional screen-edge crossing**: Moving the cursor across a configured screen edge enters the neighboring PC on its opposite edge at the same relative ratio `[0, 1]`; moving to an outer edge on the controlled PC returns home (placing the local cursor at the matching ratio) or hands off to a third configured PC.
 - **Test-only safety option**: `omniput daemon --max-grab <seconds>` automatically releases any active input grab after `<seconds>` seconds. Use this during initial real-hardware testing.
 - **Emergency escape (Guard)**: While grabbed on any OS, holding `LeftShift + RightShift + Esc` releases the grab immediately before any remap stage runs.
 - **Hyprland local switching**: Unprivileged Wayland layer-shell does not observe keystrokes while focus is local, so bind local switching shortcuts in `hyprland.conf` to call `omniput go` / `omniput home`:

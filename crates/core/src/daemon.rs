@@ -11,7 +11,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use omniput_backend::{
-    CaptureBackend, Edge, EdgeMonitor, EmitBackend, ExitReason, IdleEvent, run_guarded,
+    CaptureBackend, ControlledState, Edge, EdgeMonitor, EmitBackend, ExitReason, GrabControl,
+    IdleEvent, run_guarded_with_release_hint,
 };
 use omniput_config::{
     GroupInfo, LayoutAdjacency, LayoutAxis, LayoutDirection, LayoutRelation, ManagedState,
@@ -19,8 +20,8 @@ use omniput_config::{
 };
 use omniput_net::discovery::DiscoveryEvent;
 use omniput_net::{
-    DisconnectKind, DiscoveredPeer, EvdevBitset, Fingerprint, MdnsDiscovery, NetConfig, NetError,
-    NetEvent, NetNode, PAIRING_WINDOW_DURATION, PairingFailure, PairingId, SendScratch,
+    DisconnectKind, DiscoveredPeer, EvdevBitset, Fingerprint, MdnsDiscovery, NetConfig, NetEdge,
+    NetError, NetEvent, NetNode, PAIRING_WINDOW_DURATION, PairingFailure, PairingId, SendScratch,
     ServiceAdvertisement, TrustStore, default_trust_store_path, derive_group_id,
 };
 use omniput_proto::ipc_wire::ipc::{
@@ -154,15 +155,20 @@ impl DaemonConfig {
     }
 }
 
+const ALL_OUTER_EDGES: [Edge; 4] = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom];
+
 enum CoreMsg {
     Net(NetEvent),
     Discovery(DiscoveryEvent),
     Ipc(IncomingRequest),
     CaptureFocusChanged { focus: FocusTarget, seq: u64 },
+    CaptureControlledReady { seq: u64 },
+    ControlledEdgeHit { edge: Edge, position: f64 },
     Shutdown,
 }
 
 enum EmitCmd {
+    PlaceCursor { edge: Edge, position: f64 },
     Input(Event),
     ReleaseAll,
     Shutdown,
@@ -201,6 +207,10 @@ impl CaptureRoutes {
 struct CaptureSharedState {
     desired_focus: FocusTarget,
     desired_seq: u64,
+    entry_hint: Option<(Edge, f64)>,
+    release_hint: Option<(Edge, f64)>,
+    controlled_seq: u64,
+    controlled_entry_edge: Option<Edge>,
     routes: CaptureRoutes,
     pending_client_ack: Option<(u64, u64, ClientHandle)>,
 }
@@ -208,6 +218,7 @@ struct CaptureSharedState {
 struct SharedCaptureCtrl {
     shutdown: AtomicBool,
     dirty: AtomicBool,
+    controlled: AtomicBool,
     state: Mutex<CaptureSharedState>,
 }
 
@@ -355,9 +366,14 @@ impl CoreDaemon {
         let capture_ctrl = Arc::new(SharedCaptureCtrl {
             shutdown: AtomicBool::new(false),
             dirty: AtomicBool::new(true),
+            controlled: AtomicBool::new(false),
             state: Mutex::new(CaptureSharedState {
                 desired_focus: FocusTarget::Local,
                 desired_seq: 0,
+                entry_hint: None,
+                release_hint: None,
+                controlled_seq: 0,
+                controlled_entry_edge: None,
                 routes: initial_routes,
                 pending_client_ack: None,
             }),
@@ -502,6 +518,10 @@ impl CoreDaemon {
                     current_focus: FocusTarget::Local,
                     focus_seq: 0,
                     active_remote_sender: None,
+                    controlled_by: None,
+                    controlled_seq: 0,
+                    pending_controlled_place: None,
+                    pending_controlled_inputs: Vec::new(),
                     subscribers: Vec::new(),
                     pending_go: HashMap::new(),
                     notices: Vec::new(),
@@ -623,6 +643,10 @@ struct ControlLoop {
     current_focus: FocusTarget,
     focus_seq: u64,
     active_remote_sender: Option<Fingerprint>,
+    controlled_by: Option<Fingerprint>,
+    controlled_seq: u64,
+    pending_controlled_place: Option<(u64, Edge, f64)>,
+    pending_controlled_inputs: Vec<Event>,
     subscribers: Vec<ClientHandle>,
     pending_go: HashMap<Fingerprint, (u64, ClientHandle)>,
     notices: Vec<GroupNotice>,
@@ -673,6 +697,26 @@ impl ControlLoop {
                         });
                     }
                 }
+                CoreMsg::CaptureControlledReady { seq } => {
+                    if let Some((expected_seq, edge, position)) = self.pending_controlled_place
+                        && seq == expected_seq
+                    {
+                        self.pending_controlled_place = None;
+                        let _ = self.emit_tx.send(EmitCmd::PlaceCursor { edge, position });
+                        for ev in self.pending_controlled_inputs.drain(..) {
+                            let _ = self.emit_tx.send(EmitCmd::Input(ev));
+                        }
+                    }
+                }
+                CoreMsg::ControlledEdgeHit { edge, position } => {
+                    if let Some(controller_fp) = self.controlled_by {
+                        let _ = self.net_node.send_edge_reached(
+                            &controller_fp,
+                            edge_to_net(edge),
+                            position,
+                        );
+                    }
+                }
             }
         }
     }
@@ -680,6 +724,10 @@ impl ControlLoop {
     fn handle_net_event(&mut self, ev: NetEvent) {
         match ev {
             NetEvent::InputReceived { peer, event } => {
+                if self.pending_controlled_place.is_some() && self.controlled_by == Some(peer) {
+                    self.pending_controlled_inputs.push(event);
+                    return;
+                }
                 if self.active_remote_sender != Some(peer) {
                     if self.active_remote_sender.is_some() {
                         let _ = self.emit_tx.send(EmitCmd::ReleaseAll);
@@ -742,6 +790,9 @@ impl ControlLoop {
                 if self.active_remote_sender == Some(peer) {
                     self.active_remote_sender = None;
                 }
+                if self.controlled_by == Some(peer) {
+                    self.exit_controlled_mode();
+                }
                 if matches!(&self.current_focus, FocusTarget::Remote { peer_fp, .. } if *peer_fp == peer)
                 {
                     self.request_capture_focus(FocusTarget::Local, None);
@@ -761,6 +812,9 @@ impl ControlLoop {
                 let _ = self.emit_tx.send(EmitCmd::ReleaseAll);
                 if self.active_remote_sender == Some(peer) {
                     self.active_remote_sender = None;
+                }
+                if self.controlled_by == Some(peer) {
+                    self.exit_controlled_mode();
                 }
                 if let Some((req_id, client)) = self.pending_go.remove(&peer) {
                     client.send_response(error_resp(req_id, &reason));
@@ -840,6 +894,26 @@ impl ControlLoop {
             }
             NetEvent::GroupStateSyncReceived { peer, sync } => {
                 self.handle_group_state_sync(peer, sync);
+            }
+            NetEvent::FocusEnterReceived {
+                peer,
+                seq: _,
+                exit_edge,
+                position,
+            } => {
+                self.enter_controlled_mode(peer, exit_edge.map(net_to_edge), position);
+            }
+            NetEvent::FocusLeaveReceived { peer } => {
+                if self.controlled_by == Some(peer) {
+                    self.exit_controlled_mode();
+                }
+            }
+            NetEvent::EdgeReachedReceived {
+                peer,
+                edge,
+                position,
+            } => {
+                self.handle_edge_reached(peer, net_to_edge(edge), position);
             }
         }
     }
@@ -941,6 +1015,13 @@ impl ControlLoop {
                 }
             }
             client_message::Kind::GoPeer(msg) => {
+                if self.controlled_by.is_some() {
+                    client.send_response(error_resp(
+                        req_id,
+                        "cannot start remote focus while controlled by another PC",
+                    ));
+                    return;
+                }
                 let target = msg.target.trim();
                 if target == self.local_name {
                     self.request_capture_focus(FocusTarget::Local, Some((req_id, client)));
@@ -1033,6 +1114,9 @@ impl ControlLoop {
                     }
                     self.pending_reconnects.remove(&peer.fingerprint);
                     self.pending_go.remove(&peer.fingerprint);
+                    if self.controlled_by == Some(peer.fingerprint) {
+                        self.exit_controlled_mode();
+                    }
                     if matches!(
                         &self.current_focus,
                         FocusTarget::Remote { peer_fp, .. } if *peer_fp == peer.fingerprint
@@ -1116,10 +1200,22 @@ impl ControlLoop {
     }
 
     fn request_capture_focus(&mut self, target: FocusTarget, ack: Option<(u64, ClientHandle)>) {
+        self.request_capture_focus_with_hints(target, None, None, ack);
+    }
+
+    fn request_capture_focus_with_hints(
+        &mut self,
+        target: FocusTarget,
+        entry_hint: Option<(Edge, f64)>,
+        release_hint: Option<(Edge, f64)>,
+        ack: Option<(u64, ClientHandle)>,
+    ) {
         let mut guard = self.capture_ctrl.state.lock().unwrap();
         guard.desired_seq += 1;
         let seq = guard.desired_seq;
         guard.desired_focus = target;
+        guard.entry_hint = entry_hint;
+        guard.release_hint = release_hint;
         if let Some((req_id, client)) = ack {
             if let Some((_, prev_req, prev_client)) = guard.pending_client_ack.take() {
                 prev_client
@@ -1129,6 +1225,96 @@ impl ControlLoop {
         }
         drop(guard);
         self.capture_ctrl.dirty.store(true, Ordering::Release);
+    }
+
+    fn enter_controlled_mode(&mut self, peer: Fingerprint, exit_edge: Option<Edge>, position: f64) {
+        if self.controlled_by.is_some_and(|p| p != peer)
+            || self.active_remote_sender.is_some_and(|p| p != peer)
+        {
+            let _ = self.emit_tx.send(EmitCmd::ReleaseAll);
+        }
+        self.controlled_by = Some(peer);
+        self.active_remote_sender = Some(peer);
+        self.pending_controlled_inputs.clear();
+
+        let entry_edge = exit_edge.map(Edge::opposite);
+        self.capture_ctrl.controlled.store(true, Ordering::Release);
+        {
+            let mut guard = self.capture_ctrl.state.lock().unwrap();
+            guard.desired_seq += 1;
+            guard.desired_focus = FocusTarget::Local;
+            guard.entry_hint = None;
+            guard.release_hint = None;
+            self.controlled_seq += 1;
+            guard.controlled_seq = self.controlled_seq;
+            guard.controlled_entry_edge = entry_edge;
+        }
+        self.capture_ctrl.dirty.store(true, Ordering::Release);
+
+        self.pending_controlled_place =
+            entry_edge.map(|edge| (self.controlled_seq, edge, position));
+    }
+
+    fn exit_controlled_mode(&mut self) {
+        self.controlled_by = None;
+        self.pending_controlled_place = None;
+        self.pending_controlled_inputs.clear();
+        self.active_remote_sender = None;
+        let _ = self.emit_tx.send(EmitCmd::ReleaseAll);
+
+        self.capture_ctrl.controlled.store(false, Ordering::Release);
+        {
+            let mut guard = self.capture_ctrl.state.lock().unwrap();
+            self.controlled_seq += 1;
+            guard.controlled_seq = self.controlled_seq;
+            guard.controlled_entry_edge = None;
+        }
+        self.capture_ctrl.dirty.store(true, Ordering::Release);
+    }
+
+    fn handle_edge_reached(&mut self, peer: Fingerprint, edge: Edge, position: f64) {
+        let FocusTarget::Remote { peer_fp, peer_name } = &self.current_focus else {
+            return;
+        };
+        if *peer_fp != peer {
+            return;
+        }
+        let dir = edge_to_dir(edge);
+        let Some(neighbor_name) = self
+            .managed_state
+            .neighbor_on(peer_name, dir)
+            .map(str::to_string)
+        else {
+            // Unlinked outer edge: ignore.
+            return;
+        };
+
+        if neighbor_name == self.local_name {
+            let return_edge = edge.opposite();
+            self.request_capture_focus_with_hints(
+                FocusTarget::Local,
+                None,
+                Some((return_edge, position)),
+                None,
+            );
+            return;
+        }
+
+        let Some(next_peer) = self.find_trusted_peer(&neighbor_name) else {
+            return;
+        };
+        if next_peer.fingerprint != peer && self.net_node.is_peer_connected(&next_peer.fingerprint)
+        {
+            self.request_capture_focus_with_hints(
+                FocusTarget::Remote {
+                    peer_fp: next_peer.fingerprint,
+                    peer_name: next_peer.name,
+                },
+                Some((edge, position)),
+                None,
+                None,
+            );
+        }
     }
 
     fn refresh_capture_routes(&self) {
@@ -1618,6 +1804,9 @@ impl ControlLoop {
                 let _ = self.net_node.remove_peer(&fp);
                 self.pending_reconnects.remove(&fp);
                 self.pending_go.remove(&fp);
+                if self.controlled_by == Some(fp) {
+                    self.exit_controlled_mode();
+                }
                 if matches!(
                     &self.current_focus,
                     FocusTarget::Remote { peer_fp, .. } if *peer_fp == fp
@@ -1812,6 +2001,9 @@ impl ControlLoop {
         });
 
         let _ = self.net_node.leave_group();
+        if self.controlled_by.is_some() {
+            self.exit_controlled_mode();
+        }
         self.managed_state = ManagedState::default();
         let _ = self.managed_state.save_atomic(&self.state_path);
         self.pending_reconnects.clear();
@@ -1963,11 +2155,15 @@ fn run_capture_thread<C, CF>(
     let mut routes;
     let mut last_seq;
     let mut desired_focus;
+    let mut initial_entry_hint: Option<(Edge, f64)> = None;
+    let mut last_controlled = false;
+    let mut last_controlled_seq;
     {
         let g = ctrl.state.lock().unwrap();
         routes = g.routes.clone();
         last_seq = g.desired_seq;
         desired_focus = g.desired_focus.clone();
+        last_controlled_seq = g.controlled_seq;
     }
     let mut last_monitored = routes.monitored_edges();
     let _ = backend.set_monitored_edges(&last_monitored);
@@ -1980,6 +2176,17 @@ fn run_capture_thread<C, CF>(
             if g.desired_seq != last_seq {
                 last_seq = g.desired_seq;
                 desired_focus = g.desired_focus.clone();
+                initial_entry_hint = g.entry_hint.take();
+            }
+            let next_controlled = ctrl.controlled.load(Ordering::Acquire);
+            let mut controlled_entry = None;
+            let mut ack_controlled_seq = None;
+            if g.controlled_seq != last_controlled_seq {
+                last_controlled_seq = g.controlled_seq;
+                controlled_entry = g.controlled_entry_edge.take();
+                if next_controlled {
+                    ack_controlled_seq = Some(last_controlled_seq);
+                }
             }
             if desired_focus == FocusTarget::Local
                 && let Some((ack_seq, req_id, client)) = g.pending_client_ack.take()
@@ -1991,50 +2198,88 @@ fn run_capture_thread<C, CF>(
                 }
             }
             drop(g);
-            let next_edges = routes.monitored_edges();
-            if next_edges != last_monitored {
-                last_monitored = next_edges;
-                let _ = backend.set_monitored_edges(&last_monitored);
+
+            if next_controlled {
+                if last_monitored != ALL_OUTER_EDGES {
+                    last_monitored = ALL_OUTER_EDGES.to_vec();
+                    let _ = backend.set_monitored_edges(&last_monitored);
+                }
+                if !last_controlled || ack_controlled_seq.is_some() {
+                    last_controlled = true;
+                    let _ = backend.set_controlled_mode(ControlledState::Controlled {
+                        entry_edge: controlled_entry,
+                    });
+                }
+                if let Some(c_seq) = ack_controlled_seq {
+                    let _ = core_tx.send(CoreMsg::CaptureControlledReady { seq: c_seq });
+                }
+            } else {
+                if last_controlled {
+                    last_controlled = false;
+                    let _ = backend.set_controlled_mode(ControlledState::Local);
+                }
+                let next_edges = routes.monitored_edges();
+                if next_edges != last_monitored {
+                    last_monitored = next_edges;
+                    let _ = backend.set_monitored_edges(&last_monitored);
+                }
             }
         }
 
-        let mut target_to_grab = match &desired_focus {
-            FocusTarget::Remote { peer_fp, peer_name } => Some((*peer_fp, peer_name.clone())),
-            FocusTarget::Local => None,
+        let is_controlled = ctrl.controlled.load(Ordering::Acquire);
+        let mut target_to_grab = if is_controlled {
+            None
+        } else {
+            match &desired_focus {
+                FocusTarget::Remote { peer_fp, peer_name } => Some((*peer_fp, peer_name.clone())),
+                FocusTarget::Local => None,
+            }
         };
 
         if target_to_grab.is_none() {
+            let mut hit_to_report: Option<(Edge, f64)> = None;
             let _ = backend.dispatch_idle(Some(idle_step), &mut |ev| {
                 if ctrl.shutdown.load(Ordering::Acquire) || ctrl.dirty.load(Ordering::Acquire) {
                     return ControlFlow::Break(());
                 }
                 match ev {
                     IdleEvent::EdgeHit(hit) => {
+                        if ctrl.controlled.load(Ordering::Acquire) {
+                            hit_to_report = Some((hit.edge, hit.position));
+                            return ControlFlow::Break(());
+                        }
                         if let Some(FocusTarget::Remote { peer_fp, peer_name }) =
                             routes.connected_neighbor_on(&routes.local_name, edge_to_dir(hit.edge))
                         {
                             target_to_grab = Some((peer_fp, peer_name));
+                            initial_entry_hint = Some((hit.edge, hit.position));
                             return ControlFlow::Break(());
                         }
                     }
                     IdleEvent::Key(key_ev) => {
-                        if let HotkeyOutcome::Consumed(Some(HotkeyAction::Switch(dir))) =
-                            hotkey.on_event(key_ev)
+                        if !ctrl.controlled.load(Ordering::Acquire)
+                            && let HotkeyOutcome::Consumed(Some(HotkeyAction::Switch(dir))) =
+                                hotkey.on_event(key_ev)
                             && let Some(FocusTarget::Remote { peer_fp, peer_name }) =
                                 routes.connected_neighbor_on(&routes.local_name, dir)
                         {
                             target_to_grab = Some((peer_fp, peer_name));
+                            initial_entry_hint = None;
                             return ControlFlow::Break(());
                         }
                     }
                 }
                 ControlFlow::Continue(())
             });
+            if let Some((edge, position)) = hit_to_report {
+                let _ = core_tx.send(CoreMsg::ControlledEdgeHit { edge, position });
+            }
         }
 
         let Some((initial_fp, initial_name)) = target_to_grab else {
             continue;
         };
+        let entry_hint = initial_entry_hint.take();
 
         // Ensure target peer is still connected before acquiring exclusive grab.
         if !routes.connected_fps.contains(&initial_fp) {
@@ -2056,6 +2301,7 @@ fn run_capture_thread<C, CF>(
             send_failed: bool,
             focus_gen: &'a mut u64,
             last_seq: &'a mut u64,
+            last_controlled_seq: u64,
             desired_focus: &'a mut FocusTarget,
             routes: &'a mut CaptureRoutes,
             last_monitored: &'a mut Vec<Edge>,
@@ -2074,6 +2320,7 @@ fn run_capture_thread<C, CF>(
                 core_tx: &mpsc::Sender<CoreMsg>,
                 new_fp: Fingerprint,
                 new_name: String,
+                entry_hint: Option<(Edge, f64)>,
             ) {
                 release_held_to_target(
                     net_node,
@@ -2083,8 +2330,14 @@ fn run_capture_thread<C, CF>(
                     self.sent_buttons,
                     self.scratch,
                 );
+                let _ = net_node.send_focus_leave(&self.active_fp);
                 self.active_fp = new_fp;
                 self.active_name = new_name;
+                let _ = net_node.send_focus_enter(
+                    &self.active_fp,
+                    entry_hint.map(|(e, _)| edge_to_net(e)),
+                    entry_hint.map_or(0.5, |(_, p)| p),
+                );
                 *self.focus_gen += 1;
                 let _ = core_tx.send(CoreMsg::CaptureFocusChanged {
                     focus: FocusTarget::Remote {
@@ -2110,6 +2363,12 @@ fn run_capture_thread<C, CF>(
             }
         }
 
+        let _ = net_node.send_focus_enter(
+            &initial_fp,
+            entry_hint.map(|(e, _)| edge_to_net(e)),
+            entry_hint.map_or(0.5, |(_, p)| p),
+        );
+
         let mut loop_state = GrabLoopState {
             active_fp: initial_fp,
             active_name: initial_name,
@@ -2117,6 +2376,7 @@ fn run_capture_thread<C, CF>(
             send_failed: false,
             focus_gen: &mut focus_gen,
             last_seq: &mut last_seq,
+            last_controlled_seq,
             desired_focus: &mut desired_focus,
             routes: &mut routes,
             last_monitored: &mut last_monitored,
@@ -2138,7 +2398,7 @@ fn run_capture_thread<C, CF>(
         let grab_res = if !pre_send_ok {
             Ok(ExitReason::Stopped)
         } else {
-            run_guarded(
+            run_guarded_with_release_hint(
                 &mut backend,
                 &mut guard,
                 |now| {
@@ -2170,12 +2430,12 @@ fn run_capture_thread<C, CF>(
                 },
                 |now| {
                     if ctrl.shutdown.load(Ordering::Acquire) {
-                        return ControlFlow::Break(());
+                        return GrabControl::Release;
                     }
                     if let Some(dl) = grab_deadline
                         && now >= dl
                     {
-                        return ControlFlow::Break(());
+                        return GrabControl::Release;
                     }
 
                     let mut st = loop_cell.borrow_mut();
@@ -2183,10 +2443,15 @@ fn run_capture_thread<C, CF>(
                         let mut g = ctrl.state.lock().unwrap();
                         *st.routes = g.routes.clone();
                         let seq_changed = g.desired_seq != *st.last_seq;
+                        let mut next_entry_hint = None;
+                        let mut release_hint = None;
                         if seq_changed {
                             *st.last_seq = g.desired_seq;
                             *st.desired_focus = g.desired_focus.clone();
+                            next_entry_hint = g.entry_hint.take();
+                            release_hint = g.release_hint.take();
                         }
+                        let controlled_changed = g.controlled_seq != st.last_controlled_seq;
                         if let Some((ack_seq, req_id, client)) = g.pending_client_ack.take() {
                             if ack_seq == *st.last_seq {
                                 client.send_response(ok_resp(req_id));
@@ -2196,18 +2461,37 @@ fn run_capture_thread<C, CF>(
                         }
                         drop(g);
 
-                        let next_edges = st.routes.monitored_edges();
-                        if next_edges != *st.last_monitored {
-                            *st.last_monitored = next_edges;
+                        if controlled_changed {
+                            ctrl.dirty.store(true, Ordering::Release);
+                        }
+
+                        if !ctrl.controlled.load(Ordering::Acquire) {
+                            let next_edges = st.routes.monitored_edges();
+                            if next_edges != *st.last_monitored {
+                                *st.last_monitored = next_edges;
+                            }
                         }
 
                         if seq_changed {
                             let desired = st.desired_focus.clone();
                             match desired {
-                                FocusTarget::Local => return ControlFlow::Break(()),
+                                FocusTarget::Local => {
+                                    return match release_hint {
+                                        Some((edge, position)) => {
+                                            GrabControl::ReleaseAt { edge, position }
+                                        }
+                                        None => GrabControl::Release,
+                                    };
+                                }
                                 FocusTarget::Remote { peer_fp, peer_name } => {
                                     if peer_fp != st.active_fp {
-                                        st.switch_target(&net_node, &core_tx, peer_fp, peer_name);
+                                        st.switch_target(
+                                            &net_node,
+                                            &core_tx,
+                                            peer_fp,
+                                            peer_name,
+                                            next_entry_hint,
+                                        );
                                     }
                                 }
                             }
@@ -2215,7 +2499,7 @@ fn run_capture_thread<C, CF>(
                     }
 
                     if !st.routes.connected_fps.contains(&st.active_fp) {
-                        return ControlFlow::Break(());
+                        return GrabControl::Release;
                     }
 
                     if let Some(dl) = st.source_chain.next_deadline()
@@ -2225,19 +2509,19 @@ fn run_capture_thread<C, CF>(
                         st.stage_cx.clear();
                         st.source_chain.on_tick(now, st.stage_cx);
                         if !st.forward_stage_output(&net_node) {
-                            return ControlFlow::Break(());
+                            return GrabControl::Release;
                         }
                     }
-                    ControlFlow::Continue(())
+                    GrabControl::Continue
                 },
                 |raw| {
                     if ctrl.shutdown.load(Ordering::Acquire) {
-                        return ControlFlow::Break(());
+                        return GrabControl::Release;
                     }
                     if let Some(dl) = grab_deadline
                         && Instant::now() >= dl
                     {
-                        return ControlFlow::Break(());
+                        return GrabControl::Release;
                     }
 
                     let mut st = loop_cell.borrow_mut();
@@ -2250,15 +2534,17 @@ fn run_capture_thread<C, CF>(
                         idx += 1;
                         match st.hotkey.on_event(ev) {
                             HotkeyOutcome::Consumed(Some(HotkeyAction::Home)) => {
-                                return ControlFlow::Break(());
+                                return GrabControl::Release;
                             }
                             HotkeyOutcome::Consumed(Some(HotkeyAction::Switch(dir))) => {
                                 match st.routes.connected_neighbor_on(&st.active_name, dir) {
-                                    Some(FocusTarget::Local) => return ControlFlow::Break(()),
+                                    Some(FocusTarget::Local) => return GrabControl::Release,
                                     Some(FocusTarget::Remote { peer_fp, peer_name })
                                         if peer_fp != st.active_fp =>
                                     {
-                                        st.switch_target(&net_node, &core_tx, peer_fp, peer_name);
+                                        st.switch_target(
+                                            &net_node, &core_tx, peer_fp, peer_name, None,
+                                        );
                                     }
                                     _ => {}
                                 }
@@ -2268,12 +2554,12 @@ fn run_capture_thread<C, CF>(
                                 track_sent_held(ev, st.sent_keys, st.sent_buttons);
                                 if net_node.send_input(&st.active_fp, ev, st.scratch).is_err() {
                                     st.send_failed = true;
-                                    return ControlFlow::Break(());
+                                    return GrabControl::Release;
                                 }
                             }
                         }
                     }
-                    ControlFlow::Continue(())
+                    GrabControl::Continue
                 },
             )
         };
@@ -2302,6 +2588,7 @@ fn run_capture_thread<C, CF>(
                 &mut sent_buttons,
                 &mut scratch,
             );
+            let _ = net_node.send_focus_leave(&active_fp);
         } else {
             sent_keys.clear();
             sent_buttons.clear();
@@ -2328,7 +2615,9 @@ fn run_capture_thread<C, CF>(
                 seq: focus_gen,
             });
         }
-        let _ = backend.set_monitored_edges(&last_monitored);
+        if !ctrl.controlled.load(Ordering::Acquire) {
+            let _ = backend.set_monitored_edges(&last_monitored);
+        }
     }
 
     // Flush any pending ack if shutting down.
@@ -2451,6 +2740,9 @@ fn run_emit_thread<E, EF>(
         };
 
         match cmd {
+            EmitCmd::PlaceCursor { edge, position } => {
+                let _ = emit.place_cursor(edge, position);
+            }
             EmitCmd::Input(ev) => {
                 stage_cx.clear();
                 target_chain.on_event(ev, &mut stage_cx);
@@ -2492,6 +2784,24 @@ const fn edge_to_dir(edge: Edge) -> LayoutDirection {
         Edge::Right => LayoutDirection::Right,
         Edge::Top => LayoutDirection::Up,
         Edge::Bottom => LayoutDirection::Down,
+    }
+}
+
+const fn edge_to_net(edge: Edge) -> NetEdge {
+    match edge {
+        Edge::Left => NetEdge::Left,
+        Edge::Right => NetEdge::Right,
+        Edge::Top => NetEdge::Top,
+        Edge::Bottom => NetEdge::Bottom,
+    }
+}
+
+const fn net_to_edge(edge: NetEdge) -> Edge {
+    match edge {
+        NetEdge::Left | NetEdge::Unspecified => Edge::Left,
+        NetEdge::Right => Edge::Right,
+        NetEdge::Top => Edge::Top,
+        NetEdge::Bottom => Edge::Bottom,
     }
 }
 

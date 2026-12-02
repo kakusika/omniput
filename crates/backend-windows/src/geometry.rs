@@ -151,10 +151,90 @@ pub fn inward_nudge_point(
         .iter()
         .copied()
         .find(|m| m.is_valid() && m.id == hit.output_id)?;
+    Some(inward_nudge_on_monitor(m, hit.edge, hit.position, nudge_px))
+}
+
+/// Computes an outer-edge placement point `(monitor_id, (x, y))` for `edge` at
+/// normalized `position` (`[0.0, 1.0]`) across `monitors` (physical coordinates
+/// for `SetCursorPos`).
+#[must_use]
+pub fn edge_placement_point(
+    monitors: &[MonitorRect],
+    edge: Edge,
+    position: f64,
+) -> Option<(u32, (i32, i32))> {
+    let m = pick_outer_monitor(monitors, edge)?;
+    Some((m.id, inward_nudge_on_monitor(m, edge, position, 0)))
+}
+
+/// Computes an inward-nudged return point `(monitor_id, (x, y))` for `edge` at
+/// normalized `position` (`[0.0, 1.0]`), preferring `preferred_monitor_id` if
+/// present and valid.
+#[must_use]
+pub fn inward_nudge_for_edge(
+    monitors: &[MonitorRect],
+    edge: Edge,
+    position: f64,
+    preferred_monitor_id: Option<u32>,
+    nudge_px: i32,
+) -> Option<(u32, (i32, i32))> {
+    let m = preferred_monitor_id
+        .and_then(|id| {
+            monitors
+                .iter()
+                .copied()
+                .find(|m| m.is_valid() && m.id == id)
+        })
+        .or_else(|| pick_outer_monitor(monitors, edge))?;
+    Some((m.id, inward_nudge_on_monitor(m, edge, position, nudge_px)))
+}
+
+fn pick_outer_monitor(monitors: &[MonitorRect], edge: Edge) -> Option<MonitorRect> {
+    let valid: Vec<MonitorRect> = monitors.iter().copied().filter(|m| m.is_valid()).collect();
+    if valid.is_empty() {
+        return None;
+    }
+
+    let mut candidates: Vec<MonitorRect> = valid
+        .iter()
+        .enumerate()
+        .filter(|&(idx, &m)| {
+            let (px, py) = match edge {
+                Edge::Left => (m.left, m.top + m.height() / 2),
+                Edge::Right => (m.right - 1, m.top + m.height() / 2),
+                Edge::Top => (m.left + m.width() / 2, m.top),
+                Edge::Bottom => (m.left + m.width() / 2, m.bottom - 1),
+            };
+            is_outer_edge_at(&valid, idx, edge, px, py)
+        })
+        .map(|(_, &m)| m)
+        .collect();
+
+    if candidates.is_empty() {
+        candidates = valid;
+    }
+
+    match edge {
+        Edge::Left => candidates
+            .into_iter()
+            .min_by_key(|m| (m.left, !m.is_primary, m.top)),
+        Edge::Right => candidates
+            .into_iter()
+            .max_by_key(|m| (m.right, m.is_primary, -m.top)),
+        Edge::Top => candidates
+            .into_iter()
+            .min_by_key(|m| (m.top, !m.is_primary, m.left)),
+        Edge::Bottom => candidates
+            .into_iter()
+            .max_by_key(|m| (m.bottom, m.is_primary, -m.left)),
+    }
+}
+
+fn inward_nudge_on_monitor(m: MonitorRect, edge: Edge, position: f64, nudge_px: i32) -> (i32, i32) {
     let w = m.width();
     let h = m.height();
-    let pos = if hit.position.is_finite() {
-        hit.position.clamp(0.0, 1.0)
+    let pos = if position.is_finite() {
+        position.clamp(0.0, 1.0)
     } else {
         0.5
     };
@@ -164,13 +244,13 @@ pub fn inward_nudge_point(
     let px_along_x = m.left + (pos * f64::from(w - 1)).round() as i32;
     let px_along_y = m.top + (pos * f64::from(h - 1)).round() as i32;
 
-    let (nx, ny) = match hit.edge {
+    let (nx, ny) = match edge {
         Edge::Left => (m.left + nudge_x, px_along_y),
         Edge::Right => (m.right - 1 - nudge_x, px_along_y),
         Edge::Top => (px_along_x, m.top + nudge_y),
         Edge::Bottom => (px_along_x, m.bottom - 1 - nudge_y),
     };
-    Some(m.clamp_point(nx, ny))
+    m.clamp_point(nx, ny)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,27 +259,43 @@ struct EdgeKey {
     edge: Edge,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgeTarget {
+    Any,
+    Edge(Edge),
+    MonitorEdge(EdgeKey),
+}
+
+impl EdgeTarget {
+    fn matches(self, key: EdgeKey) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Edge(edge) => key.edge == edge,
+            Self::MonitorEdge(k) => k == key,
+        }
+    }
+}
+
 /// Post-release re-trigger avoidance state machine (mirrors Wayland's
 /// `RetriggerGuard`).
 #[derive(Debug, Clone, Copy)]
 struct RetriggerGuard {
-    target: Option<EdgeKey>,
+    target: EdgeTarget,
     deadline: Instant,
     latched_until_leave: bool,
 }
 
 impl RetriggerGuard {
-    fn arm(target: Option<EdgeKey>, now: Instant, cooldown: Duration) -> Self {
+    fn arm(target: EdgeTarget, now: Instant, cooldown: Duration, latched: bool) -> Self {
         Self {
             target,
             deadline: now + cooldown,
-            latched_until_leave: false,
+            latched_until_leave: latched,
         }
     }
 
     fn should_suppress(&mut self, key: EdgeKey, now: Instant) -> bool {
-        let matches = self.target.is_none_or(|t| t == key);
-        if !matches {
+        if !self.target.matches(key) {
             return false;
         }
         if self.latched_until_leave {
@@ -213,8 +309,7 @@ impl RetriggerGuard {
     }
 
     fn on_leave(&mut self, key: EdgeKey) {
-        let matches = self.target.is_none_or(|t| t == key);
-        if matches && self.latched_until_leave {
+        if self.target.matches(key) && self.latched_until_leave {
             self.latched_until_leave = false;
         }
     }
@@ -276,12 +371,78 @@ impl EdgeTracker {
     /// Arms the post-release re-trigger guard and clears active-edge latch so
     /// leaving or staying on the edge behaves cleanly after release.
     pub fn arm_retrigger_guard(&mut self, hit: Option<EdgeHit>, now: Instant) {
-        let key = hit.map(|h| EdgeKey {
-            monitor_id: h.output_id,
-            edge: h.edge,
-        });
+        let target = match hit {
+            Some(h) => EdgeTarget::MonitorEdge(EdgeKey {
+                monitor_id: h.output_id,
+                edge: h.edge,
+            }),
+            None => EdgeTarget::Any,
+        };
         self.active_edge = None;
-        self.retrigger_guard = Some(RetriggerGuard::arm(key, now, self.retrigger_cooldown));
+        self.retrigger_guard = Some(RetriggerGuard::arm(
+            target,
+            now,
+            self.retrigger_cooldown,
+            false,
+        ));
+    }
+
+    /// Arms the post-release re-trigger guard for an explicit `(monitor_id, edge)`.
+    pub fn arm_retrigger_guard_for_edge(
+        &mut self,
+        monitor_id: Option<u32>,
+        edge: Edge,
+        now: Instant,
+    ) {
+        let target = match monitor_id {
+            Some(id) => EdgeTarget::MonitorEdge(EdgeKey {
+                monitor_id: id,
+                edge,
+            }),
+            None => EdgeTarget::Edge(edge),
+        };
+        self.active_edge = None;
+        self.retrigger_guard = Some(RetriggerGuard::arm(
+            target,
+            now,
+            self.retrigger_cooldown,
+            false,
+        ));
+    }
+
+    /// Prepares edge tracking when entering remote-controlled mode, arming
+    /// entry-edge hysteresis on `entry_edge` so placement never bounces back.
+    pub fn enter_controlled(&mut self, entry_edge: Option<Edge>, now: Instant) {
+        self.active_edge = None;
+        self.last_hit = None;
+        self.retrigger_guard = entry_edge.map(|edge| {
+            RetriggerGuard::arm(EdgeTarget::Edge(edge), now, self.retrigger_cooldown, false)
+        });
+    }
+
+    /// Transitions edge tracking back to local control, arming hysteresis on
+    /// the last controlled hit edge so returning home never starts a local grab.
+    pub fn exit_controlled(&mut self, now: Instant) {
+        if let Some(hit) = self.last_hit.take() {
+            let key = EdgeKey {
+                monitor_id: hit.output_id,
+                edge: hit.edge,
+            };
+            let latched = self.active_edge == Some(key);
+            self.active_edge = None;
+            self.retrigger_guard = Some(RetriggerGuard::arm(
+                EdgeTarget::MonitorEdge(key),
+                now,
+                self.retrigger_cooldown,
+                latched,
+            ));
+        } else if self
+            .retrigger_guard
+            .as_ref()
+            .is_some_and(|g| g.is_expired(now))
+        {
+            self.retrigger_guard = None;
+        }
     }
 
     /// Evaluates a pointer position `(x, y)` against `monitors`, returning an
@@ -495,5 +656,53 @@ mod tests {
         let mons = dual_monitors();
         assert_eq!(confinement_origin(&mons, 5000, 720), (4479, 720));
         assert_eq!(confinement_origin(&mons, -10, -5), (0, 0));
+    }
+
+    #[test]
+    fn controlled_entry_and_exit_hysteresis_and_edge_placement() {
+        let mons = dual_monitors();
+        let (id_l, pt_l) = edge_placement_point(&mons, Edge::Left, 0.5).unwrap();
+        assert_eq!(id_l, 1);
+        assert_eq!(pt_l, (0, 540));
+
+        let (id_r, pt_r) = edge_placement_point(&mons, Edge::Right, 0.5).unwrap();
+        assert_eq!(id_r, 2);
+        assert_eq!(pt_r, (4479, 720));
+
+        let mut tracker = EdgeTracker::new(Duration::from_millis(250));
+        tracker.set_monitored_edges(&[Edge::Left, Edge::Right, Edge::Top, Edge::Bottom]);
+        let t0 = Instant::now();
+
+        // Entering controlled on Left suppresses immediate bounce on Left, while allowing Right.
+        tracker.enter_controlled(Some(Edge::Left), t0);
+        assert_eq!(
+            tracker.on_pointer_move(&mons, 0, 540, t0 + Duration::from_millis(10)),
+            None
+        );
+        // Move inward, wait past cooldown, return to Left -> fires return hit.
+        assert_eq!(
+            tracker.on_pointer_move(&mons, 40, 540, t0 + Duration::from_millis(100)),
+            None
+        );
+        let ret_hit = tracker
+            .on_pointer_move(&mons, 0, 540, t0 + Duration::from_millis(300))
+            .expect("return edge hit after leaving and cooldown");
+        assert_eq!(ret_hit.edge, Edge::Left);
+
+        // Exiting controlled while cursor still rests on Left latches until leave.
+        tracker.exit_controlled(t0 + Duration::from_millis(305));
+        assert_eq!(
+            tracker.on_pointer_move(&mons, 0, 540, t0 + Duration::from_secs(2)),
+            None
+        );
+        assert_eq!(
+            tracker.on_pointer_move(&mons, 20, 540, t0 + Duration::from_secs(2)),
+            None
+        );
+        assert!(
+            tracker
+                .on_pointer_move(&mons, 0, 540, t0 + Duration::from_secs(2))
+                .is_some()
+        );
     }
 }

@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use omniput_config::{GroupInfo, TrustMode, TrustScope};
 use omniput_proto::net_wire::net::{
-    ControlPacket, Disconnect, DisconnectReason, GroupStateAck, GroupStateSync, HandshakePacket,
-    HandshakePattern, HandshakeReject, PairDecision, PairDecisionAck, PairMetadata, Ping, Pong,
+    ControlPacket, Disconnect, DisconnectReason, EdgeReached, EdgeReachedAck, FocusControlAck,
+    FocusEnter, FocusLeave, GroupStateAck, GroupStateSync, HandshakePacket, HandshakePattern,
+    HandshakeReject, NetEdge, PairDecision, PairDecisionAck, PairMetadata, Ping, Pong,
     RejectReason, control_packet,
 };
 use omniput_proto::wire::input::{Ack, HeldStateSnapshot, InputEvent, InputPacket, input_packet};
@@ -106,6 +107,22 @@ pub enum NetEvent {
         peer: Fingerprint,
         sync: GroupStateSync,
     },
+    /// Remote controller entered focus on this PC. When `exit_edge` is `Some`,
+    /// the local cursor should be placed on the opposite edge at `position` (`[0.0, 1.0]`).
+    FocusEnterReceived {
+        peer: Fingerprint,
+        seq: u64,
+        exit_edge: Option<NetEdge>,
+        position: f64,
+    },
+    /// Remote controller released focus on this PC.
+    FocusLeaveReceived { peer: Fingerprint },
+    /// Controlled peer reported reaching one of its outer edges at `position` (`[0.0, 1.0]`).
+    EdgeReachedReceived {
+        peer: Fingerprint,
+        edge: NetEdge,
+        position: f64,
+    },
     /// Peer went silent past `liveness_timeout`; caller should release all held
     /// keys and buttons immediately.
     PeerLivenessLost { peer: Fingerprint },
@@ -162,6 +179,8 @@ struct RxSession {
     reliable: ReliableReceiver,
     last_rx: Instant,
     liveness_lost_emitted: bool,
+    last_focus_seq: u64,
+    last_edge_seq: u64,
 }
 
 struct PendingControlSync {
@@ -170,11 +189,48 @@ struct PendingControlSync {
     last_sent: Instant,
 }
 
+#[derive(Clone, Copy)]
+enum PendingFocusKind {
+    Enter { exit_edge: NetEdge, position: f64 },
+    Leave,
+}
+
+impl PendingFocusKind {
+    fn to_control_kind(self, seq: u64) -> control_packet::Kind {
+        match self {
+            Self::Enter {
+                exit_edge,
+                position,
+            } => control_packet::Kind::FocusEnter(FocusEnter {
+                seq,
+                exit_edge: exit_edge as i32,
+                position,
+            }),
+            Self::Leave => control_packet::Kind::FocusLeave(FocusLeave { seq }),
+        }
+    }
+}
+
+struct PendingFocusControl {
+    seq: u64,
+    kind: PendingFocusKind,
+    last_sent: Instant,
+}
+
+struct PendingEdgeReached {
+    seq: u64,
+    edge: NetEdge,
+    position: f64,
+    last_sent: Instant,
+}
+
 struct PeerSlot {
     addr: SocketAddr,
     tx: Option<Arc<TxSession>>,
     rx: Option<RxSession>,
     pending_sync: Option<PendingControlSync>,
+    pending_focus: Option<PendingFocusControl>,
+    pending_edge_reached: Option<PendingEdgeReached>,
 }
 
 struct PendingKk {
@@ -247,6 +303,8 @@ struct SessionTable {
     next_pairing_id: u64,
     next_ping_seq: u64,
     next_sync_seq: u64,
+    next_focus_seq: u64,
+    next_edge_seq: u64,
 }
 
 impl SessionTable {
@@ -261,6 +319,8 @@ impl SessionTable {
             next_pairing_id: 1,
             next_ping_seq: 1,
             next_sync_seq: 1,
+            next_focus_seq: 1,
+            next_edge_seq: 1,
         }
     }
 
@@ -541,6 +601,136 @@ impl NetNode {
             slot.pending_sync = Some(PendingControlSync {
                 sync_seq,
                 sync,
+                last_sent: Instant::now(),
+            });
+            addr
+        };
+        self.inner.send_bytes(&wire_buf, addr);
+        self.inner.wake_timer();
+        Ok(())
+    }
+
+    /// Reliably notifies `peer_fp` over the Noise control channel that this PC
+    /// is taking input focus. When `exit_edge` is `Some`, `peer_fp` places its
+    /// cursor on the opposite edge at `position` (`[0.0, 1.0]`).
+    pub fn send_focus_enter(
+        &self,
+        peer_fp: &Fingerprint,
+        exit_edge: Option<NetEdge>,
+        position: f64,
+    ) -> Result<(), NetError> {
+        let edge = exit_edge.unwrap_or(NetEdge::Unspecified);
+        let pos = normalize_edge_ratio(position);
+        self.send_focus_control(
+            peer_fp,
+            PendingFocusKind::Enter {
+                exit_edge: edge,
+                position: pos,
+            },
+        )
+    }
+
+    /// Reliably notifies `peer_fp` over the Noise control channel that this PC
+    /// is releasing input focus.
+    pub fn send_focus_leave(&self, peer_fp: &Fingerprint) -> Result<(), NetError> {
+        self.send_focus_control(peer_fp, PendingFocusKind::Leave)
+    }
+
+    fn send_focus_control(
+        &self,
+        peer_fp: &Fingerprint,
+        kind: PendingFocusKind,
+    ) -> Result<(), NetError> {
+        let mut plain_buf = Vec::with_capacity(64);
+        let mut wire_buf = Vec::with_capacity(112);
+        let addr = {
+            let mut table = self.inner.sessions.lock().unwrap();
+            let seq = table.next_focus_seq;
+            table.next_focus_seq += 1;
+
+            let Some(slot) = table.peers.get_mut(peer_fp) else {
+                return Err(NetError::NotConnected(peer_fp.to_hex()));
+            };
+            let Some(tx) = slot.tx.as_ref() else {
+                return Err(NetError::NotConnected(peer_fp.to_hex()));
+            };
+            let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+            if ctr >= COUNTER_HARD_LIMIT {
+                return Err(NetError::CounterExhausted);
+            }
+            if !encode_control_frame_into(
+                kind.to_control_kind(seq),
+                tx.peer_sid,
+                ctr,
+                &tx.cipher,
+                &mut plain_buf,
+                &mut wire_buf,
+            ) {
+                return Err(NetError::InvalidFrame("failed to encode focus control"));
+            }
+            tx.last_tx_ms.store(self.inner.now_ms(), Ordering::Relaxed);
+            let addr = slot.addr;
+            slot.pending_focus = Some(PendingFocusControl {
+                seq,
+                kind,
+                last_sent: Instant::now(),
+            });
+            addr
+        };
+        self.inner.send_bytes(&wire_buf, addr);
+        self.inner.wake_timer();
+        Ok(())
+    }
+
+    /// Reliably reports to the controlling peer `controller_fp` that this
+    /// controlled PC's cursor reached `edge` at normalized `position` (`[0.0, 1.0]`).
+    pub fn send_edge_reached(
+        &self,
+        controller_fp: &Fingerprint,
+        edge: NetEdge,
+        position: f64,
+    ) -> Result<(), NetError> {
+        if edge == NetEdge::Unspecified {
+            return Err(NetError::InvalidFrame("EdgeReached requires a valid edge"));
+        }
+        let pos = normalize_edge_ratio(position);
+        let mut plain_buf = Vec::with_capacity(64);
+        let mut wire_buf = Vec::with_capacity(112);
+        let addr = {
+            let mut table = self.inner.sessions.lock().unwrap();
+            let seq = table.next_edge_seq;
+            table.next_edge_seq += 1;
+
+            let Some(slot) = table.peers.get_mut(controller_fp) else {
+                return Err(NetError::NotConnected(controller_fp.to_hex()));
+            };
+            let Some(tx) = slot.tx.as_ref() else {
+                return Err(NetError::NotConnected(controller_fp.to_hex()));
+            };
+            let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+            if ctr >= COUNTER_HARD_LIMIT {
+                return Err(NetError::CounterExhausted);
+            }
+            if !encode_control_frame_into(
+                control_packet::Kind::EdgeReached(EdgeReached {
+                    seq,
+                    edge: edge as i32,
+                    position: pos,
+                }),
+                tx.peer_sid,
+                ctr,
+                &tx.cipher,
+                &mut plain_buf,
+                &mut wire_buf,
+            ) {
+                return Err(NetError::InvalidFrame("failed to encode EdgeReached"));
+            }
+            tx.last_tx_ms.store(self.inner.now_ms(), Ordering::Relaxed);
+            let addr = slot.addr;
+            slot.pending_edge_reached = Some(PendingEdgeReached {
+                seq,
+                edge,
+                position: pos,
                 last_sent: Instant::now(),
             });
             addr
@@ -1714,6 +1904,8 @@ fn install_active_session(
         reliable: ReliableReceiver::new(),
         last_rx: now,
         liveness_lost_emitted: false,
+        last_focus_seq: 0,
+        last_edge_seq: 0,
     };
     table.sid_to_peer.insert(local_sid, peer_fp);
     table.peers.insert(
@@ -1723,6 +1915,8 @@ fn install_active_session(
             tx: Some(tx),
             rx: Some(rx),
             pending_sync: None,
+            pending_focus: None,
+            pending_edge_reached: None,
         },
     );
 }
@@ -2091,6 +2285,138 @@ fn handle_transport(
                             .is_some_and(|p| p.sync_seq == ack.sync_seq) =>
                     {
                         slot.pending_sync = None;
+                    }
+                    Some(control_packet::Kind::FocusEnter(enter)) => {
+                        let seq = enter.seq;
+                        let is_fresh = seq > rx.last_focus_seq;
+                        if is_fresh {
+                            rx.last_focus_seq = seq;
+                        }
+                        let mut ack_sent = false;
+                        if let Some(tx) = tx_opt {
+                            let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                            if ctr < COUNTER_HARD_LIMIT
+                                && encode_control_frame_into(
+                                    control_packet::Kind::FocusControlAck(FocusControlAck { seq }),
+                                    tx.peer_sid,
+                                    ctr,
+                                    &tx.cipher,
+                                    ack_plain_buf,
+                                    ack_wire_buf,
+                                )
+                            {
+                                ack_sent = true;
+                            }
+                        }
+                        drop(table);
+                        if ack_sent {
+                            inner.send_bytes(ack_wire_buf, src_addr);
+                        }
+                        if is_fresh {
+                            let exit_edge = match NetEdge::try_from(enter.exit_edge) {
+                                Ok(
+                                    e @ (NetEdge::Left
+                                    | NetEdge::Right
+                                    | NetEdge::Top
+                                    | NetEdge::Bottom),
+                                ) => Some(e),
+                                _ => None,
+                            };
+                            inner.emit(NetEvent::FocusEnterReceived {
+                                peer: peer_fp,
+                                seq,
+                                exit_edge,
+                                position: normalize_edge_ratio(enter.position),
+                            });
+                        }
+                    }
+                    Some(control_packet::Kind::FocusLeave(leave)) => {
+                        let seq = leave.seq;
+                        let is_fresh = seq > rx.last_focus_seq;
+                        if is_fresh {
+                            rx.last_focus_seq = seq;
+                            slot.pending_edge_reached = None;
+                        }
+                        let mut ack_sent = false;
+                        if let Some(tx) = tx_opt {
+                            let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                            if ctr < COUNTER_HARD_LIMIT
+                                && encode_control_frame_into(
+                                    control_packet::Kind::FocusControlAck(FocusControlAck { seq }),
+                                    tx.peer_sid,
+                                    ctr,
+                                    &tx.cipher,
+                                    ack_plain_buf,
+                                    ack_wire_buf,
+                                )
+                            {
+                                ack_sent = true;
+                            }
+                        }
+                        drop(table);
+                        if ack_sent {
+                            inner.send_bytes(ack_wire_buf, src_addr);
+                        }
+                        if is_fresh {
+                            inner.emit(NetEvent::FocusLeaveReceived { peer: peer_fp });
+                        }
+                    }
+                    Some(control_packet::Kind::FocusControlAck(ack))
+                        if slot
+                            .pending_focus
+                            .as_ref()
+                            .is_some_and(|p| p.seq == ack.seq) =>
+                    {
+                        slot.pending_focus = None;
+                    }
+                    Some(control_packet::Kind::EdgeReached(reached)) => {
+                        let seq = reached.seq;
+                        let is_fresh = seq > rx.last_edge_seq;
+                        if is_fresh {
+                            rx.last_edge_seq = seq;
+                        }
+                        let mut ack_sent = false;
+                        if let Some(tx) = tx_opt {
+                            let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                            if ctr < COUNTER_HARD_LIMIT
+                                && encode_control_frame_into(
+                                    control_packet::Kind::EdgeReachedAck(EdgeReachedAck { seq }),
+                                    tx.peer_sid,
+                                    ctr,
+                                    &tx.cipher,
+                                    ack_plain_buf,
+                                    ack_wire_buf,
+                                )
+                            {
+                                ack_sent = true;
+                            }
+                        }
+                        drop(table);
+                        if ack_sent {
+                            inner.send_bytes(ack_wire_buf, src_addr);
+                        }
+                        if is_fresh
+                            && let Ok(
+                                edge @ (NetEdge::Left
+                                | NetEdge::Right
+                                | NetEdge::Top
+                                | NetEdge::Bottom),
+                            ) = NetEdge::try_from(reached.edge)
+                        {
+                            inner.emit(NetEvent::EdgeReachedReceived {
+                                peer: peer_fp,
+                                edge,
+                                position: normalize_edge_ratio(reached.position),
+                            });
+                        }
+                    }
+                    Some(control_packet::Kind::EdgeReachedAck(ack))
+                        if slot
+                            .pending_edge_reached
+                            .as_ref()
+                            .is_some_and(|p| p.seq == ack.seq) =>
+                    {
+                        slot.pending_edge_reached = None;
                     }
                     _ => {}
                 }
@@ -2615,6 +2941,54 @@ fn timer_loop(inner: &NodeInner) {
                     }
                 }
 
+                // Retransmit unacknowledged FocusEnter / FocusLeave control messages.
+                if let Some(pending) = slot.pending_focus.as_mut()
+                    && now.saturating_duration_since(pending.last_sent)
+                        >= timing.reliable_retransmit_interval
+                {
+                    let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                    if ctr >= COUNTER_HARD_LIMIT {
+                        rekey_targets.push(Arc::clone(tx));
+                    } else if encode_control_frame_into(
+                        pending.kind.to_control_kind(pending.seq),
+                        tx.peer_sid,
+                        ctr,
+                        &tx.cipher,
+                        &mut plain_buf,
+                        &mut wire_buf,
+                    ) {
+                        pending.last_sent = now;
+                        tx.last_tx_ms.store(now_ms, Ordering::Relaxed);
+                        outbound.push((wire_buf.clone(), addr));
+                    }
+                }
+
+                // Retransmit unacknowledged EdgeReached control messages.
+                if let Some(pending) = slot.pending_edge_reached.as_mut()
+                    && now.saturating_duration_since(pending.last_sent)
+                        >= timing.reliable_retransmit_interval
+                {
+                    let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                    if ctr >= COUNTER_HARD_LIMIT {
+                        rekey_targets.push(Arc::clone(tx));
+                    } else if encode_control_frame_into(
+                        control_packet::Kind::EdgeReached(EdgeReached {
+                            seq: pending.seq,
+                            edge: pending.edge as i32,
+                            position: pending.position,
+                        }),
+                        tx.peer_sid,
+                        ctr,
+                        &tx.cipher,
+                        &mut plain_buf,
+                        &mut wire_buf,
+                    ) {
+                        pending.last_sent = now;
+                        tx.last_tx_ms.store(now_ms, Ordering::Relaxed);
+                        outbound.push((wire_buf.clone(), addr));
+                    }
+                }
+
                 // Keepalive Ping when idle
                 let last_tx_ms = tx.last_tx_ms.load(Ordering::Relaxed);
                 if now_ms.saturating_sub(last_tx_ms) >= timing.keepalive_interval.as_millis() as u64
@@ -2666,6 +3040,14 @@ fn timer_loop(inner: &NodeInner) {
         if !inner.shutdown.load(Ordering::Acquire) {
             let _ = inner.timer_wake_cv.wait_timeout(guard, step);
         }
+    }
+}
+
+fn normalize_edge_ratio(position: f64) -> f64 {
+    if position.is_finite() {
+        position.clamp(0.0, 1.0)
+    } else {
+        0.5
     }
 }
 
@@ -4108,6 +4490,131 @@ mod tests {
                 .peers
                 .get(&fp_b)
                 .is_some_and(|slot| slot.pending_sync.is_none())
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = t_ab.join();
+        let _ = t_ba.join();
+        node_a.shutdown();
+        node_b.shutdown();
+    }
+
+    #[test]
+    fn focus_control_and_edge_reached_retransmit_and_dedup_over_lossy_udp() {
+        let dir = TempDir::new("focus-ctrl-retrans");
+        let mut trust_a = TrustStore::load_or_create(dir.0.join("a.ctmt"), "node-a").unwrap();
+        let mut trust_b = TrustStore::load_or_create(dir.0.join("b.ctmt"), "node-b").unwrap();
+        trust_a.set_group(TrustMode::Pairwise, None);
+        trust_b.set_group(TrustMode::Pairwise, None);
+
+        let (mut node_a, rx_a) = NetNode::bind(fast_config("node-a"), trust_a).unwrap();
+        let (mut node_b, rx_b) = NetNode::bind(fast_config("node-b"), trust_b).unwrap();
+
+        let relay_a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let relay_b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let relay_a_addr = relay_a.local_addr().unwrap();
+        let b_addr = node_b.local_addr();
+        let drop_first_ctrl = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let a_slot = Arc::new(Mutex::new(None::<SocketAddr>));
+        let tx_to_b = relay_b.try_clone().unwrap();
+        let tx_to_a = relay_a.try_clone().unwrap();
+
+        let t_ab = {
+            let drop_first = Arc::clone(&drop_first_ctrl);
+            let stop = Arc::clone(&stop);
+            let a_slot = Arc::clone(&a_slot);
+            thread::spawn(move || {
+                relay_a
+                    .set_read_timeout(Some(Duration::from_millis(10)))
+                    .unwrap();
+                let mut buf = [0u8; 4096];
+                while !stop.load(Ordering::Acquire) {
+                    if let Ok((n, src)) = relay_a.recv_from(&mut buf) {
+                        *a_slot.lock().unwrap() = Some(src);
+                        let pkt = &buf[..n];
+                        if matches!(
+                            parse_datagram(pkt),
+                            Ok(DecodedDatagram::Transport(hdr)) if hdr.kind == PacketKind::Control
+                        ) && drop_first.swap(false, Ordering::AcqRel)
+                        {
+                            continue;
+                        }
+                        let _ = tx_to_b.send_to(pkt, b_addr);
+                    }
+                }
+            })
+        };
+        let t_ba = {
+            let stop = Arc::clone(&stop);
+            let a_slot = Arc::clone(&a_slot);
+            thread::spawn(move || {
+                relay_b
+                    .set_read_timeout(Some(Duration::from_millis(10)))
+                    .unwrap();
+                let mut buf = [0u8; 4096];
+                while !stop.load(Ordering::Acquire) {
+                    if let Ok((n, _)) = relay_b.recv_from(&mut buf)
+                        && let Some(a_addr) = *a_slot.lock().unwrap()
+                    {
+                        let _ = tx_to_a.send_to(&buf[..n], a_addr);
+                    }
+                }
+            })
+        };
+
+        pair_two_nodes(&node_a, &rx_a, &node_b, &rx_b, relay_a_addr);
+        let fp_a = node_a.local_fingerprint();
+        let fp_b = node_b.local_fingerprint();
+
+        drop_first_ctrl.store(true, Ordering::Release);
+        node_a
+            .send_focus_enter(&fp_b, Some(NetEdge::Right), 0.42)
+            .unwrap();
+        let ev = wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::FocusEnterReceived { .. })
+        });
+        assert!(matches!(
+            ev,
+            NetEvent::FocusEnterReceived {
+                peer,
+                exit_edge: Some(NetEdge::Right),
+                position,
+                ..
+            } if peer == fp_a && (position - 0.42).abs() < 1e-9
+        ));
+
+        node_b
+            .send_edge_reached(&fp_a, NetEdge::Left, 0.75)
+            .unwrap();
+        let ev = wait_for_event(&rx_a, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::EdgeReachedReceived { .. })
+        });
+        assert!(matches!(
+            ev,
+            NetEvent::EdgeReachedReceived {
+                peer,
+                edge: NetEdge::Left,
+                position,
+            } if peer == fp_b && (position - 0.75).abs() < 1e-9
+        ));
+
+        node_a.send_focus_leave(&fp_b).unwrap();
+        let ev = wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::FocusLeaveReceived { .. })
+        });
+        assert!(matches!(ev, NetEvent::FocusLeaveReceived { peer } if peer == fp_a));
+
+        thread::sleep(Duration::from_millis(60));
+        assert!(
+            node_a
+                .inner
+                .sessions
+                .lock()
+                .unwrap()
+                .peers
+                .get(&fp_b)
+                .is_some_and(|slot| slot.pending_focus.is_none())
         );
 
         stop.store(true, Ordering::Release);

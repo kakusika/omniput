@@ -158,5 +158,27 @@ mod tests {
         let mut decoded = net::ControlPacket::default();
         decode_control_into(&buf, &mut decoded).unwrap();
         assert_eq!(decoded, ctrl);
+
+        let enter = net::ControlPacket {
+            kind: Some(net::control_packet::Kind::FocusEnter(net::FocusEnter {
+                seq: 11,
+                exit_edge: net::NetEdge::Right as i32,
+                position: 0.375,
+            })),
+        };
+        encode_control_into(&enter, &mut buf).unwrap();
+        decode_control_into(&buf, &mut decoded).unwrap();
+        assert_eq!(decoded, enter);
+
+        let reached = net::ControlPacket {
+            kind: Some(net::control_packet::Kind::EdgeReached(net::EdgeReached {
+                seq: 4,
+                edge: net::NetEdge::Left as i32,
+                position: 0.625,
+            })),
+        };
+        encode_control_into(&reached, &mut buf).unwrap();
+        decode_control_into(&buf, &mut decoded).unwrap();
+        assert_eq!(decoded, reached);
     }
 }

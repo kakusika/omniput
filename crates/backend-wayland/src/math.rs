@@ -452,6 +452,208 @@ pub fn edge_position_ratio(
     (coord / f64::from(span)).clamp(0.0, 1.0)
 }
 
+/// Computes `(x, y, x_extent, y_extent)` for `zwlr_virtual_pointer_v1::motion_absolute`
+/// to place the virtual pointer on the outer `edge` at normalized `position`
+/// (`[0.0, 1.0]`) across Hyprland's multi-output logical bounding box.
+///
+/// When `outputs` has known logical geometries, `(x, y)` is resolved on the
+/// target outer edge segment in compositor global space and scaled against the
+/// combined desktop bounding box `[min_x, max_x) x [min_y, max_y)` using a
+/// `256` sub-pixel extent multiplier so the pointer lands inside the 1-pixel
+/// boundary of the target output rather than in dead bounding-box gaps.
+#[must_use]
+pub fn virtual_pointer_edge_coords(
+    outputs: &[OutputGeometry],
+    edge: Edge,
+    position: f64,
+) -> (u32, u32, u32, u32) {
+    const EXTENT_SCALE: u32 = 256;
+
+    let pos = if position.is_finite() {
+        position.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+
+    let valid: Vec<OutputGeometry> = outputs
+        .iter()
+        .copied()
+        .filter(|o| o.width > 0 && o.height > 0)
+        .collect();
+    if valid.is_empty() {
+        let extent = 10_000u32;
+        let along = (pos * f64::from(extent - 1)).round() as u32;
+        return match edge {
+            Edge::Left => (0, along, extent, extent),
+            Edge::Right => (extent - 1, along, extent, extent),
+            Edge::Top => (along, 0, extent, extent),
+            Edge::Bottom => (along, extent - 1, extent, extent),
+        };
+    }
+
+    // If compositor omitted positions, treat the first valid output as (0, 0).
+    let normalized_outputs: Vec<OutputGeometry> = if valid.iter().any(|o| o.position_known) {
+        valid.into_iter().filter(|o| o.position_known).collect()
+    } else {
+        let mut first = valid[0];
+        first.x = 0;
+        first.y = 0;
+        first.position_known = true;
+        vec![first]
+    };
+
+    let min_x = normalized_outputs.iter().map(|o| o.x).min().unwrap_or(0);
+    let min_y = normalized_outputs.iter().map(|o| o.y).min().unwrap_or(0);
+    let max_x = normalized_outputs
+        .iter()
+        .map(|o| o.x + o.width)
+        .max()
+        .unwrap_or(1);
+    let max_y = normalized_outputs
+        .iter()
+        .map(|o| o.y + o.height)
+        .max()
+        .unwrap_or(1);
+    let total_w = (max_x - min_x).max(1);
+    let total_h = (max_y - min_y).max(1);
+
+    let (lx, ly) =
+        target_outer_edge_point(&normalized_outputs, edge, pos, min_x, min_y, max_x, max_y);
+
+    let x_extent = (total_w as u32)
+        .saturating_mul(EXTENT_SCALE)
+        .max(EXTENT_SCALE);
+    let y_extent = (total_h as u32)
+        .saturating_mul(EXTENT_SCALE)
+        .max(EXTENT_SCALE);
+
+    let u = ((lx - f64::from(min_x)) / f64::from(total_w)).clamp(0.0, 1.0);
+    let v = ((ly - f64::from(min_y)) / f64::from(total_h)).clamp(0.0, 1.0);
+    let x = (u * f64::from(x_extent))
+        .round()
+        .clamp(0.0, f64::from(x_extent)) as u32;
+    let y = (v * f64::from(y_extent))
+        .round()
+        .clamp(0.0, f64::from(y_extent)) as u32;
+
+    (x, y, x_extent, y_extent)
+}
+
+fn target_outer_edge_point(
+    outputs: &[OutputGeometry],
+    edge: Edge,
+    pos: f64,
+    min_x: i32,
+    min_y: i32,
+    max_x: i32,
+    max_y: i32,
+) -> (f64, f64) {
+    let outer: Vec<OutputGeometry> = outputs
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| is_outer_edge(outputs, *idx, edge))
+        .map(|(_, &o)| o)
+        .collect();
+
+    if outer.is_empty() {
+        let w = (max_x - min_x).max(1);
+        let h = (max_y - min_y).max(1);
+        return match edge {
+            Edge::Left => (
+                f64::from(min_x) + 0.25,
+                f64::from(min_y) + 0.5 + pos * f64::from(h - 1),
+            ),
+            Edge::Right => (
+                f64::from(max_x) - 0.25,
+                f64::from(min_y) + 0.5 + pos * f64::from(h - 1),
+            ),
+            Edge::Top => (
+                f64::from(min_x) + 0.5 + pos * f64::from(w - 1),
+                f64::from(min_y) + 0.25,
+            ),
+            Edge::Bottom => (
+                f64::from(min_x) + 0.5 + pos * f64::from(w - 1),
+                f64::from(max_y) - 0.25,
+            ),
+        };
+    }
+
+    match edge {
+        Edge::Left => {
+            let extreme = outer.iter().map(|o| o.x).min().unwrap_or(min_x);
+            let (seg_start, seg_end) = merged_span_at(
+                outer
+                    .iter()
+                    .filter(|o| o.x == extreme)
+                    .map(|o| (o.y, o.y + o.height)),
+            );
+            let span = (seg_end - seg_start).max(1);
+            (
+                f64::from(extreme) + 0.25,
+                f64::from(seg_start) + 0.5 + pos * f64::from(span - 1),
+            )
+        }
+        Edge::Right => {
+            let extreme = outer.iter().map(|o| o.x + o.width).max().unwrap_or(max_x);
+            let (seg_start, seg_end) = merged_span_at(
+                outer
+                    .iter()
+                    .filter(|o| o.x + o.width == extreme)
+                    .map(|o| (o.y, o.y + o.height)),
+            );
+            let span = (seg_end - seg_start).max(1);
+            (
+                f64::from(extreme) - 0.25,
+                f64::from(seg_start) + 0.5 + pos * f64::from(span - 1),
+            )
+        }
+        Edge::Top => {
+            let extreme = outer.iter().map(|o| o.y).min().unwrap_or(min_y);
+            let (seg_start, seg_end) = merged_span_at(
+                outer
+                    .iter()
+                    .filter(|o| o.y == extreme)
+                    .map(|o| (o.x, o.x + o.width)),
+            );
+            let span = (seg_end - seg_start).max(1);
+            (
+                f64::from(seg_start) + 0.5 + pos * f64::from(span - 1),
+                f64::from(extreme) + 0.25,
+            )
+        }
+        Edge::Bottom => {
+            let extreme = outer.iter().map(|o| o.y + o.height).max().unwrap_or(max_y);
+            let (seg_start, seg_end) = merged_span_at(
+                outer
+                    .iter()
+                    .filter(|o| o.y + o.height == extreme)
+                    .map(|o| (o.x, o.x + o.width)),
+            );
+            let span = (seg_end - seg_start).max(1);
+            (
+                f64::from(seg_start) + 0.5 + pos * f64::from(span - 1),
+                f64::from(extreme) - 0.25,
+            )
+        }
+    }
+}
+
+fn merged_span_at(spans: impl Iterator<Item = (i32, i32)>) -> (i32, i32) {
+    let mut list: Vec<(i32, i32)> = spans.collect();
+    list.sort_unstable();
+    let Some(&(cur_start, mut cur_end)) = list.first() else {
+        return (0, 1);
+    };
+    for &(s, e) in &list[1..] {
+        if s <= cur_end + 1 {
+            cur_end = cur_end.max(e);
+        } else {
+            break;
+        }
+    }
+    (cur_start, cur_end)
+}
+
 /// Computes an unlock cursor-position hint nudged inward from `edge` by
 /// `nudge_px` logical pixels inside a fullscreen surface of `(width, height)`.
 #[must_use]
@@ -626,5 +828,64 @@ mod tests {
         let (hx, hy) = inward_cursor_hint(Edge::Right, 0.5, 1920, 1080, 8.0);
         assert!(hx < 1918.0 && hx > 1900.0);
         assert!((hy - 539.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn virtual_pointer_edge_coords_maps_single_and_multi_output_correctly() {
+        let single = [OutputGeometry {
+            id: 1,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            position_known: true,
+        }];
+        let (x, y, xe, ye) = virtual_pointer_edge_coords(&single, Edge::Left, 0.5);
+        assert_eq!(xe, 1920 * 256);
+        assert_eq!(ye, 1080 * 256);
+        // Logical x sits inside pixel 0 ([0, 1)), logical y near 540.0.
+        let lx = (f64::from(x) / f64::from(xe)) * 1920.0;
+        let ly = (f64::from(y) / f64::from(ye)) * 1080.0;
+        assert!(
+            (0.0..1.0).contains(&lx),
+            "expected left edge pixel, got {lx}"
+        );
+        assert!((ly - 540.0).abs() < 1.0, "expected y ~ 540, got {ly}");
+
+        // Heterogeneous dual-monitor setup: Mon1 (0,0,1920,1080) + Mon2 (1920,0,2560,1440).
+        let dual = [
+            OutputGeometry {
+                id: 1,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                position_known: true,
+            },
+            OutputGeometry {
+                id: 2,
+                x: 1920,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                position_known: true,
+            },
+        ];
+        // Bottom edge exists only on Mon2 ([1920, 4480) at y = 1439); ratio 0.5 -> x = 3200.
+        let (bx, by, bxe, bye) = virtual_pointer_edge_coords(&dual, Edge::Bottom, 0.5);
+        let blx = (f64::from(bx) / f64::from(bxe)) * 4480.0;
+        let bly = (f64::from(by) / f64::from(bye)) * 1440.0;
+        assert!((blx - 3200.0).abs() < 1.5, "expected x ~ 3200, got {blx}");
+        assert!(
+            (1439.0..1440.0).contains(&bly),
+            "expected bottom pixel of Mon2, got {bly}"
+        );
+
+        // Left edge exists on Mon1 ([0, 1080) at x = 0); ratio 0.5 -> y = 540 (not 720!).
+        let (lx_i, ly_i, lxe, lye) = virtual_pointer_edge_coords(&dual, Edge::Left, 0.5);
+        let llx = (f64::from(lx_i) / f64::from(lxe)) * 4480.0;
+        let lly = (f64::from(ly_i) / f64::from(lye)) * 1440.0;
+        assert!((0.0..1.0).contains(&llx));
+        assert!((lly - 540.0).abs() < 1.0, "expected y ~ 540, got {lly}");
     }
 }

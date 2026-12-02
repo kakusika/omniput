@@ -14,17 +14,25 @@
 //!   - *Capture thread* (`omniput-core-capture`): constructs and owns the `!Send`
 //!     `CaptureBackend + EdgeMonitor`, runs [`EmergencyHomeGuard`]
 //!     (`LeftShift + RightShift + Esc`) strictly before `source_chain` via
-//!     [`omniput_backend::run_guarded`], matches focus hotkeys via
-//!     [`HotkeyDetector`], and calls [`omniput_net::NetNode::send_input`] using
-//!     preallocated [`omniput_net::SendScratch`] buffers without per-event heap
-//!     allocation or network blocking.
+//!     [`omniput_backend::run_guarded_with_release_hint`], matches focus hotkeys
+//!     via [`HotkeyDetector`], sends `FocusEnter` / `FocusLeave` over the
+//!     control plane on focus transitions, forwards `ControlledEdgeHit` while
+//!     remotely controlled (never starting a local capture while controlled),
+//!     and calls [`omniput_net::NetNode::send_input`] using preallocated
+//!     [`omniput_net::SendScratch`] buffers without per-event heap allocation
+//!     or network blocking.
 //!   - *Emit thread* (`omniput-core-emit`): constructs and owns the `!Send`
-//!     `EmitBackend`, applies `target_chain`, and calls `release_all()` on peer
-//!     liveness loss, peer disconnect, focus transitions, and any emit error
-//!     (the MVP policy for Windows UIPI).
-//!   - *Control thread* (`omniput-core-control`): multiplexes `NetEvent`,
-//!     `DiscoveryEvent`, capture focus changes, and `omniput_ipc::IncomingRequest`
-//!     over a single `mpsc` channel without polling.
+//!     `EmitBackend`, places the local cursor on the opposite entry edge via
+//!     [`omniput_backend::EmitBackend::place_cursor`] upon `FocusEnter`, applies
+//!     `target_chain`, and calls `release_all()` on peer liveness loss, peer
+//!     disconnect, focus transitions, and any emit error (the MVP policy for
+//!     Windows UIPI).
+//!   - *Control thread* (`omniput-core-control`): multiplexes `NetEvent`
+//!     (including `FocusEnterReceived`, `FocusLeaveReceived`, and
+//!     `EdgeReachedReceived` routing for return-to-self vs. third-PC hand-off),
+//!     `DiscoveryEvent`, capture focus/edge events, and
+//!     `omniput_ipc::IncomingRequest` over a single `mpsc` channel without
+//!     polling.
 //!   - *IPC server* (`omniput_ipc::IpcServer`): serves length-prefixed
 //!     `omniput.ipc.v1` frames over a user-only Unix domain socket (`0o700` dir,
 //!     `0o600` socket) or a Windows named pipe protected by a current-user SID

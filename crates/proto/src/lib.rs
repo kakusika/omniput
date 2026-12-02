@@ -17,9 +17,11 @@
 //!   sequenced key/button events, acknowledgements, and periodic held-state
 //!   snapshots.
 //! - [`net_wire`] contains `prost`-generated network handshake and
-//!   control-plane messages from `proto/net.proto` (`omniput.net.v1`), kept
-//!   strictly separate from `omniput.input.v1` so the input hot path can be
-//!   swapped to a fixed binary layout later without disturbing control messages.
+//!   control-plane messages from `proto/net.proto` (`omniput.net.v1`),
+//!   including screen-edge focus-crossing notifications (`FocusEnter`,
+//!   `FocusLeave`, `EdgeReached`, and their acknowledgements), kept strictly
+//!   separate from `omniput.input.v1` so the input hot path can be swapped to
+//!   a fixed binary layout later without disturbing control messages.
 //! - [`ipc_wire`] contains `prost`-generated local IPC messages from
 //!   `proto/ipc.proto` (`omniput.ipc.v1`). Length-prefixed framing and
 //!   transports live in `omniput-ipc`.

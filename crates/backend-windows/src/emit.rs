@@ -3,10 +3,11 @@
 
 use std::cell::Cell;
 
-use omniput_backend::EmitBackend;
+use omniput_backend::{Edge, EmitBackend};
 use omniput_proto::{ButtonCode, Event, KeyCode, KeyState};
 
 use crate::error::WindowsError;
+use crate::geometry::{MonitorRect, edge_placement_point};
 use crate::scancode::{EmitKey, evdev_to_emit_key, evdev_to_win_button};
 use crate::state::EvdevBitset;
 use crate::sys::{self, InputCmd, MAX_SEND_INPUT_BATCH};
@@ -18,6 +19,7 @@ use crate::sys::{self, InputCmd, MAX_SEND_INPUT_BATCH};
 /// [`EmitBackend::release_all`] cleanly releases all pressed inputs on focus
 /// loss, timeout, or drop.
 pub struct WindowsEmitBackend {
+    monitors: Vec<MonitorRect>,
     held_keys: EvdevBitset,
     held_buttons: EvdevBitset,
     _not_send: std::marker::PhantomData<Cell<()>>,
@@ -27,7 +29,10 @@ impl WindowsEmitBackend {
     /// Initializes a synchronous Windows input emitter.
     pub fn connect() -> Result<Self, WindowsError> {
         sys::enable_per_monitor_dpi();
+        let mut monitors = Vec::with_capacity(8);
+        sys::enumerate_monitors(&mut monitors)?;
         Ok(Self {
+            monitors,
             held_keys: EvdevBitset::new(),
             held_buttons: EvdevBitset::new(),
             _not_send: std::marker::PhantomData,
@@ -50,6 +55,14 @@ impl Drop for WindowsEmitBackend {
 
 impl EmitBackend for WindowsEmitBackend {
     type Error = WindowsError;
+
+    fn place_cursor(&mut self, edge: Edge, position: f64) -> Result<(), Self::Error> {
+        sys::enumerate_monitors(&mut self.monitors)?;
+        if let Some((_, (x, y))) = edge_placement_point(&self.monitors, edge, position) {
+            sys::set_cursor_pos(x, y)?;
+        }
+        Ok(())
+    }
 
     fn emit(&mut self, event: Event) -> Result<(), Self::Error> {
         match event {

@@ -129,6 +129,8 @@ impl CaptureSession for FakeCaptureSession {
             }
         }
     }
+
+    fn set_release_cursor_hint(&mut self, _edge: Edge, _position: f64) {}
 }
 
 impl CaptureBackend for FakeCaptureBackend {
@@ -152,6 +154,13 @@ impl EdgeMonitor for FakeCaptureBackend {
     type Error = FakeError;
 
     fn set_monitored_edges(&mut self, _edges: &[Edge]) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn set_controlled_mode(
+        &mut self,
+        _state: omniput_backend::ControlledState,
+    ) -> Result<(), Self::Error> {
         Ok(())
     }
 
@@ -231,6 +240,10 @@ struct FakeEmitBackend {
 
 impl EmitBackend for FakeEmitBackend {
     type Error = FakeError;
+
+    fn place_cursor(&mut self, _edge: Edge, _position: f64) -> Result<(), Self::Error> {
+        Ok(())
+    }
 
     fn emit(&mut self, event: Event) -> Result<(), Self::Error> {
         self.shared.emitted.lock().unwrap().push(event);

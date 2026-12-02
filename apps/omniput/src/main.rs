@@ -834,6 +834,7 @@ mod tests {
             }
             Ok(ControlFlow::Continue(()))
         }
+        fn set_release_cursor_hint(&mut self, _edge: Edge, _position: f64) {}
     }
     impl CaptureBackend for IdleCap {
         type Error = DummyErr;
@@ -845,6 +846,12 @@ mod tests {
     impl EdgeMonitor for IdleCap {
         type Error = DummyErr;
         fn set_monitored_edges(&mut self, _edges: &[Edge]) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn set_controlled_mode(
+            &mut self,
+            _state: omniput_backend::ControlledState,
+        ) -> Result<(), Self::Error> {
             Ok(())
         }
         fn dispatch_edges(
@@ -862,6 +869,9 @@ mod tests {
     struct IdleEmit(std::marker::PhantomData<Cell<()>>);
     impl EmitBackend for IdleEmit {
         type Error = DummyErr;
+        fn place_cursor(&mut self, _edge: Edge, _position: f64) -> Result<(), Self::Error> {
+            Ok(())
+        }
         fn emit(&mut self, _event: Event) -> Result<(), Self::Error> {
             Ok(())
         }

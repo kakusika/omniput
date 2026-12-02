@@ -61,6 +61,11 @@ message ControlPacket {
     RekeyRequest rekey_request = 6;
     GroupStateSync state_sync = 7;
     GroupStateAck state_sync_ack = 8;
+    FocusEnter focus_enter = 9;
+    FocusLeave focus_leave = 10;
+    FocusControlAck focus_control_ack = 11;
+    EdgeReached edge_reached = 12;
+    EdgeReachedAck edge_reached_ack = 13;
   }
 }
 
@@ -143,4 +148,45 @@ message GroupStateSync {
 
 message GroupStateAck {
   uint64 sync_seq = 1;
+}
+
+// Screen edge identifier used in control-plane focus-crossing messages.
+enum NetEdge {
+  NET_EDGE_UNSPECIFIED = 0;
+  NET_EDGE_LEFT = 1;
+  NET_EDGE_RIGHT = 2;
+  NET_EDGE_TOP = 3;
+  NET_EDGE_BOTTOM = 4;
+}
+
+// Sent by the controlling PC to place the controlled PC into remote-controlled
+// mode and (when `exit_edge` is specified) position its cursor on the opposite
+// edge at `position` in `[0.0, 1.0]`.
+message FocusEnter {
+  uint64 seq = 1;
+  NetEdge exit_edge = 2;
+  double position = 3;
+}
+
+// Sent by the controlling PC when releasing control of the remote PC.
+message FocusLeave {
+  uint64 seq = 1;
+}
+
+// Acknowledges receipt of a `FocusEnter` or `FocusLeave` message.
+message FocusControlAck {
+  uint64 seq = 1;
+}
+
+// Sent by the controlled PC when its cursor reaches one of its own outer edges
+// at `position` in `[0.0, 1.0]` along that edge.
+message EdgeReached {
+  uint64 seq = 1;
+  NetEdge edge = 2;
+  double position = 3;
+}
+
+// Acknowledges receipt of an `EdgeReached` message.
+message EdgeReachedAck {
+  uint64 seq = 1;
 }

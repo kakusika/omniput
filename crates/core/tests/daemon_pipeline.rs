@@ -10,8 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use omniput_backend::{
-    CaptureBackend, CaptureSession, Edge, EdgeHit, EdgeMonitor, EmitBackend, GrabGuard,
-    GrabRelease, IdleEvent,
+    CaptureBackend, CaptureSession, ControlledState, Edge, EdgeHit, EdgeMonitor, EmitBackend,
+    GrabGuard, GrabRelease, IdleEvent,
 };
 use omniput_config::{MANAGED_STATE_HEADER, parse_managed_state};
 use omniput_core::{CoreDaemon, DaemonConfig};
@@ -50,11 +50,144 @@ impl Drop for TempDir {
 #[error("{0}")]
 struct FakeError(String);
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PlacementRecord {
+    edge: Edge,
+    position: f64,
+    x: i32,
+    y: i32,
+    is_release: bool,
+}
+
+struct FakeScreen {
+    width: i32,
+    height: i32,
+    cooldown: Duration,
+    cursor: Mutex<(i32, i32)>,
+    placements: Mutex<Vec<PlacementRecord>>,
+    active_edge: Mutex<Option<Edge>>,
+    retrigger_guard: Mutex<Option<(Option<Edge>, Instant, bool)>>,
+}
+
+impl FakeScreen {
+    fn new(width: i32, height: i32) -> Arc<Self> {
+        Arc::new(Self {
+            width,
+            height,
+            cooldown: Duration::from_millis(120),
+            cursor: Mutex::new((width / 2, height / 2)),
+            placements: Mutex::new(Vec::new()),
+            active_edge: Mutex::new(None),
+            retrigger_guard: Mutex::new(None),
+        })
+    }
+
+    fn cursor(&self) -> (i32, i32) {
+        *self.cursor.lock().unwrap()
+    }
+
+    fn wait_placement_count(&self, min_count: usize, timeout: Duration) -> PlacementRecord {
+        let deadline = Instant::now() + timeout;
+        loop {
+            {
+                let list = self.placements.lock().unwrap();
+                if list.len() >= min_count {
+                    return *list.last().unwrap();
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for placement count >= {min_count}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn edge_point(&self, edge: Edge, position: f64, nudge: i32) -> (i32, i32) {
+        let pos = if position.is_finite() {
+            position.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let px_x = (pos * f64::from((self.width - 1).max(0))).round() as i32;
+        let px_y = (pos * f64::from((self.height - 1).max(0))).round() as i32;
+        match edge {
+            Edge::Left => (nudge.min(self.width - 1), px_y),
+            Edge::Right => ((self.width - 1 - nudge).max(0), px_y),
+            Edge::Top => (px_x, nudge.min(self.height - 1)),
+            Edge::Bottom => (px_x, (self.height - 1 - nudge).max(0)),
+        }
+    }
+
+    fn arm_guard(&self, edge: Option<Edge>, latched: bool) {
+        *self.active_edge.lock().unwrap() = None;
+        *self.retrigger_guard.lock().unwrap() =
+            Some((edge, Instant::now() + self.cooldown, latched));
+    }
+
+    fn eval_cursor_move(&self, x: i32, y: i32, cap: &FakeCaptureState) {
+        let now = Instant::now();
+        let monitored = cap.monitored_edges.lock().unwrap().clone();
+        let candidate = [
+            (Edge::Left, x <= 0),
+            (Edge::Right, x >= self.width - 1),
+            (Edge::Top, y <= 0),
+            (Edge::Bottom, y >= self.height - 1),
+        ]
+        .into_iter()
+        .find(|&(e, touching)| touching && monitored.contains(&e))
+        .map(|(e, _)| e);
+
+        let mut active = self.active_edge.lock().unwrap();
+        let mut guard = self.retrigger_guard.lock().unwrap();
+        if let Some(prev) = *active {
+            if candidate == Some(prev) {
+                return;
+            }
+            *active = None;
+            if let Some((target, dl, latched)) = guard.as_mut()
+                && target.is_none_or(|t| t == prev)
+            {
+                *latched = false;
+                if now >= *dl {
+                    *guard = None;
+                }
+            }
+        }
+
+        let Some(edge) = candidate else {
+            return;
+        };
+        *active = Some(edge);
+
+        if let Some((target, dl, latched)) = guard.as_mut()
+            && target.is_none_or(|t| t == edge)
+        {
+            if *latched || now < *dl {
+                *latched = true;
+                return;
+            }
+            *guard = None;
+        }
+
+        let pos = match edge {
+            Edge::Left | Edge::Right => f64::from(y) / f64::from((self.height - 1).max(1)),
+            Edge::Top | Edge::Bottom => f64::from(x) / f64::from((self.width - 1).max(1)),
+        };
+        cap.push_idle(IdleEvent::EdgeHit(EdgeHit {
+            edge,
+            position: pos,
+            output_id: 1,
+        }));
+    }
+}
+
 struct FakeCaptureState {
     idle_queue: Mutex<VecDeque<IdleEvent>>,
     raw_queue: Mutex<VecDeque<Event>>,
     wake: Condvar,
     grabbed: AtomicBool,
+    controlled: AtomicBool,
     grab_count: AtomicUsize,
     release_count: AtomicUsize,
     monitored_edges: Mutex<Vec<Edge>>,
@@ -67,6 +200,7 @@ impl FakeCaptureState {
             raw_queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
             grabbed: AtomicBool::new(false),
+            controlled: AtomicBool::new(false),
             grab_count: AtomicUsize::new(0),
             release_count: AtomicUsize::new(0),
             monitored_edges: Mutex::new(Vec::new()),
@@ -87,12 +221,27 @@ impl FakeCaptureState {
         self.grabbed.load(Ordering::Acquire)
     }
 
+    fn is_controlled(&self) -> bool {
+        self.controlled.load(Ordering::Acquire)
+    }
+
     fn wait_grabbed(&self, expected: bool, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         while self.is_grabbed() != expected {
             assert!(
                 Instant::now() < deadline,
                 "timed out waiting for grabbed={expected}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_controlled(&self, expected: bool, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while self.is_controlled() != expected {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for controlled={expected}"
             );
             thread::sleep(Duration::from_millis(5));
         }
@@ -115,11 +264,14 @@ impl FakeCaptureState {
 
 struct FakeCaptureBackend {
     shared: Arc<FakeCaptureState>,
+    screen: Arc<FakeScreen>,
     _not_send: std::marker::PhantomData<Cell<()>>,
 }
 
 struct FakeCaptureSession {
     shared: Arc<FakeCaptureState>,
+    screen: Arc<FakeScreen>,
+    release_hint: Option<(Edge, f64)>,
     released: bool,
 }
 
@@ -127,6 +279,22 @@ impl GrabRelease for FakeCaptureSession {
     fn release(&mut self) {
         if !self.released {
             self.released = true;
+            if let Some((edge, pos)) = self.release_hint.take() {
+                let (nx, ny) = self.screen.edge_point(edge, pos, 8);
+                *self.screen.cursor.lock().unwrap() = (nx, ny);
+                self.screen
+                    .placements
+                    .lock()
+                    .unwrap()
+                    .push(PlacementRecord {
+                        edge,
+                        position: pos,
+                        x: nx,
+                        y: ny,
+                        is_release: true,
+                    });
+                self.screen.arm_guard(Some(edge), false);
+            }
             self.shared.grabbed.store(false, Ordering::Release);
             self.shared.release_count.fetch_add(1, Ordering::AcqRel);
             self.shared.wake.notify_all();
@@ -165,6 +333,10 @@ impl CaptureSession for FakeCaptureSession {
             }
         }
     }
+
+    fn set_release_cursor_hint(&mut self, edge: Edge, position: f64) {
+        self.release_hint = Some((edge, position));
+    }
 }
 
 impl CaptureBackend for FakeCaptureBackend {
@@ -180,6 +352,8 @@ impl CaptureBackend for FakeCaptureBackend {
         self.shared.grab_count.fetch_add(1, Ordering::AcqRel);
         Ok(GrabGuard::new(FakeCaptureSession {
             shared: Arc::clone(&self.shared),
+            screen: Arc::clone(&self.screen),
+            release_hint: None,
             released: false,
         }))
     }
@@ -190,6 +364,23 @@ impl EdgeMonitor for FakeCaptureBackend {
 
     fn set_monitored_edges(&mut self, edges: &[Edge]) -> Result<(), Self::Error> {
         *self.shared.monitored_edges.lock().unwrap() = edges.to_vec();
+        Ok(())
+    }
+
+    fn set_controlled_mode(&mut self, state: ControlledState) -> Result<(), Self::Error> {
+        match state {
+            ControlledState::Controlled { entry_edge } => {
+                self.shared.controlled.store(true, Ordering::Release);
+                self.screen.arm_guard(entry_edge, false);
+            }
+            ControlledState::Local => {
+                self.shared.controlled.store(false, Ordering::Release);
+                let cur_edge = *self.screen.active_edge.lock().unwrap();
+                if let Some(edge) = cur_edge {
+                    self.screen.arm_guard(Some(edge), true);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -280,15 +471,49 @@ impl FakeEmitState {
 
 struct FakeEmitBackend {
     shared: Arc<FakeEmitState>,
+    cap: Arc<FakeCaptureState>,
+    screen: Arc<FakeScreen>,
     _not_send: std::marker::PhantomData<Cell<()>>,
 }
 
 impl EmitBackend for FakeEmitBackend {
     type Error = FakeError;
 
+    fn place_cursor(&mut self, edge: Edge, position: f64) -> Result<(), Self::Error> {
+        let (x, y) = self.screen.edge_point(edge, position, 0);
+        *self.screen.cursor.lock().unwrap() = (x, y);
+        self.screen
+            .placements
+            .lock()
+            .unwrap()
+            .push(PlacementRecord {
+                edge,
+                position,
+                x,
+                y,
+                is_release: false,
+            });
+        if !self.cap.is_grabbed() {
+            self.screen.eval_cursor_move(x, y, &self.cap);
+        }
+        self.shared.wake.notify_all();
+        Ok(())
+    }
+
     fn emit(&mut self, event: Event) -> Result<(), Self::Error> {
         if self.shared.fail_next.swap(false, Ordering::AcqRel) {
             return Err(FakeError("simulated SendInput UIPI block".to_string()));
+        }
+        if let Event::PointerMotion { dx, dy } = event {
+            let (nx, ny) = {
+                let mut cur = self.screen.cursor.lock().unwrap();
+                cur.0 = (cur.0 + dx).clamp(0, self.screen.width - 1);
+                cur.1 = (cur.1 + dy).clamp(0, self.screen.height - 1);
+                *cur
+            };
+            if !self.cap.is_grabbed() {
+                self.screen.eval_cursor_move(nx, ny, &self.cap);
+            }
         }
         self.shared.emitted.lock().unwrap().push(event);
         self.shared.wake.notify_all();
@@ -350,28 +575,49 @@ fn test_daemon_config(dir: &TempDir, name: &str) -> DaemonConfig {
 }
 
 fn spawn_test_daemon(cfg: DaemonConfig) -> (CoreDaemon, Arc<FakeCaptureState>, Arc<FakeEmitState>) {
+    let (daemon, cap, emit, _) = spawn_test_daemon_screen(cfg, 1920, 1080);
+    (daemon, cap, emit)
+}
+
+fn spawn_test_daemon_screen(
+    cfg: DaemonConfig,
+    width: i32,
+    height: i32,
+) -> (
+    CoreDaemon,
+    Arc<FakeCaptureState>,
+    Arc<FakeEmitState>,
+    Arc<FakeScreen>,
+) {
     let cap = FakeCaptureState::new();
     let emit = FakeEmitState::new();
+    let screen = FakeScreen::new(width, height);
     let cap_c = Arc::clone(&cap);
+    let screen_c = Arc::clone(&screen);
     let emit_c = Arc::clone(&emit);
+    let cap_e = Arc::clone(&cap);
+    let screen_e = Arc::clone(&screen);
 
     let daemon = CoreDaemon::start(
         cfg,
         move || {
             Ok(FakeCaptureBackend {
                 shared: cap_c,
+                screen: screen_c,
                 _not_send: std::marker::PhantomData,
             })
         },
         move || {
             Ok(FakeEmitBackend {
                 shared: emit_c,
+                cap: cap_e,
+                screen: screen_e,
                 _not_send: std::marker::PhantomData,
             })
         },
     )
     .unwrap();
-    (daemon, cap, emit)
+    (daemon, cap, emit, screen)
 }
 
 fn pair_daemons_via_ipc(
@@ -1072,6 +1318,287 @@ fn three_pc_layout_and_directional_hotkey_switching() {
         state: KeyState::Press,
     });
     cap_a.wait_grabbed(false, Duration::from_secs(2));
+
+    daemon_a.shutdown();
+    daemon_b.shutdown();
+    daemon_c.shutdown();
+}
+
+#[test]
+fn p6c_bidirectional_edge_entry_return_unlinked_ignore_and_no_flapping() {
+    let dir = TempDir::new("p6c-ab");
+    let (mut daemon_a, cap_a, _emit_a, screen_a) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "laptop"), 1920, 1080);
+    let (mut daemon_b, cap_b, emit_b, screen_b) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "desktop"), 2560, 1440);
+
+    pair_daemons_via_ipc(
+        daemon_a.ipc_endpoint(),
+        daemon_b.ipc_endpoint(),
+        daemon_b.local_addr(),
+        None,
+        true,
+    );
+
+    let mut client_a = IpcClient::connect(daemon_a.ipc_endpoint()).unwrap();
+    client_a
+        .request(client_message::Kind::SetLayout(SetLayoutRequest {
+            subject: "laptop".into(),
+            relation: LayoutRelation::LeftOf as i32,
+            anchor: "desktop".into(),
+        }))
+        .unwrap();
+    cap_a.wait_monitored_edge(Edge::Right, Duration::from_secs(2));
+    cap_b.wait_monitored_edge(Edge::Left, Duration::from_secs(2));
+
+    // 1. A -> B entry across A's Right edge at ratio 0.25 places B's cursor on Left at 0.25.
+    cap_a.push_idle(IdleEvent::EdgeHit(EdgeHit {
+        edge: Edge::Right,
+        position: 0.25,
+        output_id: 1,
+    }));
+    cap_a.wait_grabbed(true, Duration::from_secs(2));
+    cap_b.wait_controlled(true, Duration::from_secs(2));
+
+    let entry_place = screen_b.wait_placement_count(1, Duration::from_secs(2));
+    assert_eq!(entry_place.edge, Edge::Left);
+    assert!((entry_place.position - 0.25).abs() < 1e-6);
+    assert_eq!(entry_place.x, 0);
+    assert_eq!(entry_place.y, (0.25 * 1439.0f64).round() as i32);
+    assert_eq!(screen_b.cursor(), (entry_place.x, entry_place.y));
+
+    // 2. Cursor sitting / pushing against the entry edge must NOT flap back to A.
+    cap_a.push_raw(Event::PointerMotion { dx: -10, dy: 0 });
+    cap_a.push_raw(Event::PointerMotion { dx: 0, dy: 0 });
+    thread::sleep(Duration::from_millis(180));
+    assert!(
+        cap_a.is_grabbed(),
+        "must not flap while sitting on entry edge"
+    );
+    assert!(cap_b.is_controlled());
+    assert_eq!(cap_b.grab_count.load(Ordering::Acquire), 0);
+
+    // 3. While controlled, direct local edge hits on B must NEVER start B's own capture.
+    cap_b.push_idle(IdleEvent::EdgeHit(EdgeHit {
+        edge: Edge::Right,
+        position: 0.5,
+        output_id: 1,
+    }));
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(cap_b.grab_count.load(Ordering::Acquire), 0);
+
+    // 4. B's unlinked edges (Top, Right, Bottom) are ignored by A.
+    cap_a.push_raw(Event::PointerMotion { dx: 400, dy: -500 }); // hits Top
+    cap_a.push_raw(Event::PointerMotion { dx: 2500, dy: 300 }); // hits Right
+    cap_a.push_raw(Event::PointerMotion { dx: -500, dy: 1500 }); // hits Bottom
+    emit_b.wait_for_event(
+        |e| *e == Event::PointerMotion { dx: -500, dy: 1500 },
+        Duration::from_secs(2),
+    );
+    thread::sleep(Duration::from_millis(60));
+    assert!(cap_a.is_grabbed(), "unlinked edges on B must be ignored");
+
+    // 5. Move inward on B, wait past cooldown, then cross B's Left edge at ratio ~0.75.
+    cap_a.push_raw(Event::PointerMotion {
+        dx: -1500,
+        dy: -360,
+    });
+    emit_b.wait_for_event(
+        |e| {
+            *e == Event::PointerMotion {
+                dx: -1500,
+                dy: -360,
+            }
+        },
+        Duration::from_secs(2),
+    );
+    thread::sleep(Duration::from_millis(160));
+    let cur_y = screen_b.cursor().1;
+    let target_y = (0.75 * 1439.0f64).round() as i32;
+    cap_a.push_raw(Event::PointerMotion {
+        dx: -1000,
+        dy: target_y - cur_y,
+    });
+
+    // A releases grab automatically (no Guard/hotkey/max-grab) and places A's cursor on Right at ~0.75.
+    cap_a.wait_grabbed(false, Duration::from_secs(2));
+    cap_b.wait_controlled(false, Duration::from_secs(2));
+
+    let ret_place = screen_a.wait_placement_count(1, Duration::from_secs(2));
+    assert!(ret_place.is_release);
+    assert_eq!(ret_place.edge, Edge::Right);
+    assert!((ret_place.position - 0.75).abs() < 0.01);
+    assert_eq!(ret_place.x, 1919 - 8);
+    assert!((ret_place.y - (0.75 * 1079.0f64).round() as i32).abs() <= 1);
+
+    // 6. No flapping back from B -> A or A -> B after return.
+    thread::sleep(Duration::from_millis(180));
+    assert!(!cap_a.is_grabbed());
+    assert_eq!(cap_b.grab_count.load(Ordering::Acquire), 0);
+
+    daemon_a.shutdown();
+    daemon_b.shutdown();
+}
+
+#[test]
+fn p6c_three_pc_edge_handoff_forward_and_back_preserves_ratios() {
+    let dir = TempDir::new("p6c-abc");
+    let (mut daemon_a, cap_a, _emit_a, screen_a) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "pc-a"), 1920, 1080);
+    let (mut daemon_b, cap_b, emit_b, screen_b) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "pc-b"), 2560, 1440);
+    let (mut daemon_c, cap_c, emit_c, screen_c) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "pc-c"), 1280, 720);
+
+    pair_daemons_via_ipc(
+        daemon_a.ipc_endpoint(),
+        daemon_b.ipc_endpoint(),
+        daemon_b.local_addr(),
+        None,
+        true,
+    );
+    pair_daemons_via_ipc(
+        daemon_a.ipc_endpoint(),
+        daemon_c.ipc_endpoint(),
+        daemon_c.local_addr(),
+        None,
+        true,
+    );
+
+    let mut client_a = IpcClient::connect(daemon_a.ipc_endpoint()).unwrap();
+    client_a
+        .request(client_message::Kind::SetLayout(SetLayoutRequest {
+            subject: "pc-a".into(),
+            relation: LayoutRelation::LeftOf as i32,
+            anchor: "pc-b".into(),
+        }))
+        .unwrap();
+    client_a
+        .request(client_message::Kind::SetLayout(SetLayoutRequest {
+            subject: "pc-c".into(),
+            relation: LayoutRelation::RightOf as i32,
+            anchor: "pc-b".into(),
+        }))
+        .unwrap();
+    cap_a.wait_monitored_edge(Edge::Right, Duration::from_secs(2));
+
+    let sub_a = IpcClient::connect(daemon_a.ipc_endpoint())
+        .unwrap()
+        .subscribe()
+        .unwrap();
+
+    // 1. A -> B entry at ratio 0.4.
+    cap_a.push_idle(IdleEvent::EdgeHit(EdgeHit {
+        edge: Edge::Right,
+        position: 0.4,
+        output_id: 1,
+    }));
+    cap_a.wait_grabbed(true, Duration::from_secs(2));
+    cap_b.wait_controlled(true, Duration::from_secs(2));
+    let b_entry = screen_b.wait_placement_count(1, Duration::from_secs(2));
+    assert_eq!(b_entry.edge, Edge::Left);
+    assert!((b_entry.position - 0.4).abs() < 1e-6);
+
+    // 2. Move across B to B's Right edge at ratio ~0.5 -> hands focus to C (B never grabs).
+    cap_a.push_raw(Event::PointerMotion { dx: 100, dy: 0 });
+    emit_b.wait_for_event(
+        |e| *e == Event::PointerMotion { dx: 100, dy: 0 },
+        Duration::from_secs(2),
+    );
+    thread::sleep(Duration::from_millis(150));
+    let b_mid_y = (0.5 * 1439.0f64).round() as i32;
+    let cur_b_y = screen_b.cursor().1;
+    cap_a.push_raw(Event::PointerMotion {
+        dx: 2600,
+        dy: b_mid_y - cur_b_y,
+    });
+
+    cap_c.wait_controlled(true, Duration::from_secs(2));
+    cap_b.wait_controlled(false, Duration::from_secs(2));
+    assert!(cap_a.is_grabbed());
+    assert_eq!(cap_b.grab_count.load(Ordering::Acquire), 0);
+    assert_eq!(cap_c.grab_count.load(Ordering::Acquire), 0);
+
+    wait_ipc_event(&sub_a, Duration::from_secs(2), |e| {
+        matches!(
+            e,
+            ipc_event::Kind::FocusChanged(fc)
+                if fc.focus.as_ref().is_some_and(|f| f.peer_name == "pc-c")
+        )
+    });
+
+    let c_entry = screen_c.wait_placement_count(1, Duration::from_secs(2));
+    assert_eq!(c_entry.edge, Edge::Left);
+    assert!((c_entry.position - 0.5).abs() < 0.01);
+    assert_eq!(c_entry.x, 0);
+    assert!((c_entry.y - (0.5 * 719.0f64).round() as i32).abs() <= 1);
+
+    // Verify input from A now flows to C.
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::K,
+        state: KeyState::Press,
+    });
+    emit_c.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::K,
+                state: KeyState::Press,
+            }
+        },
+        Duration::from_secs(2),
+    );
+
+    // 3. Move inward on C, wait past cooldown, then cross C's Left edge at ~0.25 -> hands back to B!
+    cap_a.push_raw(Event::PointerMotion { dx: 80, dy: 0 });
+    emit_c.wait_for_event(
+        |e| *e == Event::PointerMotion { dx: 80, dy: 0 },
+        Duration::from_secs(2),
+    );
+    thread::sleep(Duration::from_millis(150));
+    let c_quarter_y = (0.25 * 719.0f64).round() as i32;
+    let cur_c_y = screen_c.cursor().1;
+    cap_a.push_raw(Event::PointerMotion {
+        dx: -200,
+        dy: c_quarter_y - cur_c_y,
+    });
+
+    cap_b.wait_controlled(true, Duration::from_secs(2));
+    cap_c.wait_controlled(false, Duration::from_secs(2));
+    wait_ipc_event(&sub_a, Duration::from_secs(2), |e| {
+        matches!(
+            e,
+            ipc_event::Kind::FocusChanged(fc)
+                if fc.focus.as_ref().is_some_and(|f| f.peer_name == "pc-b")
+        )
+    });
+
+    let b_reentry = screen_b.wait_placement_count(2, Duration::from_secs(2));
+    assert_eq!(b_reentry.edge, Edge::Right);
+    assert!((b_reentry.position - 0.25).abs() < 0.01);
+    assert_eq!(b_reentry.x, 2559);
+
+    // 4. Move inward on B, wait past cooldown, then cross B's Left edge at ~0.8 -> returns to A!
+    cap_a.push_raw(Event::PointerMotion { dx: -80, dy: 0 });
+    emit_b.wait_for_event(
+        |e| *e == Event::PointerMotion { dx: -80, dy: 0 },
+        Duration::from_secs(2),
+    );
+    thread::sleep(Duration::from_millis(150));
+    let b_80_y = (0.8 * 1439.0f64).round() as i32;
+    let cur_b_y2 = screen_b.cursor().1;
+    cap_a.push_raw(Event::PointerMotion {
+        dx: -2700,
+        dy: b_80_y - cur_b_y2,
+    });
+
+    cap_a.wait_grabbed(false, Duration::from_secs(2));
+    cap_b.wait_controlled(false, Duration::from_secs(2));
+    let a_ret = screen_a.wait_placement_count(1, Duration::from_secs(2));
+    assert!(a_ret.is_release);
+    assert_eq!(a_ret.edge, Edge::Right);
+    assert!((a_ret.position - 0.8).abs() < 0.01);
+    assert_eq!(cap_b.grab_count.load(Ordering::Acquire), 0);
+    assert_eq!(cap_c.grab_count.load(Ordering::Acquire), 0);
 
     daemon_a.shutdown();
     daemon_b.shutdown();
