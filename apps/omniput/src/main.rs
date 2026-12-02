@@ -274,6 +274,9 @@ fn run_status(endpoint: &IpcEndpoint, out: &mut dyn Write) -> Result<(), String>
     );
     let _ = writeln!(out, "Listen     : {}", st.listen_addr);
     let _ = writeln!(out, "Focus      : {focus_str}");
+    if !st.group_id.is_empty() {
+        let _ = writeln!(out, "Group      : {} ({})", st.group_name, st.group_id);
+    }
     if st.pairing_window_open {
         let _ = writeln!(
             out,
@@ -292,10 +295,17 @@ fn run_status(endpoint: &IpcEndpoint, out: &mut dyn Write) -> Result<(), String>
         } else {
             String::new()
         };
+        let scope = if p.trust_scope == "group" && !p.introduced_by_name.is_empty() {
+            format!(" via={}", p.introduced_by_name)
+        } else if !p.trust_scope.is_empty() {
+            format!(" trust={}", p.trust_scope)
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "  - {} [{}] addr={} fp={}{}",
-            p.name, state, p.last_addr, p.fingerprint, rtt
+            "  - {} [{}] addr={} fp={}{}{}",
+            p.name, state, p.last_addr, p.fingerprint, scope, rtt
         );
     }
 
@@ -307,6 +317,12 @@ fn run_status(endpoint: &IpcEndpoint, out: &mut dyn Write) -> Result<(), String>
             "left-of"
         };
         let _ = writeln!(out, "  - {} {rel} {}", adj.first, adj.second);
+    }
+    if !st.notices.is_empty() {
+        let _ = writeln!(out, "Notices ({}):", st.notices.len());
+        for n in &st.notices {
+            let _ = writeln!(out, "  - {}", n.message);
+        }
     }
     Ok(())
 }

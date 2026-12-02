@@ -43,7 +43,14 @@
 //!   API event/callback ([`NetNode::respond_pairing`], never reading stdin).
 //!   The trust store is serialized as cotomet (`.ctmt`) via `omniput-config`,
 //!   written atomically (`tmp` + `fsync` + `rename`) with `0o600`/`0o700`
-//!   permissions on Unix, and models optional group metadata for P6 config sync.
+//!   permissions on Unix, and supports both direct (`TrustScope::Direct`) and
+//!   group-introduced (`TrustScope::Group`) peers in `TrustMode::Group`.
+//! - **Group control sync & KK tie-breaking:** `PairMetadata` carries optional
+//!   group identity during Noise XX, simultaneous Noise KK handshakes resolve
+//!   deterministically by comparing static-key fingerprints, and
+//!   [`NetNode::send_group_sync`] reliably delivers `GroupStateSync` snapshots
+//!   over the authenticated Noise control channel with `GroupStateAck`
+//!   retransmission on the background timer thread.
 //! - **Discovery:** Uses `mdns-sd` (`default-features = false`, zero async
 //!   runtime) to advertise/discover `_omniput._udp.local.` with protocol version,
 //!   device name, and public-key fingerprint in TXT records. Pure record
@@ -237,7 +244,8 @@ pub use discovery::{
     ServiceAdvertisement, parse_discovered_peer, validate_device_name,
 };
 pub use node::{DisconnectKind, NetEvent, NetNode, PairingFailure, PairingId, SendScratch};
-pub use pairing::{Fingerprint, derive_pairing_code, fingerprint_from_pubkey};
+pub use omniput_config::{GroupInfo, TrustMode, TrustScope};
+pub use pairing::{Fingerprint, derive_group_id, derive_pairing_code, fingerprint_from_pubkey};
 pub use reliable::{EvdevBitset, ReliableReceiver, ReliableSender};
 pub use replay::{REPLAY_WINDOW_BITS, ReplayError, ReplayWindow};
 pub use trust::{TrustStore, TrustedPeer, default_trust_store_path};

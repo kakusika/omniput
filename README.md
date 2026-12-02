@@ -11,14 +11,14 @@ Early workspace: shared protocol (`omniput.input.v1`, `omniput.net.v1`, `omniput
 ## Repository layout
 
 - **`crates/proto`**: Shared hot-path input events, Linux evdev key/button names, and protobuf wire encoding (`prost`) for `omniput.input.v1`, `omniput.net.v1`, and `omniput.ipc.v1`.
-- **`crates/config`**: Declarative `.ctmt` user config (`config.ctmt`), core-managed layout state (`state.ctmt`), trust-store schema, and validation via `cotomet` (`serde_cotomet`).
+- **`crates/config`**: Declarative `.ctmt` user config (`config.ctmt`), core-managed group & layout state (`state.ctmt`), trust-store schema, and validation via `cotomet` (`serde_cotomet`).
 - **`crates/net`**: Noise-encrypted UDP transport (`snow`), reliable key/button delivery, XX/KK pairing, cotomet trust store, and mDNS/DNS-SD peer discovery.
 - **`crates/remap-engine`**: Pure `Stage` trait, panic-isolating `StageChain` runner, and `remap`/`swap`/`map` stages.
 - **`crates/backend`**: Synchronous edge-monitor, capture, and emit traits with RAII grab release and pre-stage `RawGuard`.
 - **`crates/backend-wayland`**: Wayland / wlroots (Hyprland) synchronous capture and virtual-input emit backend.
 - **`crates/backend-windows`**: Windows low-level hook / Raw Input capture and `SendInput` emit backend.
 - **`crates/ipc`**: Local IPC (`omniput.ipc.v1`) framing, server, and client over user-restricted Unix domain sockets and current-user-DACL Windows named pipes.
-- **`crates/core`**: Core daemon library wiring capture/emit threads, pre-stage Guard (`LeftShift + RightShift + Esc`), focus/layout state machine, and hosting the local IPC server (`omniput-ipc`).
+- **`crates/core`**: Core daemon library wiring capture/emit threads, pre-stage Guard (`LeftShift + RightShift + Esc`), focus/layout state machine, group trust and state sync, and hosting the local IPC server (`omniput-ipc`).
 - **`apps/omniput`**: CLI binary (`daemon`, `status`, `peers`, `pair`, `go`, `home`, `layout`, `remove`, `config check`).
 - **`tmtroot`**: Documentation sources exported to Markdown via `just docs`.
 

@@ -8,6 +8,7 @@ use prost::Message;
 use crate::wire::{WireError, encode_message_into};
 
 /// Generated protobuf types for package `omniput.ipc.v1`.
+#[allow(clippy::large_enum_variant)]
 pub mod ipc {
     include!(concat!(env!("OUT_DIR"), "/omniput.ipc.v1.rs"));
 }

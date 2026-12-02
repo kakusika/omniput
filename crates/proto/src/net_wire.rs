@@ -101,9 +101,52 @@ mod tests {
         let meta = net::PairMetadata {
             protocol_version: 1,
             device_name: "workstation".to_string(),
+            group_id: "grp-1".to_string(),
+            group_name: "default".to_string(),
         };
         encode_pair_metadata_into(&meta, &mut buf).unwrap();
         assert_eq!(decode_pair_metadata(&buf).unwrap(), meta);
+
+        let sync = net::ControlPacket {
+            kind: Some(net::control_packet::Kind::StateSync(net::GroupStateSync {
+                sync_seq: 3,
+                group: Some(net::NetGroupInfo {
+                    id: "grp-1".to_string(),
+                    name: "default".to_string(),
+                }),
+                lamport: 5,
+                members: vec![net::NetGroupMember {
+                    fingerprint: "aa".repeat(16),
+                    name: "workstation".to_string(),
+                    public_key: vec![0x33; 32],
+                    introduced_by: String::new(),
+                    removed: false,
+                    stamp: Some(net::NetSyncStamp {
+                        seq: 2,
+                        actor: "aa".repeat(16),
+                    }),
+                    addr_hints: vec!["127.0.0.1:24950".to_string()],
+                    addrs_stamp: Some(net::NetSyncStamp {
+                        seq: 2,
+                        actor: "aa".repeat(16),
+                    }),
+                }],
+                layout_entries: vec![net::NetLayoutEntry {
+                    first: "laptop".to_string(),
+                    axis: net::NetLayoutAxis::Horizontal as i32,
+                    second: "workstation".to_string(),
+                    active: true,
+                    stamp: Some(net::NetSyncStamp {
+                        seq: 5,
+                        actor: "aa".repeat(16),
+                    }),
+                }],
+            })),
+        };
+        encode_control_into(&sync, &mut buf).unwrap();
+        let mut decoded_sync = net::ControlPacket::default();
+        decode_control_into(&buf, &mut decoded_sync).unwrap();
+        assert_eq!(decoded_sync, sync);
 
         let ctrl = net::ControlPacket {
             kind: Some(net::control_packet::Kind::Ping(net::Ping {

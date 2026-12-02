@@ -25,6 +25,7 @@ use blake2::{Blake2s256, Digest};
 
 const FP_DOMAIN: &[u8] = b"omniput-pk-fp-v1";
 const CODE_DOMAIN: &[u8] = b"omniput-pair-code-v1";
+const GROUP_ID_DOMAIN: &[u8] = b"omniput-group-id-v1";
 const REJECTION_LIMIT: u32 = 4_294_000_000;
 
 /// 128-bit BLAKE2s public-key fingerprint uniquely identifying a peer key.
@@ -99,6 +100,19 @@ pub fn fingerprint_from_pubkey(pubkey: &[u8; 32]) -> Fingerprint {
     let mut out = [0u8; 16];
     out.copy_from_slice(&digest[..16]);
     Fingerprint(out)
+}
+
+/// Derives a deterministic initial group ID from the two founding members'
+/// fingerprints, independent of which peer initiated pairing.
+#[must_use]
+pub fn derive_group_id(a: Fingerprint, b: Fingerprint) -> String {
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    let mut hasher = Blake2s256::new();
+    hasher.update(GROUP_ID_DOMAIN);
+    hasher.update(lo.as_bytes());
+    hasher.update(hi.as_bytes());
+    let digest = hasher.finalize();
+    format!("grp-{}", encode_hex(&digest[..8]))
 }
 
 /// Derives a uniform, handshake-bound 6-digit decimal verification code from

@@ -31,9 +31,19 @@
 //!     DACL.
 //! - **Two separate `.ctmt` files:**
 //!   - User-authored `config.ctmt` is strictly read-only for the core.
-//!   - Core-managed `state.ctmt` stores N-PC screen adjacency using map-only
-//!     cotomet syntax, prepended with a managed-by-omniput header and written
-//!     atomically (`tmp` + `fsync` + `rename`).
+//!   - Core-managed `state.ctmt` stores group identity, group membership
+//!     (with `introduced_by`, `addr_hints`, and `removed` tombstones), and N-PC
+//!     screen adjacency using map-only cotomet syntax, prepended with a
+//!     managed-by-omniput header and written atomically (`tmp` + `fsync` + `rename`).
+//! - **Group trust & state sync:** Only `state.ctmt` (membership + layout) is
+//!   synced across the group over authenticated Noise control channels using a
+//!   Lamport-stamped LWW-Element-Set CRDT with tombstones and deterministic
+//!   layout materialization. Pairing with any group member propagates the new
+//!   member's static key and address hints group-wide, surfaces join/removal
+//!   notifications via IPC events, `omniput status`, and daemon logs, and
+//!   connects peers directly via Noise KK without re-pairing. `omniput remove`
+//!   propagates a tombstone group-wide so every member drops and refuses the
+//!   removed PC.
 //! - **Rule chain limitation:** Remap chains are built from whatever parses via
 //!   `omniput_config::check_str`; rule files written with cotomet call syntax
 //!   cannot be deserialized until upstream `tomet` supports `Value::Call` serde
@@ -42,6 +52,7 @@
 
 pub mod daemon;
 pub mod pipeline;
+mod sync;
 
 pub use daemon::{CoreDaemon, CoreError, DaemonConfig, FocusTarget};
 pub use pipeline::{EmergencyHomeGuard, HotkeyAction, HotkeyDetector, HotkeyOutcome};

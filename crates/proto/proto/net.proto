@@ -45,6 +45,8 @@ message HandshakeReject {
 message PairMetadata {
   uint32 protocol_version = 1;
   string device_name = 2;
+  string group_id = 3;
+  string group_name = 4;
 }
 
 // Encrypted control-plane message carried over the Noise transport channel,
@@ -57,6 +59,8 @@ message ControlPacket {
     PairDecisionAck pair_decision_ack = 4;
     Disconnect disconnect = 5;
     RekeyRequest rekey_request = 6;
+    GroupStateSync state_sync = 7;
+    GroupStateAck state_sync_ack = 8;
   }
 }
 
@@ -92,4 +96,51 @@ message Disconnect {
 
 message RekeyRequest {
   uint32 new_session_id = 1;
+}
+
+message NetSyncStamp {
+  uint64 seq = 1;
+  string actor = 2;
+}
+
+message NetGroupInfo {
+  string id = 1;
+  string name = 2;
+}
+
+message NetGroupMember {
+  string fingerprint = 1;
+  string name = 2;
+  bytes public_key = 3;
+  string introduced_by = 4;
+  bool removed = 5;
+  NetSyncStamp stamp = 6;
+  repeated string addr_hints = 7;
+  NetSyncStamp addrs_stamp = 8;
+}
+
+enum NetLayoutAxis {
+  NET_LAYOUT_AXIS_UNSPECIFIED = 0;
+  NET_LAYOUT_AXIS_HORIZONTAL = 1;
+  NET_LAYOUT_AXIS_VERTICAL = 2;
+}
+
+message NetLayoutEntry {
+  string first = 1;
+  NetLayoutAxis axis = 2;
+  string second = 3;
+  bool active = 4;
+  NetSyncStamp stamp = 5;
+}
+
+message GroupStateSync {
+  uint64 sync_seq = 1;
+  NetGroupInfo group = 2;
+  uint64 lamport = 3;
+  repeated NetGroupMember members = 4;
+  repeated NetLayoutEntry layout_entries = 5;
+}
+
+message GroupStateAck {
+  uint64 sync_seq = 1;
 }

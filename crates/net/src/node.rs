@@ -8,10 +8,11 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use omniput_config::{GroupInfo, TrustMode, TrustScope};
 use omniput_proto::net_wire::net::{
-    ControlPacket, Disconnect, DisconnectReason, HandshakePacket, HandshakePattern,
-    HandshakeReject, PairDecision, PairDecisionAck, PairMetadata, Ping, Pong, RejectReason,
-    control_packet,
+    ControlPacket, Disconnect, DisconnectReason, GroupStateAck, GroupStateSync, HandshakePacket,
+    HandshakePattern, HandshakeReject, PairDecision, PairDecisionAck, PairMetadata, Ping, Pong,
+    RejectReason, control_packet,
 };
 use omniput_proto::wire::input::{Ack, HeldStateSnapshot, InputEvent, InputPacket, input_packet};
 use omniput_proto::{
@@ -88,6 +89,7 @@ pub enum NetEvent {
         id: PairingId,
         peer: TrustedPeer,
         addr: SocketAddr,
+        remote_group: Option<GroupInfo>,
     },
     /// Pairing failed or was refused; nothing was persisted.
     PairingFailed {
@@ -99,6 +101,11 @@ pub enum NetEvent {
     PeerConnected { peer: Fingerprint, addr: SocketAddr },
     /// Decrypted, deduplicated, in-order input event from a trusted peer.
     InputReceived { peer: Fingerprint, event: Event },
+    /// Authenticated group state snapshot received over the Noise control channel.
+    GroupStateSyncReceived {
+        peer: Fingerprint,
+        sync: GroupStateSync,
+    },
     /// Peer went silent past `liveness_timeout`; caller should release all held
     /// keys and buttons immediately.
     PeerLivenessLost { peer: Fingerprint },
@@ -157,10 +164,17 @@ struct RxSession {
     liveness_lost_emitted: bool,
 }
 
+struct PendingControlSync {
+    sync_seq: u64,
+    sync: GroupStateSync,
+    last_sent: Instant,
+}
+
 struct PeerSlot {
     addr: SocketAddr,
     tx: Option<Arc<TxSession>>,
     rx: Option<RxSession>,
+    pending_sync: Option<PendingControlSync>,
 }
 
 struct PendingKk {
@@ -186,6 +200,7 @@ enum XxPhase {
         peer_pubkey: [u8; 32],
         peer_fp: Fingerprint,
         peer_name: String,
+        remote_group: Option<GroupInfo>,
         cipher: Arc<StatelessTransportState>,
         replay: Box<ReplayWindow>,
         tx_counter: u64,
@@ -231,6 +246,7 @@ struct SessionTable {
     cached_replies: Vec<CachedReply>,
     next_pairing_id: u64,
     next_ping_seq: u64,
+    next_sync_seq: u64,
 }
 
 impl SessionTable {
@@ -244,6 +260,7 @@ impl SessionTable {
             cached_replies: Vec::new(),
             next_pairing_id: 1,
             next_ping_seq: 1,
+            next_sync_seq: 1,
         }
     }
 
@@ -433,6 +450,106 @@ impl NetNode {
         self.inner.trust.lock().unwrap().peers()
     }
 
+    /// Returns the local node's current group identity, if any.
+    #[must_use]
+    pub fn trust_group(&self) -> Option<GroupInfo> {
+        self.inner.trust.lock().unwrap().group().cloned()
+    }
+
+    /// Updates and atomically persists the trust mode and group metadata.
+    pub fn set_trust_group(
+        &self,
+        mode: TrustMode,
+        group: Option<GroupInfo>,
+    ) -> Result<(), NetError> {
+        let mut trust = self.inner.trust.lock().unwrap();
+        trust.set_group(mode, group);
+        trust.save_atomic()
+    }
+
+    /// Inserts or updates a trusted peer (e.g. learned through group membership
+    /// sync) and atomically persists `trust.ctmt`.
+    pub fn upsert_trusted_peer(
+        &self,
+        name: String,
+        public_key: [u8; 32],
+        trust_scope: TrustScope,
+        introduced_by: Option<Fingerprint>,
+        last_addr: Option<SocketAddr>,
+    ) -> Result<TrustedPeer, NetError> {
+        let mut trust = self.inner.trust.lock().unwrap();
+        let peer = trust.upsert_peer(name, public_key, trust_scope, introduced_by, last_addr);
+        trust.save_atomic()?;
+        Ok(peer)
+    }
+
+    /// Leaves the current group: clears all trusted peers, resets trust mode
+    /// to pairwise without a group, persists `trust.ctmt`, and drops all active
+    /// sessions and pending KK handshakes.
+    pub fn leave_group(&self) -> Result<(), NetError> {
+        {
+            let mut trust = self.inner.trust.lock().unwrap();
+            trust.clear_peers();
+            trust.set_group(TrustMode::Pairwise, None);
+            trust.save_atomic()?;
+        }
+        let mut table = self.inner.sessions.lock().unwrap();
+        table.peers.clear();
+        table.sid_to_peer.clear();
+        table.kk_handshakes.clear();
+        Ok(())
+    }
+
+    /// Sends a [`GroupStateSync`] snapshot to a currently connected peer over
+    /// the authenticated Noise control channel and schedules retransmission
+    /// until acknowledged.
+    pub fn send_group_sync(
+        &self,
+        peer_fp: &Fingerprint,
+        mut sync: GroupStateSync,
+    ) -> Result<(), NetError> {
+        let mut plain_buf = Vec::with_capacity(512);
+        let mut wire_buf = Vec::with_capacity(560);
+        let addr = {
+            let mut table = self.inner.sessions.lock().unwrap();
+            let sync_seq = table.next_sync_seq;
+            table.next_sync_seq += 1;
+            sync.sync_seq = sync_seq;
+
+            let Some(slot) = table.peers.get_mut(peer_fp) else {
+                return Err(NetError::NotConnected(peer_fp.to_hex()));
+            };
+            let Some(tx) = slot.tx.as_ref() else {
+                return Err(NetError::NotConnected(peer_fp.to_hex()));
+            };
+            let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+            if ctr >= COUNTER_HARD_LIMIT {
+                return Err(NetError::CounterExhausted);
+            }
+            if !encode_control_frame_into(
+                control_packet::Kind::StateSync(sync.clone()),
+                tx.peer_sid,
+                ctr,
+                &tx.cipher,
+                &mut plain_buf,
+                &mut wire_buf,
+            ) {
+                return Err(NetError::InvalidFrame("failed to encode GroupStateSync"));
+            }
+            tx.last_tx_ms.store(self.inner.now_ms(), Ordering::Relaxed);
+            let addr = slot.addr;
+            slot.pending_sync = Some(PendingControlSync {
+                sync_seq,
+                sync,
+                last_sent: Instant::now(),
+            });
+            addr
+        };
+        self.inner.send_bytes(&wire_buf, addr);
+        self.inner.wake_timer();
+        Ok(())
+    }
+
     /// Returns `true` if `fp` currently has an active encrypted transport session.
     #[must_use]
     pub fn is_peer_connected(&self, fp: &Fingerprint) -> bool {
@@ -466,6 +583,7 @@ impl NetNode {
             let mut outbound = None;
             {
                 let mut table = self.inner.sessions.lock().unwrap();
+                table.kk_handshakes.retain(|_, k| k.peer_fp != *fp);
                 if let Some(slot) = table.peers.remove(fp) {
                     if let Some(tx) = slot.tx.as_ref() {
                         outbound = build_disconnect_frame(
@@ -1061,10 +1179,7 @@ fn handle_xx_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
                 return;
             }
 
-            let meta = PairMetadata {
-                protocol_version: PROTOCOL_VERSION,
-                device_name: inner.config.device_name.clone(),
-            };
+            let meta = local_pair_metadata(inner);
             let mut meta_buf = Vec::with_capacity(64);
             if encode_pair_metadata_into(&meta, &mut meta_buf).is_err() {
                 return;
@@ -1164,11 +1279,9 @@ fn handle_xx_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
             let Ok(remote_meta) = decode_pair_metadata(&meta_bytes[..meta_len]) else {
                 return;
             };
+            let remote_group = parse_remote_group(&remote_meta);
 
-            let my_meta = PairMetadata {
-                protocol_version: PROTOCOL_VERSION,
-                device_name: inner.config.device_name.clone(),
-            };
+            let my_meta = local_pair_metadata(inner);
             let mut my_meta_buf = Vec::with_capacity(64);
             if encode_pair_metadata_into(&my_meta, &mut my_meta_buf).is_err() {
                 return;
@@ -1231,6 +1344,7 @@ fn handle_xx_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
                         peer_pubkey: remote_static,
                         peer_fp,
                         peer_name: remote_meta.device_name.clone(),
+                        remote_group,
                         cipher: Arc::new(stateless),
                         replay: Box::new(ReplayWindow::new()),
                         tx_counter: 0,
@@ -1284,6 +1398,7 @@ fn handle_xx_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
             let Ok(remote_meta) = decode_pair_metadata(&meta_bytes[..meta_len]) else {
                 return;
             };
+            let remote_group = parse_remote_group(&remote_meta);
             let Some(remote_static) = hs
                 .get_remote_static()
                 .and_then(|s| <[u8; 32]>::try_from(s).ok())
@@ -1314,6 +1429,7 @@ fn handle_xx_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
                         peer_pubkey: remote_static,
                         peer_fp,
                         peer_name: remote_meta.device_name.clone(),
+                        remote_group,
                         cipher: Arc::new(stateless),
                         replay: Box::new(ReplayWindow::new()),
                         tx_counter: 0,
@@ -1339,6 +1455,40 @@ fn handle_xx_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
         }
         _ => {}
     }
+}
+
+fn local_pair_metadata(inner: &NodeInner) -> PairMetadata {
+    let trust = inner.trust.lock().unwrap();
+    let (group_id, group_name) = if trust.trust_mode() == TrustMode::Group
+        && !trust.peers().is_empty()
+        && let Some(g) = trust.group()
+    {
+        (g.id.clone(), g.name.clone())
+    } else {
+        (String::new(), String::new())
+    };
+    PairMetadata {
+        protocol_version: PROTOCOL_VERSION,
+        device_name: inner.config.device_name.clone(),
+        group_id,
+        group_name,
+    }
+}
+
+fn parse_remote_group(meta: &PairMetadata) -> Option<GroupInfo> {
+    let id = meta.group_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let name = if meta.group_name.trim().is_empty() {
+        "default".to_string()
+    } else {
+        meta.group_name.clone()
+    };
+    Some(GroupInfo {
+        id: id.to_string(),
+        name,
+    })
 }
 
 fn handle_kk_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: SocketAddr) {
@@ -1383,6 +1533,25 @@ fn handle_kk_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
                 );
                 return;
             };
+
+            // Resolve simultaneous KK initiation deterministically: the peer
+            // with the smaller fingerprint wins as initiator; the other drops
+            // its pending initiation and answers this M1 as responder.
+            {
+                let mut table = inner.sessions.lock().unwrap();
+                if table
+                    .kk_handshakes
+                    .values()
+                    .any(|k| k.peer_fp == peer.fingerprint)
+                {
+                    if inner.local_fingerprint < peer.fingerprint {
+                        return;
+                    }
+                    table
+                        .kk_handshakes
+                        .retain(|_, k| k.peer_fp != peer.fingerprint);
+                }
+            }
 
             let Ok(params) = NOISE_KK_PATTERN.parse::<snow::params::NoiseParams>() else {
                 return;
@@ -1553,6 +1722,7 @@ fn install_active_session(
             addr,
             tx: Some(tx),
             rx: Some(rx),
+            pending_sync: None,
         },
     );
 }
@@ -1614,6 +1784,7 @@ fn promote_confirmed_pairing(
         peer_pubkey,
         peer_fp,
         peer_name,
+        remote_group,
         cipher,
         replay,
         tx_counter,
@@ -1658,6 +1829,7 @@ fn promote_confirmed_pairing(
             id: pending.id,
             peer,
             addr: pending.addr,
+            remote_group,
         },
         NetEvent::PeerConnected {
             peer: peer_fp,
@@ -1884,6 +2056,41 @@ fn handle_transport(
                             drop(table);
                             trigger_rekey(inner, &tx);
                         }
+                    }
+                    Some(control_packet::Kind::StateSync(sync)) => {
+                        let sync_seq = sync.sync_seq;
+                        let mut ack_sent = false;
+                        if let Some(tx) = tx_opt {
+                            let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                            if ctr < COUNTER_HARD_LIMIT
+                                && encode_control_frame_into(
+                                    control_packet::Kind::StateSyncAck(GroupStateAck { sync_seq }),
+                                    tx.peer_sid,
+                                    ctr,
+                                    &tx.cipher,
+                                    ack_plain_buf,
+                                    ack_wire_buf,
+                                )
+                            {
+                                ack_sent = true;
+                            }
+                        }
+                        drop(table);
+                        if ack_sent {
+                            inner.send_bytes(ack_wire_buf, src_addr);
+                        }
+                        inner.emit(NetEvent::GroupStateSyncReceived {
+                            peer: peer_fp,
+                            sync,
+                        });
+                    }
+                    Some(control_packet::Kind::StateSyncAck(ack))
+                        if slot
+                            .pending_sync
+                            .as_ref()
+                            .is_some_and(|p| p.sync_seq == ack.sync_seq) =>
+                    {
+                        slot.pending_sync = None;
                     }
                     _ => {}
                 }
@@ -2383,6 +2590,28 @@ fn timer_loop(inner: &NodeInner) {
                             tx.last_tx_ms.store(now_ms, Ordering::Relaxed);
                             outbound.push((wire_buf.clone(), addr));
                         }
+                    }
+                }
+
+                // Retransmit unacknowledged GroupStateSync control messages.
+                if let Some(pending) = slot.pending_sync.as_mut()
+                    && now.saturating_duration_since(pending.last_sent)
+                        >= timing.handshake_retransmit_interval
+                {
+                    let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                    if ctr >= COUNTER_HARD_LIMIT {
+                        rekey_targets.push(Arc::clone(tx));
+                    } else if encode_control_frame_into(
+                        control_packet::Kind::StateSync(pending.sync.clone()),
+                        tx.peer_sid,
+                        ctr,
+                        &tx.cipher,
+                        &mut plain_buf,
+                        &mut wire_buf,
+                    ) {
+                        pending.last_sent = now;
+                        tx.last_tx_ms.store(now_ms, Ordering::Relaxed);
+                        outbound.push((wire_buf.clone(), addr));
                     }
                 }
 
@@ -3694,5 +3923,197 @@ mod tests {
             assert!(TrustStore::load(path_a).unwrap().peers().is_empty());
             assert!(TrustStore::load(path_b).unwrap().peers().is_empty());
         }
+    }
+
+    #[test]
+    fn simultaneous_kk_initiation_converges_cleanly() {
+        let dir = TempDir::new("simul-kk");
+        let path_a = dir.0.join("a.ctmt");
+        let path_b = dir.0.join("b.ctmt");
+
+        let trust_a = TrustStore::load_or_create(path_a.clone(), "node-a").unwrap();
+        let trust_b = TrustStore::load_or_create(path_b.clone(), "node-b").unwrap();
+        let (mut node_a, rx_a) = NetNode::bind(fast_config("node-a"), trust_a).unwrap();
+        let (mut node_b, rx_b) = NetNode::bind(fast_config("node-b"), trust_b).unwrap();
+
+        let b_addr = node_b.local_addr();
+        pair_two_nodes(&node_a, &rx_a, &node_b, &rx_b, b_addr);
+
+        let fp_a = node_a.local_fingerprint();
+        let fp_b = node_b.local_fingerprint();
+        node_a.shutdown();
+        node_b.shutdown();
+
+        let (mut node_a2, rx_a2) =
+            NetNode::bind(fast_config("node-a"), TrustStore::load(path_a).unwrap()).unwrap();
+        let (mut node_b2, rx_b2) =
+            NetNode::bind(fast_config("node-b"), TrustStore::load(path_b).unwrap()).unwrap();
+
+        let addr_a2 = node_a2.local_addr();
+        let addr_b2 = node_b2.local_addr();
+        node_a2.connect_peer(&fp_b, addr_b2).unwrap();
+        node_b2.connect_peer(&fp_a, addr_a2).unwrap();
+
+        wait_for_event(
+            &rx_a2,
+            Duration::from_secs(2),
+            |e| matches!(e, NetEvent::PeerConnected { peer, .. } if *peer == fp_b),
+        );
+        wait_for_event(
+            &rx_b2,
+            Duration::from_secs(2),
+            |e| matches!(e, NetEvent::PeerConnected { peer, .. } if *peer == fp_a),
+        );
+
+        let mut scratch = SendScratch::new();
+        node_a2
+            .send_input(&fp_b, Event::PointerMotion { dx: 9, dy: -3 }, &mut scratch)
+            .unwrap();
+        node_b2
+            .send_input(&fp_a, Event::PointerMotion { dx: -4, dy: 7 }, &mut scratch)
+            .unwrap();
+
+        wait_for_event(&rx_b2, Duration::from_secs(2), |e| {
+            matches!(
+                e,
+                NetEvent::InputReceived {
+                    event: Event::PointerMotion { dx: 9, dy: -3 },
+                    ..
+                }
+            )
+        });
+        wait_for_event(&rx_a2, Duration::from_secs(2), |e| {
+            matches!(
+                e,
+                NetEvent::InputReceived {
+                    event: Event::PointerMotion { dx: -4, dy: 7 },
+                    ..
+                }
+            )
+        });
+
+        node_a2.shutdown();
+        node_b2.shutdown();
+    }
+
+    #[test]
+    fn group_state_sync_retransmits_under_packet_loss_and_acks() {
+        use omniput_proto::net_wire::net::{NetGroupInfo, NetSyncStamp};
+
+        let dir = TempDir::new("sync-loss");
+        let trust_a = TrustStore::load_or_create(dir.0.join("a.ctmt"), "node-a").unwrap();
+        let trust_b = TrustStore::load_or_create(dir.0.join("b.ctmt"), "node-b").unwrap();
+
+        let (mut node_a, rx_a) = NetNode::bind(fast_config("node-a"), trust_a).unwrap();
+        let (mut node_b, rx_b) = NetNode::bind(fast_config("node-b"), trust_b).unwrap();
+
+        let relay_a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let relay_b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let relay_a_addr = relay_a.local_addr().unwrap();
+        let b_addr = node_b.local_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let drop_first_ctrl = Arc::new(AtomicBool::new(false));
+        let a_slot = Arc::new(Mutex::new(None::<SocketAddr>));
+
+        let tx_to_b = relay_b.try_clone().unwrap();
+        let tx_to_a = relay_a.try_clone().unwrap();
+        let t_ab = {
+            let stop = Arc::clone(&stop);
+            let drop_first = Arc::clone(&drop_first_ctrl);
+            let a_slot = Arc::clone(&a_slot);
+            thread::spawn(move || {
+                relay_a
+                    .set_read_timeout(Some(Duration::from_millis(10)))
+                    .unwrap();
+                let mut buf = [0u8; 4096];
+                while !stop.load(Ordering::Acquire) {
+                    if let Ok((n, src)) = relay_a.recv_from(&mut buf) {
+                        *a_slot.lock().unwrap() = Some(src);
+                        let pkt = &buf[..n];
+                        if matches!(
+                            parse_datagram(pkt),
+                            Ok(DecodedDatagram::Transport(hdr)) if hdr.kind == PacketKind::Control
+                        ) && drop_first.swap(false, Ordering::AcqRel)
+                        {
+                            continue;
+                        }
+                        let _ = tx_to_b.send_to(pkt, b_addr);
+                    }
+                }
+            })
+        };
+        let t_ba = {
+            let stop = Arc::clone(&stop);
+            let a_slot = Arc::clone(&a_slot);
+            thread::spawn(move || {
+                relay_b
+                    .set_read_timeout(Some(Duration::from_millis(10)))
+                    .unwrap();
+                let mut buf = [0u8; 4096];
+                while !stop.load(Ordering::Acquire) {
+                    if let Ok((n, _)) = relay_b.recv_from(&mut buf)
+                        && let Some(a_addr) = *a_slot.lock().unwrap()
+                    {
+                        let _ = tx_to_a.send_to(&buf[..n], a_addr);
+                    }
+                }
+            })
+        };
+
+        pair_two_nodes(&node_a, &rx_a, &node_b, &rx_b, relay_a_addr);
+        let fp_b = node_b.local_fingerprint();
+
+        drop_first_ctrl.store(true, Ordering::Release);
+        node_a
+            .send_group_sync(
+                &fp_b,
+                GroupStateSync {
+                    sync_seq: 0,
+                    group: Some(NetGroupInfo {
+                        id: "grp-test".to_string(),
+                        name: "default".to_string(),
+                    }),
+                    lamport: 7,
+                    members: Vec::new(),
+                    layout_entries: vec![omniput_proto::net_wire::net::NetLayoutEntry {
+                        first: "node-a".to_string(),
+                        axis: omniput_proto::net_wire::net::NetLayoutAxis::Horizontal as i32,
+                        second: "node-b".to_string(),
+                        active: true,
+                        stamp: Some(NetSyncStamp {
+                            seq: 7,
+                            actor: node_a.local_fingerprint().to_hex(),
+                        }),
+                    }],
+                },
+            )
+            .unwrap();
+
+        let ev = wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::GroupStateSyncReceived { .. })
+        });
+        assert!(matches!(
+            ev,
+            NetEvent::GroupStateSyncReceived { sync, .. } if sync.lamport == 7 && sync.layout_entries.len() == 1
+        ));
+
+        // Give A time to receive StateSyncAck and clear pending_sync.
+        thread::sleep(Duration::from_millis(80));
+        assert!(
+            node_a
+                .inner
+                .sessions
+                .lock()
+                .unwrap()
+                .peers
+                .get(&fp_b)
+                .is_some_and(|slot| slot.pending_sync.is_none())
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = t_ab.join();
+        let _ = t_ba.join();
+        node_a.shutdown();
+        node_b.shutdown();
     }
 }

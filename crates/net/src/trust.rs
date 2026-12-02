@@ -151,6 +151,24 @@ impl TrustStore {
         self.local_fingerprint
     }
 
+    /// Current trust evaluation mode (`Pairwise` or `Group`).
+    #[must_use]
+    pub const fn trust_mode(&self) -> TrustMode {
+        self.trust_mode
+    }
+
+    /// Group identity when operating in [`TrustMode::Group`].
+    #[must_use]
+    pub const fn group(&self) -> Option<&GroupInfo> {
+        self.group.as_ref()
+    }
+
+    /// Updates the trust mode and group metadata.
+    pub fn set_group(&mut self, mode: TrustMode, group: Option<GroupInfo>) {
+        self.trust_mode = mode;
+        self.group = group;
+    }
+
     /// Looks up a trusted peer by [`Fingerprint`].
     #[must_use]
     pub fn get_peer(&self, fp: &Fingerprint) -> Option<&TrustedPeer> {
@@ -198,6 +216,40 @@ impl TrustStore {
         peer
     }
 
+    /// Inserts or updates a trusted peer with explicit scope and introducer,
+    /// preserving `added_at_unix_secs` and existing `last_addr` when omitted.
+    pub fn upsert_peer(
+        &mut self,
+        name: String,
+        public_key: [u8; 32],
+        trust_scope: TrustScope,
+        introduced_by: Option<Fingerprint>,
+        last_addr: Option<SocketAddr>,
+    ) -> TrustedPeer {
+        let fingerprint = fingerprint_from_pubkey(&public_key);
+        let existing = self.peers.get(&fingerprint);
+        let added_at_unix_secs = existing.map_or_else(
+            || {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs())
+            },
+            |p| p.added_at_unix_secs,
+        );
+        let merged_addr = last_addr.or_else(|| existing.and_then(|p| p.last_addr));
+        let peer = TrustedPeer {
+            fingerprint,
+            name,
+            public_key,
+            trust_scope,
+            introduced_by,
+            added_at_unix_secs,
+            last_addr: merged_addr,
+        };
+        self.peers.insert(fingerprint, peer.clone());
+        peer
+    }
+
     /// Updates a peer's last known socket address if present.
     pub fn update_peer_addr(&mut self, fp: &Fingerprint, addr: SocketAddr) -> bool {
         if let Some(peer) = self.peers.get_mut(fp) {
@@ -211,6 +263,11 @@ impl TrustStore {
     /// Removes a trusted peer by fingerprint.
     pub fn remove_peer(&mut self, fp: &Fingerprint) -> Option<TrustedPeer> {
         self.peers.remove(fp)
+    }
+
+    /// Removes all trusted peers from the local store.
+    pub fn clear_peers(&mut self) {
+        self.peers.clear();
     }
 
     fn from_data(path: PathBuf, data: TrustStoreData) -> Result<Self, NetError> {

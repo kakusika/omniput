@@ -14,22 +14,24 @@ use omniput_backend::{
     CaptureBackend, Edge, EdgeMonitor, EmitBackend, ExitReason, IdleEvent, run_guarded,
 };
 use omniput_config::{
-    LayoutAdjacency, LayoutAxis, LayoutDirection, LayoutRelation, ManagedState, UserConfig,
-    default_managed_state_path, default_user_config_path,
+    GroupInfo, LayoutAdjacency, LayoutAxis, LayoutDirection, LayoutRelation, ManagedState,
+    TrustMode, TrustScope, UserConfig, default_managed_state_path, default_user_config_path,
 };
 use omniput_net::discovery::DiscoveryEvent;
 use omniput_net::{
     DisconnectKind, DiscoveredPeer, EvdevBitset, Fingerprint, MdnsDiscovery, NetConfig, NetError,
     NetEvent, NetNode, PAIRING_WINDOW_DURATION, PairingFailure, PairingId, SendScratch,
-    ServiceAdvertisement, TrustStore, default_trust_store_path,
+    ServiceAdvertisement, TrustStore, default_trust_store_path, derive_group_id,
 };
 use omniput_proto::ipc_wire::ipc::{
     self, AcceptPairingResponse, DaemonResponse, DaemonStoppingEvent, DiscoveredPeerInfo,
-    ErrorResponse, FocusChangedEvent, FocusKind, FocusState, IpcEvent, LayoutChangedEvent,
-    ListPeersResponse, OkResponse, PairingFailedEvent, PairingRequestedEvent,
-    PairingSucceededEvent, PeerChangedEvent, PeerStatus, SetLayoutResponse, StartPairingResponse,
-    StatusResponse, SubscribeResponse, client_message, daemon_response, ipc_event,
+    ErrorResponse, FocusChangedEvent, FocusKind, FocusState, GroupMemberJoinedEvent,
+    GroupMemberRemovedEvent, GroupNotice, IpcEvent, LayoutChangedEvent, ListPeersResponse,
+    OkResponse, PairingFailedEvent, PairingRequestedEvent, PairingSucceededEvent, PeerChangedEvent,
+    PeerStatus, SetLayoutResponse, StartPairingResponse, StatusResponse, SubscribeResponse,
+    client_message, daemon_response, ipc_event,
 };
+use omniput_proto::net_wire::net::GroupStateSync;
 use omniput_proto::{Event, KeyCode, KeyState};
 use omniput_remap_engine::{FocusChange, Stage, StageChain, StageCx};
 use thiserror::Error;
@@ -37,12 +39,18 @@ use thiserror::Error;
 use crate::pipeline::{
     EmergencyHomeGuard, HotkeyAction, HotkeyDetector, HotkeyOutcome, load_stage_chains,
 };
+use crate::sync::{
+    decode_hex_32, encode_hex_32, managed_state_to_proto, proto_to_managed_state, states_equivalent,
+};
 use omniput_ipc::{
     ClientHandle, IncomingRequest, IpcEndpoint, IpcError, IpcServer, default_ipc_endpoint,
 };
 
 const DEFAULT_IDLE_STEP: Duration = Duration::from_millis(25);
 const DEFAULT_GRAB_STEP: Duration = Duration::from_millis(25);
+const MAX_GROUP_NOTICES: usize = 32;
+const MAX_RECONNECT_ATTEMPTS: u32 = 6;
+const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(60);
 
 /// Errors returned by [`CoreDaemon`].
 #[derive(Debug, Error)]
@@ -240,8 +248,9 @@ impl CoreDaemon {
         CF: FnOnce() -> Result<C, <C as CaptureBackend>::Error> + Send + 'static,
         EF: FnOnce() -> Result<E, <E as EmitBackend>::Error> + Send + 'static,
     {
-        let trust = TrustStore::load_or_create(config.trust_path.clone(), &config.device_name)?;
-        let managed_state = ManagedState::load_or_default(&config.state_path)?;
+        let mut trust = TrustStore::load_or_create(config.trust_path.clone(), &config.device_name)?;
+        let mut managed_state = ManagedState::load_or_default(&config.state_path)?;
+        reconcile_trust_and_state_on_startup(&mut trust, &mut managed_state)?;
         if !config.state_path.exists() {
             managed_state.save_atomic(&config.state_path)?;
         }
@@ -250,6 +259,17 @@ impl CoreDaemon {
         let local_addr = net_node_raw.local_addr();
         let local_fingerprint = net_node_raw.local_fingerprint();
         let net_node = Arc::new(net_node_raw);
+
+        if !local_addr.ip().is_unspecified() {
+            let local_fp_hex = local_fingerprint.to_hex();
+            if managed_state.update_member_addr_hints(
+                &local_fp_hex,
+                vec![local_addr.to_string()],
+                &local_fp_hex,
+            ) {
+                managed_state.save_atomic(&config.state_path)?;
+            }
+        }
 
         let (source_chain, target_chain) = load_stage_chains(
             &config.device_name,
@@ -433,13 +453,28 @@ impl CoreDaemon {
             );
         }
 
-        // Initiate Noise KK connections to any trusted peers with known last_addr
-        // (respecting deterministic tie-breaking when both peers boot together).
+        // Initiate Noise KK connections to any trusted peers with known addresses.
+        // Simultaneous initiation is resolved deterministically inside `NetNode`.
+        let mut initial_reconnects = HashMap::new();
         for peer in net_node.trusted_peers() {
-            if let Some(addr) = peer.last_addr
-                && local_fingerprint < peer.fingerprint
-            {
+            let addr = peer.last_addr.or_else(|| {
+                managed_state
+                    .member(&peer.fingerprint.to_hex())
+                    .and_then(|m| {
+                        m.addr_hints
+                            .iter()
+                            .find_map(|s| s.parse::<SocketAddr>().ok())
+                    })
+            });
+            if let Some(addr) = addr {
                 let _ = net_node.connect_peer(&peer.fingerprint, addr);
+                initial_reconnects.insert(
+                    peer.fingerprint,
+                    ReconnectBackoff {
+                        next_at: Instant::now() + INITIAL_RECONNECT_DELAY,
+                        attempts: 0,
+                    },
+                );
             }
         }
 
@@ -469,6 +504,8 @@ impl CoreDaemon {
                     active_remote_sender: None,
                     subscribers: Vec::new(),
                     pending_go: HashMap::new(),
+                    notices: Vec::new(),
+                    pending_reconnects: initial_reconnects,
                 };
                 ctl.run();
             })?;
@@ -565,6 +602,11 @@ impl Drop for CoreDaemon {
     }
 }
 
+struct ReconnectBackoff {
+    next_at: Instant,
+    attempts: u32,
+}
+
 struct ControlLoop {
     local_name: String,
     local_addr: SocketAddr,
@@ -583,11 +625,30 @@ struct ControlLoop {
     active_remote_sender: Option<Fingerprint>,
     subscribers: Vec<ClientHandle>,
     pending_go: HashMap<Fingerprint, (u64, ClientHandle)>,
+    notices: Vec<GroupNotice>,
+    pending_reconnects: HashMap<Fingerprint, ReconnectBackoff>,
 }
 
 impl ControlLoop {
     fn run(&mut self) {
-        while let Ok(msg) = self.core_rx.recv() {
+        loop {
+            let msg = match self.next_reconnect_deadline() {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    match self.core_rx.recv_timeout(rem) {
+                        Ok(m) => m,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            self.drive_reconnects();
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                None => match self.core_rx.recv() {
+                    Ok(m) => m,
+                    Err(_) => break,
+                },
+            };
             match msg {
                 CoreMsg::Shutdown => {
                     self.broadcast_event(&IpcEvent {
@@ -627,8 +688,27 @@ impl ControlLoop {
                 }
                 let _ = self.emit_tx.send(EmitCmd::Input(event));
             }
-            NetEvent::PeerConnected { peer, addr: _ } => {
+            NetEvent::PeerConnected { peer, addr } => {
+                self.pending_reconnects.remove(&peer);
+                if !addr.ip().is_unspecified() {
+                    let peer_hex = peer.to_hex();
+                    let local_hex = self.local_fingerprint.to_hex();
+                    if self.managed_state.is_active_member(&peer_hex)
+                        && self.managed_state.update_member_addr_hints(
+                            &peer_hex,
+                            vec![addr.to_string()],
+                            &local_hex,
+                        )
+                    {
+                        let _ = self.managed_state.save_atomic(&self.state_path);
+                    }
+                }
                 self.refresh_capture_routes();
+                if self.managed_state.group.is_some()
+                    && self.managed_state.is_active_member(&peer.to_hex())
+                {
+                    self.send_group_sync_to(peer);
+                }
                 if let Some((req_id, client)) = self.pending_go.remove(&peer) {
                     if let Some(p) = self
                         .net_node
@@ -689,6 +769,10 @@ impl ControlLoop {
                 {
                     self.request_capture_focus(FocusTarget::Local, None);
                 }
+                if kind == DisconnectKind::Removed {
+                    self.handle_self_removed_by(peer, &reason);
+                    return;
+                }
                 self.refresh_capture_routes();
                 let label = match kind {
                     DisconnectKind::Shutdown => format!("peer left: {reason}"),
@@ -723,8 +807,14 @@ impl ControlLoop {
                     })),
                 });
             }
-            NetEvent::PairingSucceeded { id, peer, addr } => {
+            NetEvent::PairingSucceeded {
+                id,
+                peer,
+                addr,
+                remote_group,
+            } => {
                 self.pairing_window_deadline = None;
+                self.on_pairing_succeeded_group(&peer, addr, remote_group);
                 self.refresh_capture_routes();
                 self.broadcast_event(&IpcEvent {
                     kind: Some(ipc_event::Kind::PairingSucceeded(PairingSucceededEvent {
@@ -748,6 +838,9 @@ impl ControlLoop {
             NetEvent::PongReceived { peer, rtt } => {
                 self.peer_rtts_ms.insert(peer, rtt.as_millis() as u32);
             }
+            NetEvent::GroupStateSyncReceived { peer, sync } => {
+                self.handle_group_state_sync(peer, sync);
+            }
         }
     }
 
@@ -769,7 +862,6 @@ impl ControlLoop {
                 if is_trusted
                     && !self.net_node.is_peer_connected(&fp)
                     && let Some(addr) = addr
-                    && self.local_fingerprint < fp
                 {
                     let _ = self.net_node.connect_peer(&fp, addr);
                 }
@@ -869,12 +961,7 @@ impl ControlLoop {
                         },
                         Some((req_id, client)),
                     );
-                } else if let Some(addr) = self
-                    .discovered
-                    .get(&peer.fingerprint)
-                    .and_then(DiscoveredPeer::preferred_addr)
-                    .or(peer.last_addr)
-                {
+                } else if let Some(addr) = self.best_addr_for_peer(&peer.fingerprint) {
                     if let Err(err) = self.net_node.connect_peer(&peer.fingerprint, addr) {
                         client.send_response(error_resp(req_id, &err.to_string()));
                     } else {
@@ -896,7 +983,8 @@ impl ControlLoop {
                     return;
                 };
                 let mut next = self.managed_state.clone();
-                if let Err(err) = next.set_layout(&msg.subject, rel, &msg.anchor) {
+                let actor_hex = self.local_fingerprint.to_hex();
+                if let Err(err) = next.set_layout_as(&msg.subject, rel, &msg.anchor, &actor_hex) {
                     client.send_response(error_resp(req_id, &err.to_string()));
                     return;
                 }
@@ -906,6 +994,7 @@ impl ControlLoop {
                 }
                 self.managed_state = next;
                 self.refresh_capture_routes();
+                self.broadcast_group_sync(None);
 
                 let proto_adj: Vec<_> = self
                     .managed_state
@@ -927,24 +1016,33 @@ impl ControlLoop {
             }
             client_message::Kind::RemovePeer(msg) => {
                 let target = msg.target.trim();
+                let actor_hex = self.local_fingerprint.to_hex();
                 let mut changed = false;
+                let mut removed_peer_info: Option<(Fingerprint, String)> = None;
                 if let Some(peer) = self.find_trusted_peer(target) {
+                    let peer_hex = peer.fingerprint.to_hex();
+                    let _ = self.managed_state.remove_member(&peer_hex, &actor_hex);
+                    let _ = self.managed_state.remove_pc_as(&peer.name, &actor_hex);
+                    if let Err(err) = self.managed_state.save_atomic(&self.state_path) {
+                        client.send_response(error_resp(req_id, &err.to_string()));
+                        return;
+                    }
                     if let Err(err) = self.net_node.remove_peer(&peer.fingerprint) {
                         client.send_response(error_resp(req_id, &err.to_string()));
                         return;
                     }
+                    self.pending_reconnects.remove(&peer.fingerprint);
+                    self.pending_go.remove(&peer.fingerprint);
                     if matches!(
                         &self.current_focus,
                         FocusTarget::Remote { peer_fp, .. } if *peer_fp == peer.fingerprint
                     ) {
                         self.request_capture_focus(FocusTarget::Local, None);
                     }
-                    if self.managed_state.remove_pc(&peer.name) {
-                        let _ = self.managed_state.save_atomic(&self.state_path);
-                    }
                     self.refresh_capture_routes();
+                    removed_peer_info = Some((peer.fingerprint, peer.name));
                     changed = true;
-                } else if self.managed_state.remove_pc(target) {
+                } else if self.managed_state.remove_pc_as(target, &actor_hex) {
                     if let Err(err) = self.managed_state.save_atomic(&self.state_path) {
                         client.send_response(error_resp(req_id, &err.to_string()));
                         return;
@@ -954,6 +1052,40 @@ impl ControlLoop {
                 }
 
                 if changed {
+                    self.broadcast_group_sync(None);
+                    if let Some((fp, name)) = removed_peer_info {
+                        let message =
+                            format!("PC `{name}` removed from group by `{}`", self.local_name);
+                        eprintln!("omniput-core: {message}");
+                        self.push_notice(GroupNotice {
+                            kind: "removed".to_string(),
+                            peer_name: name.clone(),
+                            peer_fingerprint: fp.to_hex(),
+                            actor_name: self.local_name.clone(),
+                            actor_fingerprint: self.local_fingerprint.to_hex(),
+                            message: message.clone(),
+                        });
+                        self.broadcast_event(&IpcEvent {
+                            kind: Some(ipc_event::Kind::GroupMemberRemoved(
+                                GroupMemberRemovedEvent {
+                                    peer_name: name.clone(),
+                                    peer_fingerprint: fp.to_hex(),
+                                    removed_by_name: self.local_name.clone(),
+                                    removed_by_fingerprint: self.local_fingerprint.to_hex(),
+                                    is_self: false,
+                                    message,
+                                },
+                            )),
+                        });
+                        self.broadcast_event(&IpcEvent {
+                            kind: Some(ipc_event::Kind::PeerChanged(PeerChangedEvent {
+                                peer_name: name,
+                                peer_fingerprint: fp.to_hex(),
+                                connected: false,
+                                reason: "removed from group".to_string(),
+                            })),
+                        });
+                    }
                     let proto_adj: Vec<_> = self
                         .managed_state
                         .adjacencies
@@ -1029,6 +1161,11 @@ impl ControlLoop {
             0
         };
 
+        let (group_id, group_name) = self.managed_state.group.as_ref().map_or_else(
+            || (String::new(), String::new()),
+            |g| (g.id.clone(), g.name.clone()),
+        );
+
         StatusResponse {
             local_name: self.local_name.clone(),
             local_fingerprint: self.local_fingerprint.to_hex(),
@@ -1043,6 +1180,9 @@ impl ControlLoop {
                 .iter()
                 .map(adj_to_proto)
                 .collect(),
+            group_id,
+            group_name,
+            notices: self.notices.clone(),
         }
     }
 
@@ -1080,6 +1220,20 @@ impl ControlLoop {
                 let connected = self.net_node.is_peer_connected(&p.fingerprint);
                 let discovered = self.discovered.contains_key(&p.fingerprint);
                 let rtt = self.peer_rtts_ms.get(&p.fingerprint).copied();
+                let trust_scope = match p.trust_scope {
+                    TrustScope::Direct => "direct".to_string(),
+                    TrustScope::Group => "group".to_string(),
+                };
+                let intro_fp = self
+                    .managed_state
+                    .member(&p.fingerprint.to_hex())
+                    .and_then(|m| m.introduced_by.as_deref())
+                    .and_then(|s| Fingerprint::from_hex(s).ok())
+                    .or(p.introduced_by);
+                let (introduced_by_name, introduced_by_fingerprint) = match intro_fp {
+                    Some(fp) => (self.member_name_for_fp(&fp), fp.to_hex()),
+                    None => (String::new(), String::new()),
+                };
                 PeerStatus {
                     name: p.name,
                     fingerprint: p.fingerprint.to_hex(),
@@ -1089,6 +1243,9 @@ impl ControlLoop {
                     discovered,
                     rtt_ms: rtt.unwrap_or(0),
                     has_rtt: rtt.is_some(),
+                    trust_scope,
+                    introduced_by_name,
+                    introduced_by_fingerprint,
                 }
             })
             .collect();
@@ -1143,12 +1300,633 @@ impl ControlLoop {
             .trusted_peers()
             .into_iter()
             .find(|p| &p.fingerprint == fp)
-            .map_or_else(|| fp.to_hex(), |p| p.name)
+            .map(|p| p.name)
+            .or_else(|| {
+                self.managed_state
+                    .member(&fp.to_hex())
+                    .map(|m| m.name.clone())
+            })
+            .unwrap_or_else(|| fp.to_hex())
+    }
+
+    fn member_name_for_fp(&self, fp: &Fingerprint) -> String {
+        if *fp == self.local_fingerprint {
+            return self.local_name.clone();
+        }
+        self.peer_name_for_fp(fp)
+    }
+
+    fn push_notice(&mut self, notice: GroupNotice) {
+        if self.notices.len() >= MAX_GROUP_NOTICES {
+            self.notices.remove(0);
+        }
+        self.notices.push(notice);
+    }
+
+    fn best_addr_for_peer(&self, fp: &Fingerprint) -> Option<SocketAddr> {
+        if let Some(addr) = self
+            .discovered
+            .get(fp)
+            .and_then(DiscoveredPeer::preferred_addr)
+        {
+            return Some(addr);
+        }
+        if let Some(peer) = self
+            .net_node
+            .trusted_peers()
+            .into_iter()
+            .find(|p| p.fingerprint == *fp)
+            && let Some(addr) = peer.last_addr
+        {
+            return Some(addr);
+        }
+        self.managed_state.member(&fp.to_hex()).and_then(|m| {
+            m.addr_hints
+                .iter()
+                .find_map(|s| s.parse::<SocketAddr>().ok())
+        })
+    }
+
+    fn schedule_connect_or_retry(&mut self, fp: Fingerprint) {
+        if fp == self.local_fingerprint || self.net_node.is_peer_connected(&fp) {
+            self.pending_reconnects.remove(&fp);
+            return;
+        }
+        if let Some(addr) = self.best_addr_for_peer(&fp) {
+            let _ = self.net_node.connect_peer(&fp, addr);
+            self.pending_reconnects
+                .entry(fp)
+                .or_insert(ReconnectBackoff {
+                    next_at: Instant::now() + INITIAL_RECONNECT_DELAY,
+                    attempts: 0,
+                });
+        }
+    }
+
+    fn next_reconnect_deadline(&self) -> Option<Instant> {
+        self.pending_reconnects.values().map(|b| b.next_at).min()
+    }
+
+    fn drive_reconnects(&mut self) {
+        let now = Instant::now();
+        let due: Vec<Fingerprint> = self
+            .pending_reconnects
+            .iter()
+            .filter_map(|(&fp, b)| (now >= b.next_at).then_some(fp))
+            .collect();
+
+        for fp in due {
+            if self.net_node.is_peer_connected(&fp)
+                || !self.managed_state.is_active_member(&fp.to_hex())
+            {
+                self.pending_reconnects.remove(&fp);
+                continue;
+            }
+            let Some(entry) = self.pending_reconnects.get_mut(&fp) else {
+                continue;
+            };
+            entry.attempts += 1;
+            let attempts = entry.attempts;
+            if attempts > MAX_RECONNECT_ATTEMPTS {
+                self.pending_reconnects.remove(&fp);
+                continue;
+            }
+            let shift = (attempts - 1).min(5);
+            entry.next_at = now + INITIAL_RECONNECT_DELAY.saturating_mul(1 << shift);
+
+            if let Some(addr) = self.best_addr_for_peer(&fp) {
+                let _ = self.net_node.connect_peer(&fp, addr);
+            }
+        }
+    }
+
+    fn on_pairing_succeeded_group(
+        &mut self,
+        peer: &omniput_net::TrustedPeer,
+        addr: SocketAddr,
+        remote_group: Option<GroupInfo>,
+    ) {
+        let local_hex = self.local_fingerprint.to_hex();
+        let local_pk_hex = encode_hex_32(&self.net_node.local_public_key());
+        let peer_hex = peer.fingerprint.to_hex();
+        let peer_pk_hex = encode_hex_32(&peer.public_key);
+        let local_hints = if self.local_addr.ip().is_unspecified() {
+            Vec::new()
+        } else {
+            vec![self.local_addr.to_string()]
+        };
+        let peer_hints = if addr.ip().is_unspecified() {
+            Vec::new()
+        } else {
+            vec![addr.to_string()]
+        };
+
+        let local_has_active_group = self.managed_state.group.is_some()
+            && self
+                .managed_state
+                .active_members()
+                .any(|m| m.fingerprint != local_hex);
+
+        match (local_has_active_group, remote_group) {
+            // Case 1: Local is already in a group and the new peer has no group.
+            // Local acts as introducer and distributes the new member to the group.
+            (true, None) => {
+                let grp = self.managed_state.group.clone();
+                self.managed_state.upsert_member(
+                    local_hex.clone(),
+                    self.local_name.clone(),
+                    local_pk_hex,
+                    None,
+                    local_hints,
+                    &local_hex,
+                );
+                self.managed_state.upsert_member(
+                    peer_hex.clone(),
+                    peer.name.clone(),
+                    peer_pk_hex,
+                    Some(local_hex.clone()),
+                    peer_hints,
+                    &local_hex,
+                );
+                let _ = self.net_node.set_trust_group(TrustMode::Group, grp.clone());
+                let _ = self.managed_state.save_atomic(&self.state_path);
+
+                let group_id = grp.map_or_else(String::new, |g| g.id);
+                self.emit_member_joined_notice(
+                    &peer.name,
+                    &peer_hex,
+                    &self.local_name.clone(),
+                    &local_hex,
+                    &group_id,
+                );
+                self.broadcast_group_sync(None);
+            }
+            // Case 2: Local had no active group and paired with a member of an existing group.
+            // Adopt the group identity and await the introducer's authoritative GroupStateSync.
+            (false, Some(r_grp)) => {
+                let mut next = ManagedState::default();
+                next.set_group(Some(r_grp.clone()));
+                self.managed_state = next;
+                let _ = self.net_node.set_trust_group(TrustMode::Group, Some(r_grp));
+                let _ = self.managed_state.save_atomic(&self.state_path);
+            }
+            // Case 3: Neither peer belonged to an active group; form a new 2-PC group.
+            (false, None) => {
+                let grp = GroupInfo {
+                    id: derive_group_id(self.local_fingerprint, peer.fingerprint),
+                    name: "default".to_string(),
+                };
+                if self
+                    .managed_state
+                    .group
+                    .as_ref()
+                    .is_some_and(|g| g.id != grp.id)
+                {
+                    self.managed_state = ManagedState::default();
+                }
+                self.managed_state.set_group(Some(grp.clone()));
+                self.managed_state.upsert_member(
+                    local_hex.clone(),
+                    self.local_name.clone(),
+                    local_pk_hex,
+                    None,
+                    local_hints,
+                    &local_hex,
+                );
+                self.managed_state.upsert_member(
+                    peer_hex,
+                    peer.name.clone(),
+                    peer_pk_hex,
+                    None,
+                    peer_hints,
+                    &local_hex,
+                );
+                let _ = self.net_node.set_trust_group(TrustMode::Group, Some(grp));
+                let _ = self.managed_state.save_atomic(&self.state_path);
+                self.broadcast_group_sync(None);
+            }
+            // Case 4: Both already belonged to active groups.
+            (true, Some(r_grp)) => {
+                let local_id = self
+                    .managed_state
+                    .group
+                    .as_ref()
+                    .map_or_else(String::new, |g| g.id.clone());
+                if local_id == r_grp.id || local_id <= r_grp.id {
+                    self.managed_state.upsert_member(
+                        peer_hex,
+                        peer.name.clone(),
+                        peer_pk_hex,
+                        Some(local_hex.clone()),
+                        peer_hints,
+                        &local_hex,
+                    );
+                } else {
+                    // Adopt remote group id and re-stamp active members so they survive merge.
+                    self.managed_state.set_group(Some(r_grp.clone()));
+                    let existing_active: Vec<_> =
+                        self.managed_state.active_members().cloned().collect();
+                    for m in existing_active {
+                        self.managed_state.upsert_member(
+                            m.fingerprint,
+                            m.name,
+                            m.public_key_hex,
+                            m.introduced_by,
+                            m.addr_hints,
+                            &local_hex,
+                        );
+                    }
+                    self.managed_state.upsert_member(
+                        peer_hex,
+                        peer.name.clone(),
+                        peer_pk_hex,
+                        Some(local_hex.clone()),
+                        peer_hints,
+                        &local_hex,
+                    );
+                    let _ = self.net_node.set_trust_group(TrustMode::Group, Some(r_grp));
+                }
+                let _ = self.managed_state.save_atomic(&self.state_path);
+                self.broadcast_group_sync(None);
+            }
+        }
+    }
+
+    fn handle_group_state_sync(&mut self, sender: Fingerprint, sync: GroupStateSync) {
+        let remote_state = match proto_to_managed_state(&sync) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("omniput-core: ignoring invalid sync from {sender}: {err}");
+                return;
+            }
+        };
+        let Some(remote_group) = &remote_state.group else {
+            return;
+        };
+        let Some(local_group) = &self.managed_state.group else {
+            eprintln!("omniput-core: ignoring sync from {sender}: local node is not in a group");
+            return;
+        };
+        if local_group.id != remote_group.id {
+            eprintln!(
+                "omniput-core: ignoring sync from {sender}: group mismatch (`{}` vs `{}`)",
+                local_group.id, remote_group.id
+            );
+            return;
+        }
+
+        let sender_hex = sender.to_hex();
+        let sender_is_direct_bootstrap = self.managed_state.members.is_empty()
+            && self
+                .net_node
+                .trusted_peers()
+                .iter()
+                .any(|p| p.fingerprint == sender && p.trust_scope == TrustScope::Direct);
+        if !self.managed_state.is_active_member(&sender_hex) && !sender_is_direct_bootstrap {
+            eprintln!("omniput-core: rejecting sync from non-member {sender}");
+            return;
+        }
+
+        let outcome = match self.managed_state.merge_from(&remote_state) {
+            Ok(o) => o,
+            Err(err) => {
+                eprintln!("omniput-core: failed to merge sync from {sender}: {err}");
+                return;
+            }
+        };
+
+        let local_hex = self.local_fingerprint.to_hex();
+        // Check if this node itself was removed in the merged state.
+        if self
+            .managed_state
+            .member(&local_hex)
+            .is_some_and(|m| m.removed)
+        {
+            self.handle_self_removed_by(sender, "removed from group");
+            return;
+        }
+
+        if outcome.changed {
+            let _ = self.managed_state.save_atomic(&self.state_path);
+        }
+
+        self.sync_trust_from_state(&sender, &outcome);
+
+        for fp_hex in &outcome.removed_members {
+            if let Ok(fp) = Fingerprint::from_hex(fp_hex) {
+                let name = self.member_name_for_fp(&fp);
+                let _ = self.net_node.remove_peer(&fp);
+                self.pending_reconnects.remove(&fp);
+                self.pending_go.remove(&fp);
+                if matches!(
+                    &self.current_focus,
+                    FocusTarget::Remote { peer_fp, .. } if *peer_fp == fp
+                ) {
+                    self.request_capture_focus(FocusTarget::Local, None);
+                }
+                let message = format!("PC `{name}` removed from group");
+                eprintln!("omniput-core: {message}");
+                self.push_notice(GroupNotice {
+                    kind: "removed".to_string(),
+                    peer_name: name.clone(),
+                    peer_fingerprint: fp_hex.clone(),
+                    actor_name: self.member_name_for_fp(&sender),
+                    actor_fingerprint: sender_hex.clone(),
+                    message: message.clone(),
+                });
+                self.broadcast_event(&IpcEvent {
+                    kind: Some(ipc_event::Kind::GroupMemberRemoved(
+                        GroupMemberRemovedEvent {
+                            peer_name: name.clone(),
+                            peer_fingerprint: fp_hex.clone(),
+                            removed_by_name: self.member_name_for_fp(&sender),
+                            removed_by_fingerprint: sender_hex.clone(),
+                            is_self: false,
+                            message,
+                        },
+                    )),
+                });
+                self.broadcast_event(&IpcEvent {
+                    kind: Some(ipc_event::Kind::PeerChanged(PeerChangedEvent {
+                        peer_name: name,
+                        peer_fingerprint: fp_hex.clone(),
+                        connected: false,
+                        reason: "removed from group".to_string(),
+                    })),
+                });
+            }
+        }
+
+        if outcome.layout_changed || outcome.membership_updated {
+            self.refresh_capture_routes();
+        }
+        if outcome.layout_changed {
+            let proto_adj: Vec<_> = self
+                .managed_state
+                .adjacencies
+                .iter()
+                .map(adj_to_proto)
+                .collect();
+            self.broadcast_event(&IpcEvent {
+                kind: Some(ipc_event::Kind::LayoutChanged(LayoutChangedEvent {
+                    adjacencies: proto_adj,
+                })),
+            });
+        }
+
+        if outcome.changed {
+            self.broadcast_group_sync(Some(sender));
+        }
+        if !states_equivalent(&self.managed_state, &remote_state) {
+            self.send_group_sync_to(sender);
+        }
+    }
+
+    fn sync_trust_from_state(
+        &mut self,
+        sync_sender: &Fingerprint,
+        outcome: &omniput_config::MergeOutcome,
+    ) {
+        let local_hex = self.local_fingerprint.to_hex();
+        let group_id = self
+            .managed_state
+            .group
+            .as_ref()
+            .map_or_else(String::new, |g| g.id.clone());
+        let _ = self
+            .net_node
+            .set_trust_group(TrustMode::Group, self.managed_state.group.clone());
+
+        let existing_peers: HashMap<Fingerprint, omniput_net::TrustedPeer> = self
+            .net_node
+            .trusted_peers()
+            .into_iter()
+            .map(|p| (p.fingerprint, p))
+            .collect();
+
+        let active_members: Vec<_> = self.managed_state.active_members().cloned().collect();
+        for m in &active_members {
+            if m.fingerprint == local_hex {
+                continue;
+            }
+            let Ok(fp) = Fingerprint::from_hex(&m.fingerprint) else {
+                continue;
+            };
+            let Some(pk) = decode_hex_32(&m.public_key_hex) else {
+                continue;
+            };
+            let addr = m
+                .addr_hints
+                .iter()
+                .find_map(|s| s.parse::<SocketAddr>().ok());
+
+            let (scope, intro_fp) = match existing_peers.get(&fp) {
+                Some(existing) if existing.trust_scope == TrustScope::Direct => {
+                    (TrustScope::Direct, None)
+                }
+                _ => {
+                    let intro = m
+                        .introduced_by
+                        .as_deref()
+                        .and_then(|s| Fingerprint::from_hex(s).ok())
+                        .or(Some(*sync_sender));
+                    (TrustScope::Group, intro)
+                }
+            };
+            let _ = self
+                .net_node
+                .upsert_trusted_peer(m.name.clone(), pk, scope, intro_fp, addr);
+
+            if !self.net_node.is_peer_connected(&fp) {
+                self.schedule_connect_or_retry(fp);
+            }
+        }
+
+        for fp_hex in &outcome.joined_members {
+            if fp_hex == &local_hex {
+                continue;
+            }
+            if let Some(m) = self.managed_state.member(fp_hex)
+                && !m.removed
+                && let Some(intro_hex) = &m.introduced_by
+                && let Ok(intro_fp) = Fingerprint::from_hex(intro_hex)
+            {
+                let peer_name = m.name.clone();
+                let peer_fp_hex = m.fingerprint.clone();
+                let intro_hex = intro_hex.clone();
+                let intro_name = self.member_name_for_fp(&intro_fp);
+                self.emit_member_joined_notice(
+                    &peer_name,
+                    &peer_fp_hex,
+                    &intro_name,
+                    &intro_hex,
+                    &group_id,
+                );
+            }
+        }
+    }
+
+    fn emit_member_joined_notice(
+        &mut self,
+        peer_name: &str,
+        peer_fp_hex: &str,
+        intro_name: &str,
+        intro_fp_hex: &str,
+        group_id: &str,
+    ) {
+        let message = format!("PC `{peer_name}` joined the group, introduced by `{intro_name}`");
+        eprintln!("omniput-core: {message}");
+        self.push_notice(GroupNotice {
+            kind: "joined".to_string(),
+            peer_name: peer_name.to_string(),
+            peer_fingerprint: peer_fp_hex.to_string(),
+            actor_name: intro_name.to_string(),
+            actor_fingerprint: intro_fp_hex.to_string(),
+            message: message.clone(),
+        });
+        self.broadcast_event(&IpcEvent {
+            kind: Some(ipc_event::Kind::GroupMemberJoined(GroupMemberJoinedEvent {
+                peer_name: peer_name.to_string(),
+                peer_fingerprint: peer_fp_hex.to_string(),
+                introduced_by_name: intro_name.to_string(),
+                introduced_by_fingerprint: intro_fp_hex.to_string(),
+                group_id: group_id.to_string(),
+                message,
+            })),
+        });
+    }
+
+    fn handle_self_removed_by(&mut self, actor: Fingerprint, reason: &str) {
+        let actor_name = self.member_name_for_fp(&actor);
+        let actor_hex = actor.to_hex();
+        let message = format!("removed from group by `{actor_name}` ({reason})");
+        eprintln!("omniput-core: {message}");
+
+        self.push_notice(GroupNotice {
+            kind: "removed".to_string(),
+            peer_name: self.local_name.clone(),
+            peer_fingerprint: self.local_fingerprint.to_hex(),
+            actor_name: actor_name.clone(),
+            actor_fingerprint: actor_hex.clone(),
+            message: message.clone(),
+        });
+
+        let _ = self.net_node.leave_group();
+        self.managed_state = ManagedState::default();
+        let _ = self.managed_state.save_atomic(&self.state_path);
+        self.pending_reconnects.clear();
+        for (_, (req_id, client)) in self.pending_go.drain() {
+            client.send_response(error_resp(req_id, "removed from group"));
+        }
+        self.refresh_capture_routes();
+
+        self.broadcast_event(&IpcEvent {
+            kind: Some(ipc_event::Kind::GroupMemberRemoved(
+                GroupMemberRemovedEvent {
+                    peer_name: self.local_name.clone(),
+                    peer_fingerprint: self.local_fingerprint.to_hex(),
+                    removed_by_name: actor_name.clone(),
+                    removed_by_fingerprint: actor_hex.clone(),
+                    is_self: true,
+                    message: message.clone(),
+                },
+            )),
+        });
+        self.broadcast_event(&IpcEvent {
+            kind: Some(ipc_event::Kind::PeerChanged(PeerChangedEvent {
+                peer_name: actor_name,
+                peer_fingerprint: actor_hex,
+                connected: false,
+                reason: message,
+            })),
+        });
+        self.broadcast_event(&IpcEvent {
+            kind: Some(ipc_event::Kind::LayoutChanged(LayoutChangedEvent {
+                adjacencies: Vec::new(),
+            })),
+        });
+    }
+
+    fn send_group_sync_to(&self, peer_fp: Fingerprint) {
+        if let Some(sync) = managed_state_to_proto(&self.managed_state) {
+            let _ = self.net_node.send_group_sync(&peer_fp, sync);
+        }
+    }
+
+    fn broadcast_group_sync(&self, except: Option<Fingerprint>) {
+        let Some(sync) = managed_state_to_proto(&self.managed_state) else {
+            return;
+        };
+        let local_hex = self.local_fingerprint.to_hex();
+        for m in self.managed_state.active_members() {
+            if m.fingerprint == local_hex {
+                continue;
+            }
+            if let Ok(fp) = Fingerprint::from_hex(&m.fingerprint)
+                && except != Some(fp)
+                && self.net_node.is_peer_connected(&fp)
+            {
+                let _ = self.net_node.send_group_sync(&fp, sync.clone());
+            }
+        }
     }
 
     fn broadcast_event(&mut self, ev: &IpcEvent) {
         self.subscribers.retain(|sub| sub.send_event(ev));
     }
+}
+
+fn reconcile_trust_and_state_on_startup(
+    trust: &mut TrustStore,
+    state: &mut ManagedState,
+) -> Result<(), CoreError> {
+    let Some(group) = state.group.clone() else {
+        return Ok(());
+    };
+    let local_fp = trust.local_fingerprint();
+    let local_hex = local_fp.to_hex();
+    let mut trust_changed = trust.trust_mode() != TrustMode::Group || trust.group() != Some(&group);
+    trust.set_group(TrustMode::Group, Some(group));
+
+    for m in &state.members {
+        if m.fingerprint == local_hex {
+            continue;
+        }
+        let Ok(fp) = Fingerprint::from_hex(&m.fingerprint) else {
+            continue;
+        };
+        if m.removed {
+            if trust.remove_peer(&fp).is_some() {
+                trust_changed = true;
+            }
+        } else if let Some(pk) = decode_hex_32(&m.public_key_hex) {
+            let addr = m
+                .addr_hints
+                .iter()
+                .find_map(|s| s.parse::<SocketAddr>().ok());
+            let (scope, intro) = match trust.get_peer(&fp) {
+                Some(existing) if existing.trust_scope == TrustScope::Direct => {
+                    (TrustScope::Direct, None)
+                }
+                _ => (
+                    TrustScope::Group,
+                    m.introduced_by
+                        .as_deref()
+                        .and_then(|s| Fingerprint::from_hex(s).ok()),
+                ),
+            };
+            let existed = trust.get_peer(&fp).cloned();
+            let updated = trust.upsert_peer(m.name.clone(), pk, scope, intro, addr);
+            if existed.as_ref() != Some(&updated) {
+                trust_changed = true;
+            }
+        }
+    }
+
+    if trust_changed {
+        trust.save_atomic()?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

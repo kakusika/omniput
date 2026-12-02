@@ -312,7 +312,7 @@ fn run_responder(
                     break;
                 }
             }
-            Ok(NetEvent::PongReceived { .. }) => {}
+            Ok(NetEvent::PongReceived { .. } | NetEvent::GroupStateSyncReceived { .. }) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }

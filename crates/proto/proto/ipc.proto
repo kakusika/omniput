@@ -43,6 +43,18 @@ message PeerStatus {
   bool discovered = 6;
   uint32 rtt_ms = 7;
   bool has_rtt = 8;
+  string trust_scope = 9;
+  string introduced_by_name = 10;
+  string introduced_by_fingerprint = 11;
+}
+
+message GroupNotice {
+  string kind = 1;
+  string peer_name = 2;
+  string peer_fingerprint = 3;
+  string actor_name = 4;
+  string actor_fingerprint = 5;
+  string message = 6;
 }
 
 message DiscoveredPeerInfo {
@@ -118,6 +130,9 @@ message StatusResponse {
   uint32 pairing_window_remaining_secs = 6;
   repeated PeerStatus peers = 7;
   repeated LayoutAdjacency adjacencies = 8;
+  string group_id = 9;
+  string group_name = 10;
+  repeated GroupNotice notices = 11;
 }
 
 message ListPeersResponse {
@@ -193,6 +208,24 @@ message LayoutChangedEvent {
 
 message DaemonStoppingEvent {}
 
+message GroupMemberJoinedEvent {
+  string peer_name = 1;
+  string peer_fingerprint = 2;
+  string introduced_by_name = 3;
+  string introduced_by_fingerprint = 4;
+  string group_id = 5;
+  string message = 6;
+}
+
+message GroupMemberRemovedEvent {
+  string peer_name = 1;
+  string peer_fingerprint = 2;
+  string removed_by_name = 3;
+  string removed_by_fingerprint = 4;
+  bool is_self = 5;
+  string message = 6;
+}
+
 message IpcEvent {
   oneof kind {
     PairingRequestedEvent pairing_requested = 1;
@@ -202,6 +235,8 @@ message IpcEvent {
     PeerChangedEvent peer_changed = 5;
     LayoutChangedEvent layout_changed = 6;
     DaemonStoppingEvent daemon_stopping = 7;
+    GroupMemberJoinedEvent group_member_joined = 8;
+    GroupMemberRemovedEvent group_member_removed = 9;
   }
 }
 
