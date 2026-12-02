@@ -1,12 +1,13 @@
 //! `omniput`: command-line interface for omniput.
 //!
-//! Every subcommand except `daemon` and `config check` communicates with the
-//! running `omniput` daemon over local IPC (`omniput.ipc.v1`), keeping the CLI
-//! on equal footing with future GUIs and modules.
+//! Runtime control subcommands communicate with the running `omniput-daemon`
+//! over local IPC (`omniput.ipc.v1`), keeping the CLI on equal footing with
+//! future GUIs and modules. `service` and `update` manage installation,
+//! autostart, and binary replacement, and `config check` validates `.ctmt`
+//! files offline.
 
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc;
@@ -14,15 +15,63 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use omniput_config::{
-    UserConfig, default_user_config_path, format_pointer_speed_snippet, parse_user_config,
-    validate_pointer_speed_factor,
+    default_user_config_path, format_pointer_speed_snippet, load_layered_user_config,
+    parse_user_config, validate_pointer_speed_factor,
 };
-use omniput_core::{DaemonConfig, start_platform_daemon};
 use omniput_ipc::{IpcClient, IpcEndpoint, default_ipc_endpoint};
 use omniput_proto::ipc_wire::ipc::{
-    AccelVerdict, ConfigLoadState, DuplicateNameWarning, FocusKind, LayoutAxis, LayoutRelation,
-    PointerFactorSource, PointerSettingsInfo, ScreenOutputInfo, ipc_event,
+    AccelVerdict, ConfigLoadState, ConfigValueSource, DuplicateNameWarning, FocusKind, LayoutAxis,
+    LayoutRelation, PointerSettingsInfo, ScreenOutputInfo, ipc_event,
 };
+
+mod service;
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+mod sys;
+mod update;
+
+use service::{DaemonInstallOptions, ServiceCommand, absolutize_cli_path};
+
+const MARKER_MAGIC: [u8; 16] = *b"OMNIPUT_BIN_V1\x00\x01";
+const MARKER_KIND_CLI: u8 = b'C';
+
+const fn build_binary_marker(kind: u8, version: &[u8]) -> [u8; 64] {
+    let mut buf = [0u8; 64];
+    let mut i = 0;
+    while i < 16 {
+        buf[i] = MARKER_MAGIC[i];
+        i += 1;
+    }
+    buf[16] = kind;
+    let ver_len = if version.len() > 42 {
+        42
+    } else {
+        version.len()
+    };
+    buf[17] = ver_len as u8;
+    let mut j = 0;
+    while j < ver_len {
+        buf[18 + j] = version[j];
+        j += 1;
+    }
+    let mut hash: u32 = 0x811c_9dc5;
+    let mut k = 0;
+    while k < 60 {
+        hash ^= buf[k] as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+        k += 1;
+    }
+    let hash_bytes = hash.to_be_bytes();
+    buf[60] = hash_bytes[0];
+    buf[61] = hash_bytes[1];
+    buf[62] = hash_bytes[2];
+    buf[63] = hash_bytes[3];
+    buf
+}
+
+#[used]
+static OMNIPUT_BINARY_MARKER: [u8; 64] =
+    build_binary_marker(MARKER_KIND_CLI, env!("CARGO_PKG_VERSION").as_bytes());
 
 #[derive(Debug, Parser)]
 #[command(
@@ -35,14 +84,31 @@ struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     ipc: Option<PathBuf>,
 
+    /// Internal relay path for stdout when relaunched elevated on Windows.
+    #[arg(long, hide = true, global = true, value_name = "PATH")]
+    elevated_stdout: Option<PathBuf>,
+
+    /// Internal relay path for stderr when relaunched elevated on Windows.
+    #[arg(long, hide = true, global = true, value_name = "PATH")]
+    elevated_stderr: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run the omniput core daemon.
-    Daemon(DaemonArgs),
+    /// Install, uninstall, control, or inspect the omniput-daemon autostart service.
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommand,
+    },
+    /// Update installed omniput binaries (Windows) or show upgrade steps (Linux).
+    Update {
+        /// Paths to the new `omniput.exe` and `omniput-daemon.exe` binaries (Windows).
+        #[arg(value_name = "FILE")]
+        files: Vec<PathBuf>,
+    },
     /// Show online peers, layout, and where input focus currently is.
     Status,
     /// List trusted peers and peers discovered on the network.
@@ -82,31 +148,6 @@ enum Command {
         #[command(subcommand)]
         command: ConfigCommand,
     },
-}
-
-#[derive(Debug, Args)]
-struct DaemonArgs {
-    /// Path to user-authored config.ctmt.
-    #[arg(long, value_name = "PATH")]
-    config: Option<PathBuf>,
-    /// Path to core-managed state.ctmt.
-    #[arg(long, value_name = "PATH")]
-    state: Option<PathBuf>,
-    /// Path to trust.ctmt.
-    #[arg(long, value_name = "PATH")]
-    trust_store: Option<PathBuf>,
-    /// Override this PC's advertised name.
-    #[arg(long, value_name = "NAME")]
-    name: Option<String>,
-    /// Override UDP listen address (`ip:port`).
-    #[arg(long, value_name = "ADDR")]
-    listen: Option<SocketAddr>,
-    /// Test-only safety option: release any exclusive grab automatically after N seconds.
-    #[arg(long, value_name = "SECONDS")]
-    max_grab: Option<u64>,
-    /// Disable mDNS/DNS-SD LAN advertisement and browsing.
-    #[arg(long)]
-    no_mdns: bool,
 }
 
 #[derive(Debug, Args)]
@@ -178,7 +219,13 @@ enum PointerCommand {
 enum ConfigCommand {
     /// Validate `.ctmt` configuration files without applying them.
     Check {
-        /// Optional paths to `.ctmt` files (defaults to `config.ctmt` and its `rule_files`).
+        /// Read-only base config layers (repeatable; later layers win).
+        #[arg(long = "base-config", value_name = "PATH")]
+        base_config: Vec<PathBuf>,
+        /// Writable top-layer config.ctmt path (defaults to per-user config.ctmt).
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+        /// Optional paths to individual `.ctmt` files to validate directly.
         #[arg(value_name = "FILE")]
         files: Vec<PathBuf>,
     },
@@ -252,43 +299,69 @@ fn resolve_ipc_endpoint(override_path: Option<PathBuf>) -> Result<IpcEndpoint, S
     }
 }
 
-fn run_daemon(args: DaemonArgs, ipc_override: Option<PathBuf>) -> Result<(), String> {
-    if args.max_grab == Some(0) {
-        return Err("--max-grab must be at least 1 second".to_string());
+#[allow(dead_code)]
+fn needs_windows_elevation(command: &Command) -> bool {
+    match command {
+        Command::Service { command } => matches!(
+            command,
+            ServiceCommand::Install(_) | ServiceCommand::Uninstall
+        ),
+        Command::Update { .. } => true,
+        _ => false,
     }
-    let ipc_ep = ipc_override.map(IpcEndpoint::from_path);
-    let mut cfg = DaemonConfig::load(
-        args.config,
-        args.state,
-        args.trust_store,
-        ipc_ep,
-        args.name,
-        args.listen,
-    )
-    .map_err(|e| e.to_string())?;
-    cfg.enable_mdns = !args.no_mdns;
-    cfg.max_grab = args.max_grab.map(Duration::from_secs);
+}
 
-    let name = cfg.device_name.clone();
-    let max_grab = cfg.max_grab;
-    let daemon = start_platform_daemon(cfg).map_err(|e| e.to_string())?;
-
-    println!("omniput daemon `{name}` started");
-    println!("  UDP listen : {}", daemon.local_addr());
-    println!("  Fingerprint: {}", daemon.local_fingerprint());
-    println!("  IPC        : {}", daemon.ipc_endpoint());
-    if let Some(d) = max_grab {
-        println!(
-            "  Safety     : --max-grab {}s active (any grab releases automatically)",
-            d.as_secs()
+#[allow(dead_code)]
+fn build_elevated_child_args(
+    ipc: Option<&Path>,
+    command: &Command,
+    stdout_relay: &Path,
+    stderr_relay: &Path,
+    cwd: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    let mut args = vec![
+        "--elevated-stdout".to_string(),
+        stdout_relay.to_string_lossy().into_owned(),
+        "--elevated-stderr".to_string(),
+        stderr_relay.to_string_lossy().into_owned(),
+    ];
+    if let Some(ipc_path) = ipc {
+        args.push("--ipc".to_string());
+        args.push(
+            absolutize_cli_path(ipc_path, cwd, true)
+                .to_string_lossy()
+                .into_owned(),
         );
     }
-
-    // Block with zero CPU until terminated.
-    let (_tx, rx) = mpsc::channel::<()>();
-    let _ = rx.recv();
-    drop(daemon);
-    Ok(())
+    match command {
+        Command::Service {
+            command: ServiceCommand::Install(install_args),
+        } => {
+            let mut opts = DaemonInstallOptions::from_parts(None, install_args);
+            opts.validate_and_absolutize(cwd)?;
+            args.push("service".to_string());
+            args.push("install".to_string());
+            args.extend(opts.to_daemon_args());
+        }
+        Command::Service {
+            command: ServiceCommand::Uninstall,
+        } => {
+            args.push("service".to_string());
+            args.push("uninstall".to_string());
+        }
+        Command::Update { files } => {
+            args.push("update".to_string());
+            for f in files {
+                args.push(
+                    absolutize_cli_path(f, cwd, false)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+        _ => return Err("command does not support elevated relaunch".to_string()),
+    }
+    Ok(args)
 }
 
 fn run_status(endpoint: &IpcEndpoint, out: &mut dyn Write) -> Result<(), String> {
@@ -342,18 +415,49 @@ fn run_status(endpoint: &IpcEndpoint, out: &mut dyn Write) -> Result<(), String>
                 );
             }
             _ => {
-                if cfg.file_exists {
-                    let _ = writeln!(out, "Config     : loaded ({})", cfg.file_path);
-                } else if !cfg.file_path.is_empty() {
+                if cfg.base_layers.is_empty() {
+                    if cfg.file_exists {
+                        let _ = writeln!(out, "Config     : loaded ({})", cfg.file_path);
+                    } else if !cfg.file_path.is_empty() {
+                        let _ = writeln!(
+                            out,
+                            "Config     : loaded (defaults; {} not present)",
+                            cfg.file_path
+                        );
+                    } else {
+                        let _ = writeln!(out, "Config     : loaded (defaults)");
+                    }
+                } else {
+                    let top_desc = if cfg.file_exists {
+                        cfg.file_path.clone()
+                    } else if !cfg.file_path.is_empty() {
+                        format!("{} [not present]", cfg.file_path)
+                    } else {
+                        "none".to_string()
+                    };
+                    let base_desc = cfg
+                        .base_layers
+                        .iter()
+                        .map(|b| {
+                            if b.file_exists {
+                                b.file_path.clone()
+                            } else {
+                                format!("{} [missing]", b.file_path)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     let _ = writeln!(
                         out,
-                        "Config     : loaded (defaults; {} not present)",
-                        cfg.file_path
+                        "Config     : loaded (top: {top_desc}; base: {base_desc})"
                     );
-                } else {
-                    let _ = writeln!(out, "Config     : loaded (defaults)");
                 }
             }
+        }
+        for entry in &cfg.effective_values {
+            let tag =
+                format_value_source_tag(entry.source, &entry.source_file, &entry.source_files);
+            let _ = writeln!(out, "  {:<21}: {} ({tag})", entry.key, entry.value);
         }
         if !cfg.restart_required.is_empty() {
             let _ = writeln!(out, "Restart req: {}", cfg.restart_required.join(", "));
@@ -388,7 +492,8 @@ fn run_status(endpoint: &IpcEndpoint, out: &mut dyn Write) -> Result<(), String>
         } else {
             1.0
         };
-        let source_label = factor_source_label(p.pointer_speed_source);
+        let source_label =
+            factor_source_label(p.pointer_speed_source, &p.pointer_speed_source_file);
         let _ = writeln!(out, "    speed  : {factor:.2}x ({source_label})");
         if p.connected
             && let Some(ps) = &p.pointer_settings
@@ -723,11 +828,41 @@ fn write_pointer_settings_lines(
     }
 }
 
-fn factor_source_label(raw: i32) -> &'static str {
-    match PointerFactorSource::try_from(raw) {
-        Ok(PointerFactorSource::Config) => "config",
-        Ok(PointerFactorSource::Runtime) => "runtime",
-        _ => "default",
+fn factor_source_label(raw: i32, source_file: &str) -> String {
+    match ConfigValueSource::try_from(raw) {
+        Ok(ConfigValueSource::Config) => "config".to_string(),
+        Ok(ConfigValueSource::Runtime) => "runtime".to_string(),
+        Ok(ConfigValueSource::Base) => {
+            if source_file.is_empty() {
+                "base".to_string()
+            } else {
+                format!("base: {source_file}")
+            }
+        }
+        _ => "default".to_string(),
+    }
+}
+
+fn format_value_source_tag(raw: i32, source_file: &str, source_files: &[String]) -> String {
+    match ConfigValueSource::try_from(raw) {
+        Ok(ConfigValueSource::Runtime) => "runtime".to_string(),
+        Ok(ConfigValueSource::Config) => {
+            if source_files.len() > 1 {
+                format!("config + base: {}", source_files.join(", "))
+            } else {
+                "config".to_string()
+            }
+        }
+        Ok(ConfigValueSource::Base) => {
+            if source_files.len() > 1 {
+                format!("base: {}", source_files.join(", "))
+            } else if !source_file.is_empty() {
+                format!("base: {source_file}")
+            } else {
+                "base".to_string()
+            }
+        }
+        _ => "default".to_string(),
     }
 }
 
@@ -754,7 +889,7 @@ fn run_pointer_speed(
         .set_pointer_speed(&pc, requested_factor, save)
         .map_err(|e| e.to_string())?;
 
-    let source = factor_source_label(resp.source);
+    let source = factor_source_label(resp.source, &resp.source_file);
     if requested_factor.is_some() {
         if resp.saved {
             let _ = writeln!(
@@ -945,34 +1080,54 @@ fn check_rule_file(path: &Path, out: &mut dyn Write, err_out: &mut dyn Write) ->
     }
 }
 
-fn check_files(files: &[PathBuf], out: &mut dyn Write, err_out: &mut dyn Write) -> bool {
+fn check_files(
+    base_configs: &[PathBuf],
+    top_config: Option<&Path>,
+    files: &[PathBuf],
+    out: &mut dyn Write,
+    err_out: &mut dyn Write,
+) -> bool {
     if files.is_empty() {
-        let path = match default_user_config_path() {
-            Ok(p) => p,
-            Err(err) => {
-                let _ = writeln!(err_out, "{err}");
-                return false;
-            }
+        let resolved_top = match top_config {
+            Some(p) => p.to_path_buf(),
+            None => match default_user_config_path() {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = writeln!(err_out, "{err}");
+                    return false;
+                }
+            },
         };
-        match UserConfig::load_optional(&path) {
-            Ok(None) => {
+        if base_configs.is_empty() && !resolved_top.exists() {
+            let _ = writeln!(
+                out,
+                "{}: not present (using built-in defaults)",
+                resolved_top.display()
+            );
+            return true;
+        }
+        match load_layered_user_config(base_configs, Some(&resolved_top)) {
+            Ok(merged) => {
+                for base in base_configs {
+                    let _ = writeln!(out, "{}: ok (base layer)", base.display());
+                }
+                if resolved_top.exists() {
+                    let _ = writeln!(out, "{}: ok (top config)", resolved_top.display());
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "{}: not present (top layer empty)",
+                        resolved_top.display()
+                    );
+                }
                 let _ = writeln!(
                     out,
-                    "{}: not present (using built-in defaults)",
-                    path.display()
-                );
-                return true;
-            }
-            Ok(Some(cfg)) => {
-                let _ = writeln!(
-                    out,
-                    "{}: ok (user config, device_name={})",
-                    path.display(),
-                    cfg.effective_device_name()
+                    "merged: ok (device_name={})",
+                    merged.config.effective_device_name()
                 );
                 let mut all_ok = true;
-                for rule_path in cfg.resolved_rule_files(&path) {
-                    if !check_rule_file(&rule_path, out, err_out) {
+                for rule_path in &merged.config.rule_files {
+                    if !check_rule_file(rule_path, out, err_out) {
                         all_ok = false;
                     }
                 }
@@ -994,84 +1149,213 @@ fn check_files(files: &[PathBuf], out: &mut dyn Write, err_out: &mut dyn Write) 
     all_ok
 }
 
-fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
+#[cfg(target_os = "windows")]
+fn maybe_run_elevated_windows(
+    cli: &Cli,
+    out: &mut dyn Write,
+    err_out: &mut dyn Write,
+) -> Option<ExitCode> {
+    if !needs_windows_elevation(&cli.command) {
+        return None;
+    }
+
+    // Validate local inputs before triggering a UAC prompt so obvious mistakes
+    // fail fast without elevating.
+    match &cli.command {
+        Command::Update { files } => {
+            if let Err(msg) = update::resolve_update_pair(files) {
+                let _ = writeln!(err_out, "error: {msg}");
+                return Some(ExitCode::FAILURE);
+            }
+        }
+        Command::Service {
+            command: ServiceCommand::Install(install_args),
+        } => {
+            let mut opts = DaemonInstallOptions::from_parts(cli.ipc.clone(), install_args);
+            if let Err(msg) = opts.validate_and_absolutize(None) {
+                let _ = writeln!(err_out, "error: {msg}");
+                return Some(ExitCode::FAILURE);
+            }
+        }
+        _ => {}
+    }
+
+    let is_elevated = match sys::is_process_elevated() {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = writeln!(err_out, "error: failed to query elevation state: {err}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    if is_elevated {
+        return None;
+    }
+    if cli.elevated_stdout.is_some() || cli.elevated_stderr.is_some() {
+        let _ = writeln!(
+            err_out,
+            "error: process is not elevated inside elevated relay invocation"
+        );
+        return Some(ExitCode::FAILURE);
+    }
+
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = writeln!(err_out, "error: cannot locate current executable: {err}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    let cwd = std::env::current_dir().ok();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let tmp_dir = std::env::temp_dir();
+    let out_relay = tmp_dir.join(format!("omniput-uac-{pid}-{nanos}.out"));
+    let err_relay = tmp_dir.join(format!("omniput-uac-{pid}-{nanos}.err"));
+
+    let child_args = match build_elevated_child_args(
+        cli.ipc.as_deref(),
+        &cli.command,
+        &out_relay,
+        &err_relay,
+        cwd.as_deref(),
+    ) {
+        Ok(a) => a,
+        Err(msg) => {
+            let _ = writeln!(err_out, "error: {msg}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    let params = service::format_windows_command_line(&child_args);
+
+    let res = sys::run_elevated_and_wait(&exe, &params, cwd.as_deref());
+    if let Ok(bytes) = fs::read(&out_relay) {
+        let _ = out.write_all(&bytes);
+        let _ = out.flush();
+    }
+    if let Ok(bytes) = fs::read(&err_relay) {
+        let _ = err_out.write_all(&bytes);
+        let _ = err_out.flush();
+    }
+    let _ = fs::remove_file(&out_relay);
+    let _ = fs::remove_file(&err_relay);
+
+    match res {
+        Ok(0) => Some(ExitCode::SUCCESS),
+        Ok(code) => {
+            let byte = (code & 0xff) as u8;
+            Some(ExitCode::from(if byte == 0 { 1 } else { byte }))
+        }
+        Err(err) => {
+            let _ = writeln!(err_out, "error: {err}");
+            Some(ExitCode::FAILURE)
+        }
+    }
+}
+
+fn dispatch_cli(cli: Cli, out: &mut dyn Write, err_out: &mut dyn Write) -> ExitCode {
+    #[cfg(target_os = "windows")]
+    if let Some(code) = maybe_run_elevated_windows(&cli, out, err_out) {
+        return code;
+    }
 
     let res: Result<(), String> = match cli.command {
-        Command::Daemon(args) => {
-            // The daemon writes from many threads; holding either stdio lock
-            // for its lifetime would deadlock every other writer.
-            drop(stdout);
-            drop(stderr);
-            return match run_daemon(args, cli.ipc) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::FAILURE
-                }
+        Command::Config {
+            command:
+                ConfigCommand::Check {
+                    base_config,
+                    config,
+                    files,
+                },
+        } => {
+            return if check_files(&base_config, config.as_deref(), &files, out, err_out) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
             };
         }
-        Command::Config {
-            command: ConfigCommand::Check { files },
-        } => {
-            if check_files(&files, &mut stdout, &mut stderr) {
-                return ExitCode::SUCCESS;
-            }
-            return ExitCode::FAILURE;
-        }
-        other => {
-            match resolve_ipc_endpoint(cli.ipc) {
-                Err(e) => Err(e),
-                Ok(ep) => match other {
-                    Command::Status => run_status(&ep, &mut stdout),
-                    Command::Peers => run_peers(&ep, &mut stdout),
-                    Command::Pair(pair) => {
-                        let stdin_lines = StdinLines::spawn();
-                        match (pair.subcommand, pair.target) {
+        other => match resolve_ipc_endpoint(cli.ipc.clone()) {
+            Err(e) => Err(e),
+            Ok(ep) => match other {
+                Command::Service { command } => {
+                    service::run_service_command(command, cli.ipc, &ep, out)
+                }
+                Command::Update { files } => update::run_update_command(files, &ep, out),
+                Command::Status => run_status(&ep, out),
+                Command::Peers => run_peers(&ep, out),
+                Command::Pair(pair) => {
+                    let stdin_lines = StdinLines::spawn();
+                    match (pair.subcommand, pair.target) {
                         (Some(PairSubcommand::Accept { secs }), None) => run_pairing_session(
                             &ep,
                             PairingMode::Accept { secs },
                             &stdin_lines,
-                            &mut stdout,
+                            out,
                         ),
                         (None, Some(target)) => run_pairing_session(
                             &ep,
                             PairingMode::Initiate { target },
                             &stdin_lines,
-                            &mut stdout,
+                            out,
                         ),
-                        _ => Err("specify either `omniput pair accept` or `omniput pair <name|address>`".to_string()),
+                        _ => Err(
+                            "specify either `omniput pair accept` or `omniput pair <name|address>`"
+                                .to_string(),
+                        ),
                     }
-                    }
-                    Command::Go { pc } => run_go(&ep, pc, &mut stdout),
-                    Command::Home => run_home(&ep, &mut stdout),
-                    Command::Layout {
-                        pc,
-                        relation,
-                        anchor,
-                    } => run_layout(&ep, pc, relation, anchor, &mut stdout),
-                    Command::Remove { pc } => run_remove(&ep, pc, &mut stdout),
-                    Command::Pointer {
-                        command: PointerCommand::Measure { pc, seconds },
-                    } => run_pointer_measure(&ep, pc, seconds, &mut stdout),
-                    Command::Pointer {
-                        command: PointerCommand::Speed { pc, value, save },
-                    } => run_pointer_speed(&ep, pc, value, save, &mut stdout),
-                    Command::Daemon(_) | Command::Config { .. } => unreachable!(),
-                },
-            }
-        }
+                }
+                Command::Go { pc } => run_go(&ep, pc, out),
+                Command::Home => run_home(&ep, out),
+                Command::Layout {
+                    pc,
+                    relation,
+                    anchor,
+                } => run_layout(&ep, pc, relation, anchor, out),
+                Command::Remove { pc } => run_remove(&ep, pc, out),
+                Command::Pointer {
+                    command: PointerCommand::Measure { pc, seconds },
+                } => run_pointer_measure(&ep, pc, seconds, out),
+                Command::Pointer {
+                    command: PointerCommand::Speed { pc, value, save },
+                } => run_pointer_speed(&ep, pc, value, save, out),
+                Command::Config { .. } => unreachable!(),
+            },
+        },
     };
 
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
-            let _ = writeln!(stderr, "error: {msg}");
+            let _ = writeln!(err_out, "error: {msg}");
             ExitCode::FAILURE
         }
     }
+}
+
+fn main() -> ExitCode {
+    std::hint::black_box(&OMNIPUT_BINARY_MARKER);
+    let cli = Cli::parse();
+
+    if cli.elevated_stdout.is_some() || cli.elevated_stderr.is_some() {
+        let out_path = cli.elevated_stdout.clone();
+        let err_path = cli.elevated_stderr.clone();
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let code = dispatch_cli(cli, &mut out_buf, &mut err_buf);
+        if let Some(p) = out_path {
+            let _ = fs::write(p, &out_buf);
+        }
+        if let Some(p) = err_path {
+            let _ = fs::write(p, &err_buf);
+        }
+        return code;
+    }
+
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    dispatch_cli(cli, &mut stdout, &mut stderr)
 }
 
 #[cfg(test)]
@@ -1086,7 +1370,7 @@ mod tests {
         CaptureBackend, CaptureSession, Edge, EdgeHit, EdgeMonitor, EmitBackend, GrabGuard,
         GrabRelease,
     };
-    use omniput_core::CoreDaemon;
+    use omniput_core::{CoreDaemon, DaemonConfig};
     use omniput_net::{NetConfig, TimingConfig};
     use omniput_proto::Event;
 
@@ -1100,14 +1384,62 @@ mod tests {
 
     #[test]
     fn cli_parses_all_architecture_subcommands() {
+        // `omniput daemon` was removed (now a separate `omniput-daemon` binary).
+        assert!(Cli::try_parse_from(["omniput", "daemon"]).is_err());
+
         assert!(matches!(
-            Cli::try_parse_from(["omniput", "daemon", "--max-grab", "10"])
+            Cli::try_parse_from(["omniput", "service", "install", "--name", "desktop", "--no-mdns"])
                 .unwrap()
                 .command,
-            Command::Daemon(DaemonArgs {
-                max_grab: Some(10),
-                ..
-            })
+            Command::Service {
+                command: ServiceCommand::Install(ref args)
+            } if args.name.as_deref() == Some("desktop") && args.no_mdns
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["omniput", "service", "uninstall"])
+                .unwrap()
+                .command,
+            Command::Service {
+                command: ServiceCommand::Uninstall
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["omniput", "service", "start"])
+                .unwrap()
+                .command,
+            Command::Service {
+                command: ServiceCommand::Start
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["omniput", "service", "stop"])
+                .unwrap()
+                .command,
+            Command::Service {
+                command: ServiceCommand::Stop
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["omniput", "service", "restart"])
+                .unwrap()
+                .command,
+            Command::Service {
+                command: ServiceCommand::Restart
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["omniput", "service", "status"])
+                .unwrap()
+                .command,
+            Command::Service {
+                command: ServiceCommand::Status
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["omniput", "update", "omniput.exe", "omniput-daemon.exe"])
+                .unwrap()
+                .command,
+            Command::Update { ref files } if files.len() == 2
         ));
         assert!(matches!(
             Cli::try_parse_from(["omniput", "status"]).unwrap().command,
@@ -1164,8 +1496,12 @@ mod tests {
                 .unwrap()
                 .command,
             Command::Config {
-                command: ConfigCommand::Check { ref files }
-            } if files.is_empty()
+                command: ConfigCommand::Check {
+                    ref base_config,
+                    ref config,
+                    ref files,
+                }
+            } if base_config.is_empty() && config.is_none() && files.is_empty()
         ));
         assert!(matches!(
             Cli::try_parse_from(["omniput", "pointer", "measure", "desktop"])
@@ -1237,15 +1573,52 @@ mod tests {
     fn cli_parses_config_check_files() {
         let cli = Cli::try_parse_from(["omniput", "config", "check", "a.ctmt", "b.ctmt"]).unwrap();
         let Command::Config {
-            command: ConfigCommand::Check { files },
+            command:
+                ConfigCommand::Check {
+                    base_config,
+                    config,
+                    files,
+                },
         } = cli.command
         else {
             panic!("expected Config Check");
         };
+        assert!(base_config.is_empty());
+        assert!(config.is_none());
         assert_eq!(
             files,
             vec![PathBuf::from("a.ctmt"), PathBuf::from("b.ctmt")]
         );
+
+        let layered = Cli::try_parse_from([
+            "omniput",
+            "config",
+            "check",
+            "--base-config",
+            "base1.ctmt",
+            "--base-config",
+            "base2.ctmt",
+            "--config",
+            "top.ctmt",
+        ])
+        .unwrap();
+        let Command::Config {
+            command:
+                ConfigCommand::Check {
+                    base_config,
+                    config,
+                    files,
+                },
+        } = layered.command
+        else {
+            panic!("expected Config Check");
+        };
+        assert_eq!(
+            base_config,
+            vec![PathBuf::from("base1.ctmt"), PathBuf::from("base2.ctmt")]
+        );
+        assert_eq!(config, Some(PathBuf::from("top.ctmt")));
+        assert!(files.is_empty());
     }
 
     #[test]
@@ -1264,6 +1637,8 @@ mod tests {
         let mut err = Vec::new();
 
         assert!(check_files(
+            &[],
+            None,
             std::slice::from_ref(&valid_path),
             &mut out,
             &mut err
@@ -1274,6 +1649,8 @@ mod tests {
         let mut out = Vec::new();
         let mut err = Vec::new();
         assert!(!check_files(
+            &[],
+            None,
             std::slice::from_ref(&bad_syntax_path),
             &mut out,
             &mut err
@@ -1286,6 +1663,45 @@ mod tests {
 
         let _ = fs::remove_file(&valid_path);
         let _ = fs::remove_file(&bad_syntax_path);
+    }
+
+    #[test]
+    fn check_files_validates_layered_base_and_top_configs() {
+        let dir =
+            std::env::temp_dir().join(format!("omniput-cli-check-layers-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.ctmt");
+        let top_path = dir.join("config.ctmt");
+        let missing_base = dir.join("missing.ctmt");
+
+        fs::write(&base_path, "pointer: (speed: (windows: 1.4))\n").unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert!(check_files(
+            std::slice::from_ref(&base_path),
+            Some(&top_path),
+            &[],
+            &mut out,
+            &mut err
+        ));
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(out_str.contains("ok (base layer)"));
+        assert!(out_str.contains("merged: ok"));
+        assert!(err.is_empty());
+
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        assert!(!check_files(
+            std::slice::from_ref(&missing_base),
+            Some(&top_path),
+            &[],
+            &mut out2,
+            &mut err2
+        ));
+        assert!(String::from_utf8(err2).unwrap().contains("missing.ctmt"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[derive(Debug)]
@@ -1396,8 +1812,12 @@ mod tests {
             };
             DaemonConfig {
                 device_name: name.to_string(),
+                name_overridden: false,
+                listen_overridden: false,
                 net,
-                user_config: UserConfig::default(),
+                user_config: omniput_config::UserConfig::default(),
+                user_config_provenance: Default::default(),
+                base_config_paths: Vec::new(),
                 config_path: None,
                 state_path: dir.join(format!("{name}.state.ctmt")),
                 trust_path: dir.join(format!("{name}.trust.ctmt")),
@@ -1406,6 +1826,7 @@ mod tests {
                 max_grab: None,
                 idle_dispatch_step: Duration::from_millis(15),
                 grab_dispatch_step: Duration::from_millis(15),
+                logger: Default::default(),
             }
         };
 
@@ -1587,7 +2008,8 @@ mod tests {
                                         }],
                                     }),
                                     pointer_speed_factor: 1.4,
-                                    pointer_speed_source: PointerFactorSource::Config as i32,
+                                    pointer_speed_source: ConfigValueSource::Config as i32,
+                                    pointer_speed_source_file: "/tmp/config.ctmt".into(),
                                 }],
                                 config: Some(omniput_proto::ipc_wire::ipc::ConfigStatusInfo {
                                     file_path: "/tmp/config.ctmt".into(),
@@ -1595,6 +2017,16 @@ mod tests {
                                     state: ConfigLoadState::Loaded as i32,
                                     error: None,
                                     restart_required: vec!["device_name".into()],
+                                    base_layers: Vec::new(),
+                                    effective_values: vec![
+                                        omniput_proto::ipc_wire::ipc::EffectiveConfigEntry {
+                                            key: "pointer.speed.windows".into(),
+                                            value: "1.40x".into(),
+                                            source: ConfigValueSource::Base as i32,
+                                            source_file: "/nix/store/aaa-base.ctmt".into(),
+                                            source_files: Vec::new(),
+                                        },
+                                    ],
                                 }),
                                 ..Default::default()
                             }),
@@ -1607,9 +2039,9 @@ mod tests {
                                 peer_fingerprint: "22".repeat(16),
                                 effective_factor: if msg.save { 1.0 } else { 1.4 },
                                 source: if msg.save {
-                                    PointerFactorSource::Default as i32
+                                    ConfigValueSource::Default as i32
                                 } else {
-                                    PointerFactorSource::Config as i32
+                                    ConfigValueSource::Config as i32
                                 },
                                 config_factor: if msg.save { 1.0 } else { 1.4 },
                                 has_config_factor: !msg.save,
@@ -1619,6 +2051,11 @@ mod tests {
                                 } else {
                                     String::new()
                                 },
+                                source_file: if msg.save {
+                                    String::new()
+                                } else {
+                                    "/tmp/config.ctmt".into()
+                                },
                             }
                         } else {
                             omniput_proto::ipc_wire::ipc::SetPointerSpeedResponse {
@@ -1626,14 +2063,19 @@ mod tests {
                                 peer_fingerprint: "22".repeat(16),
                                 effective_factor: msg.factor,
                                 source: if msg.save {
-                                    PointerFactorSource::Config as i32
+                                    ConfigValueSource::Config as i32
                                 } else {
-                                    PointerFactorSource::Runtime as i32
+                                    ConfigValueSource::Runtime as i32
                                 },
                                 config_factor: if msg.save { msg.factor } else { 1.4 },
                                 has_config_factor: true,
                                 saved: msg.save,
                                 saved_path: if msg.save {
+                                    "/tmp/config.ctmt".into()
+                                } else {
+                                    String::new()
+                                },
+                                source_file: if msg.save {
                                     "/tmp/config.ctmt".into()
                                 } else {
                                     String::new()
@@ -1713,6 +2155,7 @@ mod tests {
         run_status(&ep, &mut st_out).unwrap();
         let st_str = String::from_utf8(st_out).unwrap();
         assert!(st_str.contains("Config     : loaded (/tmp/config.ctmt)"));
+        assert!(st_str.contains("pointer.speed.windows: 1.40x (base: /nix/store/aaa-base.ctmt)"));
         assert!(st_str.contains("Restart req: device_name"));
         assert!(st_str.contains("speed  : 1.40x (config)"));
         assert!(st_str.contains("hyprland input:sensitivity=-0.200 input:accel_profile=flat"));
@@ -1768,6 +2211,123 @@ mod tests {
         assert!(m_str.contains("20 valid (2 edge-clamped excluded)"));
         assert!(m_str.contains("DISPLAY1: 2560x1440"));
         assert!(m_str.contains("acceleration applied (slow=0.800 px/count, fast=2.400 px/count"));
+
+        srv.shutdown();
+        let _ = handler.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_status_and_reset_save_format_base_layer_sources() {
+        use omniput_ipc::{IncomingRequest, IpcServer};
+        use omniput_proto::ipc_wire::ipc::{
+            ConfigLayerInfo, EffectiveConfigEntry, FocusState, PeerStatus, SetPointerSpeedResponse,
+            StatusResponse, client_message, daemon_response,
+        };
+
+        let dir = std::env::temp_dir().join(format!("omniput-cli-base-src-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ep = {
+            #[cfg(unix)]
+            {
+                IpcEndpoint::from_path(dir.join("cli.sock"))
+            }
+            #[cfg(target_os = "windows")]
+            {
+                IpcEndpoint::from_path(format!(r"\\.\pipe\omniput-cli-base-{}", std::process::id()))
+            }
+        };
+
+        let (tx, rx) = mpsc::channel::<IncomingRequest>();
+        let mut srv = IpcServer::bind(ep.clone(), tx).unwrap();
+        let handler = std::thread::spawn(move || {
+            for req in rx {
+                let id = req.message.request_id;
+                match req.message.kind {
+                    Some(client_message::Kind::GetStatus(_)) => {
+                        req.reply.send_result(
+                            id,
+                            daemon_response::Result::Status(StatusResponse {
+                                local_name: "hyprland".into(),
+                                local_fingerprint: "11".repeat(16),
+                                listen_addr: "0.0.0.0:24950".into(),
+                                focus: Some(FocusState {
+                                    kind: FocusKind::Local as i32,
+                                    ..Default::default()
+                                }),
+                                peers: vec![PeerStatus {
+                                    name: "windows".into(),
+                                    fingerprint: "22".repeat(16),
+                                    connected: true,
+                                    pointer_speed_factor: 1.4,
+                                    pointer_speed_source: ConfigValueSource::Base as i32,
+                                    pointer_speed_source_file: "/nix/store/000-omniput-base.ctmt"
+                                        .into(),
+                                    ..Default::default()
+                                }],
+                                config: Some(omniput_proto::ipc_wire::ipc::ConfigStatusInfo {
+                                    file_path: "/home/u/.config/omniput/config.ctmt".into(),
+                                    file_exists: false,
+                                    state: ConfigLoadState::Loaded as i32,
+                                    error: None,
+                                    restart_required: Vec::new(),
+                                    base_layers: vec![ConfigLayerInfo {
+                                        file_path: "/nix/store/000-omniput-base.ctmt".into(),
+                                        file_exists: true,
+                                    }],
+                                    effective_values: vec![EffectiveConfigEntry {
+                                        key: "pointer.speed.windows".into(),
+                                        value: "1.40x".into(),
+                                        source: ConfigValueSource::Base as i32,
+                                        source_file: "/nix/store/000-omniput-base.ctmt".into(),
+                                        source_files: Vec::new(),
+                                    }],
+                                }),
+                                ..Default::default()
+                            }),
+                        );
+                    }
+                    Some(client_message::Kind::SetPointerSpeed(_)) => {
+                        req.reply.send_result(
+                            id,
+                            daemon_response::Result::SetPointerSpeed(SetPointerSpeedResponse {
+                                peer_name: "windows".into(),
+                                peer_fingerprint: "22".repeat(16),
+                                effective_factor: 1.4,
+                                source: ConfigValueSource::Base as i32,
+                                source_file: "/nix/store/000-omniput-base.ctmt".into(),
+                                config_factor: 1.4,
+                                has_config_factor: true,
+                                saved: true,
+                                saved_path: "/home/u/.config/omniput/config.ctmt".into(),
+                            }),
+                        );
+                    }
+                    _ => req.reply.send_ok(id),
+                }
+            }
+        });
+
+        let mut st_out = Vec::new();
+        run_status(&ep, &mut st_out).unwrap();
+        let st_str = String::from_utf8(st_out).unwrap();
+        assert!(st_str.contains(
+            "Config     : loaded (top: /home/u/.config/omniput/config.ctmt [not present]; base: /nix/store/000-omniput-base.ctmt)"
+        ));
+        assert!(
+            st_str
+                .contains("pointer.speed.windows: 1.40x (base: /nix/store/000-omniput-base.ctmt)")
+        );
+        assert!(st_str.contains("speed  : 1.40x (base: /nix/store/000-omniput-base.ctmt)"));
+
+        let mut reset_out = Vec::new();
+        run_pointer_speed(&ep, "windows".into(), "reset".into(), true, &mut reset_out).unwrap();
+        let reset_str = String::from_utf8(reset_out).unwrap();
+        assert!(
+            reset_str.contains("1.40x from base: /nix/store/000-omniput-base.ctmt"),
+            "{reset_str}"
+        );
 
         srv.shutdown();
         let _ = handler.join();
@@ -1986,5 +2546,89 @@ mod tests {
         srv.shutdown();
         let _ = handler.join();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn elevation_policy_only_elevates_install_uninstall_and_update() {
+        assert!(needs_windows_elevation(
+            &Cli::try_parse_from(["omniput", "service", "install"])
+                .unwrap()
+                .command
+        ));
+        assert!(needs_windows_elevation(
+            &Cli::try_parse_from(["omniput", "service", "uninstall"])
+                .unwrap()
+                .command
+        ));
+        assert!(needs_windows_elevation(
+            &Cli::try_parse_from(["omniput", "update", "a.exe", "b.exe"])
+                .unwrap()
+                .command
+        ));
+
+        for non_elevated in [
+            vec!["omniput", "service", "start"],
+            vec!["omniput", "service", "stop"],
+            vec!["omniput", "service", "restart"],
+            vec!["omniput", "service", "status"],
+            vec!["omniput", "status"],
+            vec!["omniput", "config", "check"],
+        ] {
+            assert!(!needs_windows_elevation(
+                &Cli::try_parse_from(non_elevated).unwrap().command
+            ));
+        }
+    }
+
+    #[test]
+    fn elevated_child_args_absolutize_paths_and_preserve_options() {
+        let cli = Cli::try_parse_from([
+            "omniput",
+            "--ipc",
+            "local.sock",
+            "service",
+            "install",
+            "--name",
+            "desktop",
+            "--config",
+            "cfg/config.ctmt",
+            "--no-mdns",
+        ])
+        .unwrap();
+        let cwd = PathBuf::from(r"C:\work");
+        let built = build_elevated_child_args(
+            cli.ipc.as_deref(),
+            &cli.command,
+            Path::new(r"C:\Temp\out.txt"),
+            Path::new(r"C:\Temp\err.txt"),
+            Some(&cwd),
+        )
+        .unwrap();
+        assert_eq!(built[0], "--elevated-stdout");
+        assert_eq!(built[1], r"C:\Temp\out.txt");
+        assert_eq!(built[2], "--elevated-stderr");
+        assert_eq!(built[3], r"C:\Temp\err.txt");
+        assert!(built.contains(&"--ipc".to_string()));
+        assert!(built.contains(&"service".to_string()));
+        assert!(built.contains(&"install".to_string()));
+        assert!(built.contains(&"--name".to_string()));
+        assert!(built.contains(&"desktop".to_string()));
+        assert!(built.contains(&"--no-mdns".to_string()));
+        assert!(
+            built
+                .iter()
+                .any(|a| a.ends_with("config.ctmt") && a.contains("work"))
+        );
+    }
+
+    #[test]
+    fn cli_binary_marker_has_valid_magic_kind_and_checksum() {
+        assert_eq!(&OMNIPUT_BINARY_MARKER[..16], &MARKER_MAGIC);
+        assert_eq!(OMNIPUT_BINARY_MARKER[16], MARKER_KIND_CLI);
+        let ver_len = OMNIPUT_BINARY_MARKER[17] as usize;
+        assert_eq!(
+            &OMNIPUT_BINARY_MARKER[18..18 + ver_len],
+            env!("CARGO_PKG_VERSION").as_bytes()
+        );
     }
 }

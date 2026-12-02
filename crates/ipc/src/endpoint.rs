@@ -62,7 +62,7 @@ pub enum IpcError {
     #[error("another omniput daemon is already running at `{0}`")]
     AlreadyRunning(String),
     #[error(
-        "the omniput daemon is not running (nothing is listening at `{0}`); start it with `omniput daemon`"
+        "the omniput daemon is not running (nothing is listening at `{0}`); start it with `omniput service start` or `omniput-daemon`"
     )]
     DaemonNotRunning(String),
     #[error("failed to determine default IPC endpoint: {0}")]

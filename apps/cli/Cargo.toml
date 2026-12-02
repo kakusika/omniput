@@ -1,0 +1,36 @@
+[package]
+name              = "omniput-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "omniput"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_code            = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[dependencies]
+clap.workspace           = true
+omniput-config.workspace = true
+omniput-ipc.workspace    = true
+omniput-proto.workspace  = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.101.0", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Registry",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+omniput-backend.workspace = true
+omniput-core.workspace    = true
+omniput-net.workspace     = true

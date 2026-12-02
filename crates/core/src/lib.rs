@@ -46,12 +46,14 @@
 //!     `omniput.ipc.v1` frames over a user-only Unix domain socket (`0o700` dir,
 //!     `0o600` socket) or a Windows named pipe protected by a current-user SID
 //!     DACL.
-//! - **Two separate `.ctmt` files:**
-//!   - User-authored `config.ctmt` stores per-PC preferences (such as
-//!     `pointer.speed`, `hotkeys`, `emergency`, `device_name`, `listen_addr`,
-//!     and `rule_files`). The core reads and hot-reloads it, and only writes
-//!     it atomically (validating first) when a client explicitly requests
-//!     persistence over IPC (`--save`).
+//! - **Layered user config & core-managed state:**
+//!   - User preferences (`config.ctmt` plus zero or more read-only
+//!     `--base-config` layers) store per-PC settings (`pointer.speed`,
+//!     `hotkeys`, `emergency`, `device_name`, `listen_addr`, `rule_files`).
+//!     Layers are parsed into partial representations, merged (later base
+//!     layers win over earlier ones, and the writable top `config.ctmt` wins
+//!     over all bases), and validated once. `--save` / `reset --save` writes
+//!     only the top `config.ctmt` atomically without touching base layers.
 //!   - Core-managed `state.ctmt` stores group identity, group membership
 //!     (with `introduced_by`, `addr_hints`, and `removed` tombstones), and N-PC
 //!     screen adjacency using map-only cotomet syntax, prepended with a
@@ -65,11 +67,11 @@
 //!   connects peers directly via Noise KK without re-pairing. `omniput remove`
 //!   propagates a tombstone group-wide so every member drops and refuses the
 //!   removed PC.
-//!   - *Config watcher thread* (`omniput-core-config`): watches user-authored
-//!     `config.ctmt`'s containing directory off the input hot path (Linux
-//!     `inotify` via `rustix`, Windows `ReadDirectoryChangesW` via
-//!     `omniput-backend-windows`), debounces bursts, validates the whole file,
-//!     and applies pointer speed factors, hotkeys, and keyboard emergency
+//!   - *Config watcher thread* (`omniput-core-config`): watches every base layer
+//!     and the top `config.ctmt` containing directory off the input hot path
+//!     (Linux `inotify` via `rustix`, Windows `ReadDirectoryChangesW` via
+//!     `omniput-backend-windows`), debounces bursts, merges and validates all
+//!     layers, and applies pointer speed factors, hotkeys, and keyboard emergency
 //!     settings atomically while retaining the previous config on error.
 //!   - *Rule chain limitation:* Remap chains are built from whatever parses via
 //!     `omniput_config::check_str`; rule files written with cotomet call syntax
@@ -83,7 +85,7 @@ pub mod pipeline;
 mod pointer;
 mod sync;
 
-pub use daemon::{CoreDaemon, CoreError, DaemonConfig, FocusTarget};
+pub use daemon::{CoreDaemon, CoreError, DaemonConfig, DaemonLogger, FocusTarget};
 pub use pipeline::{
     EmergencyConfigHandle, EmergencyHomeGuard, EmergencyTrigger, HotkeyAction, HotkeyDetector,
     HotkeyOutcome, MOUSE_EMERGENCY_HOLD,

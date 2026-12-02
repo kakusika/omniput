@@ -1,41 +1,54 @@
-//! Dedicated non-hot-path watcher for user-authored `config.ctmt`.
+//! Dedicated non-hot-path watcher for layered user configuration
+//! (`--base-config` layers and writable top `config.ctmt`).
 //!
-//! - Linux: `inotify` on the containing directory (via `rustix`, zero `unsafe`)
+//! - Linux: single `inotify` instance watching the containing directory (or
+//!   nearest existing ancestor) of every layer file (via `rustix`, zero `unsafe`)
 //!   with a non-blocking wake pipe for instant shutdown, so editor
 //!   atomic-rename saves and files created after startup are observed.
-//! - Windows: `ReadDirectoryChangesW` on the containing directory (via
-//!   `omniput-backend-windows::WindowsConfigWatcher`).
-//! - Burst writes/renames are debounced (50 ms) before parsing and validating
-//!   the whole file off the input hot path.
+//! - Windows: `ReadDirectoryChangesW` per unique layer file (via
+//!   `omniput-backend-windows::WindowsConfigWatcher`), serialized across layers.
+//! - Burst writes/renames are debounced (50 ms) before parsing, merging, and
+//!   validating all layers off the input hot path.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
-use omniput_config::{ConfigError, UserConfig};
+use omniput_config::{ConfigError, MergedUserConfig, load_layered_user_config};
 
+use crate::DaemonLogger;
 use crate::daemon::CoreMsg;
 
 pub(crate) struct ConfigWatcherHandle {
     shutdown: Arc<AtomicBool>,
     wake: Box<dyn Fn() + Send + Sync>,
-    thread: Option<JoinHandle<()>>,
+    threads: Vec<JoinHandle<()>>,
 }
 
 impl ConfigWatcherHandle {
     pub(crate) fn spawn(
-        config_path: PathBuf,
+        base_paths: Vec<PathBuf>,
+        top_path: Option<PathBuf>,
         core_tx: mpsc::Sender<CoreMsg>,
+        logger: DaemonLogger,
     ) -> std::io::Result<Self> {
-        spawn_platform_watcher(config_path, core_tx)
+        if base_paths.is_empty() && top_path.is_none() {
+            return Ok(Self {
+                shutdown: Arc::new(AtomicBool::new(false)),
+                wake: Box::new(|| {}),
+                threads: Vec::new(),
+            });
+        }
+        spawn_platform_watcher(base_paths, top_path, core_tx, logger)
     }
 
     pub(crate) fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::Release);
         (self.wake)();
-        if let Some(h) = self.thread.take() {
+        for h in self.threads.drain(..) {
             let _ = h.join();
         }
     }
@@ -47,17 +60,42 @@ impl Drop for ConfigWatcherHandle {
     }
 }
 
-fn reload_and_send(config_path: &Path, core_tx: &mpsc::Sender<CoreMsg>) -> bool {
-    let res: Result<Option<UserConfig>, ConfigError> = UserConfig::load_optional(config_path);
-    core_tx.send(CoreMsg::ConfigWatched(res)).is_ok()
+fn collect_unique_watch_paths(base_paths: &[PathBuf], top_path: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for p in base_paths.iter().map(PathBuf::as_path).chain(top_path) {
+        if seen.insert(p.to_path_buf()) {
+            out.push(p.to_path_buf());
+        }
+    }
+    out
+}
+
+fn reload_and_send(
+    base_paths: &[PathBuf],
+    top_path: Option<&Path>,
+    changed_path: Option<PathBuf>,
+    core_tx: &mpsc::Sender<CoreMsg>,
+) -> bool {
+    let result: Result<MergedUserConfig, ConfigError> =
+        load_layered_user_config(base_paths, top_path);
+    core_tx
+        .send(CoreMsg::ConfigWatched {
+            changed_path,
+            result: Box::new(result),
+        })
+        .is_ok()
 }
 
 #[cfg(target_os = "linux")]
 fn spawn_platform_watcher(
-    config_path: PathBuf,
+    base_paths: Vec<PathBuf>,
+    top_path: Option<PathBuf>,
     core_tx: mpsc::Sender<CoreMsg>,
+    _logger: DaemonLogger,
 ) -> std::io::Result<ConfigWatcherHandle> {
-    use std::ffi::OsStr;
+    use std::collections::HashMap;
+    use std::ffi::{OsStr, OsString};
     use std::mem::MaybeUninit;
     use std::os::fd::{AsFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
@@ -83,17 +121,36 @@ fn spawn_platform_watcher(
         }
     }
 
-    let target_dir = config_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-    let Some(target_name) = config_path.file_name().map(OsStr::to_os_string) else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "config path must end with a file name",
-        ));
-    };
+    struct WatchTarget {
+        path: PathBuf,
+        target_dir: PathBuf,
+        target_name: OsString,
+        watched_dir: Option<PathBuf>,
+        watched_wd: Option<i32>,
+    }
+
+    let watch_paths = collect_unique_watch_paths(&base_paths, top_path.as_deref());
+    let mut targets = Vec::with_capacity(watch_paths.len());
+    for p in watch_paths {
+        let target_dir = p
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let Some(target_name) = p.file_name().map(OsStr::to_os_string) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("config path `{}` must end with a file name", p.display()),
+            ));
+        };
+        targets.push(WatchTarget {
+            path: p,
+            target_dir,
+            target_name,
+            watched_dir: None,
+            watched_wd: None,
+        });
+    }
 
     let (wake_rx, wake_tx) =
         pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC).map_err(std::io::Error::from)?;
@@ -112,42 +169,77 @@ fn spawn_platform_watcher(
                 }
             };
 
-            let arm_watch = |inot_fd: &OwnedFd,
-                             current_wd: &mut Option<i32>,
-                             current_dir: &mut Option<PathBuf>|
+            let sync_watches = |inot_fd: &OwnedFd,
+                                targets: &mut [WatchTarget],
+                                dir_to_wd: &mut HashMap<PathBuf, i32>,
+                                force_rearm: bool|
              -> std::io::Result<()> {
-                let desired = nearest_existing_dir(&target_dir);
-                if current_dir.as_deref() == Some(desired.as_path()) && current_wd.is_some() {
-                    return Ok(());
+                if force_rearm {
+                    for wd in dir_to_wd.values() {
+                        let _ = inotify::remove_watch(inot_fd, *wd);
+                    }
+                    dir_to_wd.clear();
+                    for t in targets.iter_mut() {
+                        t.watched_dir = None;
+                        t.watched_wd = None;
+                    }
                 }
-                if let Some(wd) = current_wd.take() {
-                    let _ = inotify::remove_watch(inot_fd, wd);
+
+                // Compute desired directory and flags per unique directory.
+                let mut desired_flags: HashMap<PathBuf, WatchFlags> = HashMap::new();
+                let mut target_desired: Vec<PathBuf> = Vec::with_capacity(targets.len());
+                for t in targets.iter() {
+                    let desired = nearest_existing_dir(&t.target_dir);
+                    let flags = if desired == t.target_dir {
+                        WatchFlags::CLOSE_WRITE
+                            | WatchFlags::MOVED_TO
+                            | WatchFlags::CREATE
+                            | WatchFlags::MODIFY
+                            | WatchFlags::DELETE
+                            | WatchFlags::MOVED_FROM
+                            | WatchFlags::DELETE_SELF
+                            | WatchFlags::MOVE_SELF
+                    } else {
+                        WatchFlags::CREATE
+                            | WatchFlags::MOVED_TO
+                            | WatchFlags::DELETE_SELF
+                            | WatchFlags::MOVE_SELF
+                    };
+                    desired_flags
+                        .entry(desired.clone())
+                        .and_modify(|existing| *existing |= flags)
+                        .or_insert(flags);
+                    target_desired.push(desired);
                 }
-                let flags = if desired == target_dir {
-                    WatchFlags::CLOSE_WRITE
-                        | WatchFlags::MOVED_TO
-                        | WatchFlags::CREATE
-                        | WatchFlags::MODIFY
-                        | WatchFlags::DELETE
-                        | WatchFlags::MOVED_FROM
-                        | WatchFlags::DELETE_SELF
-                        | WatchFlags::MOVE_SELF
-                } else {
-                    WatchFlags::CREATE
-                        | WatchFlags::MOVED_TO
-                        | WatchFlags::DELETE_SELF
-                        | WatchFlags::MOVE_SELF
-                };
-                let wd =
-                    inotify::add_watch(inot_fd, &desired, flags).map_err(std::io::Error::from)?;
-                *current_wd = Some(wd);
-                *current_dir = Some(desired);
+
+                // Remove watches for directories no longer needed.
+                let stale_dirs: Vec<PathBuf> = dir_to_wd
+                    .keys()
+                    .filter(|d| !desired_flags.contains_key(*d))
+                    .cloned()
+                    .collect();
+                for dir in stale_dirs {
+                    if let Some(wd) = dir_to_wd.remove(&dir) {
+                        let _ = inotify::remove_watch(inot_fd, wd);
+                    }
+                }
+
+                // Add/update watches for all desired directories.
+                for (dir, flags) in &desired_flags {
+                    let wd =
+                        inotify::add_watch(inot_fd, dir, *flags).map_err(std::io::Error::from)?;
+                    dir_to_wd.insert(dir.clone(), wd);
+                }
+
+                for (t, desired) in targets.iter_mut().zip(target_desired) {
+                    t.watched_wd = dir_to_wd.get(&desired).copied();
+                    t.watched_dir = Some(desired);
+                }
                 Ok(())
             };
 
-            let mut current_wd: Option<i32> = None;
-            let mut current_dir: Option<PathBuf> = None;
-            if let Err(err) = arm_watch(&inot, &mut current_wd, &mut current_dir) {
+            let mut dir_to_wd: HashMap<PathBuf, i32> = HashMap::new();
+            if let Err(err) = sync_watches(&inot, &mut targets, &mut dir_to_wd, false) {
                 let _ = ready_tx.send(Err(err));
                 return;
             }
@@ -156,6 +248,7 @@ fn spawn_platform_watcher(
             let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
             let mut wake_drain = [0u8; 64];
             let mut debounce_deadline: Option<Instant> = None;
+            let mut pending_changed: Option<PathBuf> = None;
 
             while !shutdown_t.load(Ordering::Acquire) {
                 let timeout = debounce_deadline
@@ -177,9 +270,10 @@ fn spawn_platform_watcher(
                 }
 
                 if ready == 0 {
-                    // Debounce window elapsed: parse and push updated config.
+                    // Debounce window elapsed: parse, merge, and push updated config.
                     debounce_deadline = None;
-                    if !reload_and_send(&config_path, &core_tx) {
+                    let changed = pending_changed.take();
+                    if !reload_and_send(&base_paths, top_path.as_deref(), changed, &core_tx) {
                         break;
                     }
                     continue;
@@ -203,25 +297,35 @@ fn spawn_platform_watcher(
                             ) {
                                 need_rearm = true;
                             }
-                            let watching_target_dir =
-                                current_dir.as_deref() == Some(target_dir.as_path());
-                            if watching_target_dir {
-                                let name_matches = ev
-                                    .file_name()
-                                    .is_some_and(|n| n.to_bytes() == target_name.as_bytes());
-                                if name_matches
-                                    || flags.intersects(
-                                        ReadFlags::QUEUE_OVERFLOW
-                                            | ReadFlags::DELETE_SELF
-                                            | ReadFlags::MOVE_SELF,
-                                    )
+                            let wd = ev.wd();
+                            let ev_name = ev.file_name().map(|n| n.to_bytes());
+                            for t in &targets {
+                                if t.watched_wd != Some(wd)
+                                    && !flags.contains(ReadFlags::QUEUE_OVERFLOW)
                                 {
-                                    debounce_deadline = Some(Instant::now() + DEBOUNCE);
+                                    continue;
                                 }
-                            } else if target_dir.is_dir() {
-                                need_rearm = true;
-                                if config_path.exists() {
-                                    debounce_deadline = Some(Instant::now() + DEBOUNCE);
+                                let watching_target_dir =
+                                    t.watched_dir.as_deref() == Some(t.target_dir.as_path());
+                                if watching_target_dir {
+                                    let name_matches =
+                                        ev_name.is_some_and(|n| n == t.target_name.as_bytes());
+                                    if name_matches
+                                        || flags.intersects(
+                                            ReadFlags::QUEUE_OVERFLOW
+                                                | ReadFlags::DELETE_SELF
+                                                | ReadFlags::MOVE_SELF,
+                                        )
+                                    {
+                                        pending_changed = Some(t.path.clone());
+                                        debounce_deadline = Some(Instant::now() + DEBOUNCE);
+                                    }
+                                } else if t.target_dir.is_dir() {
+                                    need_rearm = true;
+                                    if t.path.exists() {
+                                        pending_changed = Some(t.path.clone());
+                                        debounce_deadline = Some(Instant::now() + DEBOUNCE);
+                                    }
                                 }
                             }
                         }
@@ -230,17 +334,21 @@ fn spawn_platform_watcher(
                     }
                 }
                 if need_rearm {
-                    let was_target_dir = current_dir.as_deref() == Some(target_dir.as_path());
-                    current_wd = None;
-                    current_dir = None;
-                    if arm_watch(&inot, &mut current_wd, &mut current_dir).is_err() {
+                    let was_target_dirs: Vec<bool> = targets
+                        .iter()
+                        .map(|t| t.watched_dir.as_deref() == Some(t.target_dir.as_path()))
+                        .collect();
+                    if sync_watches(&inot, &mut targets, &mut dir_to_wd, true).is_err() {
                         break;
                     }
-                    if !was_target_dir
-                        && current_dir.as_deref() == Some(target_dir.as_path())
-                        && config_path.exists()
-                    {
-                        debounce_deadline = Some(Instant::now() + DEBOUNCE);
+                    for (t, was_target) in targets.iter().zip(was_target_dirs) {
+                        if !was_target
+                            && t.watched_dir.as_deref() == Some(t.target_dir.as_path())
+                            && t.path.exists()
+                        {
+                            pending_changed = Some(t.path.clone());
+                            debounce_deadline = Some(Instant::now() + DEBOUNCE);
+                        }
                     }
                 }
             }
@@ -268,86 +376,133 @@ fn spawn_platform_watcher(
     Ok(ConfigWatcherHandle {
         shutdown,
         wake,
-        thread: Some(thread),
+        threads: vec![thread],
     })
 }
 
 #[cfg(target_os = "windows")]
 fn spawn_platform_watcher(
-    config_path: PathBuf,
+    base_paths: Vec<PathBuf>,
+    top_path: Option<PathBuf>,
     core_tx: mpsc::Sender<CoreMsg>,
+    logger: DaemonLogger,
 ) -> std::io::Result<ConfigWatcherHandle> {
+    use std::sync::Mutex;
+
     use omniput_backend_windows::{WindowsConfigWatcher, WindowsConfigWatcherWaker};
 
+    let watch_paths = collect_unique_watch_paths(&base_paths, top_path.as_deref());
     let shutdown = Arc::new(AtomicBool::new(false));
-    let shutdown_t = Arc::clone(&shutdown);
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<std::io::Result<WindowsConfigWatcherWaker>>(1);
+    let reload_lock = Arc::new(Mutex::new(()));
+    let base_paths = Arc::new(base_paths);
+    let top_path = Arc::new(top_path);
 
-    let thread = thread::Builder::new()
-        .name("omniput-core-config".to_string())
-        .spawn(move || {
-            let mut watcher = match WindowsConfigWatcher::new(config_path.clone()) {
-                Ok(w) => w,
-                Err(err) => {
-                    let _ = ready_tx.send(Err(std::io::Error::other(err.to_string())));
-                    return;
-                }
-            };
-            let waker = watcher.waker();
-            let _ = ready_tx.send(Ok(waker));
+    let mut wakers: Vec<WindowsConfigWatcherWaker> = Vec::with_capacity(watch_paths.len());
+    let mut threads: Vec<JoinHandle<()>> = Vec::with_capacity(watch_paths.len());
 
-            while !shutdown_t.load(Ordering::Acquire) {
-                match watcher.wait_for_change() {
-                    Ok(true) => {
-                        if shutdown_t.load(Ordering::Acquire) {
-                            break;
-                        }
-                        if !reload_and_send(&config_path, &core_tx) {
-                            break;
-                        }
-                    }
-                    Ok(false) => break,
+    for (idx, watch_path) in watch_paths.into_iter().enumerate() {
+        let shutdown_t = Arc::clone(&shutdown);
+        let reload_lock_t = Arc::clone(&reload_lock);
+        let base_t = Arc::clone(&base_paths);
+        let top_t = Arc::clone(&top_path);
+        let core_tx_t = core_tx.clone();
+        let logger_t = logger.clone();
+        let (ready_tx, ready_rx) =
+            mpsc::sync_channel::<std::io::Result<WindowsConfigWatcherWaker>>(1);
+
+        let thread = thread::Builder::new()
+            .name(format!("omniput-core-config-{idx}"))
+            .spawn(move || {
+                let mut watcher = match WindowsConfigWatcher::new(watch_path.clone()) {
+                    Ok(w) => w,
                     Err(err) => {
-                        eprintln!("omniput-core: config watcher stopped: {err}");
-                        break;
+                        let _ = ready_tx.send(Err(std::io::Error::other(err.to_string())));
+                        return;
+                    }
+                };
+                let waker = watcher.waker();
+                let _ = ready_tx.send(Ok(waker));
+
+                while !shutdown_t.load(Ordering::Acquire) {
+                    match watcher.wait_for_change() {
+                        Ok(true) => {
+                            if shutdown_t.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let _guard = reload_lock_t.lock().unwrap();
+                            if !reload_and_send(
+                                &base_t,
+                                top_t.as_deref(),
+                                Some(watch_path.clone()),
+                                &core_tx_t,
+                            ) {
+                                break;
+                            }
+                        }
+                        Ok(false) => break,
+                        Err(err) => {
+                            logger_t.log(&format!("omniput-core: config watcher stopped: {err}"));
+                            break;
+                        }
                     }
                 }
-            }
-        })?;
+            })?;
 
-    let waker = match ready_rx.recv() {
-        Ok(Ok(w)) => w,
-        Ok(Err(err)) => {
-            let _ = thread.join();
-            return Err(err);
+        match ready_rx.recv() {
+            Ok(Ok(w)) => {
+                wakers.push(w);
+                threads.push(thread);
+            }
+            Ok(Err(err)) => {
+                shutdown.store(true, Ordering::Release);
+                for w in &wakers {
+                    w.wake();
+                }
+                let _ = thread.join();
+                for h in threads {
+                    let _ = h.join();
+                }
+                return Err(err);
+            }
+            Err(_) => {
+                shutdown.store(true, Ordering::Release);
+                for w in &wakers {
+                    w.wake();
+                }
+                let _ = thread.join();
+                for h in threads {
+                    let _ = h.join();
+                }
+                return Err(std::io::Error::other(
+                    "config watcher thread exited during startup",
+                ));
+            }
         }
-        Err(_) => {
-            let _ = thread.join();
-            return Err(std::io::Error::other(
-                "config watcher thread exited during startup",
-            ));
-        }
-    };
+    }
 
     let wake = Box::new(move || {
-        waker.wake();
+        for w in &wakers {
+            w.wake();
+        }
     });
 
     Ok(ConfigWatcherHandle {
         shutdown,
         wake,
-        thread: Some(thread),
+        threads,
     })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn spawn_platform_watcher(
-    _config_path: PathBuf,
+    _base_paths: Vec<PathBuf>,
+    _top_path: Option<PathBuf>,
     _core_tx: mpsc::Sender<CoreMsg>,
+    _logger: DaemonLogger,
 ) -> std::io::Result<ConfigWatcherHandle> {
     Ok(ConfigWatcherHandle {
         shutdown: Arc::new(AtomicBool::new(false)),
         wake: Box::new(|| {}),
-        thread: None,
+        threads: Vec::new(),
     })
 }

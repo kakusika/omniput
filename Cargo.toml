@@ -10,7 +10,8 @@ members = [
   "crates/backend-windows",
   "crates/ipc",
   "crates/core",
-  "apps/omniput",
+  "apps/cli",
+  "apps/daemon",
 ]
 
 [workspace.package]
@@ -22,17 +23,17 @@ license = "GPL-3.0-or-later"
 unsafe_code = "forbid"
 
 [workspace.dependencies]
-omniput-proto = { path = "crates/proto" }
-omniput-config = { path = "crates/config" }
-omniput-net = { path = "crates/net" }
+omniput-backend      = { path = "crates/backend" }
+omniput-config       = { path = "crates/config" }
+omniput-core         = { path = "crates/core" }
+omniput-ipc          = { path = "crates/ipc" }
+omniput-net          = { path = "crates/net" }
+omniput-proto        = { path = "crates/proto" }
 omniput-remap-engine = { path = "crates/remap-engine" }
-omniput-backend = { path = "crates/backend" }
-omniput-ipc = { path = "crates/ipc" }
-omniput-core = { path = "crates/core" }
 
-clap = { version = "4.6", features = ["derive"] }
-cotomet = { git = "https://github.com/tomet-lang/tomet.git", package = "cotomet" }
-prost = "0.14"
+clap        = { version = "4.6", features = ["derive"] }
+cotomet     = { git = "https://github.com/tomet-lang/tomet.git", package = "cotomet" }
+prost       = "0.14"
 prost-build = "0.14"
-serde = { version = "1.0", features = ["derive"] }
-thiserror = "2.0"
+serde       = { version = "1.0", features = ["derive"] }
+thiserror   = "2.0"

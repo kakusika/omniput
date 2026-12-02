@@ -788,19 +788,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "omniput"
-version = "0.1.0"
-dependencies = [
- "clap",
- "omniput-backend",
- "omniput-config",
- "omniput-core",
- "omniput-ipc",
- "omniput-net",
- "omniput-proto",
-]
-
-[[package]]
 name = "omniput-backend"
 version = "0.1.0"
 dependencies = [
@@ -834,6 +821,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "omniput-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "omniput-backend",
+ "omniput-config",
+ "omniput-core",
+ "omniput-ipc",
+ "omniput-net",
+ "omniput-proto",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "omniput-config"
 version = "0.1.0"
 dependencies = [
@@ -858,6 +859,19 @@ dependencies = [
  "omniput-remap-engine",
  "rustix",
  "thiserror",
+]
+
+[[package]]
+name = "omniput-daemon"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "directories",
+ "libc",
+ "omniput-config",
+ "omniput-core",
+ "omniput-ipc",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

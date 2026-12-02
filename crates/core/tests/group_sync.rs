@@ -300,8 +300,12 @@ fn test_daemon_config(dir: &TempDir, name: &str) -> DaemonConfig {
 
     DaemonConfig {
         device_name: name.to_string(),
+        name_overridden: false,
+        listen_overridden: false,
         net,
         user_config,
+        user_config_provenance: Default::default(),
+        base_config_paths: Vec::new(),
         config_path: Some(cfg_path),
         state_path: dir.0.join(format!("{name}.state.ctmt")),
         trust_path: dir.0.join(format!("{name}.trust.ctmt")),
@@ -310,6 +314,7 @@ fn test_daemon_config(dir: &TempDir, name: &str) -> DaemonConfig {
         max_grab: None,
         idle_dispatch_step: Duration::from_millis(15),
         grab_dispatch_step: Duration::from_millis(15),
+        logger: Default::default(),
     }
 }
 

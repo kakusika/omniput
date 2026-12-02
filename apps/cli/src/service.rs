@@ -1,0 +1,1609 @@
+#![allow(dead_code)]
+
+//! Cross-platform daemon service installation and lifecycle management
+//! (`omniput service install|uninstall|start|stop|restart|status`).
+//!
+//! All paths, environment lookups, command execution, process waiting, and IPC
+//! probes are injectable so tests verify unit files, Task Scheduler XML, and
+//! command sequences without touching the real system, home directory, systemd,
+//! or Task Scheduler.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use clap::{Args, Subcommand};
+use omniput_ipc::{IpcClient, IpcEndpoint};
+
+pub(crate) const WINDOWS_TASK_NAME: &str = "Omniput";
+pub(crate) const SYSTEMD_UNIT_NAME: &str = "omniput.service";
+pub(crate) const CLI_BINARY_BASE: &str = "omniput";
+pub(crate) const DAEMON_BINARY_BASE: &str = "omniput-daemon";
+
+const PROCESS_EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Installation scope for Windows binaries.
+///
+/// Today only [`InstallScope::System`] (`C:\Program Files\omniput\`) is exposed
+/// on the CLI; [`InstallScope::PerUser`] (`%LOCALAPPDATA%\Programs\omniput\`)
+/// is modeled here so it can be added cleanly as an option later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InstallScope {
+    System,
+    #[allow(dead_code)]
+    PerUser,
+}
+
+impl InstallScope {
+    #[allow(dead_code)]
+    pub(crate) const fn requires_elevation(self) -> bool {
+        match self {
+            Self::System => true,
+            Self::PerUser => false,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ServiceCommand {
+    /// Install binaries/unit and enable autostart at login.
+    Install(ServiceInstallArgs),
+    /// Disable autostart and remove installed service/binaries.
+    Uninstall,
+    /// Start the installed omniput-daemon service.
+    Start,
+    /// Stop the running omniput-daemon service.
+    Stop,
+    /// Restart the installed omniput-daemon service.
+    Restart,
+    /// Query service state and verify whether omniput-daemon answers on IPC.
+    Status,
+}
+
+#[derive(Debug, Clone, Default, Args)]
+pub(crate) struct ServiceInstallArgs {
+    /// Override this PC's advertised name (recorded in the service definition).
+    #[arg(long, value_name = "NAME")]
+    pub(crate) name: Option<String>,
+    /// Read-only base user config layer (repeatable, recorded in the service definition).
+    #[arg(long = "base-config", value_name = "PATH")]
+    pub(crate) base_config: Vec<PathBuf>,
+    /// Path to user-authored config.ctmt (recorded in the service definition).
+    #[arg(long, value_name = "PATH")]
+    pub(crate) config: Option<PathBuf>,
+    /// Path to core-managed state.ctmt (recorded in the service definition).
+    #[arg(long, value_name = "PATH")]
+    pub(crate) state: Option<PathBuf>,
+    /// Path to trust.ctmt (recorded in the service definition).
+    #[arg(long, value_name = "PATH")]
+    pub(crate) trust_store: Option<PathBuf>,
+    /// Override UDP listen address (`ip:port`, recorded in the service definition).
+    #[arg(long, value_name = "ADDR")]
+    pub(crate) listen: Option<SocketAddr>,
+    /// Test-only safety option: release any exclusive grab automatically after N seconds.
+    #[arg(long, value_name = "SECONDS")]
+    pub(crate) max_grab: Option<u64>,
+    /// Disable mDNS/DNS-SD LAN advertisement and browsing.
+    #[arg(long)]
+    pub(crate) no_mdns: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DaemonInstallOptions {
+    pub(crate) ipc: Option<PathBuf>,
+    pub(crate) base_configs: Vec<PathBuf>,
+    pub(crate) config: Option<PathBuf>,
+    pub(crate) state: Option<PathBuf>,
+    pub(crate) trust_store: Option<PathBuf>,
+    pub(crate) name: Option<String>,
+    pub(crate) listen: Option<SocketAddr>,
+    pub(crate) max_grab: Option<u64>,
+    pub(crate) no_mdns: bool,
+}
+
+impl DaemonInstallOptions {
+    pub(crate) fn from_parts(ipc: Option<PathBuf>, args: &ServiceInstallArgs) -> Self {
+        Self {
+            ipc,
+            base_configs: args.base_config.clone(),
+            config: args.config.clone(),
+            state: args.state.clone(),
+            trust_store: args.trust_store.clone(),
+            name: args.name.clone(),
+            listen: args.listen,
+            max_grab: args.max_grab,
+            no_mdns: args.no_mdns,
+        }
+    }
+
+    pub(crate) fn validate_and_absolutize(&mut self, cwd: Option<&Path>) -> Result<(), String> {
+        if self.max_grab == Some(0) {
+            return Err("--max-grab must be at least 1 second".to_string());
+        }
+        if let Some(name) = &self.name
+            && name.trim().is_empty()
+        {
+            return Err("--name cannot be empty".to_string());
+        }
+        if let Some(p) = self.ipc.take() {
+            self.ipc = Some(absolutize_cli_path(&p, cwd, true));
+        }
+        self.base_configs = self
+            .base_configs
+            .iter()
+            .map(|p| absolutize_cli_path(p, cwd, false))
+            .collect();
+        if let Some(p) = self.config.take() {
+            self.config = Some(absolutize_cli_path(&p, cwd, false));
+        }
+        if let Some(p) = self.state.take() {
+            self.state = Some(absolutize_cli_path(&p, cwd, false));
+        }
+        if let Some(p) = self.trust_store.take() {
+            self.trust_store = Some(absolutize_cli_path(&p, cwd, false));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn to_daemon_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(ipc) = &self.ipc {
+            args.push("--ipc".to_string());
+            args.push(ipc.to_string_lossy().into_owned());
+        }
+        for base in &self.base_configs {
+            args.push("--base-config".to_string());
+            args.push(base.to_string_lossy().into_owned());
+        }
+        if let Some(config) = &self.config {
+            args.push("--config".to_string());
+            args.push(config.to_string_lossy().into_owned());
+        }
+        if let Some(state) = &self.state {
+            args.push("--state".to_string());
+            args.push(state.to_string_lossy().into_owned());
+        }
+        if let Some(trust) = &self.trust_store {
+            args.push("--trust-store".to_string());
+            args.push(trust.to_string_lossy().into_owned());
+        }
+        if let Some(name) = &self.name {
+            args.push("--name".to_string());
+            args.push(name.clone());
+        }
+        if let Some(listen) = &self.listen {
+            args.push("--listen".to_string());
+            args.push(listen.to_string());
+        }
+        if let Some(max_grab) = self.max_grab {
+            args.push("--max-grab".to_string());
+            args.push(max_grab.to_string());
+        }
+        if self.no_mdns {
+            args.push("--no-mdns".to_string());
+        }
+        args
+    }
+}
+
+pub(crate) fn absolutize_cli_path(
+    path: &Path,
+    cwd: Option<&Path>,
+    allow_win_pipe: bool,
+) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if allow_win_pipe && raw.starts_with(r"\\.\pipe\") {
+        return path.to_path_buf();
+    }
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    match cwd {
+        Some(base) => base.join(path),
+        None => std::env::current_dir()
+            .map(|d| d.join(path))
+            .unwrap_or_else(|_| path.to_path_buf()),
+    }
+}
+
+/// Environment lookup abstraction so tests never read or mutate the host env.
+pub(crate) trait EnvLookup {
+    fn get_var_os(&self, key: &str) -> Option<OsString>;
+}
+
+pub(crate) struct ProcessEnv;
+
+impl EnvLookup for ProcessEnv {
+    fn get_var_os(&self, key: &str) -> Option<OsString> {
+        std::env::var_os(key)
+    }
+}
+
+/// Output captured from invoking a system management tool (`schtasks` / `systemctl`).
+#[derive(Debug, Clone)]
+pub(crate) struct CommandOutput {
+    pub(crate) status_code: Option<i32>,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+}
+
+impl CommandOutput {
+    pub(crate) fn success(&self) -> bool {
+        self.status_code == Some(0)
+    }
+
+    pub(crate) fn combined_detail(&self) -> String {
+        let err = self.stderr.trim();
+        let out = self.stdout.trim();
+        match (out.is_empty(), err.is_empty()) {
+            (false, false) => format!("{out}\n{err}"),
+            (true, false) => err.to_string(),
+            (false, true) => out.to_string(),
+            (true, true) => match self.status_code {
+                Some(c) => format!("exit code {c}"),
+                None => "terminated by signal".to_string(),
+            },
+        }
+    }
+}
+
+/// External command execution abstraction for testability.
+pub(crate) trait CommandRunner {
+    fn run(&self, program: &str, args: &[String]) -> io::Result<CommandOutput>;
+}
+
+pub(crate) struct SystemCommandRunner;
+
+impl CommandRunner for SystemCommandRunner {
+    fn run(&self, program: &str, args: &[String]) -> io::Result<CommandOutput> {
+        let out = Command::new(program).args(args).output()?;
+        Ok(CommandOutput {
+            status_code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+}
+
+/// IPC probe abstraction so `service status` and `update` are testable without
+/// starting a real daemon.
+pub(crate) trait IpcProbe {
+    fn check_status(&self, endpoint: &IpcEndpoint) -> Result<String, String>;
+}
+
+pub(crate) struct RealIpcProbe;
+
+impl IpcProbe for RealIpcProbe {
+    fn check_status(&self, endpoint: &IpcEndpoint) -> Result<String, String> {
+        let mut client = IpcClient::connect(endpoint).map_err(|e| e.to_string())?;
+        let st = client.status().map_err(|e| e.to_string())?;
+        Ok(format!(
+            "answering (device={}, fp={}, listen={})",
+            st.local_name, st.local_fingerprint, st.listen_addr
+        ))
+    }
+}
+
+/// Process exit waiter abstraction for Windows `stop`/`restart`/`update`.
+pub(crate) trait ProcessWaiter {
+    fn wait_for_exit(&self, exe_path: &Path, timeout: Duration) -> io::Result<bool>;
+}
+
+pub(crate) struct PlatformProcessWaiter;
+
+impl ProcessWaiter for PlatformProcessWaiter {
+    fn wait_for_exit(&self, exe_path: &Path, timeout: Duration) -> io::Result<bool> {
+        #[cfg(target_os = "windows")]
+        {
+            crate::sys::wait_for_process_exit_by_path(exe_path, timeout)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (exe_path, timeout);
+            Ok(true)
+        }
+    }
+}
+
+pub(crate) fn windows_install_dir(
+    scope: InstallScope,
+    env: &dyn EnvLookup,
+) -> Result<PathBuf, String> {
+    match scope {
+        InstallScope::System => {
+            let base = env
+                .get_var_os("ProgramFiles")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+            Ok(base.join("omniput"))
+        }
+        InstallScope::PerUser => {
+            let local = env
+                .get_var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    "LOCALAPPDATA is not set; cannot determine per-user install directory"
+                        .to_string()
+                })?;
+            Ok(local.join("Programs").join("omniput"))
+        }
+    }
+}
+
+pub(crate) fn linux_systemd_unit_path(env: &dyn EnvLookup) -> Result<PathBuf, String> {
+    if let Some(xdg) = env.get_var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        let p = PathBuf::from(xdg);
+        if p.is_absolute() {
+            return Ok(p.join("systemd").join("user").join(SYSTEMD_UNIT_NAME));
+        }
+    }
+    let home = env
+        .get_var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            "neither XDG_CONFIG_HOME nor HOME is set; cannot determine systemd user unit directory"
+                .to_string()
+        })?;
+    Ok(home
+        .join(".config")
+        .join("systemd")
+        .join("user")
+        .join(SYSTEMD_UNIT_NAME))
+}
+
+pub(crate) fn sibling_binary_path(
+    current_exe: &Path,
+    binary_name: &str,
+) -> Result<PathBuf, String> {
+    let dir = current_exe.parent().ok_or_else(|| {
+        format!(
+            "cannot determine directory containing `{}`",
+            current_exe.display()
+        )
+    })?;
+    Ok(dir.join(binary_name))
+}
+
+/// Typed representation of the Windows Task Scheduler XML definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowsTaskSpec {
+    pub(crate) description: String,
+    pub(crate) user_id: String,
+    pub(crate) command: PathBuf,
+    pub(crate) arguments: Option<String>,
+    pub(crate) restart_interval: String,
+    pub(crate) restart_count: u32,
+}
+
+impl WindowsTaskSpec {
+    pub(crate) fn for_daemon(user_id: String, daemon_exe: PathBuf, daemon_args: &[String]) -> Self {
+        let arguments = if daemon_args.is_empty() {
+            None
+        } else {
+            Some(format_windows_command_line(daemon_args))
+        };
+        Self {
+            description: "omniput input sharing daemon".to_string(),
+            user_id,
+            command: daemon_exe,
+            arguments,
+            restart_interval: "PT1M".to_string(),
+            restart_count: 3,
+        }
+    }
+}
+
+pub(crate) fn escape_xml(input: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch < ' ' && !matches!(ch, '\t' | '\n' | '\r') {
+            return Err(format!(
+                "value contains invalid XML control character U+{:04X}",
+                ch as u32
+            ));
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    Ok(out)
+}
+
+/// Quotes a single argument according to Windows `CommandLineToArgvW` rules.
+pub(crate) fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && !arg
+            .chars()
+            .any(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '"'))
+    {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+pub(crate) fn format_windows_command_line(args: &[String]) -> String {
+    args.iter()
+        .map(|a| quote_windows_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Renders a Windows Task Scheduler 1.2 XML definition from typed data.
+pub(crate) fn render_windows_task_xml(spec: &WindowsTaskSpec) -> Result<String, String> {
+    if spec.user_id.trim().is_empty() {
+        return Err("task UserId cannot be empty".to_string());
+    }
+    let desc = escape_xml(&spec.description)?;
+    let user_id = escape_xml(&spec.user_id)?;
+    let cmd = escape_xml(&spec.command.to_string_lossy())?;
+    let interval = escape_xml(&spec.restart_interval)?;
+
+    let args_xml = match &spec.arguments {
+        Some(args) if !args.is_empty() => {
+            format!("\n      <Arguments>{}</Arguments>", escape_xml(args)?)
+        }
+        _ => String::new(),
+    };
+
+    Ok(format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
+  <RegistrationInfo>\n\
+    <Description>{desc}</Description>\n\
+  </RegistrationInfo>\n\
+  <Triggers>\n\
+    <LogonTrigger>\n\
+      <Enabled>true</Enabled>\n\
+      <UserId>{user_id}</UserId>\n\
+    </LogonTrigger>\n\
+  </Triggers>\n\
+  <Principals>\n\
+    <Principal id=\"Author\">\n\
+      <UserId>{user_id}</UserId>\n\
+      <LogonType>InteractiveToken</LogonType>\n\
+      <RunLevel>HighestAvailable</RunLevel>\n\
+    </Principal>\n\
+  </Principals>\n\
+  <Settings>\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n\
+    <AllowHardTerminate>true</AllowHardTerminate>\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\n\
+    <AllowStartOnDemand>true</AllowStartOnDemand>\n\
+    <Enabled>true</Enabled>\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n\
+    <RestartOnFailure>\n\
+      <Interval>{interval}</Interval>\n\
+      <Count>{count}</Count>\n\
+    </RestartOnFailure>\n\
+  </Settings>\n\
+  <Actions Context=\"Author\">\n\
+    <Exec>\n\
+      <Command>{cmd}</Command>{args_xml}\n\
+    </Exec>\n\
+  </Actions>\n\
+</Task>\n",
+        count = spec.restart_count
+    ))
+}
+
+/// Typed representation of the Linux systemd user service unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SystemdUnitSpec {
+    pub(crate) description: String,
+    pub(crate) exec_start: PathBuf,
+    pub(crate) args: Vec<String>,
+    pub(crate) restart_sec: u32,
+}
+
+impl SystemdUnitSpec {
+    pub(crate) fn for_daemon(daemon_bin: PathBuf, args: Vec<String>) -> Self {
+        Self {
+            description: "omniput input sharing daemon".to_string(),
+            exec_start: daemon_bin,
+            args,
+            restart_sec: 2,
+        }
+    }
+}
+
+fn escape_systemd_arg(arg: &str) -> String {
+    let needs_quotes = arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'));
+    let escaped_pct = arg.replace('%', "%%");
+    if !needs_quotes {
+        return escaped_pct;
+    }
+    let mut out = String::with_capacity(escaped_pct.len() + 2);
+    out.push('"');
+    for ch in escaped_pct.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub(crate) fn format_systemd_exec_start(bin: &Path, args: &[String]) -> String {
+    let mut parts = Vec::with_capacity(1 + args.len());
+    parts.push(escape_systemd_arg(&bin.to_string_lossy()));
+    for a in args {
+        parts.push(escape_systemd_arg(a));
+    }
+    parts.join(" ")
+}
+
+/// Renders a systemd user unit file from typed data.
+pub(crate) fn render_systemd_unit(spec: &SystemdUnitSpec) -> String {
+    let exec_start = format_systemd_exec_start(&spec.exec_start, &spec.args);
+    format!(
+        "[Unit]\n\
+Description={desc}\n\
+PartOf=graphical-session.target\n\
+After=graphical-session.target\n\
+\n\
+[Service]\n\
+Type=simple\n\
+ExecStart={exec_start}\n\
+Restart=on-failure\n\
+RestartSec={restart_sec}\n\
+\n\
+[Install]\n\
+WantedBy=graphical-session.target\n",
+        desc = spec.description,
+        restart_sec = spec.restart_sec
+    )
+}
+
+pub(crate) fn resolve_windows_user_id(env: &dyn EnvLookup) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    if let Ok(sam) = crate::sys::current_user_sam_name()
+        && !sam.trim().is_empty()
+    {
+        return Ok(sam);
+    }
+    let username = env
+        .get_var_os("USERNAME")
+        .filter(|v| !v.is_empty())
+        .map(|v| v.to_string_lossy().into_owned())
+        .ok_or_else(|| "cannot determine current Windows user name (USERNAME unset)".to_string())?;
+    let domain = env
+        .get_var_os("USERDOMAIN")
+        .filter(|v| !v.is_empty())
+        .map(|v| v.to_string_lossy().into_owned());
+    Ok(match domain {
+        Some(d) => format!("{d}\\{username}"),
+        None => username,
+    })
+}
+
+fn paths_refer_to_same_windows_file(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> String {
+        let s = p.to_string_lossy();
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        s.replace('/', "\\").to_ascii_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+fn schtasks_run(runner: &dyn CommandRunner, args: &[&str]) -> Result<CommandOutput, String> {
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    runner
+        .run("schtasks.exe", &owned)
+        .map_err(|e| format!("failed to run schtasks.exe: {e}"))
+}
+
+fn systemctl_user_run(runner: &dyn CommandRunner, args: &[&str]) -> Result<CommandOutput, String> {
+    let mut owned = Vec::with_capacity(args.len() + 1);
+    owned.push("--user".to_string());
+    owned.extend(args.iter().map(|s| (*s).to_string()));
+    runner
+        .run("systemctl", &owned)
+        .map_err(|e| format!("failed to run systemctl --user: {e}"))
+}
+
+pub(crate) struct WindowsServiceEnv<'a> {
+    pub(crate) scope: InstallScope,
+    pub(crate) env: &'a dyn EnvLookup,
+    pub(crate) runner: &'a dyn CommandRunner,
+    pub(crate) waiter: &'a dyn ProcessWaiter,
+    pub(crate) ipc_probe: &'a dyn IpcProbe,
+}
+
+pub(crate) fn install_windows_service(
+    current_exe: &Path,
+    mut opts: DaemonInstallOptions,
+    ctx: &WindowsServiceEnv<'_>,
+    temp_dir: &Path,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    opts.validate_and_absolutize(None)?;
+    let install_dir = windows_install_dir(ctx.scope, ctx.env)?;
+    let src_daemon = sibling_binary_path(current_exe, "omniput-daemon.exe")?;
+    if !src_daemon.is_file() {
+        return Err(format!(
+            "cannot find `{}` next to running `{}`; keep omniput.exe and omniput-daemon.exe together when installing",
+            src_daemon.display(),
+            current_exe.display()
+        ));
+    }
+
+    let dst_cli = install_dir.join("omniput.exe");
+    let dst_daemon = install_dir.join("omniput-daemon.exe");
+
+    // Stop any existing scheduled daemon before replacing binaries.
+    let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_TASK_NAME]);
+    if dst_daemon.exists() {
+        let exited = ctx
+            .waiter
+            .wait_for_exit(&dst_daemon, PROCESS_EXIT_WAIT_TIMEOUT)
+            .map_err(|e| format!("failed waiting for omniput-daemon.exe to exit: {e}"))?;
+        if !exited {
+            return Err(format!(
+                "timed out waiting for `{}` to exit before install",
+                dst_daemon.display()
+            ));
+        }
+    }
+
+    fs::create_dir_all(&install_dir)
+        .map_err(|e| format!("failed to create `{}`: {e}", install_dir.display()))?;
+
+    if !paths_refer_to_same_windows_file(current_exe, &dst_cli) {
+        fs::copy(current_exe, &dst_cli).map_err(|e| {
+            format!(
+                "failed to copy `{}` to `{}`: {e}",
+                current_exe.display(),
+                dst_cli.display()
+            )
+        })?;
+    }
+    if !paths_refer_to_same_windows_file(&src_daemon, &dst_daemon) {
+        fs::copy(&src_daemon, &dst_daemon).map_err(|e| {
+            format!(
+                "failed to copy `{}` to `{}`: {e}",
+                src_daemon.display(),
+                dst_daemon.display()
+            )
+        })?;
+    }
+    if !dst_cli.is_file() || !dst_daemon.is_file() {
+        return Err(format!(
+            "installed binaries missing in `{}`",
+            install_dir.display()
+        ));
+    }
+
+    let user_id = resolve_windows_user_id(ctx.env)?;
+    let daemon_args = opts.to_daemon_args();
+    let spec = WindowsTaskSpec::for_daemon(user_id, dst_daemon.clone(), &daemon_args);
+    let xml = render_windows_task_xml(&spec)?;
+
+    let xml_path = temp_dir.join(format!("omniput-task-{}.xml", std::process::id()));
+    fs::write(&xml_path, xml.as_bytes()).map_err(|e| {
+        format!(
+            "failed to write temporary task XML `{}`: {e}",
+            xml_path.display()
+        )
+    })?;
+    let xml_str = xml_path.to_string_lossy().into_owned();
+    let create_res = schtasks_run(
+        ctx.runner,
+        &["/Create", "/TN", WINDOWS_TASK_NAME, "/XML", &xml_str, "/F"],
+    );
+    let _ = fs::remove_file(&xml_path);
+    let create_out = create_res?;
+    if !create_out.success() {
+        return Err(format!(
+            "schtasks /Create failed: {}",
+            create_out.combined_detail()
+        ));
+    }
+
+    let run_out = schtasks_run(ctx.runner, &["/Run", "/TN", WINDOWS_TASK_NAME])?;
+    if !run_out.success() {
+        return Err(format!(
+            "schtasks /Run failed: {}",
+            run_out.combined_detail()
+        ));
+    }
+
+    let _ = writeln!(
+        out,
+        "Installed omniput binaries to `{}`.",
+        install_dir.display()
+    );
+    let _ = writeln!(
+        out,
+        "Registered and started Task Scheduler task `{WINDOWS_TASK_NAME}`."
+    );
+    if !daemon_args.is_empty() {
+        let _ = writeln!(
+            out,
+            "Daemon options: {} (reinstall with `omniput service install ...` to change).",
+            format_windows_command_line(&daemon_args)
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn uninstall_windows_service(
+    current_exe: &Path,
+    ctx: &WindowsServiceEnv<'_>,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let install_dir = windows_install_dir(ctx.scope, ctx.env)?;
+    let dst_cli = install_dir.join("omniput.exe");
+    let dst_daemon = install_dir.join("omniput-daemon.exe");
+
+    let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_TASK_NAME]);
+    if dst_daemon.exists() {
+        let exited = ctx
+            .waiter
+            .wait_for_exit(&dst_daemon, PROCESS_EXIT_WAIT_TIMEOUT)
+            .map_err(|e| format!("failed waiting for omniput-daemon.exe to exit: {e}"))?;
+        if !exited {
+            return Err(format!(
+                "timed out waiting for `{}` to exit before uninstall",
+                dst_daemon.display()
+            ));
+        }
+    }
+
+    let query_out = schtasks_run(ctx.runner, &["/Query", "/TN", WINDOWS_TASK_NAME])?;
+    let task_existed = query_out.success();
+    if task_existed {
+        let del_out = schtasks_run(ctx.runner, &["/Delete", "/TN", WINDOWS_TASK_NAME, "/F"])?;
+        if !del_out.success() {
+            return Err(format!(
+                "schtasks /Delete failed: {}",
+                del_out.combined_detail()
+            ));
+        }
+        let _ = writeln!(out, "Removed Task Scheduler task `{WINDOWS_TASK_NAME}`.");
+    }
+
+    let mut removed_any = false;
+    for extra in ["omniput-daemon.exe.old", "omniput.exe.old"] {
+        let p = install_dir.join(extra);
+        if p.exists() {
+            let _ = fs::remove_file(&p);
+        }
+    }
+    if dst_daemon.exists() {
+        fs::remove_file(&dst_daemon)
+            .map_err(|e| format!("failed to remove `{}`: {e}", dst_daemon.display()))?;
+        removed_any = true;
+    }
+
+    let mut cli_deferred = false;
+    if dst_cli.exists() {
+        match fs::remove_file(&dst_cli) {
+            Ok(()) => {
+                removed_any = true;
+            }
+            Err(err) if paths_refer_to_same_windows_file(current_exe, &dst_cli) => {
+                #[cfg(target_os = "windows")]
+                let scheduled = crate::sys::schedule_delete_on_reboot(&dst_cli).is_ok();
+                #[cfg(not(target_os = "windows"))]
+                let scheduled = false;
+                if scheduled {
+                    cli_deferred = true;
+                    let _ = writeln!(
+                        out,
+                        "Scheduled `{}` for deletion on reboot (currently running).",
+                        dst_cli.display()
+                    );
+                } else {
+                    return Err(format!(
+                        "failed to remove running `{}`: {err}",
+                        dst_cli.display()
+                    ));
+                }
+            }
+            Err(err) => {
+                return Err(format!("failed to remove `{}`: {err}", dst_cli.display()));
+            }
+        }
+    }
+
+    if install_dir.exists() && !cli_deferred {
+        let _ = fs::remove_dir(&install_dir);
+    }
+
+    if !task_existed && !removed_any && !cli_deferred {
+        let _ = writeln!(out, "omniput service is not installed.");
+    } else if removed_any {
+        let _ = writeln!(out, "Removed binaries from `{}`.", install_dir.display());
+    }
+    Ok(())
+}
+
+pub(crate) fn control_windows_service(
+    action: &ServiceCommand,
+    ctx: &WindowsServiceEnv<'_>,
+    endpoint: &IpcEndpoint,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let install_dir = windows_install_dir(ctx.scope, ctx.env)?;
+    let dst_daemon = install_dir.join("omniput-daemon.exe");
+
+    match action {
+        ServiceCommand::Start => {
+            let res = schtasks_run(ctx.runner, &["/Run", "/TN", WINDOWS_TASK_NAME])?;
+            if !res.success() {
+                return Err(format!("schtasks /Run failed: {}", res.combined_detail()));
+            }
+            let _ = writeln!(out, "Started Task Scheduler task `{WINDOWS_TASK_NAME}`.");
+            Ok(())
+        }
+        ServiceCommand::Stop => {
+            let res = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_TASK_NAME])?;
+            if !res.success() {
+                return Err(format!("schtasks /End failed: {}", res.combined_detail()));
+            }
+            let exited = ctx
+                .waiter
+                .wait_for_exit(&dst_daemon, PROCESS_EXIT_WAIT_TIMEOUT)
+                .map_err(|e| format!("failed waiting for omniput-daemon.exe to exit: {e}"))?;
+            if !exited {
+                return Err(format!(
+                    "timed out waiting for `{}` to exit",
+                    dst_daemon.display()
+                ));
+            }
+            let _ = writeln!(out, "Stopped Task Scheduler task `{WINDOWS_TASK_NAME}`.");
+            Ok(())
+        }
+        ServiceCommand::Restart => {
+            let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_TASK_NAME]);
+            let exited = ctx
+                .waiter
+                .wait_for_exit(&dst_daemon, PROCESS_EXIT_WAIT_TIMEOUT)
+                .map_err(|e| format!("failed waiting for omniput-daemon.exe to exit: {e}"))?;
+            if !exited {
+                return Err(format!(
+                    "timed out waiting for `{}` to exit before restart",
+                    dst_daemon.display()
+                ));
+            }
+            let res = schtasks_run(ctx.runner, &["/Run", "/TN", WINDOWS_TASK_NAME])?;
+            if !res.success() {
+                return Err(format!("schtasks /Run failed: {}", res.combined_detail()));
+            }
+            let _ = writeln!(out, "Restarted Task Scheduler task `{WINDOWS_TASK_NAME}`.");
+            Ok(())
+        }
+        ServiceCommand::Status => {
+            let q = schtasks_run(
+                ctx.runner,
+                &["/Query", "/TN", WINDOWS_TASK_NAME, "/FO", "LIST"],
+            )?;
+            if q.success() {
+                let _ = writeln!(out, "Task `{WINDOWS_TASK_NAME}`:");
+                for line in q.stdout.lines() {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let _ = writeln!(out, "  {trimmed}");
+                    }
+                }
+            } else {
+                let _ = writeln!(
+                    out,
+                    "Task `{WINDOWS_TASK_NAME}`: not registered ({})",
+                    q.combined_detail()
+                );
+            }
+            match ctx.ipc_probe.check_status(endpoint) {
+                Ok(summary) => {
+                    let _ = writeln!(out, "IPC ({endpoint}): {summary}");
+                }
+                Err(err) => {
+                    let _ = writeln!(out, "IPC ({endpoint}): not answering ({err})");
+                }
+            }
+            Ok(())
+        }
+        ServiceCommand::Install(_) | ServiceCommand::Uninstall => {
+            unreachable!("handled by install/uninstall path")
+        }
+    }
+}
+
+pub(crate) fn install_linux_service(
+    current_exe: &Path,
+    mut opts: DaemonInstallOptions,
+    env: &dyn EnvLookup,
+    runner: &dyn CommandRunner,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    opts.validate_and_absolutize(None)?;
+    let unit_path = linux_systemd_unit_path(env)?;
+    let daemon_path = sibling_binary_path(current_exe, DAEMON_BINARY_BASE)?;
+    if !daemon_path.is_file() {
+        return Err(format!(
+            "cannot find `{}` next to running `{}`; keep omniput and omniput-daemon together when installing",
+            daemon_path.display(),
+            current_exe.display()
+        ));
+    }
+    let daemon_abs = fs::canonicalize(&daemon_path)
+        .unwrap_or_else(|_| absolutize_cli_path(&daemon_path, None, false));
+
+    let was_installed = unit_path.exists();
+    if let Some(parent) = unit_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
+    }
+
+    let daemon_args = opts.to_daemon_args();
+    let unit_text = render_systemd_unit(&SystemdUnitSpec::for_daemon(
+        daemon_abs.clone(),
+        daemon_args.clone(),
+    ));
+    fs::write(&unit_path, unit_text.as_bytes())
+        .map_err(|e| format!("failed to write `{}`: {e}", unit_path.display()))?;
+
+    let reload_out = systemctl_user_run(runner, &["daemon-reload"])?;
+    if !reload_out.success() {
+        return Err(format!(
+            "systemctl --user daemon-reload failed: {}",
+            reload_out.combined_detail()
+        ));
+    }
+
+    let enable_out = systemctl_user_run(runner, &["enable", "--now", SYSTEMD_UNIT_NAME])?;
+    if !enable_out.success() {
+        return Err(format!(
+            "systemctl --user enable --now {SYSTEMD_UNIT_NAME} failed: {}",
+            enable_out.combined_detail()
+        ));
+    }
+
+    if was_installed {
+        let restart_out = systemctl_user_run(runner, &["restart", SYSTEMD_UNIT_NAME])?;
+        if !restart_out.success() {
+            return Err(format!(
+                "systemctl --user restart {SYSTEMD_UNIT_NAME} failed: {}",
+                restart_out.combined_detail()
+            ));
+        }
+    }
+
+    let _ = writeln!(out, "Wrote systemd user unit `{}`.", unit_path.display());
+    let _ = writeln!(out, "Enabled and started `{SYSTEMD_UNIT_NAME}`.");
+    if !daemon_args.is_empty() {
+        let _ = writeln!(
+            out,
+            "Daemon options: {} (reinstall with `omniput service install ...` to change).",
+            daemon_args.join(" ")
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn uninstall_linux_service(
+    env: &dyn EnvLookup,
+    runner: &dyn CommandRunner,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let unit_path = linux_systemd_unit_path(env)?;
+    let _ = systemctl_user_run(runner, &["disable", "--now", SYSTEMD_UNIT_NAME]);
+
+    let existed = unit_path.exists();
+    if existed {
+        fs::remove_file(&unit_path)
+            .map_err(|e| format!("failed to remove `{}`: {e}", unit_path.display()))?;
+    }
+
+    let reload_out = systemctl_user_run(runner, &["daemon-reload"])?;
+    if !reload_out.success() {
+        return Err(format!(
+            "systemctl --user daemon-reload failed: {}",
+            reload_out.combined_detail()
+        ));
+    }
+
+    if existed {
+        let _ = writeln!(
+            out,
+            "Removed `{}` and reloaded systemd.",
+            unit_path.display()
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "No systemd user unit found at `{}`.",
+            unit_path.display()
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn control_linux_service(
+    action: &ServiceCommand,
+    runner: &dyn CommandRunner,
+    ipc_probe: &dyn IpcProbe,
+    endpoint: &IpcEndpoint,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    match action {
+        ServiceCommand::Start => {
+            let res = systemctl_user_run(runner, &["start", SYSTEMD_UNIT_NAME])?;
+            if !res.success() {
+                return Err(format!(
+                    "systemctl --user start {SYSTEMD_UNIT_NAME} failed: {}",
+                    res.combined_detail()
+                ));
+            }
+            let _ = writeln!(out, "Started `{SYSTEMD_UNIT_NAME}`.");
+            Ok(())
+        }
+        ServiceCommand::Stop => {
+            let res = systemctl_user_run(runner, &["stop", SYSTEMD_UNIT_NAME])?;
+            if !res.success() {
+                return Err(format!(
+                    "systemctl --user stop {SYSTEMD_UNIT_NAME} failed: {}",
+                    res.combined_detail()
+                ));
+            }
+            let _ = writeln!(out, "Stopped `{SYSTEMD_UNIT_NAME}`.");
+            Ok(())
+        }
+        ServiceCommand::Restart => {
+            let res = systemctl_user_run(runner, &["restart", SYSTEMD_UNIT_NAME])?;
+            if !res.success() {
+                return Err(format!(
+                    "systemctl --user restart {SYSTEMD_UNIT_NAME} failed: {}",
+                    res.combined_detail()
+                ));
+            }
+            let _ = writeln!(out, "Restarted `{SYSTEMD_UNIT_NAME}`.");
+            Ok(())
+        }
+        ServiceCommand::Status => {
+            let res = systemctl_user_run(runner, &["status", SYSTEMD_UNIT_NAME, "--no-pager"])?;
+            let text = res.combined_detail();
+            if !text.is_empty() {
+                let _ = writeln!(out, "{text}");
+            }
+            match ipc_probe.check_status(endpoint) {
+                Ok(summary) => {
+                    let _ = writeln!(out, "IPC ({endpoint}): {summary}");
+                }
+                Err(err) => {
+                    let _ = writeln!(out, "IPC ({endpoint}): not answering ({err})");
+                }
+            }
+            Ok(())
+        }
+        ServiceCommand::Install(_) | ServiceCommand::Uninstall => {
+            unreachable!("handled by install/uninstall path")
+        }
+    }
+}
+
+pub(crate) fn run_service_command(
+    action: ServiceCommand,
+    ipc_override: Option<PathBuf>,
+    endpoint: &IpcEndpoint,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("cannot determine running executable path: {e}"))?;
+    let env = ProcessEnv;
+    let runner = SystemCommandRunner;
+    let waiter = PlatformProcessWaiter;
+    let probe = RealIpcProbe;
+
+    #[cfg(target_os = "linux")]
+    let _ = waiter;
+
+    #[cfg(target_os = "windows")]
+    {
+        let ctx = WindowsServiceEnv {
+            scope: InstallScope::System,
+            env: &env,
+            runner: &runner,
+            waiter: &waiter,
+            ipc_probe: &probe,
+        };
+        match action {
+            ServiceCommand::Install(args) => {
+                let opts = DaemonInstallOptions::from_parts(ipc_override, &args);
+                install_windows_service(&current_exe, opts, &ctx, &std::env::temp_dir(), out)
+            }
+            ServiceCommand::Uninstall => uninstall_windows_service(&current_exe, &ctx, out),
+            other => control_windows_service(&other, &ctx, endpoint, out),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        match action {
+            ServiceCommand::Install(args) => {
+                let opts = DaemonInstallOptions::from_parts(ipc_override, &args);
+                install_linux_service(&current_exe, opts, &env, &runner, out)
+            }
+            ServiceCommand::Uninstall => uninstall_linux_service(&env, &runner, out),
+            other => control_linux_service(&other, &runner, &probe, endpoint, out),
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (
+            action,
+            ipc_override,
+            endpoint,
+            out,
+            current_exe,
+            env,
+            runner,
+            waiter,
+            probe,
+        );
+        Err("service management is only supported on Linux (systemd --user) and Windows (Task Scheduler)".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct MapEnv(HashMap<String, OsString>);
+    impl MapEnv {
+        fn new(pairs: &[(&str, &str)]) -> Self {
+            Self(
+                pairs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), OsString::from(v)))
+                    .collect(),
+            )
+        }
+    }
+    impl EnvLookup for MapEnv {
+        fn get_var_os(&self, key: &str) -> Option<OsString> {
+            self.0.get(key).cloned()
+        }
+    }
+
+    struct MockRunner {
+        calls: Mutex<Vec<(String, Vec<String>)>>,
+        responses: Mutex<Vec<CommandOutput>>,
+        default_ok: CommandOutput,
+    }
+
+    impl MockRunner {
+        fn new(responses: Vec<CommandOutput>) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                responses: Mutex::new(responses),
+                default_ok: CommandOutput {
+                    status_code: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                },
+            }
+        }
+
+        fn recorded(&self) -> Vec<(String, Vec<String>)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl CommandRunner for MockRunner {
+        fn run(&self, program: &str, args: &[String]) -> io::Result<CommandOutput> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((program.to_string(), args.to_vec()));
+            let mut resp = self.responses.lock().unwrap();
+            if resp.is_empty() {
+                Ok(self.default_ok.clone())
+            } else {
+                Ok(resp.remove(0))
+            }
+        }
+    }
+
+    struct OkWaiter;
+    impl ProcessWaiter for OkWaiter {
+        fn wait_for_exit(&self, _exe_path: &Path, _timeout: Duration) -> io::Result<bool> {
+            Ok(true)
+        }
+    }
+
+    struct MockIpcProbe(Result<String, String>);
+    impl IpcProbe for MockIpcProbe {
+        fn check_status(&self, _endpoint: &IpcEndpoint) -> Result<String, String> {
+            self.0.clone()
+        }
+    }
+
+    fn temp_dir_for(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let d = std::env::temp_dir().join(format!(
+            "omniput-svc-test-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn windows_task_xml_escapes_fields_and_sets_required_policies() {
+        let opts = DaemonInstallOptions {
+            name: Some("work & <home>".into()),
+            config: Some(PathBuf::from(r"C:\Users\Alice & Bob\config.ctmt")),
+            no_mdns: true,
+            ..Default::default()
+        };
+        let args = opts.to_daemon_args();
+        let spec = WindowsTaskSpec::for_daemon(
+            r"CORP\a&b<user>".to_string(),
+            PathBuf::from(r"C:\Program Files\omniput\omniput-daemon.exe"),
+            &args,
+        );
+        let xml = render_windows_task_xml(&spec).unwrap();
+
+        assert!(xml.contains("<LogonTrigger>"));
+        assert!(xml.contains("<UserId>CORP\\a&amp;b&lt;user&gt;</UserId>"));
+        assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
+        assert!(xml.contains("<Interval>PT1M</Interval>"));
+        assert!(xml.contains("<Count>3</Count>"));
+        assert!(xml.contains(r"<Command>C:\Program Files\omniput\omniput-daemon.exe</Command>"));
+        assert!(xml.contains("&amp;"));
+        assert!(xml.contains("&lt;home&gt;"));
+        assert!(xml.contains("--no-mdns"));
+    }
+
+    #[test]
+    fn windows_task_xml_omits_arguments_when_empty_and_rejects_control_chars() {
+        let spec = WindowsTaskSpec::for_daemon(
+            r"PC\alice".to_string(),
+            PathBuf::from(r"C:\Program Files\omniput\omniput-daemon.exe"),
+            &[],
+        );
+        let xml = render_windows_task_xml(&spec).unwrap();
+        assert!(!xml.contains("<Arguments>"));
+
+        let bad_spec = WindowsTaskSpec::for_daemon(
+            "PC\\alice\x00".to_string(),
+            PathBuf::from(r"C:\Program Files\omniput\omniput-daemon.exe"),
+            &[],
+        );
+        assert!(render_windows_task_xml(&bad_spec).is_err());
+    }
+
+    #[test]
+    fn install_scope_models_system_and_per_user_locations() {
+        let env = MapEnv::new(&[
+            ("ProgramFiles", r"C:\Program Files"),
+            ("LOCALAPPDATA", r"C:\Users\alice\AppData\Local"),
+        ]);
+        assert_eq!(
+            windows_install_dir(InstallScope::System, &env).unwrap(),
+            PathBuf::from(r"C:\Program Files").join("omniput")
+        );
+        assert_eq!(
+            windows_install_dir(InstallScope::PerUser, &env).unwrap(),
+            PathBuf::from(r"C:\Users\alice\AppData\Local")
+                .join("Programs")
+                .join("omniput")
+        );
+        assert!(InstallScope::System.requires_elevation());
+        assert!(!InstallScope::PerUser.requires_elevation());
+    }
+
+    #[test]
+    fn linux_systemd_unit_renders_and_escapes_arguments() {
+        let unit = render_systemd_unit(&SystemdUnitSpec::for_daemon(
+            PathBuf::from("/opt/my omniput/omniput-daemon"),
+            vec!["--name".into(), "my%pc \"1\"".into(), "--no-mdns".into()],
+        ));
+        assert!(unit.contains("PartOf=graphical-session.target"));
+        assert!(unit.contains("After=graphical-session.target"));
+        assert!(unit.contains("WantedBy=graphical-session.target"));
+        assert!(unit.contains("Restart=on-failure"));
+        assert!(unit.contains(
+            r#"ExecStart="/opt/my omniput/omniput-daemon" --name "my%%pc \"1\"" --no-mdns"#
+        ));
+    }
+
+    #[test]
+    fn linux_service_install_reinstall_and_uninstall_command_sequences() {
+        let root = temp_dir_for("linux-svc");
+        let bin_dir = root.join("bin");
+        let xdg_dir = root.join("xdg");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let cli_bin = bin_dir.join("omniput");
+        let daemon_bin = bin_dir.join("omniput-daemon");
+        fs::write(&cli_bin, b"cli").unwrap();
+        fs::write(&daemon_bin, b"daemon").unwrap();
+
+        let env = MapEnv::new(&[
+            ("XDG_CONFIG_HOME", xdg_dir.to_str().unwrap()),
+            ("HOME", root.join("home").to_str().unwrap()),
+        ]);
+
+        // Fresh install: daemon-reload, enable --now
+        let runner = MockRunner::new(Vec::new());
+        let mut out = Vec::new();
+        install_linux_service(
+            &cli_bin,
+            DaemonInstallOptions {
+                name: Some("laptop".into()),
+                ..Default::default()
+            },
+            &env,
+            &runner,
+            &mut out,
+        )
+        .unwrap();
+
+        let unit_file = xdg_dir.join("systemd/user/omniput.service");
+        assert!(unit_file.exists());
+        let unit_text = fs::read_to_string(&unit_file).unwrap();
+        assert!(unit_text.contains("omniput-daemon --name laptop"));
+
+        let calls = runner.recorded();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0],
+            (
+                "systemctl".into(),
+                vec!["--user".into(), "daemon-reload".into()]
+            )
+        );
+        assert_eq!(
+            calls[1],
+            (
+                "systemctl".into(),
+                vec![
+                    "--user".into(),
+                    "enable".into(),
+                    "--now".into(),
+                    "omniput.service".into()
+                ]
+            )
+        );
+
+        // Reinstall: also restarts to pick up new options
+        let runner2 = MockRunner::new(Vec::new());
+        install_linux_service(
+            &cli_bin,
+            DaemonInstallOptions {
+                name: Some("renamed".into()),
+                ..Default::default()
+            },
+            &env,
+            &runner2,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let unit_text2 = fs::read_to_string(&unit_file).unwrap();
+        assert!(unit_text2.contains("--name renamed"));
+        let calls2 = runner2.recorded();
+        assert_eq!(calls2.len(), 3);
+        assert_eq!(
+            calls2[2],
+            (
+                "systemctl".into(),
+                vec!["--user".into(), "restart".into(), "omniput.service".into()]
+            )
+        );
+
+        // Status checks systemctl + IPC probe
+        let runner_status = MockRunner::new(vec![CommandOutput {
+            status_code: Some(0),
+            stdout: "● omniput.service - active (running)".into(),
+            stderr: String::new(),
+        }]);
+        let mut st_out = Vec::new();
+        control_linux_service(
+            &ServiceCommand::Status,
+            &runner_status,
+            &MockIpcProbe(Ok("answering (device=renamed)".into())),
+            &IpcEndpoint::from_path("/tmp/test.sock"),
+            &mut st_out,
+        )
+        .unwrap();
+        let st_str = String::from_utf8(st_out).unwrap();
+        assert!(st_str.contains("active (running)"));
+        assert!(st_str.contains("IPC (/tmp/test.sock): answering (device=renamed)"));
+
+        // Uninstall
+        let runner3 = MockRunner::new(Vec::new());
+        uninstall_linux_service(&env, &runner3, &mut Vec::new()).unwrap();
+        assert!(!unit_file.exists());
+        let calls3 = runner3.recorded();
+        assert_eq!(calls3.len(), 2);
+        assert_eq!(
+            calls3[0],
+            (
+                "systemctl".into(),
+                vec![
+                    "--user".into(),
+                    "disable".into(),
+                    "--now".into(),
+                    "omniput.service".into()
+                ]
+            )
+        );
+        assert_eq!(
+            calls3[1],
+            (
+                "systemctl".into(),
+                vec!["--user".into(), "daemon-reload".into()]
+            )
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_service_install_control_and_uninstall_sequences() {
+        let root = temp_dir_for("win-svc");
+        let src_dir = root.join("dist");
+        let prog_files = root.join("ProgramFiles");
+        let tmp_dir = root.join("tmp");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let src_cli = src_dir.join("omniput.exe");
+        let src_daemon = src_dir.join("omniput-daemon.exe");
+        fs::write(&src_cli, b"cli-bytes").unwrap();
+        fs::write(&src_daemon, b"daemon-bytes").unwrap();
+
+        let env = MapEnv::new(&[
+            ("ProgramFiles", prog_files.to_str().unwrap()),
+            ("USERDOMAIN", "WORKGROUP"),
+            ("USERNAME", "alice"),
+        ]);
+        let runner = MockRunner::new(Vec::new());
+        let waiter = OkWaiter;
+
+        let ctx = WindowsServiceEnv {
+            scope: InstallScope::System,
+            env: &env,
+            runner: &runner,
+            waiter: &waiter,
+            ipc_probe: &MockIpcProbe(Err("not running".into())),
+        };
+
+        install_windows_service(
+            &src_cli,
+            DaemonInstallOptions {
+                name: Some("desktop".into()),
+                ..Default::default()
+            },
+            &ctx,
+            &tmp_dir,
+            &mut Vec::new(),
+        )
+        .unwrap();
+
+        let install_dir = prog_files.join("omniput");
+        assert_eq!(
+            fs::read(install_dir.join("omniput.exe")).unwrap(),
+            b"cli-bytes"
+        );
+        assert_eq!(
+            fs::read(install_dir.join("omniput-daemon.exe")).unwrap(),
+            b"daemon-bytes"
+        );
+
+        let calls = runner.recorded();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].1, vec!["/End", "/TN", "Omniput"]);
+        assert_eq!(calls[1].1[0], "/Create");
+        assert!(calls[1].1.contains(&"/XML".to_string()));
+        assert_eq!(calls[2].1, vec!["/Run", "/TN", "Omniput"]);
+
+        // Status queries schtasks + IPC probe
+        let runner_st = MockRunner::new(vec![CommandOutput {
+            status_code: Some(0),
+            stdout: "TaskName: \\Omniput\nStatus: Running\n".into(),
+            stderr: String::new(),
+        }]);
+        let ctx_st = WindowsServiceEnv {
+            scope: InstallScope::System,
+            env: &env,
+            runner: &runner_st,
+            waiter: &waiter,
+            ipc_probe: &MockIpcProbe(Err("not running".into())),
+        };
+        let mut st_out = Vec::new();
+        control_windows_service(
+            &ServiceCommand::Status,
+            &ctx_st,
+            &IpcEndpoint::from_path(r"\\.\pipe\omniput-ipc-alice"),
+            &mut st_out,
+        )
+        .unwrap();
+        let st_str = String::from_utf8(st_out).unwrap();
+        assert!(st_str.contains("Status: Running"));
+        assert!(st_str.contains("not answering (not running)"));
+
+        // Uninstall removes task and binaries
+        let runner_un = MockRunner::new(Vec::new());
+        let ctx_un = WindowsServiceEnv {
+            scope: InstallScope::System,
+            env: &env,
+            runner: &runner_un,
+            waiter: &waiter,
+            ipc_probe: &MockIpcProbe(Err("not running".into())),
+        };
+        uninstall_windows_service(&src_cli, &ctx_un, &mut Vec::new()).unwrap();
+        assert!(!install_dir.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_quote_arg_handles_spaces_quotes_and_trailing_backslashes() {
+        assert_eq!(quote_windows_arg("simple"), "simple");
+        assert_eq!(
+            quote_windows_arg(r"C:\Program Files\omniput\"),
+            r#""C:\Program Files\omniput\\""#
+        );
+        assert_eq!(quote_windows_arg(r#"say "hi""#), r#""say \"hi\"""#);
+    }
+}

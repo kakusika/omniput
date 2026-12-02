@@ -6,7 +6,7 @@ Share keyboard, mouse and sound between Linux and Windows PCs, and remap any inp
 
 ## Status
 
-Early workspace: shared protocol (`omniput.input.v1`, `omniput.net.v1`, `omniput.ipc.v1`), declarative configuration and core-managed state, Noise-encrypted UDP networking and pairing, remap engine, backend traits, Wayland/wlroots and Windows capture & emit backends, local IPC (`crates/ipc`), the core daemon (`crates/core`), and the `omniput` CLI. The architecture design lives in `tmtroot/architecture.tmt`.
+Early workspace: shared protocol (`omniput.input.v1`, `omniput.net.v1`, `omniput.ipc.v1`), declarative configuration and core-managed state, Noise-encrypted UDP networking and pairing, remap engine, backend traits, Wayland/wlroots and Windows capture & emit backends, local IPC (`crates/ipc`), the core daemon (`crates/core`), the `omniput-daemon` daemon binary (`apps/daemon`), and the `omniput` CLI (`apps/cli`). The architecture design lives in `tmtroot/architecture.tmt`.
 
 ## Repository layout
 
@@ -19,16 +19,81 @@ Early workspace: shared protocol (`omniput.input.v1`, `omniput.net.v1`, `omniput
 - **`crates/backend-windows`**: Windows low-level hook / Raw Input capture and `SendInput` emit backend.
 - **`crates/ipc`**: Local IPC (`omniput.ipc.v1`) framing, server, and client over user-restricted Unix domain sockets and current-user-DACL Windows named pipes.
 - **`crates/core`**: Core daemon library wiring capture/emit threads, pre-stage Guard (mouse left+right 2 s hold and configurable rapid key presses, default `Esc` x3 within 600 ms), focus/layout state machine, group trust and state sync, and hosting the local IPC server (`omniput-ipc`).
-- **`apps/omniput`**: CLI binary (`daemon`, `status`, `peers`, `pair`, `go`, `home`, `layout`, `remove`, `pointer measure`, `pointer speed`, `config check`).
+- **`apps/cli`**: CLI binary `omniput` (`service`, `update`, `status`, `peers`, `pair`, `go`, `home`, `layout`, `remove`, `pointer measure`, `pointer speed`, `config check`).
+- **`apps/daemon`**: Core daemon binary `omniput-daemon` (launched directly or via `omniput service`, taking `--name`, `--ipc`, `--base-config`, `--config`, `--state`, `--trust-store`, `--listen`, `--no-mdns`, `--max-grab`).
 - **`tmtroot`**: Documentation sources exported to Markdown via `just docs`.
+
+## Autostart, Service & Updating
+
+- **Windows (`omniput service`)**:
+  - Put `omniput.exe` and `omniput-daemon.exe` in the same folder and run `omniput service install [--name <NAME> ...]`. This prompts UAC once, copies both binaries into the admin-only install directory `C:\Program Files\omniput\` (preventing unprivileged file replacement of an elevated auto-started binary), registers Task Scheduler task `Omniput` (logon trigger for the current user, highest privileges, interactive session only, no execution time limit, runs on battery, restarts on failure every 1 minute up to 3 times, single instance), and starts it.
+  - `omniput service uninstall` removes the Task Scheduler task and installed binaries (prompts UAC).
+  - `omniput service start|stop|restart|status` manage the Task Scheduler task without UAC (`status` also checks whether `omniput-daemon` answers on IPC).
+  - Daemon options (`--name`, `--config`, `--ipc`, etc.) chosen at `install` time are recorded in the Task Scheduler action. To change them, rerun `omniput service install [options...]`.
+  - **Windows logging**: `omniput-daemon.exe` is built with the Windows subsystem (no console window) and writes size-rotated logs to `%LOCALAPPDATA%\omniput\logs\omniput-daemon.log` (keeping rotated `.1`–`.3` files), while also writing to `stderr` when one is attached during developer runs.
+- **Windows updates (`omniput update <omniput.exe> <omniput-daemon.exe>`)**:
+  - Validates that both supplied files are Windows PE executables carrying omniput's build-time embedded binary marker (`OMNIPUT_BIN_V1` + kind + FNV-1a checksum) and matching PE subsystem (`CUI` for `omniput.exe`, `GUI` for `omniput-daemon.exe`), rejecting any other files before elevating.
+  - Prompts UAC once (until signed releases are added), stops the scheduled task, waits for `omniput-daemon.exe` to exit, replaces both files atomically per file in `C:\Program Files\omniput\` while keeping `.old` backups, starts the task, and removes `.old` once the new daemon answers on IPC — or restores `.old` and restarts the previous daemon if IPC does not answer within the timeout.
+- **Linux (`omniput service` & `omniput update`)**:
+  - `omniput service install [--name <NAME> ...]` writes `$XDG_CONFIG_HOME/systemd/user/omniput.service` (fallback `~/.config/systemd/user/omniput.service`) with `ExecStart` pointing to the `omniput-daemon` binary next to `omniput`, `PartOf=graphical-session.target`, `After=graphical-session.target`, `WantedBy=graphical-session.target`, and `Restart=on-failure`, then runs `systemctl --user daemon-reload` and `systemctl --user enable --now omniput.service` (restarting on reinstall so updated options take effect). To change recorded daemon options, rerun `omniput service install [options...]`.
+  - **Wayland / Hyprland environment import**: `systemd --user` does not automatically inherit `WAYLAND_DISPLAY` unless your compositor exports it. Add the following to `hyprland.conf` (before or alongside starting `graphical-session.target`):
+
+```conf
+exec-once = dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE
+```
+
+- If the Wayland environment is missing, `omniput-daemon` exits immediately with a clear error rather than hanging.
+- `omniput service uninstall|start|stop|restart|status` map to `systemctl --user` (`status` also checks IPC), and `omniput-daemon` logs to `stderr` (view with `journalctl --user -u omniput.service`).
+- `omniput update` prints package-manager / local-build upgrade guidance and how to restart the user service; it does not replace files on Linux.
+
+## NixOS / home-manager
+
+Add `omniput` to your flake inputs and import the NixOS and home-manager modules:
+
+```nix
+# flake.nix
+inputs.omniput = {
+  url = "github:kakusika/omniput";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
+```
+
+Import `inputs.omniput.nixosModules.default` in your NixOS configuration (installs `omniput` system-wide and opens UDP ports `24950` and `5353` when `openFirewall = true`), and `inputs.omniput.homeManagerModules.default` in your home-manager configuration (runs `omniput-daemon` as a systemd user service and generates a read-only `--base-config` layer in the Nix store):
+
+```nix
+# NixOS
+programs.omniput = { enable = true; openFirewall = true; };
+# home-manager
+services.omniput = {
+  enable = true;
+  name = "hyprland";
+  settings.pointer.speed.windows = 1.4;
+};
+```
+
+## Layered Configuration & Merge Rules
+
+User configuration is layered from lowest to highest priority:
+
+1. **Built-in defaults**
+2. **Read-only base layers (`--base-config <path>`, repeatable)**: later `--base-config` flags override earlier ones. A missing base file at startup is an error. On NixOS, home-manager passes the generated Nix store file as `--base-config`.
+3. **Writable top layer (`config.ctmt`, default per-user path or `--config <path>`)**: optional (may be absent). Users can edit it by hand, and `omniput pointer speed ... --save` / `reset --save` writes only to this file without touching any base layer.
+
+Each layer is parsed into a partial representation (distinguishing "unset" from "explicitly set to the default"), merged, and then validated once:
+
+- **Scalar fields** (`device_name`, `listen_addr`, each chord in `hotkeys.*`, and each field in `emergency.*`): the highest layer that sets the field wins. For example, setting `emergency.key` in `config.ctmt` overrides only `emergency.key` while keeping `emergency.count` and `emergency.window_ms` from base layers or defaults.
+- **Keyed maps** (`pointer.speed`): merged per target PC key (case-insensitive match; the higher layer's value and key casing win for that PC while other PCs from base layers remain intact).
+- **`rule_files`**: concatenated in layer order (base layers first in flag order, then the top layer), resolving relative paths against each layer's own directory and deduplicating while keeping the first occurrence.
+- **`--save` / `reset --save`**: updates only the top `config.ctmt` (after validating the resulting merged config against all base layers). Removing an entry with `reset --save` drops it from `config.ctmt`, causing the effective value to fall back to the highest base layer that sets it or the built-in default.
 
 ## CLI & Safety Options
 
-- `omniput daemon` starts the core daemon (`config.ctmt` is user-authored and written by the core only when explicitly requested via `--save`; `state.ctmt` and `trust.ctmt` are managed by the core). Changes to `config.ctmt` (including atomic-rename saves and files created after start) are hot-reloaded off the input path: `pointer.speed`, `hotkeys`, and `emergency` apply atomically, restart-required settings (`device_name`, `listen_addr`, `rule_files`) are reported instead of half-applied, and invalid edits keep the previous configuration while reporting the error.
-- `omniput status` shows online peers, layout, focus state, `config.ctmt` load/error/restart status, each peer's effective pointer speed multiplier and source (`default`, `config`, `runtime`), and each online PC's live read-only OS pointer settings and screen outputs (Hyprland `input:sensitivity`, `input:accel_profile`, per-device mouse settings; Windows pointer speed `1..=20` and "Enhance pointer precision").
+- `omniput-daemon` starts the core daemon (`--base-config <path>` repeatable for read-only base layers, `config.ctmt` as the writable top layer written by the core only when explicitly requested via `--save`, and core-managed `state.ctmt` and `trust.ctmt`). Changes to any base layer or `config.ctmt` (including atomic-rename saves and files created after start) are hot-reloaded off the input path: `pointer.speed`, `hotkeys`, and `emergency` apply atomically, restart-required settings (`device_name`, `listen_addr`, `rule_files`) are reported instead of half-applied, and an invalid layer keeps the previous effective configuration while reporting which file (and line/column if available) failed.
+- `omniput status` shows online peers, layout, focus state, layered config status (base layers, top file, error/restart status), where every effective setting and peer pointer speed multiplier comes from (`default`, `base: <file>`, `config`, `runtime`), and each online PC's live read-only OS pointer settings and screen outputs (Hyprland `input:sensitivity`, `input:accel_profile`, per-device mouse settings; Windows pointer speed `1..=20` and "Enhance pointer precision").
 - Commands that select a PC (`go`, `layout`, `remove`, `pointer measure`, `pointer speed`) accept either its unique device name or its fingerprint (full 32-char hex or a unique prefix of at least 8 hex characters).
 - `omniput pointer measure <pc> [--seconds N]` measures cursor pixels-per-count across input speed buckets (`<0.5`, `0.5-2.0`, `2.0-5.0`, `>=5.0` counts/ms) while driving `<pc>` from this PC over a measuring window (default `10` seconds), excluding edge-clamped moves and reporting whether OS acceleration is applied along with `<pc>`'s screen outputs.
-- `omniput pointer speed <pc> <factor|reset> [--save]` applies a runtime in-memory pointer speed multiplier (`0 < factor <= 20.0`) while driving `<pc>` from this PC (with sub-count remainders carried per axis and reset on focus target changes; wheel is unaffected) and prints a ready-to-paste `config.ctmt` snippet (`reset` drops the runtime override immediately). Passing `--save` validates and atomically writes `pointer.speed.<pc>` into `config.ctmt` (creating it if missing, or removing the entry and any empty `pointer`/`speed` sections on `reset --save`).
+- `omniput pointer speed <pc> <factor|reset> [--save]` applies a runtime in-memory pointer speed multiplier (`0 < factor <= 20.0`) while driving `<pc>` from this PC (with sub-count remainders carried per axis and reset on focus target changes; wheel is unaffected) and prints a ready-to-paste `config.ctmt` snippet (`reset` drops the runtime override immediately). Passing `--save` validates the merged configuration and atomically writes `pointer.speed.<pc>` into the top `config.ctmt` only (creating it if missing, or removing the entry and any empty `pointer`/`speed` sections on `reset --save`, falling back to any base layer or the default).
+- `omniput config check [--base-config <path> ...] [--config <path>] [FILE...]` validates `.ctmt` configuration and rule files offline without applying them.
 
 ```ctmt
 pointer: (
@@ -40,7 +105,7 @@ pointer: (
 ```
 
 - **Bidirectional screen-edge crossing**: Moving the cursor across a configured screen edge enters the neighboring PC on its opposite edge at the same relative ratio `[0, 1]`; moving to an outer edge on the controlled PC returns home (placing the local cursor at the matching ratio) or hands off to a third configured PC.
-- **Test-only safety option**: `omniput daemon --max-grab <seconds>` automatically releases any active input grab after `<seconds>` seconds. Use this during initial real-hardware testing.
+- **Test-only safety option**: `omniput-daemon --max-grab <seconds>` automatically releases any active input grab after `<seconds>` seconds. Use this during initial real-hardware testing.
 - **Emergency escapes (Guard)**: While grabbed on any OS, two raw pre-stage escapes release the grab immediately and place the local cursor at the center of its current monitor/output:
   - **Mouse-only**: Hold the left and right buttons together for 2 seconds.
   - **Keyboard**: Press `Esc` 3 times quickly (within 600 ms total, presses only; configurable via `emergency: (key: ..., count: ..., window_ms: ...)` in `config.ctmt`).

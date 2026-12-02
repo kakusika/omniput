@@ -513,6 +513,22 @@ pub fn load_stage_chains_with_pointer_factor(
     config_path: Option<&Path>,
     pointer_factor: PointerFactorHandle,
 ) -> (StageChain, StageChain) {
+    load_stage_chains_with_pointer_factor_and_logger(
+        local_name,
+        user_cfg,
+        config_path,
+        pointer_factor,
+        &crate::DaemonLogger::default(),
+    )
+}
+
+pub(crate) fn load_stage_chains_with_pointer_factor_and_logger(
+    local_name: &str,
+    user_cfg: &UserConfig,
+    config_path: Option<&Path>,
+    pointer_factor: PointerFactorHandle,
+    logger: &crate::DaemonLogger,
+) -> (StageChain, StageChain) {
     let paths = match config_path {
         Some(p) => user_cfg.resolved_rule_files(p),
         None => user_cfg.rule_files.clone(),
@@ -524,17 +540,17 @@ pub fn load_stage_chains_with_pointer_factor(
             Ok(src) => match omniput_config::check_str(Some(&path), &src) {
                 Ok(rs) => rulesets.push(rs),
                 Err(err) => {
-                    eprintln!(
+                    logger.log(&format!(
                         "omniput-core: skipping rule file `{}` (note: call-syntax rules await tomet Value::Call support): {err}",
                         path.display()
-                    );
+                    ));
                 }
             },
             Err(err) => {
-                eprintln!(
+                logger.log(&format!(
                     "omniput-core: could not read rule file `{}`: {err}",
                     path.display()
-                );
+                ));
             }
         }
     }

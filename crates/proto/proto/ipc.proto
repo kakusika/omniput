@@ -34,11 +34,12 @@ message LayoutAdjacency {
   string second = 3;
 }
 
-enum PointerFactorSource {
-  POINTER_FACTOR_SOURCE_UNSPECIFIED = 0;
-  POINTER_FACTOR_SOURCE_DEFAULT = 1;
-  POINTER_FACTOR_SOURCE_CONFIG = 2;
-  POINTER_FACTOR_SOURCE_RUNTIME = 3;
+enum ConfigValueSource {
+  CONFIG_VALUE_SOURCE_UNSPECIFIED = 0;
+  CONFIG_VALUE_SOURCE_DEFAULT = 1;
+  CONFIG_VALUE_SOURCE_BASE = 2;
+  CONFIG_VALUE_SOURCE_CONFIG = 3;
+  CONFIG_VALUE_SOURCE_RUNTIME = 4;
 }
 
 message PeerStatus {
@@ -55,7 +56,8 @@ message PeerStatus {
   string introduced_by_fingerprint = 11;
   PointerSettingsInfo pointer_settings = 12;
   double pointer_speed_factor = 13;
-  PointerFactorSource pointer_speed_source = 14;
+  ConfigValueSource pointer_speed_source = 14;
+  string pointer_speed_source_file = 15;
 }
 
 message ScreenOutputInfo {
@@ -235,12 +237,27 @@ message ConfigErrorInfo {
   string message = 5;
 }
 
+message ConfigLayerInfo {
+  string file_path = 1;
+  bool file_exists = 2;
+}
+
+message EffectiveConfigEntry {
+  string key = 1;
+  string value = 2;
+  ConfigValueSource source = 3;
+  string source_file = 4;
+  repeated string source_files = 5;
+}
+
 message ConfigStatusInfo {
   string file_path = 1;
   bool file_exists = 2;
   ConfigLoadState state = 3;
   ConfigErrorInfo error = 4;
   repeated string restart_required = 5;
+  repeated ConfigLayerInfo base_layers = 6;
+  repeated EffectiveConfigEntry effective_values = 7;
 }
 
 message StatusResponse {
@@ -325,11 +342,12 @@ message SetPointerSpeedResponse {
   string peer_name = 1;
   string peer_fingerprint = 2;
   double effective_factor = 3;
-  PointerFactorSource source = 4;
+  ConfigValueSource source = 4;
   double config_factor = 5;
   bool has_config_factor = 6;
   bool saved = 7;
   string saved_path = 8;
+  string source_file = 9;
 }
 
 message DaemonResponse {

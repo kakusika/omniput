@@ -17,9 +17,11 @@ use omniput_backend::{
     run_guarded_with_release_hint,
 };
 use omniput_config::{
-    ConfigError, GroupInfo, HotkeyConfig, LayoutAdjacency, LayoutAxis, LayoutDirection,
-    LayoutRelation, ManagedState, TrustMode, TrustScope, UserConfig, default_managed_state_path,
-    default_user_config_path, validate_pointer_speed_factor,
+    ConfigError, ConfigLayerInput, GroupInfo, HotkeyConfig, LayerKind, LayoutAdjacency, LayoutAxis,
+    LayoutDirection, LayoutRelation, ManagedState, MergedUserConfig, PartialUserConfig, TrustMode,
+    TrustScope, UserConfig, UserConfigProvenance, ValueOrigin, default_managed_state_path,
+    default_user_config_path, load_layered_user_config, merge_user_config_layers,
+    validate_pointer_speed_factor,
 };
 use omniput_net::discovery::DiscoveryEvent;
 use omniput_net::{
@@ -29,15 +31,15 @@ use omniput_net::{
     default_trust_store_path, derive_group_id,
 };
 use omniput_proto::ipc_wire::ipc::{
-    self, AcceptPairingResponse, ConfigErrorInfo, ConfigLoadState, ConfigReloadFailedEvent,
-    ConfigReloadedEvent, ConfigStatusInfo, DaemonResponse, DaemonStoppingEvent, DiscoveredPeerInfo,
-    DuplicateMemberCandidate, DuplicateNameWarning, ErrorCode, ErrorResponse, FocusChangedEvent,
+    self, AcceptPairingResponse, ConfigErrorInfo, ConfigLayerInfo, ConfigLoadState,
+    ConfigReloadFailedEvent, ConfigReloadedEvent, ConfigStatusInfo, ConfigValueSource,
+    DaemonResponse, DaemonStoppingEvent, DiscoveredPeerInfo, DuplicateMemberCandidate,
+    DuplicateNameWarning, EffectiveConfigEntry, ErrorCode, ErrorResponse, FocusChangedEvent,
     FocusKind, FocusReturnReason, FocusReturnedEvent, FocusState, GroupMemberJoinedEvent,
     GroupMemberRemovedEvent, GroupNotice, IpcEvent, LayoutChangedEvent, ListPeersResponse,
     OkResponse, PairingFailedEvent, PairingRequestedEvent, PairingSucceededEvent, PeerChangedEvent,
-    PeerStatus, PointerFactorSource, SetLayoutResponse, SetPointerSpeedResponse,
-    StartPairingResponse, StatusResponse, SubscribeResponse, TargetCandidate, client_message,
-    daemon_response, ipc_event,
+    PeerStatus, SetLayoutResponse, SetPointerSpeedResponse, StartPairingResponse, StatusResponse,
+    SubscribeResponse, TargetCandidate, client_message, daemon_response, ipc_event,
 };
 use omniput_proto::net_wire::net::{GroupStateSync, NetPointerSettings, PointerMeasureResult};
 use omniput_proto::{Event, KeyCode, KeyState};
@@ -47,7 +49,7 @@ use thiserror::Error;
 use crate::config_watch::ConfigWatcherHandle;
 use crate::pipeline::{
     EmergencyConfigHandle, EmergencyHomeGuard, EmergencyTrigger, HotkeyAction, HotkeyDetector,
-    HotkeyOutcome, load_stage_chains_with_pointer_factor,
+    HotkeyOutcome, load_stage_chains_with_pointer_factor_and_logger,
 };
 use crate::pointer::{
     MeasureWorkerParams, net_result_to_ipc_response, net_settings_to_ipc, pointer_env_to_ipc,
@@ -94,12 +96,53 @@ pub enum FocusTarget {
     },
 }
 
+/// Thread-safe diagnostic logger used by [`CoreDaemon`] off the input hot path.
+#[derive(Clone)]
+pub struct DaemonLogger(Arc<dyn Fn(&str) + Send + Sync>);
+
+impl DaemonLogger {
+    /// Creates a logger backed by a custom thread-safe sink.
+    pub fn new<F>(f: F) -> Self
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
+        Self(Arc::new(f))
+    }
+
+    /// Creates a logger that writes each line to `stderr`.
+    #[must_use]
+    pub fn stderr() -> Self {
+        Self::new(|msg| eprintln!("{msg}"))
+    }
+
+    /// Emits a single diagnostic line.
+    pub fn log(&self, msg: &str) {
+        (self.0)(msg);
+    }
+}
+
+impl Default for DaemonLogger {
+    fn default() -> Self {
+        Self::stderr()
+    }
+}
+
+impl std::fmt::Debug for DaemonLogger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DaemonLogger(..)")
+    }
+}
+
 /// Configuration used to start [`CoreDaemon`].
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     pub device_name: String,
+    pub name_overridden: bool,
+    pub listen_overridden: bool,
     pub net: NetConfig,
     pub user_config: UserConfig,
+    pub user_config_provenance: UserConfigProvenance,
+    pub base_config_paths: Vec<PathBuf>,
     pub config_path: Option<PathBuf>,
     pub state_path: PathBuf,
     pub trust_path: PathBuf,
@@ -110,12 +153,16 @@ pub struct DaemonConfig {
     pub max_grab: Option<Duration>,
     pub idle_dispatch_step: Duration,
     pub grab_dispatch_step: Duration,
+    pub logger: DaemonLogger,
 }
 
 impl DaemonConfig {
-    /// Loads `UserConfig` (if present) and resolves default or overridden paths
-    /// for `state.ctmt`, `trust.ctmt`, and the local IPC endpoint.
+    /// Loads zero or more required `--base-config` layers followed by the
+    /// optional writable top `config.ctmt`, merges and validates them, and
+    /// resolves paths for `state.ctmt`, `trust.ctmt`, and the local IPC
+    /// endpoint.
     pub fn load(
+        base_config_paths: Vec<PathBuf>,
         config_path: Option<PathBuf>,
         state_path: Option<PathBuf>,
         trust_path: Option<PathBuf>,
@@ -123,18 +170,26 @@ impl DaemonConfig {
         name_override: Option<String>,
         listen_override: Option<SocketAddr>,
     ) -> Result<Self, CoreError> {
+        let resolved_base_paths: Vec<PathBuf> = base_config_paths
+            .into_iter()
+            .map(normalize_config_path)
+            .collect();
         let resolved_config_path = match config_path {
             Some(p) => Some(normalize_config_path(p)),
             None => default_user_config_path().ok().map(normalize_config_path),
         };
-        let user_config = match &resolved_config_path {
-            Some(p) => UserConfig::load_optional(p)?.unwrap_or_default(),
-            None => UserConfig::default(),
-        };
+        let merged =
+            load_layered_user_config(&resolved_base_paths, resolved_config_path.as_deref())?;
+        let user_config = merged.config;
+        let user_config_provenance = merged.provenance;
 
+        let name_overridden = name_override
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
         let device_name = name_override
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| user_config.effective_device_name());
+        let listen_overridden = listen_override.is_some();
         let mut net = NetConfig::new(device_name.clone());
         if let Some(addr) = listen_override {
             net.listen_addr = addr;
@@ -157,8 +212,12 @@ impl DaemonConfig {
 
         Ok(Self {
             device_name,
+            name_overridden,
+            listen_overridden,
             net,
             user_config,
+            user_config_provenance,
+            base_config_paths: resolved_base_paths,
             config_path: resolved_config_path,
             state_path,
             trust_path,
@@ -167,6 +226,7 @@ impl DaemonConfig {
             max_grab: None,
             idle_dispatch_step: DEFAULT_IDLE_STEP,
             grab_dispatch_step: DEFAULT_GRAB_STEP,
+            logger: DaemonLogger::default(),
         })
     }
 }
@@ -202,7 +262,10 @@ pub(crate) enum CoreMsg {
         detail: String,
     },
     LocalPointerEnv(PointerEnvironment),
-    ConfigWatched(Result<Option<UserConfig>, ConfigError>),
+    ConfigWatched {
+        changed_path: Option<PathBuf>,
+        result: Box<Result<MergedUserConfig, ConfigError>>,
+    },
     PointerMeasureCompleted {
         controller_fp: Fingerprint,
         session_id: u64,
@@ -351,6 +414,8 @@ impl CoreDaemon {
         let local_fingerprint = net_node_raw.local_fingerprint();
         let net_node = Arc::new(net_node_raw);
 
+        let logger = config.logger.clone();
+
         for w in collect_duplicate_warnings_from_peers(
             &config.device_name,
             local_fingerprint,
@@ -358,7 +423,7 @@ impl CoreDaemon {
             &net_node.trusted_peers(),
             &net_node,
         ) {
-            log_duplicate_warning(&w);
+            log_duplicate_warning(&logger, &w);
         }
 
         if !local_addr.ip().is_unspecified() {
@@ -372,27 +437,43 @@ impl CoreDaemon {
             }
         }
 
+        let normalized_base_paths: Vec<PathBuf> = config
+            .base_config_paths
+            .iter()
+            .cloned()
+            .map(normalize_config_path)
+            .collect();
+        let base_files_exist: Vec<bool> =
+            normalized_base_paths.iter().map(|p| p.exists()).collect();
         let normalized_config_path = config.config_path.clone().map(normalize_config_path);
         let config_file_exists = normalized_config_path.as_ref().is_some_and(|p| p.exists());
 
         let active_factor = PointerFactorHandle::new(1.0);
         let emergency_handle = EmergencyConfigHandle::new(&config.user_config.emergency);
 
-        let (source_chain, target_chain) = load_stage_chains_with_pointer_factor(
+        let (source_chain, target_chain) = load_stage_chains_with_pointer_factor_and_logger(
             &config.device_name,
             &config.user_config,
             normalized_config_path.as_deref(),
             active_factor.clone(),
+            &logger,
         );
 
         let (core_tx, core_rx) = mpsc::channel::<CoreMsg>();
         let (ipc_tx, ipc_rx) = mpsc::channel::<IncomingRequest>();
         let ipc_server = IpcServer::bind(config.ipc_endpoint.clone(), ipc_tx)?;
         let ipc_endpoint = ipc_server.endpoint().clone();
-        let config_watcher = normalized_config_path
-            .clone()
-            .map(|p| ConfigWatcherHandle::spawn(p, core_tx.clone()))
-            .transpose()?;
+        let config_watcher = if normalized_base_paths.is_empty() && normalized_config_path.is_none()
+        {
+            None
+        } else {
+            Some(ConfigWatcherHandle::spawn(
+                normalized_base_paths.clone(),
+                normalized_config_path.clone(),
+                core_tx.clone(),
+                logger.clone(),
+            )?)
+        };
 
         // Start mDNS advertisement & browse if enabled.
         let mut mdns_cleanup = None;
@@ -415,21 +496,22 @@ impl CoreDaemon {
                             }
                             Err(err) => {
                                 let _ = daemon.shutdown();
-                                eprintln!("omniput-core: mDNS advertise disabled: {err}");
+                                logger
+                                    .log(&format!("omniput-core: mDNS advertise disabled: {err}"));
                             }
                         },
                         Ok((_, Err(err))) => {
                             let _ = daemon.shutdown();
-                            eprintln!("omniput-core: mDNS browse disabled: {err}");
+                            logger.log(&format!("omniput-core: mDNS browse disabled: {err}"));
                         }
                         Err(err) => {
                             let _ = daemon.shutdown();
-                            eprintln!("omniput-core: mDNS init disabled: {err}");
+                            logger.log(&format!("omniput-core: mDNS init disabled: {err}"));
                         }
                     }
                 }
                 Err(err) => {
-                    eprintln!("omniput-core: mDNS daemon unavailable: {err}");
+                    logger.log(&format!("omniput-core: mDNS daemon unavailable: {err}"));
                 }
             }
         }
@@ -670,18 +752,26 @@ impl CoreDaemon {
         let ctrl_tap = Arc::clone(&measure_tap);
         let ctrl_core_tx = core_tx.clone();
         let ctrl_user_config = config.user_config.clone();
+        let ctrl_provenance = config.user_config_provenance.clone();
+        let ctrl_name_overridden = config.name_overridden;
+        let ctrl_listen_overridden = config.listen_overridden;
         let control_thread = thread::Builder::new()
             .name("omniput-core-control".to_string())
             .spawn(move || {
                 let mut ctl = ControlLoop {
                     local_name: ctrl_device_name,
+                    name_overridden: ctrl_name_overridden,
                     local_addr,
+                    listen_overridden: ctrl_listen_overridden,
                     local_fingerprint,
                     state_path: ctrl_state_path,
                     managed_state,
+                    base_config_paths: normalized_base_paths,
+                    base_files_exist,
                     config_path: normalized_config_path,
                     startup_user_config: ctrl_user_config.clone(),
                     active_user_config: ctrl_user_config,
+                    active_provenance: ctrl_provenance,
                     config_file_exists,
                     config_error: None,
                     restart_required: Vec::new(),
@@ -712,6 +802,7 @@ impl CoreDaemon {
                     pending_go: HashMap::new(),
                     notices: Vec::new(),
                     pending_reconnects: initial_reconnects,
+                    logger,
                 };
                 ctl.run();
             })?;
@@ -851,13 +942,18 @@ struct ActiveLocalMeasure {
 
 struct ControlLoop {
     local_name: String,
+    name_overridden: bool,
     local_addr: SocketAddr,
+    listen_overridden: bool,
     local_fingerprint: Fingerprint,
     state_path: PathBuf,
     managed_state: ManagedState,
+    base_config_paths: Vec<PathBuf>,
+    base_files_exist: Vec<bool>,
     config_path: Option<PathBuf>,
     startup_user_config: UserConfig,
     active_user_config: UserConfig,
+    active_provenance: UserConfigProvenance,
     config_file_exists: bool,
     config_error: Option<ConfigErrorInfo>,
     restart_required: Vec<String>,
@@ -888,6 +984,7 @@ struct ControlLoop {
     pending_go: HashMap<Fingerprint, (u64, ClientHandle)>,
     notices: Vec<GroupNotice>,
     pending_reconnects: HashMap<Fingerprint, ReconnectBackoff>,
+    logger: DaemonLogger,
 }
 
 impl ControlLoop {
@@ -1015,9 +1112,9 @@ impl ControlLoop {
                         let _ = self
                             .net_node
                             .send_focus_return(&controller_fp, NetFocusReturnReason::LocalTakeover);
-                        eprintln!(
+                        self.logger.log(&format!(
                             "omniput-core: local input takeover detected while controlled by `{name}`; releasing control"
-                        );
+                        ));
                         self.exit_controlled_mode();
                     }
                 }
@@ -1031,9 +1128,9 @@ impl ControlLoop {
                             CannotInjectReason::EmitFailed => NetFocusReturnReason::EmitFailed,
                         };
                         let _ = self.net_node.send_focus_return(&controller_fp, net_reason);
-                        eprintln!(
+                        self.logger.log(&format!(
                             "omniput-core: cannot inject input while controlled by `{name}` ({reason:?}: {detail}); releasing control"
-                        );
+                        ));
                         self.exit_controlled_mode();
                     }
                 }
@@ -1050,8 +1147,11 @@ impl ControlLoop {
                         }
                     }
                 }
-                CoreMsg::ConfigWatched(res) => {
-                    self.handle_config_watched(res);
+                CoreMsg::ConfigWatched {
+                    changed_path,
+                    result,
+                } => {
+                    self.handle_config_watched(changed_path, *result);
                 }
                 CoreMsg::PointerMeasureCompleted {
                     controller_fp,
@@ -1155,8 +1255,7 @@ impl ControlLoop {
                 if self.controlled_by == Some(peer) {
                     self.exit_controlled_mode();
                 }
-                if matches!(&self.current_focus, FocusTarget::Remote { peer_fp, .. } if *peer_fp == peer)
-                {
+                if self.active_remote_focus_matches(peer) {
                     self.request_return_to_local(
                         FocusReturnReason::PeerTimeout,
                         "peer silent past liveness timeout".to_string(),
@@ -1191,8 +1290,7 @@ impl ControlLoop {
                 if let Some((req_id, client)) = self.pending_go.remove(&peer) {
                     client.send_response(error_resp(req_id, &reason));
                 }
-                if matches!(&self.current_focus, FocusTarget::Remote { peer_fp, .. } if *peer_fp == peer)
-                {
+                if self.active_remote_focus_matches(peer) {
                     let ret_reason = match kind {
                         DisconnectKind::Shutdown => FocusReturnReason::TargetShutdown,
                         DisconnectKind::Removed
@@ -1309,8 +1407,7 @@ impl ControlLoop {
                 self.handle_edge_reached(peer, net_to_edge(edge), position);
             }
             NetEvent::FocusReturnReceived { peer, reason } => {
-                if matches!(&self.current_focus, FocusTarget::Remote { peer_fp, .. } if *peer_fp == peer)
-                {
+                if self.active_remote_focus_matches(peer) {
                     let (ipc_reason, detail) = match reason {
                         NetFocusReturnReason::HigherIntegrityForeground => (
                             FocusReturnReason::TargetHigherIntegrity,
@@ -1660,10 +1757,7 @@ impl ControlLoop {
                         if self.controlled_by == Some(peer.fingerprint) {
                             self.exit_controlled_mode();
                         }
-                        if matches!(
-                            &self.current_focus,
-                            FocusTarget::Remote { peer_fp, .. } if *peer_fp == peer.fingerprint
-                        ) {
+                        if self.active_remote_focus_matches(peer.fingerprint) {
                             self.request_return_to_local(
                                 FocusReturnReason::TargetDisconnected,
                                 "peer removed from group".to_string(),
@@ -1693,7 +1787,7 @@ impl ControlLoop {
                 if let Some((fp, name)) = removed_peer_info {
                     let message =
                         format!("PC `{name}` removed from group by `{}`", self.local_name);
-                    eprintln!("omniput-core: {message}");
+                    self.logger.log(&format!("omniput-core: {message}"));
                     self.push_notice(GroupNotice {
                         kind: "removed".to_string(),
                         peer_name: name.clone(),
@@ -1834,7 +1928,7 @@ impl ControlLoop {
                         return;
                     };
                     let path_str = config_path.display().to_string();
-                    let mut next_cfg = match UserConfig::load_optional(&config_path) {
+                    let mut next_top = match PartialUserConfig::load_optional(&config_path) {
                         Ok(maybe) => maybe.unwrap_or_default(),
                         Err(err) => {
                             let code = match err {
@@ -1854,8 +1948,8 @@ impl ControlLoop {
                         }
                     };
                     if msg.reset {
-                        next_cfg.pointer.remove_speed(&peer.name);
-                    } else if let Err(err) = next_cfg.pointer.set_speed(&peer.name, msg.factor) {
+                        next_top.remove_pointer_speed(&peer.name);
+                    } else if let Err(err) = next_top.set_pointer_speed(&peer.name, msg.factor) {
                         client.send_error_response(
                             req_id,
                             ErrorResponse {
@@ -1867,7 +1961,67 @@ impl ControlLoop {
                         );
                         return;
                     }
-                    if let Err(err) = next_cfg.save_atomic(&config_path) {
+
+                    // Merge `[base_config_paths..., next_top]` and validate before
+                    // touching disk so `--save` always produces a valid merged config.
+                    let mut loaded_bases = Vec::with_capacity(self.base_config_paths.len());
+                    for base_path in &self.base_config_paths {
+                        match PartialUserConfig::load_required(base_path) {
+                            Ok(partial) => loaded_bases.push(partial),
+                            Err(err) => {
+                                let code = match err {
+                                    ConfigError::Io { .. } => ErrorCode::ConfigWriteFailed,
+                                    _ => ErrorCode::ConfigInvalid,
+                                };
+                                client.send_error_response(
+                                    req_id,
+                                    ErrorResponse {
+                                        message: format!("cannot save config: {err}"),
+                                        code: code as i32,
+                                        path: base_path.display().to_string(),
+                                        ..Default::default()
+                                    },
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    let mut layer_inputs: Vec<ConfigLayerInput<'_>> = self
+                        .base_config_paths
+                        .iter()
+                        .zip(loaded_bases.iter())
+                        .map(|(path, partial)| ConfigLayerInput {
+                            partial: partial.clone(),
+                            kind: LayerKind::Base,
+                            path: Some(path.as_path()),
+                        })
+                        .collect();
+                    layer_inputs.push(ConfigLayerInput {
+                        partial: next_top.clone(),
+                        kind: LayerKind::Top,
+                        path: Some(config_path.as_path()),
+                    });
+                    let merged = match merge_user_config_layers(&layer_inputs) {
+                        Ok(m) => m,
+                        Err(err) => {
+                            let err_path = err
+                                .file_path()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| path_str.clone());
+                            client.send_error_response(
+                                req_id,
+                                ErrorResponse {
+                                    message: format!("cannot save config: {err}"),
+                                    code: ErrorCode::ConfigInvalid as i32,
+                                    path: err_path,
+                                    ..Default::default()
+                                },
+                            );
+                            return;
+                        }
+                    };
+
+                    if let Err(err) = next_top.save_atomic(&config_path) {
                         let code = match err {
                             ConfigError::Io { .. } => ErrorCode::ConfigWriteFailed,
                             _ => ErrorCode::ConfigInvalid,
@@ -1885,14 +2039,17 @@ impl ControlLoop {
                     }
 
                     // Drop any runtime override for this PC so effective source becomes
-                    // `config` (or `default` on `reset`), matching the written file.
+                    // `config` (or falls back to `base` / `default` on `reset`).
                     self.runtime_speed_overrides.remove(&peer.fingerprint);
-                    let hotkeys_or_emergency_changed = next_cfg.hotkeys
+                    let hotkeys_or_emergency_changed = merged.config.hotkeys
                         != self.active_user_config.hotkeys
-                        || next_cfg.emergency != self.active_user_config.emergency;
-                    self.restart_required = self.compute_restart_required(&next_cfg);
-                    self.active_user_config = next_cfg;
+                        || merged.config.emergency != self.active_user_config.emergency;
+                    self.restart_required = self.compute_restart_required(&merged.config);
+                    self.active_user_config = merged.config;
+                    self.active_provenance = merged.provenance;
                     self.config_file_exists = true;
+                    self.base_files_exist =
+                        self.base_config_paths.iter().map(|p| p.exists()).collect();
                     self.config_error = None;
                     if hotkeys_or_emergency_changed {
                         self.push_capture_config();
@@ -1911,7 +2068,7 @@ impl ControlLoop {
                     None
                 };
 
-                let (effective_factor, source, cfg_factor) =
+                let (effective_factor, source, source_file, cfg_factor) =
                     self.effective_factor_for(&peer.fingerprint, &peer.name);
                 client.send_response(DaemonResponse {
                     request_id: req_id,
@@ -1921,6 +2078,7 @@ impl ControlLoop {
                             peer_fingerprint: peer.fingerprint.to_hex(),
                             effective_factor,
                             source: source as i32,
+                            source_file,
                             config_factor: cfg_factor.unwrap_or(1.0),
                             has_config_factor: cfg_factor.is_some(),
                             saved: saved_path.is_some(),
@@ -1991,12 +2149,14 @@ impl ControlLoop {
     ) {
         let label = focus_return_reason_label(info.reason);
         if info.detail.is_empty() {
-            eprintln!("omniput-core: focus returned home from `{from_peer_name}` ({label})");
+            self.logger.log(&format!(
+                "omniput-core: focus returned home from `{from_peer_name}` ({label})"
+            ));
         } else {
-            eprintln!(
+            self.logger.log(&format!(
                 "omniput-core: focus returned home from `{from_peer_name}` ({label}): {}",
                 info.detail
-            );
+            ));
         }
         self.broadcast_event(&IpcEvent {
             kind: Some(ipc_event::Kind::FocusReturned(FocusReturnedEvent {
@@ -2057,17 +2217,28 @@ impl ControlLoop {
         self.capture_ctrl.dirty.store(true, Ordering::Release);
     }
 
+    fn active_remote_focus_matches(&self, peer: Fingerprint) -> bool {
+        let g = self.capture_ctrl.state.lock().unwrap();
+        let active_matches = g.active_grab_fp == Some(peer);
+        let switching_elsewhere = matches!(
+            &g.desired_focus,
+            FocusTarget::Remote { peer_fp, .. } if *peer_fp != peer
+        );
+        active_matches && !switching_elsewhere
+    }
+
     fn handle_edge_reached(&mut self, peer: Fingerprint, edge: Edge, position: f64) {
-        let FocusTarget::Remote { peer_fp, peer_name } = &self.current_focus else {
-            return;
-        };
-        if *peer_fp != peer {
+        if !self.active_remote_focus_matches(peer) {
             return;
         }
+        let peer_name = match &self.current_focus {
+            FocusTarget::Remote { peer_fp, peer_name } if *peer_fp == peer => peer_name.clone(),
+            _ => self.peer_name_for_fp(&peer),
+        };
         let dir = edge_to_dir(edge);
         let Some(neighbor_name) = self
             .managed_state
-            .neighbor_on(peer_name, dir)
+            .neighbor_on(&peer_name, dir)
             .map(str::to_string)
         else {
             // Unlinked outer edge: ignore.
@@ -2143,19 +2314,50 @@ impl ControlLoop {
         self.capture_ctrl.dirty.store(true, Ordering::Release);
     }
 
+    fn origin_to_proto(&self, origin: &ValueOrigin) -> (ConfigValueSource, String) {
+        match origin {
+            ValueOrigin::Default => (ConfigValueSource::Default, String::new()),
+            ValueOrigin::Base(p) => (ConfigValueSource::Base, p.display().to_string()),
+            ValueOrigin::Top(Some(p)) => (ConfigValueSource::Config, p.display().to_string()),
+            ValueOrigin::Top(None) => (
+                ConfigValueSource::Config,
+                self.config_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+            ),
+        }
+    }
+
     fn effective_factor_for(
         &self,
         fp: &Fingerprint,
         name: &str,
-    ) -> (f64, PointerFactorSource, Option<f64>) {
+    ) -> (f64, ConfigValueSource, String, Option<f64>) {
         let cfg_factor = self.active_user_config.pointer.speed_for(name);
         if let Some(&runtime_factor) = self.runtime_speed_overrides.get(fp) {
-            return (runtime_factor, PointerFactorSource::Runtime, cfg_factor);
+            return (
+                runtime_factor,
+                ConfigValueSource::Runtime,
+                String::new(),
+                cfg_factor,
+            );
         }
         if let Some(f) = cfg_factor {
-            return (f, PointerFactorSource::Config, Some(f));
+            let origin = self.active_provenance.pointer_speed_origin(name);
+            let (source, source_file) = match origin {
+                ValueOrigin::Default => (
+                    ConfigValueSource::Config,
+                    self.config_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                ),
+                other => self.origin_to_proto(other),
+            };
+            return (f, source, source_file, Some(f));
         }
-        (1.0, PointerFactorSource::Default, None)
+        (1.0, ConfigValueSource::Default, String::new(), None)
     }
 
     fn compute_peer_factors(&self) -> HashMap<Fingerprint, f64> {
@@ -2163,7 +2365,7 @@ impl ControlLoop {
             .trusted_peers()
             .into_iter()
             .map(|p| {
-                let (factor, _, _) = self.effective_factor_for(&p.fingerprint, &p.name);
+                let (factor, _, _, _) = self.effective_factor_for(&p.fingerprint, &p.name);
                 (p.fingerprint, factor)
             })
             .collect()
@@ -2192,12 +2394,13 @@ impl ControlLoop {
 
     fn compute_restart_required(&self, next_cfg: &UserConfig) -> Vec<String> {
         let mut restart_required = Vec::new();
-        if next_cfg.device_name != self.startup_user_config.device_name
+        if !self.name_overridden
+            && next_cfg.device_name != self.startup_user_config.device_name
             && next_cfg.effective_device_name() != self.local_name
         {
             restart_required.push("device_name".to_string());
         }
-        if next_cfg.listen_addr != self.startup_user_config.listen_addr {
+        if !self.listen_overridden && next_cfg.listen_addr != self.startup_user_config.listen_addr {
             let parsed_next = next_cfg.parsed_listen_addr().ok().flatten();
             if parsed_next != Some(self.local_addr) {
                 restart_required.push("listen_addr".to_string());
@@ -2209,21 +2412,32 @@ impl ControlLoop {
         restart_required
     }
 
-    fn handle_config_watched(&mut self, res: Result<Option<UserConfig>, ConfigError>) {
-        let file_path = self
+    fn handle_config_watched(
+        &mut self,
+        changed_path: Option<PathBuf>,
+        res: Result<MergedUserConfig, ConfigError>,
+    ) {
+        let default_path = self
             .config_path
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
+        let file_path = changed_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| default_path.clone());
 
         match res {
-            Ok(maybe_cfg) => {
-                let file_exists = maybe_cfg.is_some();
-                let next_cfg = maybe_cfg.unwrap_or_default();
+            Ok(merged) => {
+                let top_exists = self.config_path.as_ref().is_some_and(|p| p.exists());
+                let base_exists: Vec<bool> =
+                    self.base_config_paths.iter().map(|p| p.exists()).collect();
 
                 if self.config_error.is_none()
-                    && self.config_file_exists == file_exists
-                    && self.active_user_config == next_cfg
+                    && self.config_file_exists == top_exists
+                    && self.base_files_exist == base_exists
+                    && self.active_user_config == merged.config
+                    && self.active_provenance == merged.provenance
                 {
                     // Skip re-applying when the watcher observes our own `--save`
                     // write (already applied atomically in the IPC handler).
@@ -2231,29 +2445,31 @@ impl ControlLoop {
                 }
 
                 // Clear runtime `pointer speed` overrides only for PCs whose
-                // configured factor in `config.ctmt` actually changed.
+                // configured factor in the merged config actually changed.
                 for p in self.net_node.trusted_peers() {
                     let old_f = self.active_user_config.pointer.speed_for(&p.name);
-                    let new_f = next_cfg.pointer.speed_for(&p.name);
+                    let new_f = merged.config.pointer.speed_for(&p.name);
                     if old_f != new_f {
                         self.runtime_speed_overrides.remove(&p.fingerprint);
                     }
                 }
 
-                let restart_required = self.compute_restart_required(&next_cfg);
+                let restart_required = self.compute_restart_required(&merged.config);
 
-                self.active_user_config = next_cfg;
-                self.config_file_exists = file_exists;
+                self.active_user_config = merged.config;
+                self.active_provenance = merged.provenance;
+                self.config_file_exists = top_exists;
+                self.base_files_exist = base_exists;
                 self.config_error = None;
                 self.restart_required = restart_required.clone();
 
                 self.push_capture_config();
 
                 if !restart_required.is_empty() {
-                    eprintln!(
+                    self.logger.log(&format!(
                         "omniput-core: config reloaded from `{file_path}` (restart required for: {})",
                         restart_required.join(", ")
-                    );
+                    ));
                 }
 
                 self.broadcast_event(&IpcEvent {
@@ -2275,11 +2491,12 @@ impl ControlLoop {
                 let message = err.detail_message().replace(['\r', '\n'], " ");
                 let single_line = err.to_string().replace(['\r', '\n'], " ");
 
-                eprintln!(
+                self.logger.log(&format!(
                     "omniput-core: config reload failed ({single_line}); keeping previous configuration"
-                );
+                ));
 
                 self.config_file_exists = self.config_path.as_ref().is_some_and(|p| p.exists());
+                self.base_files_exist = self.base_config_paths.iter().map(|p| p.exists()).collect();
                 self.config_error = Some(ConfigErrorInfo {
                     file_path: err_path.clone(),
                     line,
@@ -2303,7 +2520,218 @@ impl ControlLoop {
         }
     }
 
+    fn build_effective_config_entries(&self) -> Vec<EffectiveConfigEntry> {
+        let mut entries = Vec::new();
+
+        let (dev_src, dev_file) = if self.name_overridden {
+            (ConfigValueSource::Runtime, String::new())
+        } else {
+            self.origin_to_proto(&self.active_provenance.device_name)
+        };
+        entries.push(EffectiveConfigEntry {
+            key: "device_name".to_string(),
+            value: self.local_name.clone(),
+            source: dev_src as i32,
+            source_file: dev_file,
+            source_files: Vec::new(),
+        });
+
+        let (listen_src, listen_file) = if self.listen_overridden {
+            (ConfigValueSource::Runtime, String::new())
+        } else {
+            self.origin_to_proto(&self.active_provenance.listen_addr)
+        };
+        entries.push(EffectiveConfigEntry {
+            key: "listen_addr".to_string(),
+            value: self.local_addr.to_string(),
+            source: listen_src as i32,
+            source_file: listen_file,
+            source_files: Vec::new(),
+        });
+
+        let format_chord = |chord: &omniput_config::Chord| -> String {
+            let names: Vec<&str> = chord
+                .0
+                .iter()
+                .map(|k| k.code().name().unwrap_or("?"))
+                .collect();
+            format!("({})", names.join(", "))
+        };
+        for (key, value, origin) in [
+            (
+                "hotkeys.switch_left",
+                format_chord(&self.active_user_config.hotkeys.switch_left),
+                &self.active_provenance.hotkeys.switch_left,
+            ),
+            (
+                "hotkeys.switch_right",
+                format_chord(&self.active_user_config.hotkeys.switch_right),
+                &self.active_provenance.hotkeys.switch_right,
+            ),
+            (
+                "hotkeys.switch_up",
+                self.active_user_config
+                    .hotkeys
+                    .switch_up
+                    .as_ref()
+                    .map_or_else(|| "disabled".to_string(), format_chord),
+                &self.active_provenance.hotkeys.switch_up,
+            ),
+            (
+                "hotkeys.switch_down",
+                self.active_user_config
+                    .hotkeys
+                    .switch_down
+                    .as_ref()
+                    .map_or_else(|| "disabled".to_string(), format_chord),
+                &self.active_provenance.hotkeys.switch_down,
+            ),
+            (
+                "hotkeys.home",
+                format_chord(&self.active_user_config.hotkeys.home),
+                &self.active_provenance.hotkeys.home,
+            ),
+        ] {
+            let (src, file) = self.origin_to_proto(origin);
+            entries.push(EffectiveConfigEntry {
+                key: key.to_string(),
+                value,
+                source: src as i32,
+                source_file: file,
+                source_files: Vec::new(),
+            });
+        }
+
+        for (key, value, origin) in [
+            (
+                "emergency.key",
+                self.active_user_config
+                    .emergency
+                    .key
+                    .code()
+                    .name()
+                    .unwrap_or("?")
+                    .to_string(),
+                &self.active_provenance.emergency.key,
+            ),
+            (
+                "emergency.count",
+                self.active_user_config.emergency.count.to_string(),
+                &self.active_provenance.emergency.count,
+            ),
+            (
+                "emergency.window_ms",
+                self.active_user_config.emergency.window_ms.to_string(),
+                &self.active_provenance.emergency.window_ms,
+            ),
+        ] {
+            let (src, file) = self.origin_to_proto(origin);
+            entries.push(EffectiveConfigEntry {
+                key: key.to_string(),
+                value,
+                source: src as i32,
+                source_file: file,
+                source_files: Vec::new(),
+            });
+        }
+
+        // Collect all PCs that have a configured or runtime pointer speed factor.
+        let mut speed_entries: BTreeMap<String, (f64, ConfigValueSource, String)> = BTreeMap::new();
+        for (pc_name, &factor) in &self.active_user_config.pointer.speed {
+            let origin = self.active_provenance.pointer_speed_origin(pc_name);
+            let (src, file) = match origin {
+                ValueOrigin::Default => (
+                    ConfigValueSource::Config,
+                    self.config_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                ),
+                other => self.origin_to_proto(other),
+            };
+            speed_entries.insert(pc_name.clone(), (factor, src, file));
+        }
+        for p in self.net_node.trusted_peers() {
+            if let Some(&runtime_factor) = self.runtime_speed_overrides.get(&p.fingerprint) {
+                let existing_keys: Vec<String> = speed_entries
+                    .keys()
+                    .filter(|k| k.eq_ignore_ascii_case(&p.name))
+                    .cloned()
+                    .collect();
+                for k in existing_keys {
+                    speed_entries.remove(&k);
+                }
+                speed_entries.insert(
+                    p.name,
+                    (runtime_factor, ConfigValueSource::Runtime, String::new()),
+                );
+            }
+        }
+        for (pc_name, (factor, src, file)) in speed_entries {
+            entries.push(EffectiveConfigEntry {
+                key: format!("pointer.speed.{pc_name}"),
+                value: format!("{factor:.2}x"),
+                source: src as i32,
+                source_file: file,
+                source_files: Vec::new(),
+            });
+        }
+
+        if self.active_user_config.rule_files.is_empty() {
+            entries.push(EffectiveConfigEntry {
+                key: "rule_files".to_string(),
+                value: "none".to_string(),
+                source: ConfigValueSource::Default as i32,
+                source_file: String::new(),
+                source_files: Vec::new(),
+            });
+        } else {
+            let value = self
+                .active_user_config
+                .rule_files
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut source_files = Vec::new();
+            let mut has_top = false;
+            for origin in &self.active_provenance.rule_files_layers {
+                let (src, file) = self.origin_to_proto(origin);
+                if src == ConfigValueSource::Config {
+                    has_top = true;
+                }
+                if !file.is_empty() && !source_files.contains(&file) {
+                    source_files.push(file);
+                }
+            }
+            let source = if has_top || source_files.is_empty() {
+                ConfigValueSource::Config
+            } else {
+                ConfigValueSource::Base
+            };
+            let source_file = source_files.last().cloned().unwrap_or_default();
+            entries.push(EffectiveConfigEntry {
+                key: "rule_files".to_string(),
+                value,
+                source: source as i32,
+                source_file,
+                source_files,
+            });
+        }
+
+        entries
+    }
+
     fn build_config_status(&self) -> ConfigStatusInfo {
+        let base_layers = self
+            .base_config_paths
+            .iter()
+            .zip(self.base_files_exist.iter())
+            .map(|(p, &exists)| ConfigLayerInfo {
+                file_path: p.display().to_string(),
+                file_exists: exists,
+            })
+            .collect();
         ConfigStatusInfo {
             file_path: self
                 .config_path
@@ -2318,6 +2746,8 @@ impl ControlLoop {
             },
             error: self.config_error.clone(),
             restart_required: self.restart_required.clone(),
+            base_layers,
+            effective_values: self.build_effective_config_entries(),
         }
     }
 
@@ -2418,7 +2848,7 @@ impl ControlLoop {
                     Some(fp) => (self.member_name_for_fp(&fp), fp.to_hex()),
                     None => (String::new(), String::new()),
                 };
-                let (pointer_speed_factor, pointer_speed_source, _) =
+                let (pointer_speed_factor, pointer_speed_source, pointer_speed_source_file, _) =
                     self.effective_factor_for(&p.fingerprint, &p.name);
                 PeerStatus {
                     name: p.name,
@@ -2441,6 +2871,7 @@ impl ControlLoop {
                     },
                     pointer_speed_factor,
                     pointer_speed_source: pointer_speed_source as i32,
+                    pointer_speed_source_file,
                 }
             })
             .collect();
@@ -2687,10 +3118,7 @@ impl ControlLoop {
             if self.controlled_by == Some(old.fingerprint) {
                 self.exit_controlled_mode();
             }
-            if matches!(
-                &self.current_focus,
-                FocusTarget::Remote { peer_fp, .. } if *peer_fp == old.fingerprint
-            ) {
+            if self.active_remote_focus_matches(old.fingerprint) {
                 self.request_return_to_local(
                     FocusReturnReason::TargetDisconnected,
                     "peer replaced by new pairing".to_string(),
@@ -2702,7 +3130,7 @@ impl ControlLoop {
                 "PC `{}` removed from group by `{}` (replaced by new pairing)",
                 old.name, self.local_name
             );
-            eprintln!("omniput-core: {message}");
+            self.logger.log(&format!("omniput-core: {message}"));
             self.push_notice(GroupNotice {
                 kind: "removed".to_string(),
                 peer_name: old.name.clone(),
@@ -2862,7 +3290,9 @@ impl ControlLoop {
         let remote_state = match proto_to_managed_state(&sync) {
             Ok(s) => s,
             Err(err) => {
-                eprintln!("omniput-core: ignoring invalid sync from {sender}: {err}");
+                self.logger.log(&format!(
+                    "omniput-core: ignoring invalid sync from {sender}: {err}"
+                ));
                 return;
             }
         };
@@ -2870,14 +3300,16 @@ impl ControlLoop {
             return;
         };
         let Some(local_group) = &self.managed_state.group else {
-            eprintln!("omniput-core: ignoring sync from {sender}: local node is not in a group");
+            self.logger.log(&format!(
+                "omniput-core: ignoring sync from {sender}: local node is not in a group"
+            ));
             return;
         };
         if local_group.id != remote_group.id {
-            eprintln!(
+            self.logger.log(&format!(
                 "omniput-core: ignoring sync from {sender}: group mismatch (`{}` vs `{}`)",
                 local_group.id, remote_group.id
-            );
+            ));
             return;
         }
 
@@ -2889,14 +3321,18 @@ impl ControlLoop {
                 .iter()
                 .any(|p| p.fingerprint == sender && p.trust_scope == TrustScope::Direct);
         if !self.managed_state.is_active_member(&sender_hex) && !sender_is_direct_bootstrap {
-            eprintln!("omniput-core: rejecting sync from non-member {sender}");
+            self.logger.log(&format!(
+                "omniput-core: rejecting sync from non-member {sender}"
+            ));
             return;
         }
 
         let outcome = match self.managed_state.merge_from(&remote_state) {
             Ok(o) => o,
             Err(err) => {
-                eprintln!("omniput-core: failed to merge sync from {sender}: {err}");
+                self.logger.log(&format!(
+                    "omniput-core: failed to merge sync from {sender}: {err}"
+                ));
                 return;
             }
         };
@@ -2926,10 +3362,7 @@ impl ControlLoop {
                 if self.controlled_by == Some(fp) {
                     self.exit_controlled_mode();
                 }
-                if matches!(
-                    &self.current_focus,
-                    FocusTarget::Remote { peer_fp, .. } if *peer_fp == fp
-                ) {
+                if self.active_remote_focus_matches(fp) {
                     self.request_return_to_local(
                         FocusReturnReason::TargetDisconnected,
                         "peer removed from group".to_string(),
@@ -2938,7 +3371,7 @@ impl ControlLoop {
                     );
                 }
                 let message = format!("PC `{name}` removed from group");
-                eprintln!("omniput-core: {message}");
+                self.logger.log(&format!("omniput-core: {message}"));
                 self.push_notice(GroupNotice {
                     kind: "removed".to_string(),
                     peer_name: name.clone(),
@@ -2974,7 +3407,7 @@ impl ControlLoop {
 
         if outcome.membership_updated || !outcome.joined_members.is_empty() {
             for w in self.collect_duplicate_warnings() {
-                log_duplicate_warning(&w);
+                log_duplicate_warning(&self.logger, &w);
             }
         }
 
@@ -3096,7 +3529,7 @@ impl ControlLoop {
         group_id: &str,
     ) {
         let message = format!("PC `{peer_name}` joined the group, introduced by `{intro_name}`");
-        eprintln!("omniput-core: {message}");
+        self.logger.log(&format!("omniput-core: {message}"));
         self.push_notice(GroupNotice {
             kind: "joined".to_string(),
             peer_name: peer_name.to_string(),
@@ -3121,7 +3554,7 @@ impl ControlLoop {
         let actor_name = self.member_name_for_fp(&actor);
         let actor_hex = actor.to_hex();
         let message = format!("removed from group by `{actor_name}` ({reason})");
-        eprintln!("omniput-core: {message}");
+        self.logger.log(&format!("omniput-core: {message}"));
 
         self.push_notice(GroupNotice {
             kind: "removed".to_string(),
@@ -3436,7 +3869,7 @@ fn run_capture_thread<C, CF>(
             }
         }
 
-        let is_controlled = ctrl.controlled.load(Ordering::Acquire);
+        let is_controlled = last_controlled || ctrl.controlled.load(Ordering::Acquire);
         let mut target_to_grab = if is_controlled {
             None
         } else {
@@ -3455,9 +3888,10 @@ fn run_capture_thread<C, CF>(
                     return ControlFlow::Break(());
                 }
                 // `dispatch_idle` already popped `ev` from the backend queue,
-                // so never discard it when `ctrl.dirty` is set; refresh `routes`
-                // and break after handling `ev` so the outer loop applies the
-                // remaining dirty state (`set_monitored_edges`, `controlled_mode`, etc.).
+                // so never discard it when `ctrl.dirty` is set unless a
+                // `Local <-> Controlled` transition is pending (in which case
+                // `ev` belongs to the outgoing mode and must not trigger the
+                // incoming mode).
                 let dirty_now = ctrl.dirty.load(Ordering::Acquire);
                 if dirty_now {
                     let mut g = ctrl.state.lock().unwrap();
@@ -3487,9 +3921,13 @@ fn run_capture_thread<C, CF>(
                         }
                     }
                 }
+                let controlled_now = ctrl.controlled.load(Ordering::Acquire);
+                if controlled_now != last_controlled {
+                    return ControlFlow::Break(());
+                }
                 match ev {
                     IdleEvent::EdgeHit(hit) => {
-                        if ctrl.controlled.load(Ordering::Acquire) {
+                        if last_controlled {
                             hit_to_report = Some((hit.edge, hit.position));
                             return ControlFlow::Break(());
                         }
@@ -3502,7 +3940,7 @@ fn run_capture_thread<C, CF>(
                         }
                     }
                     IdleEvent::Key(key_ev) => {
-                        if !ctrl.controlled.load(Ordering::Acquire)
+                        if !last_controlled
                             && let HotkeyOutcome::Consumed(Some(HotkeyAction::Switch(dir))) =
                                 hotkey.on_event(key_ev)
                             && let Some(FocusTarget::Remote { peer_fp, peer_name }) =
@@ -3514,13 +3952,13 @@ fn run_capture_thread<C, CF>(
                         }
                     }
                     IdleEvent::LocalTakeover => {
-                        if ctrl.controlled.load(Ordering::Acquire) {
+                        if last_controlled {
                             local_takeover = true;
                             return ControlFlow::Break(());
                         }
                     }
                     IdleEvent::CannotInject(reason) => {
-                        if ctrl.controlled.load(Ordering::Acquire) {
+                        if last_controlled {
                             cannot_inject = Some(reason);
                             return ControlFlow::Break(());
                         }
@@ -3544,7 +3982,7 @@ fn run_capture_thread<C, CF>(
             }
         }
 
-        if ctrl.controlled.load(Ordering::Acquire) {
+        if last_controlled || ctrl.controlled.load(Ordering::Acquire) {
             continue;
         }
         let Some((initial_fp, initial_name)) = target_to_grab else {
@@ -4589,7 +5027,7 @@ fn collect_duplicate_warnings_from_peers(
     warnings
 }
 
-fn log_duplicate_warning(w: &DuplicateNameWarning) {
+fn log_duplicate_warning(logger: &DaemonLogger, w: &DuplicateNameWarning) {
     let summary: Vec<String> = w
         .members
         .iter()
@@ -4598,12 +5036,12 @@ fn log_duplicate_warning(w: &DuplicateNameWarning) {
             format!("fp={} [{state}]", m.fingerprint)
         })
         .collect();
-    eprintln!(
+    logger.log(&format!(
         "omniput-core: WARNING: duplicate PC name `{}` shared by {} members ({}); run `omniput status` or `omniput peers` for removal command",
         w.name,
         w.members.len(),
         summary.join(", ")
-    );
+    ));
 }
 
 fn format_pairing_failure(reason: &PairingFailure) -> String {

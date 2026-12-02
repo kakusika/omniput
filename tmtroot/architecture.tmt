@@ -299,11 +299,25 @@ Hyprland は layer-shell に対応しているので、画面の端の検出と�
 - 他の PC を操作している間は、1×1 の最前面の透明なウィンドウにカーソルを閉じ込めて隠す。システム全体のカーソルを書き換える方法は、落ちたときにカーソルが消えたままになるので使わない。
 - キーはスキャンコードで注入する。Pause は16ビットのスキャンコードで表せないので、仮想キーで注入する。
 
-===[ Windows の管理者権限（MVP では制限として受け入れる） ]
+===[ Windows の管理者権限と自動起動 ]
 
-権限の低いプロセスは、管理者権限のウィンドウが前面にあると、入力を取ることも送ることもできない。MVP ではこれを制限として受け入れ、送れなかったことを見つけたら、押されているキーとボタンをすべて離す。
+権限の低いプロセスは、管理者権限のウィンドウが前面にあると、入力を取ることも送ることもできない。そこで Windows では、デーモンをログオン時に管理者権限で起動する。
 
-配布の形を決めるときに、`uiAccess`（署名と Program Files への導入が要る）か、ログオン時に管理者権限で起動するかを選ぶ。UAC の確認画面とロック画面（セキュアデスクトップ）は、SYSTEM 権限のサービスが要るので、範囲外とする。
+- タスクスケジューラーに、ログオンをきっかけに「最上位の特権で実行する」タスクを登録する。起動のたびに確認の画面は出ない。サービス（セッション 0）ではユーザーの画面の入力に触れないので、ログオンしているユーザーの画面で動くタスクにする。3日で止める既定や、バッテリーで止める既定は外し、落ちたら起動し直す。
+- 登録と操作は `omniput service install|uninstall|start|stop|restart`。中では Windows 付属の `schtasks.exe` にタスクの定義（XML）を渡す。`install` のときだけ UAC の確認が1回出る。
+- 実行ファイルの置き場所は、既定で `C:\Program Files\omniput\`（管理者しか書き換えられない）。管理者権限で自動起動するファイルを、普通の権限で書き換えられる場所に置くと、そのファイルの差し替えで管理者権限を取られるから。普通の権限で書き換えられる `%LOCALAPPDATA%\Programs\omniput\` も選べるようにする（後で足す）。
+- 入れ替えは `omniput update`。今は、そのときだけ UAC の確認を出し、管理者権限で入れ替える。リリースに署名を付ける仕組みができたら、デーモンが署名を確かめたものだけを受け付ける形に移る。
+- UAC の確認画面とロック画面（セキュアデスクトップ）、ログオン前の画面は、SYSTEM 権限のサービスが要るので、範囲外とする。
+
+それでも入力を注入できない状況（管理者権限で起動していない場合など）では、操作される側がそれを見つけて操作する側に知らせ、操作する側は手元に戻る（「手元に戻る非常操作（Guard）とホットキー」）。
+
+===[ 実行ファイルは3つに分ける ]
+
+- `omniput`：CLI（`apps/cli`）。
+- `omniput-daemon`：デーモン（`apps/daemon`）。Windows ではコンソールの窓を出さない形で作り、ログはファイル（`%LOCALAPPDATA%\omniput\logs\`）に出す。Linux では systemd のユーザーサービスが起動し、ログは journald に出る。
+- `omniput-gui`：GUI（`apps/gui`、後で作る）。
+
+CLI と GUI は、どちらもデーモンの IPC につなぐクライアント。名前は、どの OS の人が見ても何のプログラムか分かるように、`omniput-` に役割を続ける。
 
 ==[ 作る順番：KVM が先、inputd が後 ]
 
@@ -324,7 +338,8 @@ CLI は core のローカル IPC につなぐクライアントの1つで、GUI 
 CLI の形（案）：
 
 ```
-`` omniput daemon                  # start the core (normally via systemd --user or Windows startup)
+`` omniput service install         # start omniput-daemon at login (systemd --user / Task Scheduler)
+`` omniput update <file>           # replace the installed binaries
 `` omniput status                  # who is online, where the keyboard is
 `` omniput peers                   # PCs found on the network, and the group
 `` omniput pair accept             # accept pairing for 2 minutes

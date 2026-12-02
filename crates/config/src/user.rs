@@ -355,6 +355,576 @@ impl UserConfig {
     }
 }
 
+/// Distinguishes whether a configuration layer is a read-only base layer or
+/// the writable top layer (`config.ctmt`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerKind {
+    Base,
+    Top,
+}
+
+/// Provenance of an effective configuration value after merging layers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ValueOrigin {
+    /// Built-in default (no layer set the field or key).
+    #[default]
+    Default,
+    /// Provided by a read-only `--base-config` layer at the given path.
+    Base(PathBuf),
+    /// Provided by the writable top `config.ctmt` layer at the given path (or
+    /// `None` when merged from in-memory layers without a path).
+    Top(Option<PathBuf>),
+}
+
+impl ValueOrigin {
+    /// Returns the file path associated with this origin, if any.
+    #[must_use]
+    pub fn file_path(&self) -> Option<&Path> {
+        match self {
+            Self::Default => None,
+            Self::Base(p) => Some(p.as_path()),
+            Self::Top(p) => p.as_deref(),
+        }
+    }
+
+    fn from_layer(kind: LayerKind, path: Option<&Path>) -> Self {
+        match kind {
+            LayerKind::Base => Self::Base(path.map(Path::to_path_buf).unwrap_or_default()),
+            LayerKind::Top => Self::Top(path.map(Path::to_path_buf)),
+        }
+    }
+}
+
+/// Per-field provenance for [`HotkeyConfig`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HotkeyProvenance {
+    pub switch_left: ValueOrigin,
+    pub switch_right: ValueOrigin,
+    pub switch_up: ValueOrigin,
+    pub switch_down: ValueOrigin,
+    pub home: ValueOrigin,
+}
+
+/// Per-field provenance for [`EmergencyConfig`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EmergencyProvenance {
+    pub key: ValueOrigin,
+    pub count: ValueOrigin,
+    pub window_ms: ValueOrigin,
+}
+
+/// Provenance for every effective field in a merged [`UserConfig`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserConfigProvenance {
+    pub device_name: ValueOrigin,
+    pub listen_addr: ValueOrigin,
+    pub hotkeys: HotkeyProvenance,
+    pub emergency: EmergencyProvenance,
+    /// Provenance per canonical PC name key in `UserConfig::pointer.speed`.
+    pub pointer_speed: BTreeMap<String, ValueOrigin>,
+    /// Ordered, deduplicated layer origins that contributed entries to `rule_files`.
+    pub rule_files_layers: Vec<ValueOrigin>,
+}
+
+impl UserConfigProvenance {
+    /// Returns the provenance for `pc_name` in `pointer.speed` (exact match
+    /// first, then ASCII case-insensitive fallback, else [`ValueOrigin::Default`]).
+    #[must_use]
+    pub fn pointer_speed_origin(&self, pc_name: &str) -> &ValueOrigin {
+        if let Some(orig) = self.pointer_speed.get(pc_name) {
+            return orig;
+        }
+        self.pointer_speed
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(pc_name))
+            .map_or(&ValueOrigin::Default, |(_, orig)| orig)
+    }
+}
+
+/// Effective merged configuration along with per-field provenance.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MergedUserConfig {
+    pub config: UserConfig,
+    pub provenance: UserConfigProvenance,
+}
+
+/// Partial (unset-aware) focus-switching hotkeys parsed from a single layer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PartialHotkeyConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub switch_left: Option<Chord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub switch_right: Option<Chord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub switch_up: Option<Chord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub switch_down: Option<Chord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home: Option<Chord>,
+}
+
+impl PartialHotkeyConfig {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.switch_left.is_none()
+            && self.switch_right.is_none()
+            && self.switch_up.is_none()
+            && self.switch_down.is_none()
+            && self.home.is_none()
+    }
+}
+
+/// Partial (unset-aware) keyboard emergency escape parsed from a single layer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PartialEmergencyConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<KeyName>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_ms: Option<u64>,
+}
+
+impl PartialEmergencyConfig {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.key.is_none() && self.count.is_none() && self.window_ms.is_none()
+    }
+}
+
+/// Partial (unset-aware) pointer configuration parsed from a single layer.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PartialPointerConfig {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub speed: BTreeMap<String, f64>,
+}
+
+impl PartialPointerConfig {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.speed.is_empty()
+    }
+
+    /// Sets the multiplier for `pc_name` in this layer, replacing any existing
+    /// case-insensitive key without creating duplicates.
+    pub fn set_speed(&mut self, pc_name: &str, factor: f64) -> Result<(), ConfigError> {
+        let mut tmp = PointerConfig {
+            speed: std::mem::take(&mut self.speed),
+        };
+        let res = tmp.set_speed(pc_name, factor);
+        self.speed = tmp.speed;
+        res
+    }
+
+    /// Removes any multiplier matching `pc_name` (exact or ASCII case-insensitive).
+    pub fn remove_speed(&mut self, pc_name: &str) -> bool {
+        let mut tmp = PointerConfig {
+            speed: std::mem::take(&mut self.speed),
+        };
+        let removed = tmp.remove_speed(pc_name);
+        self.speed = tmp.speed;
+        removed
+    }
+}
+
+fn is_none_or_empty_hotkeys(v: &Option<PartialHotkeyConfig>) -> bool {
+    v.as_ref().is_none_or(PartialHotkeyConfig::is_empty)
+}
+
+fn is_none_or_empty_emergency(v: &Option<PartialEmergencyConfig>) -> bool {
+    v.as_ref().is_none_or(PartialEmergencyConfig::is_empty)
+}
+
+fn is_none_or_empty_pointer(v: &Option<PartialPointerConfig>) -> bool {
+    v.as_ref().is_none_or(PartialPointerConfig::is_empty)
+}
+
+/// Partial (unset-aware) representation of a single user config layer.
+///
+/// Every field distinguishes "not set" (`None`) from "explicitly set to the
+/// default value" (`Some(default)`), enabling accurate layer merging and
+/// non-destructive top-layer `--save` updates.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PartialUserConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listen_addr: Option<String>,
+    #[serde(skip_serializing_if = "is_none_or_empty_hotkeys")]
+    pub hotkeys: Option<PartialHotkeyConfig>,
+    #[serde(skip_serializing_if = "is_none_or_empty_emergency")]
+    pub emergency: Option<PartialEmergencyConfig>,
+    #[serde(skip_serializing_if = "is_none_or_empty_pointer")]
+    pub pointer: Option<PartialPointerConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_files: Option<Vec<PathBuf>>,
+}
+
+impl PartialUserConfig {
+    /// Normalizes empty sub-blocks (`hotkeys: ()`, `emergency: ()`, `pointer: ()`)
+    /// to `None` so serialization and equality remain canonical.
+    pub fn normalize_empty_sections(&mut self) {
+        if self
+            .hotkeys
+            .as_ref()
+            .is_some_and(PartialHotkeyConfig::is_empty)
+        {
+            self.hotkeys = None;
+        }
+        if self
+            .emergency
+            .as_ref()
+            .is_some_and(PartialEmergencyConfig::is_empty)
+        {
+            self.emergency = None;
+        }
+        if self
+            .pointer
+            .as_ref()
+            .is_some_and(PartialPointerConfig::is_empty)
+        {
+            self.pointer = None;
+        }
+    }
+
+    /// Sets `pointer.speed.<pc_name>` in this layer.
+    pub fn set_pointer_speed(&mut self, pc_name: &str, factor: f64) -> Result<(), ConfigError> {
+        let ptr = self
+            .pointer
+            .get_or_insert_with(PartialPointerConfig::default);
+        ptr.set_speed(pc_name, factor)
+    }
+
+    /// Removes `pointer.speed.<pc_name>` from this layer and drops empty
+    /// `pointer` / `speed` blocks.
+    pub fn remove_pointer_speed(&mut self, pc_name: &str) -> bool {
+        let Some(ptr) = self.pointer.as_mut() else {
+            return false;
+        };
+        let removed = ptr.remove_speed(pc_name);
+        if ptr.is_empty() {
+            self.pointer = None;
+        }
+        removed
+    }
+
+    /// Loads `path` as a partial layer if it exists, returning `Ok(None)` when absent.
+    pub fn load_optional(path: &Path) -> Result<Option<Self>, ConfigError> {
+        match fs::read_to_string(path) {
+            Ok(src) => parse_partial_user_config(Some(path), &src).map(Some),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(ConfigError::Io {
+                file: Some(path.to_path_buf()),
+                message: format!("failed to read config file: {err}"),
+            }),
+        }
+    }
+
+    /// Loads `path` as a required partial layer (used for `--base-config` files).
+    pub fn load_required(path: &Path) -> Result<Self, ConfigError> {
+        let src = fs::read_to_string(path).map_err(|err| ConfigError::Io {
+            file: Some(path.to_path_buf()),
+            message: if err.kind() == std::io::ErrorKind::NotFound {
+                "base config file does not exist".to_string()
+            } else {
+                format!("failed to read base config file: {err}")
+            },
+        })?;
+        parse_partial_user_config(Some(path), &src)
+    }
+
+    /// Renders and atomically writes `self` to `path` (creating parent directories
+    /// if needed) after verifying round-trip parsing.
+    pub fn save_atomic(&self, path: &Path) -> Result<(), ConfigError> {
+        let rendered = render_partial_user_config(self)?;
+        atomic_write_file(path, rendered.as_bytes(), USER_CONFIG_FILE_NAME, None, None).map_err(
+            |err| ConfigError::Io {
+                file: Some(path.to_path_buf()),
+                message: format!("failed to write config file: {err}"),
+            },
+        )
+    }
+}
+
+/// Input layer passed to [`merge_user_config_layers`].
+#[derive(Debug, Clone)]
+pub struct ConfigLayerInput<'a> {
+    pub partial: PartialUserConfig,
+    pub kind: LayerKind,
+    pub path: Option<&'a Path>,
+}
+
+/// Parses a single config layer into a [`PartialUserConfig`] without applying
+/// defaults across omitted fields.
+pub fn parse_partial_user_config(
+    file: Option<&Path>,
+    src: &str,
+) -> Result<PartialUserConfig, ConfigError> {
+    let mut partial: PartialUserConfig = from_cotomet_str(file, src)?;
+    partial.normalize_empty_sections();
+    Ok(partial)
+}
+
+/// Renders a [`PartialUserConfig`] to `.ctmt` and verifies that re-parsing it
+/// yields an identical [`PartialUserConfig`].
+pub fn render_partial_user_config(cfg: &PartialUserConfig) -> Result<String, ConfigError> {
+    let mut normalized = cfg.clone();
+    normalized.normalize_empty_sections();
+
+    let out = if normalized == PartialUserConfig::default() {
+        String::new()
+    } else {
+        let mut rendered = cotomet::to_string(&normalized).map_err(|err| ConfigError::Data {
+            file: None,
+            key_path: None,
+            message: err.to_string(),
+        })?;
+        if !rendered.is_empty() && !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+        rendered
+    };
+
+    let reparsed = parse_partial_user_config(None, &out)?;
+    if reparsed != normalized {
+        return Err(ConfigError::Validation {
+            file: None,
+            rule: "round_trip".to_string(),
+            message: "rendered PartialUserConfig did not round-trip identically".to_string(),
+        });
+    }
+    Ok(out)
+}
+
+fn resolve_rule_file_for_layer(layer_path: Option<&Path>, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    match layer_path.and_then(Path::parent) {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(path),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Merges an ordered slice of parsed layers (lowest priority first, highest
+/// priority last), then validates and defaults once, returning the effective
+/// [`UserConfig`] and per-field [`UserConfigProvenance`].
+///
+/// Merge rules:
+/// - Scalar fields (`device_name`, `listen_addr`, each field of `hotkeys`, and
+///   each field of `emergency`): the highest layer that sets the field wins.
+/// - `pointer.speed`: merges per target PC key (ASCII case-insensitive match,
+///   highest layer wins with its key casing).
+/// - `rule_files`: concatenates in layer order (base first, then top),
+///   resolving relative paths against each layer's own directory and
+///   deduplicating while preserving first-seen order.
+pub fn merge_user_config_layers(
+    layers: &[ConfigLayerInput<'_>],
+) -> Result<MergedUserConfig, ConfigError> {
+    let mut device_name: Option<String> = None;
+    let mut device_name_origin = ValueOrigin::Default;
+
+    let mut listen_addr: Option<String> = None;
+    let mut listen_addr_origin = ValueOrigin::Default;
+
+    let default_hotkeys = HotkeyConfig::default();
+    let mut switch_left: Option<Chord> = None;
+    let mut switch_left_origin = ValueOrigin::Default;
+    let mut switch_right: Option<Chord> = None;
+    let mut switch_right_origin = ValueOrigin::Default;
+    let mut switch_up: Option<Chord> = None;
+    let mut switch_up_origin = ValueOrigin::Default;
+    let mut switch_down: Option<Chord> = None;
+    let mut switch_down_origin = ValueOrigin::Default;
+    let mut home: Option<Chord> = None;
+    let mut home_origin = ValueOrigin::Default;
+
+    let default_emergency = EmergencyConfig::default();
+    let mut emergency_key: Option<KeyName> = None;
+    let mut emergency_key_origin = ValueOrigin::Default;
+    let mut emergency_count: Option<u32> = None;
+    let mut emergency_count_origin = ValueOrigin::Default;
+    let mut emergency_window_ms: Option<u64> = None;
+    let mut emergency_window_ms_origin = ValueOrigin::Default;
+
+    let mut speed_map: BTreeMap<String, f64> = BTreeMap::new();
+    let mut speed_origins: BTreeMap<String, ValueOrigin> = BTreeMap::new();
+
+    let mut rule_files: Vec<PathBuf> = Vec::new();
+    let mut seen_rule_files: HashSet<PathBuf> = HashSet::new();
+    let mut rule_files_layers: Vec<ValueOrigin> = Vec::new();
+
+    for layer in layers {
+        let origin = ValueOrigin::from_layer(layer.kind, layer.path);
+        let p = &layer.partial;
+
+        if let Some(name) = &p.device_name {
+            device_name = Some(name.clone());
+            device_name_origin = origin.clone();
+        }
+        if let Some(addr) = &p.listen_addr {
+            listen_addr = Some(addr.clone());
+            listen_addr_origin = origin.clone();
+        }
+        if let Some(hk) = &p.hotkeys {
+            if let Some(c) = &hk.switch_left {
+                switch_left = Some(c.clone());
+                switch_left_origin = origin.clone();
+            }
+            if let Some(c) = &hk.switch_right {
+                switch_right = Some(c.clone());
+                switch_right_origin = origin.clone();
+            }
+            if let Some(c) = &hk.switch_up {
+                switch_up = Some(c.clone());
+                switch_up_origin = origin.clone();
+            }
+            if let Some(c) = &hk.switch_down {
+                switch_down = Some(c.clone());
+                switch_down_origin = origin.clone();
+            }
+            if let Some(c) = &hk.home {
+                home = Some(c.clone());
+                home_origin = origin.clone();
+            }
+        }
+        if let Some(em) = &p.emergency {
+            if let Some(k) = em.key {
+                emergency_key = Some(k);
+                emergency_key_origin = origin.clone();
+            }
+            if let Some(c) = em.count {
+                emergency_count = Some(c);
+                emergency_count_origin = origin.clone();
+            }
+            if let Some(w) = em.window_ms {
+                emergency_window_ms = Some(w);
+                emergency_window_ms_origin = origin.clone();
+            }
+        }
+        if let Some(ptr) = &p.pointer {
+            // Reject case-insensitive duplicates within a single layer.
+            let mut layer_seen_names = HashSet::new();
+            for (pc_name, &factor) in &ptr.speed {
+                let lower = pc_name.to_ascii_lowercase();
+                if !layer_seen_names.insert(lower) {
+                    return Err(ConfigError::Validation {
+                        file: layer.path.map(Path::to_path_buf),
+                        rule: "pointer.speed".to_string(),
+                        message: format!(
+                            "duplicate target PC `{pc_name}` (case-insensitive) in pointer.speed"
+                        ),
+                    });
+                }
+                let existing_keys: Vec<String> = speed_map
+                    .keys()
+                    .filter(|k| k.eq_ignore_ascii_case(pc_name))
+                    .cloned()
+                    .collect();
+                for old_k in existing_keys {
+                    speed_map.remove(&old_k);
+                    speed_origins.remove(&old_k);
+                }
+                speed_map.insert(pc_name.clone(), factor);
+                speed_origins.insert(pc_name.clone(), origin.clone());
+            }
+        }
+        if let Some(files) = &p.rule_files {
+            let mut contributed = false;
+            for path in files {
+                if path.as_os_str().is_empty() {
+                    return Err(ConfigError::Validation {
+                        file: layer.path.map(Path::to_path_buf),
+                        rule: "rule_files".to_string(),
+                        message: "rule file path must not be empty".to_string(),
+                    });
+                }
+                let resolved = resolve_rule_file_for_layer(layer.path, path);
+                if seen_rule_files.insert(resolved.clone()) {
+                    rule_files.push(resolved);
+                    contributed = true;
+                }
+            }
+            if contributed {
+                rule_files_layers.push(origin);
+            }
+        }
+    }
+
+    let config = UserConfig {
+        device_name,
+        listen_addr,
+        hotkeys: HotkeyConfig {
+            switch_left: switch_left.unwrap_or(default_hotkeys.switch_left),
+            switch_right: switch_right.unwrap_or(default_hotkeys.switch_right),
+            switch_up,
+            switch_down,
+            home: home.unwrap_or(default_hotkeys.home),
+        },
+        emergency: EmergencyConfig {
+            key: emergency_key.unwrap_or(default_emergency.key),
+            count: emergency_count.unwrap_or(default_emergency.count),
+            window_ms: emergency_window_ms.unwrap_or(default_emergency.window_ms),
+        },
+        pointer: PointerConfig { speed: speed_map },
+        rule_files,
+    };
+
+    let provenance = UserConfigProvenance {
+        device_name: device_name_origin,
+        listen_addr: listen_addr_origin,
+        hotkeys: HotkeyProvenance {
+            switch_left: switch_left_origin,
+            switch_right: switch_right_origin,
+            switch_up: switch_up_origin,
+            switch_down: switch_down_origin,
+            home: home_origin,
+        },
+        emergency: EmergencyProvenance {
+            key: emergency_key_origin,
+            count: emergency_count_origin,
+            window_ms: emergency_window_ms_origin,
+        },
+        pointer_speed: speed_origins,
+        rule_files_layers,
+    };
+
+    validate_merged_user_config(&config, &provenance)?;
+    Ok(MergedUserConfig { config, provenance })
+}
+
+/// Loads zero or more required base config files in order followed by an
+/// optional writable top `config.ctmt` file, merges them, and validates once.
+pub fn load_layered_user_config(
+    base_paths: &[PathBuf],
+    top_path: Option<&Path>,
+) -> Result<MergedUserConfig, ConfigError> {
+    let mut loaded: Vec<(PartialUserConfig, LayerKind, Option<&Path>)> =
+        Vec::with_capacity(base_paths.len() + 1);
+    for base in base_paths {
+        let partial = PartialUserConfig::load_required(base)?;
+        loaded.push((partial, LayerKind::Base, Some(base.as_path())));
+    }
+    if let Some(top) = top_path
+        && let Some(partial) = PartialUserConfig::load_optional(top)?
+    {
+        loaded.push((partial, LayerKind::Top, Some(top)));
+    }
+    let inputs: Vec<ConfigLayerInput<'_>> = loaded
+        .iter()
+        .map(|(partial, kind, path)| ConfigLayerInput {
+            partial: partial.clone(),
+            kind: *kind,
+            path: *path,
+        })
+        .collect();
+    merge_user_config_layers(&inputs)
+}
+
 /// Validates and renders `cfg` to `.ctmt`, verifying that parsing the rendered
 /// output produces an identical [`UserConfig`].
 pub fn render_user_config(cfg: &UserConfig) -> Result<String, ConfigError> {
@@ -391,23 +961,45 @@ pub fn parse_user_config(file: Option<&Path>, src: &str) -> Result<UserConfig, C
     Ok(cfg)
 }
 
+fn validate_merged_user_config(
+    cfg: &UserConfig,
+    provenance: &UserConfigProvenance,
+) -> Result<(), ConfigError> {
+    validate_user_config_inner(None, Some(provenance), cfg)
+}
+
 fn validate_user_config(file: Option<&Path>, cfg: &UserConfig) -> Result<(), ConfigError> {
-    let err = |rule: &str, message: String| ConfigError::Validation {
-        file: file.map(Path::to_path_buf),
-        rule: rule.to_string(),
-        message,
-    };
+    validate_user_config_inner(file, None, cfg)
+}
+
+fn validate_user_config_inner(
+    fallback_file: Option<&Path>,
+    provenance: Option<&UserConfigProvenance>,
+    cfg: &UserConfig,
+) -> Result<(), ConfigError> {
+    let err_at =
+        |origin: Option<&ValueOrigin>, rule: &str, message: String| ConfigError::Validation {
+            file: origin
+                .and_then(ValueOrigin::file_path)
+                .or(fallback_file)
+                .map(Path::to_path_buf),
+            rule: rule.to_string(),
+            message,
+        };
 
     if let Some(name) = &cfg.device_name {
+        let origin = provenance.map(|p| &p.device_name);
         let trimmed = name.trim();
         if trimmed.is_empty() {
-            return Err(err(
+            return Err(err_at(
+                origin,
                 "device_name",
                 "device_name must not be empty".to_string(),
             ));
         }
         if name.bytes().any(|b| b < 0x20 || b == 0x7F) || "name=".len() + name.len() > 255 {
-            return Err(err(
+            return Err(err_at(
+                origin,
                 "device_name",
                 format!("invalid device_name `{name}` for mDNS advertisement"),
             ));
@@ -417,20 +1009,30 @@ fn validate_user_config(file: Option<&Path>, cfg: &UserConfig) -> Result<(), Con
     if let Some(addr) = &cfg.listen_addr
         && addr.parse::<SocketAddr>().is_err()
     {
-        return Err(err(
+        return Err(err_at(
+            provenance.map(|p| &p.listen_addr),
             "listen_addr",
             format!("invalid socket address `{addr}`"),
         ));
     }
 
-    for (field, opt_chord) in [
-        ("hotkeys.switch_up", &cfg.hotkeys.switch_up),
-        ("hotkeys.switch_down", &cfg.hotkeys.switch_down),
+    for (field, opt_chord, origin) in [
+        (
+            "hotkeys.switch_up",
+            &cfg.hotkeys.switch_up,
+            provenance.map(|p| &p.hotkeys.switch_up),
+        ),
+        (
+            "hotkeys.switch_down",
+            &cfg.hotkeys.switch_down,
+            provenance.map(|p| &p.hotkeys.switch_down),
+        ),
     ] {
         if let Some(chord) = opt_chord
             && chord.0.is_empty()
         {
-            return Err(err(
+            return Err(err_at(
+                origin,
                 field,
                 "optional hotkey chord must contain at least one key (omit to disable)".to_string(),
             ));
@@ -438,7 +1040,8 @@ fn validate_user_config(file: Option<&Path>, cfg: &UserConfig) -> Result<(), Con
     }
 
     if cfg.emergency.count == 0 || cfg.emergency.count > MAX_EMERGENCY_COUNT {
-        return Err(err(
+        return Err(err_at(
+            provenance.map(|p| &p.emergency.count),
             "emergency.count",
             format!(
                 "emergency.count must be between 1 and {MAX_EMERGENCY_COUNT} (got {})",
@@ -447,7 +1050,8 @@ fn validate_user_config(file: Option<&Path>, cfg: &UserConfig) -> Result<(), Con
         ));
     }
     if cfg.emergency.window_ms == 0 || cfg.emergency.window_ms > 10_000 {
-        return Err(err(
+        return Err(err_at(
+            provenance.map(|p| &p.emergency.window_ms),
             "emergency.window_ms",
             format!(
                 "emergency.window_ms must be between 1 and 10000 ms (got {})",
@@ -458,7 +1062,8 @@ fn validate_user_config(file: Option<&Path>, cfg: &UserConfig) -> Result<(), Con
 
     for path in &cfg.rule_files {
         if path.as_os_str().is_empty() {
-            return Err(err(
+            return Err(err_at(
+                provenance.and_then(|p| p.rule_files_layers.first()),
                 "rule_files",
                 "rule file path must not be empty".to_string(),
             ));
@@ -467,15 +1072,18 @@ fn validate_user_config(file: Option<&Path>, cfg: &UserConfig) -> Result<(), Con
 
     let mut seen_speed_names = HashSet::new();
     for (pc_name, &factor) in &cfg.pointer.speed {
+        let origin = provenance.map(|p| p.pointer_speed_origin(pc_name));
         let trimmed = pc_name.trim();
         if trimmed.is_empty() {
-            return Err(err(
+            return Err(err_at(
+                origin,
                 "pointer.speed",
                 "target PC name in pointer.speed must not be empty".to_string(),
             ));
         }
         if trimmed != pc_name {
-            return Err(err(
+            return Err(err_at(
+                origin,
                 "pointer.speed",
                 format!(
                     "target PC name `{pc_name}` in pointer.speed must not have leading or trailing whitespace"
@@ -483,13 +1091,15 @@ fn validate_user_config(file: Option<&Path>, cfg: &UserConfig) -> Result<(), Con
             ));
         }
         if !seen_speed_names.insert(pc_name.to_ascii_lowercase()) {
-            return Err(err(
+            return Err(err_at(
+                origin,
                 "pointer.speed",
                 format!("duplicate target PC `{pc_name}` (case-insensitive) in pointer.speed"),
             ));
         }
         if let Err(msg) = validate_pointer_speed_factor(factor) {
-            return Err(err(
+            return Err(err_at(
+                origin,
                 "pointer.speed",
                 format!("invalid factor for `{pc_name}`: {msg}"),
             ));
@@ -729,5 +1339,393 @@ pointer: (
         assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before_invalid);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layered_merge_rules_scalars_maps_hotkeys_emergency_and_rule_files() {
+        let base1_path = PathBuf::from("/nix/store/aaa-base1.ctmt");
+        let base2_path = PathBuf::from("/nix/store/bbb-base2.ctmt");
+        let top_path = PathBuf::from("/home/u/.config/omniput/config.ctmt");
+
+        let base1 = parse_partial_user_config(
+            Some(&base1_path),
+            r#"
+device_name: "base1-name"
+listen_addr: "0.0.0.0:24950"
+hotkeys: (
+  switch_left: (LeftCtrl, LeftAlt, Left)
+  switch_up: (LeftMeta, LeftAlt, Up)
+)
+emergency: (
+  key: F12
+  count: 5
+)
+pointer: (
+  speed: (
+    windows: 1.2
+    laptop: 0.8
+  )
+)
+rule_files: ("rules/shared.ctmt", "/etc/omniput/base1.ctmt")
+"#,
+        )
+        .unwrap();
+
+        let base2 = parse_partial_user_config(
+            Some(&base2_path),
+            r#"
+device_name: "base2-name"
+hotkeys: (
+  switch_right: (LeftCtrl, LeftAlt, Right)
+)
+emergency: (
+  window_ms: 900
+)
+pointer: (
+  speed: (
+    Windows: 1.35
+    mac: 1.1
+  )
+)
+rule_files: ("/etc/omniput/base1.ctmt", "rules/base2.ctmt")
+"#,
+        )
+        .unwrap();
+
+        let top = parse_partial_user_config(
+            Some(&top_path),
+            r#"
+hotkeys: (
+  home: (LeftCtrl, Home)
+)
+emergency: (
+  count: 2
+)
+pointer: (
+  speed: (
+    windows: 1.5
+  )
+)
+rule_files: ("/nix/store/rules/shared.ctmt", "rules/local.ctmt")
+"#,
+        )
+        .unwrap();
+
+        let merged = merge_user_config_layers(&[
+            ConfigLayerInput {
+                partial: base1,
+                kind: LayerKind::Base,
+                path: Some(&base1_path),
+            },
+            ConfigLayerInput {
+                partial: base2,
+                kind: LayerKind::Base,
+                path: Some(&base2_path),
+            },
+            ConfigLayerInput {
+                partial: top,
+                kind: LayerKind::Top,
+                path: Some(&top_path),
+            },
+        ])
+        .unwrap();
+
+        let c = &merged.config;
+        let p = &merged.provenance;
+
+        // Scalars: highest layer wins.
+        assert_eq!(c.device_name.as_deref(), Some("base2-name"));
+        assert_eq!(p.device_name, ValueOrigin::Base(base2_path.clone()));
+        assert_eq!(c.listen_addr.as_deref(), Some("0.0.0.0:24950"));
+        assert_eq!(p.listen_addr, ValueOrigin::Base(base1_path.clone()));
+
+        // Hotkeys: each chord field merges independently.
+        assert_eq!(
+            c.hotkeys.switch_left.0,
+            vec![
+                KeyName(KeyCode::LEFT_CTRL),
+                KeyName(KeyCode::LEFT_ALT),
+                KeyName(KeyCode::LEFT)
+            ]
+        );
+        assert_eq!(p.hotkeys.switch_left, ValueOrigin::Base(base1_path.clone()));
+        assert_eq!(
+            c.hotkeys.switch_right.0,
+            vec![
+                KeyName(KeyCode::LEFT_CTRL),
+                KeyName(KeyCode::LEFT_ALT),
+                KeyName(KeyCode::RIGHT)
+            ]
+        );
+        assert_eq!(
+            p.hotkeys.switch_right,
+            ValueOrigin::Base(base2_path.clone())
+        );
+        assert!(c.hotkeys.switch_up.is_some());
+        assert_eq!(p.hotkeys.switch_up, ValueOrigin::Base(base1_path.clone()));
+        assert!(c.hotkeys.switch_down.is_none());
+        assert_eq!(p.hotkeys.switch_down, ValueOrigin::Default);
+        assert_eq!(
+            c.hotkeys.home.0,
+            vec![KeyName(KeyCode::LEFT_CTRL), KeyName(KeyCode::HOME)]
+        );
+        assert_eq!(p.hotkeys.home, ValueOrigin::Top(Some(top_path.clone())));
+
+        // Emergency: each field merges independently.
+        assert_eq!(c.emergency.key, KeyName(KeyCode::F12));
+        assert_eq!(p.emergency.key, ValueOrigin::Base(base1_path.clone()));
+        assert_eq!(c.emergency.count, 2);
+        assert_eq!(p.emergency.count, ValueOrigin::Top(Some(top_path.clone())));
+        assert_eq!(c.emergency.window_ms, 900);
+        assert_eq!(p.emergency.window_ms, ValueOrigin::Base(base2_path.clone()));
+
+        // Pointer speed: per-key merge (case-insensitive override uses top's key casing).
+        assert_eq!(c.pointer.speed.get("windows"), Some(&1.5));
+        assert!(!c.pointer.speed.contains_key("Windows"));
+        assert_eq!(c.pointer.speed.get("laptop"), Some(&0.8));
+        assert_eq!(c.pointer.speed.get("mac"), Some(&1.1));
+        assert_eq!(
+            p.pointer_speed_origin("windows"),
+            &ValueOrigin::Top(Some(top_path.clone()))
+        );
+        assert_eq!(
+            p.pointer_speed_origin("laptop"),
+            &ValueOrigin::Base(base1_path.clone())
+        );
+        assert_eq!(
+            p.pointer_speed_origin("mac"),
+            &ValueOrigin::Base(base2_path.clone())
+        );
+        assert_eq!(p.pointer_speed_origin("unlisted"), &ValueOrigin::Default);
+
+        // Rule files: base first, resolved per layer, deduplicated preserving first occurrence.
+        assert_eq!(
+            c.rule_files,
+            vec![
+                PathBuf::from("/nix/store/rules/shared.ctmt"),
+                PathBuf::from("/etc/omniput/base1.ctmt"),
+                PathBuf::from("/nix/store/rules/base2.ctmt"),
+                PathBuf::from("/home/u/.config/omniput/rules/local.ctmt"),
+            ]
+        );
+        assert_eq!(
+            p.rule_files_layers,
+            vec![
+                ValueOrigin::Base(base1_path),
+                ValueOrigin::Base(base2_path),
+                ValueOrigin::Top(Some(top_path)),
+            ]
+        );
+    }
+
+    #[test]
+    fn unset_vs_set_to_default_is_distinguished_across_layers() {
+        let base_path = PathBuf::from("/nix/store/base.ctmt");
+        let top_path = PathBuf::from("/home/u/.config/omniput/config.ctmt");
+
+        let base = parse_partial_user_config(
+            Some(&base_path),
+            r#"
+hotkeys: (
+  switch_left: (LeftCtrl, Left)
+  home: (LeftCtrl, Home)
+)
+emergency: (
+  key: F12
+  count: 5
+  window_ms: 900
+)
+pointer: (
+  speed: (
+    windows: 1.4
+    laptop: 0.8
+  )
+)
+"#,
+        )
+        .unwrap();
+
+        // Top layer explicitly sets `switch_left`, `emergency.count`, and `pointer.speed.windows`
+        // to their built-in default values, while leaving other fields unset.
+        let top = parse_partial_user_config(
+            Some(&top_path),
+            r#"
+hotkeys: (
+  switch_left: (LeftMeta, LeftAlt, Left)
+)
+emergency: (
+  count: 3
+)
+pointer: (
+  speed: (
+    windows: 1.0
+  )
+)
+"#,
+        )
+        .unwrap();
+
+        let merged = merge_user_config_layers(&[
+            ConfigLayerInput {
+                partial: base,
+                kind: LayerKind::Base,
+                path: Some(&base_path),
+            },
+            ConfigLayerInput {
+                partial: top.clone(),
+                kind: LayerKind::Top,
+                path: Some(&top_path),
+            },
+        ])
+        .unwrap();
+
+        // Top's explicit default values MUST win over base's non-default values.
+        assert_eq!(
+            merged.config.hotkeys.switch_left,
+            HotkeyConfig::default().switch_left
+        );
+        assert_eq!(
+            merged.provenance.hotkeys.switch_left,
+            ValueOrigin::Top(Some(top_path.clone()))
+        );
+        assert_eq!(merged.config.emergency.count, 3);
+        assert_eq!(
+            merged.provenance.emergency.count,
+            ValueOrigin::Top(Some(top_path.clone()))
+        );
+        assert_eq!(merged.config.pointer.speed_for("windows"), Some(1.0));
+        assert_eq!(
+            merged.provenance.pointer_speed_origin("windows"),
+            &ValueOrigin::Top(Some(top_path))
+        );
+
+        // Unset fields in top MUST still inherit from base.
+        assert_eq!(
+            merged.config.hotkeys.home.0,
+            vec![KeyName(KeyCode::LEFT_CTRL), KeyName(KeyCode::HOME)]
+        );
+        assert_eq!(
+            merged.provenance.hotkeys.home,
+            ValueOrigin::Base(base_path.clone())
+        );
+        assert_eq!(merged.config.emergency.key, KeyName(KeyCode::F12));
+        assert_eq!(
+            merged.provenance.emergency.key,
+            ValueOrigin::Base(base_path.clone())
+        );
+        assert_eq!(merged.config.emergency.window_ms, 900);
+        assert_eq!(
+            merged.provenance.emergency.window_ms,
+            ValueOrigin::Base(base_path.clone())
+        );
+        assert_eq!(merged.config.pointer.speed_for("laptop"), Some(0.8));
+        assert_eq!(
+            merged.provenance.pointer_speed_origin("laptop"),
+            &ValueOrigin::Base(base_path)
+        );
+
+        // Rendering the top partial layer preserves its explicit defaults.
+        let rendered_top = render_partial_user_config(&top).unwrap();
+        let reparsed_top = parse_partial_user_config(None, &rendered_top).unwrap();
+        assert_eq!(reparsed_top, top);
+    }
+
+    #[test]
+    fn load_layered_user_config_errors_on_missing_base_allows_missing_top() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "omniput-layered-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let missing_base = dir.join("missing-base.ctmt");
+        let missing_top = dir.join("missing-top.ctmt");
+        let err = load_layered_user_config(std::slice::from_ref(&missing_base), Some(&missing_top))
+            .unwrap_err();
+        assert_eq!(err.file_path(), Some(missing_base.as_path()));
+        assert!(err.to_string().contains("missing-base.ctmt"), "{err}");
+
+        let valid_base = dir.join("base.ctmt");
+        fs::write(&valid_base, "pointer: (speed: (windows: 1.4))\n").unwrap();
+        let merged =
+            load_layered_user_config(std::slice::from_ref(&valid_base), Some(&missing_top))
+                .unwrap();
+        assert_eq!(merged.config.pointer.speed_for("windows"), Some(1.4));
+        assert_eq!(
+            merged.provenance.pointer_speed_origin("windows"),
+            &ValueOrigin::Base(valid_base)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_home_manager_rendered_cotomet_samples() {
+        // Exact output rendered by `nix/modules/home-manager.nix` when all sections are populated,
+        // including quoted PC names (with spaces/hyphens), multi-key and 1-key chords,
+        // emergency settings, rule_files (1 item and multiple items), and leading `//` comment.
+        let hm_full = concat!(
+            "// Generated by the omniput home-manager module. Read-only base layer.\n",
+            "hotkeys: (\n",
+            "  home: (LeftMeta, LeftAlt, Home)\n",
+            "  switch_down: (LeftMeta, LeftAlt, Down)\n",
+            "  switch_left: (LeftMeta, LeftAlt, Left)\n",
+            "  switch_right: (LeftMeta, LeftAlt, Right)\n",
+            "  switch_up: (F13)\n",
+            ")\n",
+            "emergency: (\n",
+            "  key: Esc\n",
+            "  count: 3\n",
+            "  window_ms: 600\n",
+            ")\n",
+            "pointer: (\n",
+            "  speed: (\n",
+            "    \"my pc\": 0.8\n",
+            "    \"win-2\": 2\n",
+            "    \"windows\": 1.4\n",
+            "  )\n",
+            ")\n",
+            "rule_files: (\"/nix/store/00000000000000000000000000000000-rules-a.ctmt\", \"/nix/store/11111111111111111111111111111111-rules-b.ctmt\")\n",
+        );
+
+        let partial = parse_partial_user_config(None, hm_full)
+            .expect("full home-manager output must parse as PartialUserConfig");
+        let full = parse_user_config(None, hm_full)
+            .expect("full home-manager output must parse as UserConfig");
+        assert_eq!(full.pointer.speed_for("windows"), Some(1.4));
+        assert_eq!(full.pointer.speed_for("my pc"), Some(0.8));
+        assert_eq!(full.pointer.speed_for("win-2"), Some(2.0));
+        assert_eq!(
+            full.hotkeys.switch_up.as_ref().map(|c| &c.0),
+            Some(&vec![KeyName(KeyCode::F13)])
+        );
+        assert_eq!(full.rule_files.len(), 2);
+        assert_eq!(
+            partial.pointer.as_ref().unwrap().speed.get("windows"),
+            Some(&1.4)
+        );
+
+        // Single-entry `rule_files` rendered by `home-manager.nix`.
+        let hm_single_rule = concat!(
+            "// Generated by the omniput home-manager module. Read-only base layer.\n",
+            "rule_files: (\"/nix/store/00000000000000000000000000000000-rules-a.ctmt\")\n",
+        );
+        let single_rule_cfg = parse_user_config(None, hm_single_rule)
+            .expect("single-item rule_files from home-manager must parse");
+        assert_eq!(
+            single_rule_cfg.rule_files,
+            vec![PathBuf::from(
+                "/nix/store/00000000000000000000000000000000-rules-a.ctmt"
+            )]
+        );
+
+        // Minimal output (only the leading comment when all settings are null/empty).
+        let hm_empty = "// Generated by the omniput home-manager module. Read-only base layer.\n";
+        let empty_partial = parse_partial_user_config(None, hm_empty)
+            .expect("comment-only home-manager output must parse");
+        assert_eq!(empty_partial, PartialUserConfig::default());
     }
 }

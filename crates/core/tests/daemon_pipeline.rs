@@ -21,8 +21,8 @@ use omniput_core::{CoreDaemon, DaemonConfig};
 use omniput_ipc::{IpcClient, IpcEndpoint, IpcSubscription};
 use omniput_net::{NetConfig, TimingConfig};
 use omniput_proto::ipc_wire::ipc::{
-    AccelVerdict, AcceptPairingRequest, ConfigLoadState, FocusKind, FocusReturnReason,
-    GetStatusRequest, GoPeerRequest, LayoutRelation, PointerFactorSource, RemovePeerRequest,
+    AccelVerdict, AcceptPairingRequest, ConfigLoadState, ConfigValueSource, FocusKind,
+    FocusReturnReason, GetStatusRequest, GoPeerRequest, LayoutRelation, RemovePeerRequest,
     RespondPairingRequest, SetLayoutRequest, StartPairingRequest, client_message, daemon_response,
     ipc_event,
 };
@@ -128,6 +128,29 @@ impl FakeScreen {
         *self.active_edge.lock().unwrap() = None;
         *self.retrigger_guard.lock().unwrap() =
             Some((edge, Instant::now() + self.cooldown, latched));
+    }
+
+    fn place_on_edge(&self, edge: Edge) {
+        *self.active_edge.lock().unwrap() = Some(edge);
+        *self.retrigger_guard.lock().unwrap() =
+            Some((Some(edge), Instant::now() + self.cooldown, true));
+    }
+
+    fn wait_retrigger_cooldown(&self) {
+        loop {
+            let dl = {
+                let guard = self.retrigger_guard.lock().unwrap();
+                match *guard {
+                    Some((_, dl, _)) => dl,
+                    None => return,
+                }
+            };
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return;
+            }
+            thread::sleep(rem);
+        }
     }
 
     fn eval_cursor_move(&self, x: i32, y: i32, cap: &FakeCaptureState) {
@@ -397,10 +420,23 @@ impl EdgeMonitor for FakeCaptureBackend {
         match state {
             ControlledState::Controlled { entry_edge } => {
                 self.shared.controlled.store(true, Ordering::Release);
+                self.shared
+                    .idle_queue
+                    .lock()
+                    .unwrap()
+                    .retain(|ev| !matches!(ev, IdleEvent::EdgeHit(_)));
                 self.screen.arm_guard(entry_edge, false);
             }
             ControlledState::Local => {
                 self.shared.controlled.store(false, Ordering::Release);
+                self.shared.idle_queue.lock().unwrap().retain(|ev| {
+                    !matches!(
+                        ev,
+                        IdleEvent::EdgeHit(_)
+                            | IdleEvent::LocalTakeover
+                            | IdleEvent::CannotInject(_)
+                    )
+                });
                 let cur_edge = *self.screen.active_edge.lock().unwrap();
                 if let Some(edge) = cur_edge {
                     self.screen.arm_guard(Some(edge), true);
@@ -551,7 +587,7 @@ impl EmitBackend for FakeEmitBackend {
                 centered: false,
             });
         if !self.cap.is_grabbed() {
-            self.screen.eval_cursor_move(x, y, &self.cap);
+            self.screen.place_on_edge(edge);
         }
         if let Some(tap) = &self.measure_tap
             && tap.is_active()
@@ -590,7 +626,10 @@ impl EmitBackend for FakeEmitBackend {
             {
                 tap.push_position(nx, ny);
             }
-            if !self.cap.is_grabbed() {
+            if !self.cap.is_grabbed()
+                && self.shared.controlled.load(Ordering::Acquire)
+                && self.cap.is_controlled()
+            {
                 self.screen.eval_cursor_move(nx, ny, &self.cap);
             }
         }
@@ -737,7 +776,7 @@ fn fast_timing() -> TimingConfig {
         reliable_retransmit_interval: Duration::from_millis(15),
         held_snapshot_interval: Duration::from_millis(80),
         keepalive_interval: Duration::from_millis(70),
-        liveness_timeout: Duration::from_millis(320),
+        liveness_timeout: omniput_net::DEFAULT_LIVENESS_TIMEOUT,
     }
 }
 
@@ -763,8 +802,12 @@ fn test_daemon_config(dir: &TempDir, name: &str) -> DaemonConfig {
     let cfg_path = dir.0.join(format!("{name}.config.ctmt"));
     DaemonConfig {
         device_name: name.to_string(),
+        name_overridden: false,
+        listen_overridden: false,
         net,
         user_config: Default::default(),
+        user_config_provenance: Default::default(),
+        base_config_paths: Vec::new(),
         config_path: Some(cfg_path),
         state_path: dir.0.join(format!("{name}.state.ctmt")),
         trust_path: dir.0.join(format!("{name}.trust.ctmt")),
@@ -773,6 +816,7 @@ fn test_daemon_config(dir: &TempDir, name: &str) -> DaemonConfig {
         max_grab: None,
         idle_dispatch_step: Duration::from_millis(15),
         grab_dispatch_step: Duration::from_millis(15),
+        logger: Default::default(),
     }
 }
 
@@ -1338,8 +1382,12 @@ fn graceful_disconnect_and_liveness_loss_release_both_sides() {
     // Part 3: Silent packet black-hole (liveness loss) releases grab on source AND release_all on target.
     {
         let dir = TempDir::new("liveness-blackhole");
-        let (mut daemon_a, cap_a, _) = spawn_test_daemon(test_daemon_config(&dir, "laptop"));
-        let (mut daemon_b, _, emit_b) = spawn_test_daemon(test_daemon_config(&dir, "desktop"));
+        let mut cfg_a = test_daemon_config(&dir, "laptop");
+        cfg_a.net.timing.liveness_timeout = Duration::from_millis(320);
+        let mut cfg_b = test_daemon_config(&dir, "desktop");
+        cfg_b.net.timing.liveness_timeout = Duration::from_millis(320);
+        let (mut daemon_a, cap_a, _) = spawn_test_daemon(cfg_a);
+        let (mut daemon_b, _, emit_b) = spawn_test_daemon(cfg_b);
 
         let relay_a = UdpSocket::bind("127.0.0.1:0").unwrap();
         let relay_b = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1442,8 +1490,12 @@ fn delayed_asymmetric_ipc_pairing_and_status_and_remove() {
         } else {
             "ipc-pair-resp-first"
         });
-        let (mut daemon_a, _, _) = spawn_test_daemon(test_daemon_config(&dir, "laptop"));
-        let (mut daemon_b, _, _) = spawn_test_daemon(test_daemon_config(&dir, "desktop"));
+        let mut cfg_a = test_daemon_config(&dir, "laptop");
+        cfg_a.net.timing.liveness_timeout = Duration::from_millis(320);
+        let mut cfg_b = test_daemon_config(&dir, "desktop");
+        cfg_b.net.timing.liveness_timeout = Duration::from_millis(320);
+        let (mut daemon_a, _, _) = spawn_test_daemon(cfg_a);
+        let (mut daemon_b, _, _) = spawn_test_daemon(cfg_b);
 
         // Delay > liveness_timeout (320ms) between confirmations on both sides.
         pair_daemons_via_ipc(
@@ -1768,6 +1820,13 @@ fn p6c_three_pc_edge_handoff_forward_and_back_preserves_ratios() {
     }));
     cap_a.wait_grabbed(true, Duration::from_secs(2));
     cap_b.wait_controlled(true, Duration::from_secs(2));
+    wait_ipc_event(&sub_a, Duration::from_secs(2), |e| {
+        matches!(
+            e,
+            ipc_event::Kind::FocusChanged(fc)
+                if fc.focus.as_ref().is_some_and(|f| f.peer_name == "pc-b")
+        )
+    });
     let b_entry = screen_b.wait_placement_count(1, Duration::from_secs(2));
     assert_eq!(b_entry.edge, Edge::Left);
     assert!((b_entry.position - 0.4).abs() < 1e-6);
@@ -1778,7 +1837,7 @@ fn p6c_three_pc_edge_handoff_forward_and_back_preserves_ratios() {
         |e| *e == Event::PointerMotion { dx: 100, dy: 0 },
         Duration::from_secs(2),
     );
-    thread::sleep(Duration::from_millis(150));
+    screen_b.wait_retrigger_cooldown();
     let b_mid_y = (0.5 * 1439.0f64).round() as i32;
     let cur_b_y = screen_b.cursor().1;
     cap_a.push_raw(Event::PointerMotion {
@@ -1827,7 +1886,7 @@ fn p6c_three_pc_edge_handoff_forward_and_back_preserves_ratios() {
         |e| *e == Event::PointerMotion { dx: 80, dy: 0 },
         Duration::from_secs(2),
     );
-    thread::sleep(Duration::from_millis(150));
+    screen_c.wait_retrigger_cooldown();
     let c_quarter_y = (0.25 * 719.0f64).round() as i32;
     let cur_c_y = screen_c.cursor().1;
     cap_a.push_raw(Event::PointerMotion {
@@ -1856,7 +1915,7 @@ fn p6c_three_pc_edge_handoff_forward_and_back_preserves_ratios() {
         |e| *e == Event::PointerMotion { dx: -80, dy: 0 },
         Duration::from_secs(2),
     );
-    thread::sleep(Duration::from_millis(150));
+    screen_b.wait_retrigger_cooldown();
     let b_80_y = (0.8 * 1439.0f64).round() as i32;
     let cur_b_y2 = screen_b.cursor().1;
     cap_a.push_raw(Event::PointerMotion {
@@ -2819,12 +2878,12 @@ fn p7b1_per_target_pointer_speed_remainder_carry_wheel_and_target_switch() {
     assert!((peer_a.pointer_speed_factor - 1.5).abs() < 1e-9);
     assert_eq!(
         peer_a.pointer_speed_source,
-        PointerFactorSource::Config as i32
+        ConfigValueSource::Config as i32
     );
     assert!((peer_b.pointer_speed_factor - 1.0).abs() < 1e-9);
     assert_eq!(
         peer_b.pointer_speed_source,
-        PointerFactorSource::Default as i32
+        ConfigValueSource::Default as i32
     );
 
     // Focus target_a (1.5x): 10 moves of (1, -1) -> total (15, -15); wheel is untouched.
@@ -2946,7 +3005,7 @@ fn p7b1_pointer_speed_runtime_override_reset_and_cleared_by_config_change() {
         .set_pointer_speed("winbox", Some(2.0), false)
         .unwrap();
     assert!((speed_resp.effective_factor - 2.0).abs() < 1e-9);
-    assert_eq!(speed_resp.source, PointerFactorSource::Runtime as i32);
+    assert_eq!(speed_resp.source, ConfigValueSource::Runtime as i32);
     assert!(!speed_resp.saved);
 
     let before = emit_win.emitted.lock().unwrap().len();
@@ -2976,15 +3035,9 @@ fn p7b1_pointer_speed_runtime_override_reset_and_cleared_by_config_change() {
     let win1 = st1.peers.iter().find(|p| p.name == "winbox").unwrap();
     let lin1 = st1.peers.iter().find(|p| p.name == "linuxbox").unwrap();
     assert!((win1.pointer_speed_factor - 2.0).abs() < 1e-9);
-    assert_eq!(
-        win1.pointer_speed_source,
-        PointerFactorSource::Runtime as i32
-    );
+    assert_eq!(win1.pointer_speed_source, ConfigValueSource::Runtime as i32);
     assert!((lin1.pointer_speed_factor - 0.9).abs() < 1e-9);
-    assert_eq!(
-        lin1.pointer_speed_source,
-        PointerFactorSource::Config as i32
-    );
+    assert_eq!(lin1.pointer_speed_source, ConfigValueSource::Config as i32);
 
     // Edit config changing winbox's factor to 1.6 -> winbox runtime override MUST be cleared!
     fs::write(
@@ -3000,19 +3053,16 @@ fn p7b1_pointer_speed_runtime_override_reset_and_cleared_by_config_change() {
     let st2 = client.status().unwrap();
     let win2 = st2.peers.iter().find(|p| p.name == "winbox").unwrap();
     assert!((win2.pointer_speed_factor - 1.6).abs() < 1e-9);
-    assert_eq!(
-        win2.pointer_speed_source,
-        PointerFactorSource::Config as i32
-    );
+    assert_eq!(win2.pointer_speed_source, ConfigValueSource::Config as i32);
 
     // Explicit `pointer speed <pc> reset` drops a runtime override back to config (1.6).
     let set2 = client
         .set_pointer_speed("winbox", Some(2.5), false)
         .unwrap();
-    assert_eq!(set2.source, PointerFactorSource::Runtime as i32);
+    assert_eq!(set2.source, ConfigValueSource::Runtime as i32);
     let reset = client.set_pointer_speed("winbox", None, false).unwrap();
     assert!((reset.effective_factor - 1.6).abs() < 1e-9);
-    assert_eq!(reset.source, PointerFactorSource::Config as i32);
+    assert_eq!(reset.source, ConfigValueSource::Config as i32);
 
     daemon_ctrl.shutdown();
     daemon_win.shutdown();
@@ -3251,7 +3301,7 @@ fn p7b1_pointer_speed_save_creates_dir_updates_resets_by_fingerprint_and_watcher
     let rt_resp = client
         .set_pointer_speed("winbox", Some(2.0), false)
         .unwrap();
-    assert_eq!(rt_resp.source, PointerFactorSource::Runtime as i32);
+    assert_eq!(rt_resp.source, ConfigValueSource::Runtime as i32);
     assert!(!rt_resp.saved);
     assert!(!cfg_path.exists());
 
@@ -3263,7 +3313,7 @@ fn p7b1_pointer_speed_save_creates_dir_updates_resets_by_fingerprint_and_watcher
     assert_eq!(save_resp.saved_path, cfg_path.display().to_string());
     assert_eq!(save_resp.peer_name, "winbox");
     assert!((save_resp.effective_factor - 1.75).abs() < 1e-9);
-    assert_eq!(save_resp.source, PointerFactorSource::Config as i32);
+    assert_eq!(save_resp.source, ConfigValueSource::Config as i32);
     assert!(save_resp.has_config_factor);
     assert!((save_resp.config_factor - 1.75).abs() < 1e-9);
     assert!(cfg_path.exists());
@@ -3292,7 +3342,7 @@ fn p7b1_pointer_speed_save_creates_dir_updates_resets_by_fingerprint_and_watcher
     assert!((win_st1.pointer_speed_factor - 1.75).abs() < 1e-9);
     assert_eq!(
         win_st1.pointer_speed_source,
-        PointerFactorSource::Config as i32
+        ConfigValueSource::Config as i32
     );
 
     client.go_peer("winbox").unwrap();
@@ -3319,7 +3369,7 @@ fn p7b1_pointer_speed_save_creates_dir_updates_resets_by_fingerprint_and_watcher
     let reset_lin = client.set_pointer_speed("linuxbox", None, true).unwrap();
     assert!(reset_lin.saved);
     assert!((reset_lin.effective_factor - 1.0).abs() < 1e-9);
-    assert_eq!(reset_lin.source, PointerFactorSource::Default as i32);
+    assert_eq!(reset_lin.source, ConfigValueSource::Default as i32);
     assert!(!reset_lin.has_config_factor);
 
     let disk_src_3 = fs::read_to_string(&cfg_path).unwrap();
@@ -3331,7 +3381,7 @@ fn p7b1_pointer_speed_save_creates_dir_updates_resets_by_fingerprint_and_watcher
     let reset_win = client.set_pointer_speed("winbox", None, true).unwrap();
     assert!(reset_win.saved);
     assert!((reset_win.effective_factor - 1.0).abs() < 1e-9);
-    assert_eq!(reset_win.source, PointerFactorSource::Default as i32);
+    assert_eq!(reset_win.source, ConfigValueSource::Default as i32);
     let disk_src_4 = fs::read_to_string(&cfg_path).unwrap();
     assert!(
         !disk_src_4.contains("pointer") && !disk_src_4.contains("speed"),
@@ -3357,7 +3407,7 @@ fn p7b1_pointer_speed_save_creates_dir_updates_resets_by_fingerprint_and_watcher
     assert!((win_final.pointer_speed_factor - 1.0).abs() < 1e-9);
     assert_eq!(
         win_final.pointer_speed_source,
-        PointerFactorSource::Default as i32
+        ConfigValueSource::Default as i32
     );
 
     daemon_ctrl.shutdown();
@@ -3403,7 +3453,7 @@ fn p7b1_pointer_speed_save_without_config_path_and_invalid_errors_change_nothing
     assert!((win_np.pointer_speed_factor - 1.8).abs() < 1e-9);
     assert_eq!(
         win_np.pointer_speed_source,
-        PointerFactorSource::Runtime as i32
+        ConfigValueSource::Runtime as i32
     );
     daemon_no_path.shutdown();
 
@@ -3447,5 +3497,380 @@ fn p7b1_pointer_speed_save_without_config_path_and_invalid_errors_change_nothing
     assert_eq!(fs::read_to_string(&cfg_path).unwrap(), broken_src);
 
     daemon_p.shutdown();
+    daemon_tgt.shutdown();
+}
+
+#[test]
+fn p7d_layered_config_startup_missing_base_and_merge_save_reset_fallback_status() {
+    let dir = TempDir::new("p7d_save_fallback");
+    let base1_path = dir.0.join("base1.ctmt");
+    let base2_path = dir.0.join("base2.ctmt");
+    let top_path = dir.0.join("config.ctmt");
+    let missing_base = dir.0.join("does-not-exist-base.ctmt");
+
+    // 1. Missing base file at startup must return a clear error naming the missing file.
+    let err = DaemonConfig::load(
+        vec![missing_base.clone()],
+        Some(top_path.clone()),
+        Some(dir.0.join("ctrl.state.ctmt")),
+        Some(dir.0.join("ctrl.trust.ctmt")),
+        Some(IpcEndpoint::from_path(dir.0.join("ipc").join("err.sock"))),
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("does-not-exist-base.ctmt"),
+        "expected missing base path in error: {err}"
+    );
+
+    // 2. Populate base1 + base2 and top (top has custom emergency.key while leaving count unset).
+    let base1_src = concat!(
+        "// base1 read-only\n",
+        "emergency: (\n",
+        "  key: F11\n",
+        "  count: 5\n",
+        ")\n",
+        "pointer: (\n",
+        "  speed: (\n",
+        "    winbox: 1.2\n",
+        "    laptop: 0.8\n",
+        "  )\n",
+        ")\n",
+    );
+    let base2_src = concat!(
+        "// base2 read-only\n",
+        "pointer: (\n",
+        "  speed: (\n",
+        "    winbox: 1.4\n",
+        "  )\n",
+        ")\n",
+        "hotkeys: (\n",
+        "  switch_up: (F13)\n",
+        ")\n",
+    );
+    let top_src = "emergency: (\n  key: F12\n)\n";
+    fs::write(&base1_path, base1_src).unwrap();
+    fs::write(&base2_path, base2_src).unwrap();
+    fs::write(&top_path, top_src).unwrap();
+
+    let mut cfg_ctrl = DaemonConfig::load(
+        vec![base1_path.clone(), base2_path.clone()],
+        Some(top_path.clone()),
+        Some(dir.0.join("ctrl.state.ctmt")),
+        Some(dir.0.join("ctrl.trust.ctmt")),
+        Some(IpcEndpoint::from_path(dir.0.join("ipc").join("ctrl.sock"))),
+        Some("controller".to_string()),
+        Some("127.0.0.1:0".parse().unwrap()),
+    )
+    .unwrap();
+    cfg_ctrl.enable_mdns = false;
+    cfg_ctrl.net.timing = fast_timing();
+    cfg_ctrl.idle_dispatch_step = Duration::from_millis(15);
+    cfg_ctrl.grab_dispatch_step = Duration::from_millis(15);
+
+    let (mut daemon_ctrl, _cap_ctrl, _emit_ctrl, _scr_ctrl) =
+        spawn_test_daemon_screen(cfg_ctrl, 1920, 1080);
+    let (mut daemon_win, _cap_win, _emit_win, _scr_win) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "winbox"), 1920, 1080);
+    let (mut daemon_lap, _cap_lap, _emit_lap, _scr_lap) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "laptop"), 1920, 1080);
+
+    pair_daemons_via_ipc(
+        daemon_ctrl.ipc_endpoint(),
+        daemon_win.ipc_endpoint(),
+        daemon_win.local_addr(),
+        None,
+        true,
+    );
+    pair_daemons_via_ipc(
+        daemon_ctrl.ipc_endpoint(),
+        daemon_lap.ipc_endpoint(),
+        daemon_lap.local_addr(),
+        None,
+        true,
+    );
+
+    let mut client = IpcClient::connect(daemon_ctrl.ipc_endpoint()).unwrap();
+
+    // 3. Initial `status` reports base layers and exact per-field / per-peer sources.
+    let st0 = client.status().unwrap();
+    let cfg0 = st0.config.as_ref().unwrap();
+    assert_eq!(cfg0.base_layers.len(), 2);
+    assert_eq!(
+        cfg0.base_layers[0].file_path,
+        base1_path.display().to_string()
+    );
+    assert_eq!(
+        cfg0.base_layers[1].file_path,
+        base2_path.display().to_string()
+    );
+
+    let find_eff = |k: &str| {
+        cfg0.effective_values
+            .iter()
+            .find(|e| e.key == k)
+            .unwrap_or_else(|| panic!("missing effective value `{k}`"))
+    };
+    assert_eq!(
+        find_eff("device_name").source,
+        ConfigValueSource::Runtime as i32
+    );
+    assert_eq!(find_eff("emergency.key").value, "F12");
+    assert_eq!(
+        find_eff("emergency.key").source,
+        ConfigValueSource::Config as i32
+    );
+    assert_eq!(find_eff("emergency.count").value, "5");
+    assert_eq!(
+        find_eff("emergency.count").source,
+        ConfigValueSource::Base as i32
+    );
+    assert_eq!(
+        find_eff("emergency.count").source_file,
+        base1_path.display().to_string()
+    );
+    assert_eq!(find_eff("hotkeys.switch_up").value, "(F13)");
+    assert_eq!(
+        find_eff("hotkeys.switch_up").source,
+        ConfigValueSource::Base as i32
+    );
+    assert_eq!(
+        find_eff("hotkeys.switch_up").source_file,
+        base2_path.display().to_string()
+    );
+
+    let win0 = st0.peers.iter().find(|p| p.name == "winbox").unwrap();
+    assert!((win0.pointer_speed_factor - 1.4).abs() < 1e-9);
+    assert_eq!(win0.pointer_speed_source, ConfigValueSource::Base as i32);
+    assert_eq!(
+        win0.pointer_speed_source_file,
+        base2_path.display().to_string()
+    );
+    let lap0 = st0.peers.iter().find(|p| p.name == "laptop").unwrap();
+    assert!((lap0.pointer_speed_factor - 0.8).abs() < 1e-9);
+    assert_eq!(lap0.pointer_speed_source, ConfigValueSource::Base as i32);
+    assert_eq!(
+        lap0.pointer_speed_source_file,
+        base1_path.display().to_string()
+    );
+
+    // 4. `--save` writes ONLY the top layer, preserving base files byte-for-byte
+    //    and NOT materializing base/default fields like `emergency.count` into top.
+    let save_resp = client
+        .set_pointer_speed("winbox", Some(1.75), true)
+        .unwrap();
+    assert!((save_resp.effective_factor - 1.75).abs() < 1e-9);
+    assert_eq!(save_resp.source, ConfigValueSource::Config as i32);
+    assert_eq!(save_resp.source_file, top_path.display().to_string());
+    assert_eq!(fs::read_to_string(&base1_path).unwrap(), base1_src);
+    assert_eq!(fs::read_to_string(&base2_path).unwrap(), base2_src);
+
+    let top_after_save = omniput_config::parse_partial_user_config(
+        Some(&top_path),
+        &fs::read_to_string(&top_path).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        top_after_save.emergency.as_ref().and_then(|e| e.count),
+        None,
+        "saving top layer must not materialize unset emergency.count"
+    );
+    assert_eq!(
+        top_after_save
+            .pointer
+            .as_ref()
+            .and_then(|p| p.speed.get("winbox").copied()),
+        Some(1.75)
+    );
+
+    // 5. `reset --save` removes `winbox` from the top layer and falls back to base2 (1.4x).
+    let reset_resp = client.set_pointer_speed("winbox", None, true).unwrap();
+    assert!((reset_resp.effective_factor - 1.4).abs() < 1e-9);
+    assert_eq!(reset_resp.source, ConfigValueSource::Base as i32);
+    assert_eq!(reset_resp.source_file, base2_path.display().to_string());
+    assert!(reset_resp.has_config_factor);
+    assert!((reset_resp.config_factor - 1.4).abs() < 1e-9);
+    assert_eq!(fs::read_to_string(&base1_path).unwrap(), base1_src);
+    assert_eq!(fs::read_to_string(&base2_path).unwrap(), base2_src);
+
+    let top_after_reset = omniput_config::parse_partial_user_config(
+        Some(&top_path),
+        &fs::read_to_string(&top_path).unwrap(),
+    )
+    .unwrap();
+    assert!(top_after_reset.pointer.is_none());
+    assert_eq!(
+        top_after_reset.emergency.as_ref().and_then(|e| e.key),
+        Some(omniput_config::KeyName(KeyCode::F12))
+    );
+
+    let st1 = client.status().unwrap();
+    let win1 = st1.peers.iter().find(|p| p.name == "winbox").unwrap();
+    assert!((win1.pointer_speed_factor - 1.4).abs() < 1e-9);
+    assert_eq!(win1.pointer_speed_source, ConfigValueSource::Base as i32);
+    assert_eq!(
+        win1.pointer_speed_source_file,
+        base2_path.display().to_string()
+    );
+
+    daemon_ctrl.shutdown();
+    daemon_win.shutdown();
+    daemon_lap.shutdown();
+}
+
+#[test]
+fn p7d_hot_reload_watches_base_and_top_layers_and_keeps_previous_on_invalid_base() {
+    let dir = TempDir::new("p7d_watch_layers");
+    let base_path = dir.0.join("base.ctmt");
+    let top_path = dir.0.join("config.ctmt");
+
+    fs::write(
+        &base_path,
+        "emergency: (\n  key: F12\n  count: 2\n)\npointer: (\n  speed: (\n    target: 1.5\n  )\n)\n",
+    )
+    .unwrap();
+    fs::write(
+        &top_path,
+        "pointer: (\n  speed: (\n    other: 0.75\n  )\n)\n",
+    )
+    .unwrap();
+
+    let mut cfg_ctrl = DaemonConfig::load(
+        vec![base_path.clone()],
+        Some(top_path.clone()),
+        Some(dir.0.join("ctrl.state.ctmt")),
+        Some(dir.0.join("ctrl.trust.ctmt")),
+        Some(IpcEndpoint::from_path(dir.0.join("ipc").join("ctrl.sock"))),
+        Some("controller".to_string()),
+        Some("127.0.0.1:0".parse().unwrap()),
+    )
+    .unwrap();
+    cfg_ctrl.enable_mdns = false;
+    cfg_ctrl.net.timing = fast_timing();
+    cfg_ctrl.idle_dispatch_step = Duration::from_millis(15);
+    cfg_ctrl.grab_dispatch_step = Duration::from_millis(15);
+
+    let (mut daemon_ctrl, cap_ctrl, _emit_ctrl, _scr_ctrl) =
+        spawn_test_daemon_screen(cfg_ctrl, 1920, 1080);
+    let (mut daemon_tgt, _cap_tgt, emit_tgt, _scr_tgt) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "target"), 1920, 1080);
+
+    pair_daemons_via_ipc(
+        daemon_ctrl.ipc_endpoint(),
+        daemon_tgt.ipc_endpoint(),
+        daemon_tgt.local_addr(),
+        None,
+        true,
+    );
+
+    let sub = IpcClient::connect(daemon_ctrl.ipc_endpoint())
+        .unwrap()
+        .subscribe()
+        .unwrap();
+    let mut client = IpcClient::connect(daemon_ctrl.ipc_endpoint()).unwrap();
+
+    // Wait until watcher settles before editing.
+    std::thread::sleep(Duration::from_millis(80));
+
+    // 1. Edit base file -> hot reload updates target speed from 1.5x to 2.0x.
+    let base_tmp = dir.0.join("base.ctmt.tmp");
+    fs::write(
+        &base_tmp,
+        "emergency: (\n  key: F12\n  count: 2\n)\npointer: (\n  speed: (\n    target: 2.0\n  )\n)\n",
+    )
+    .unwrap();
+    fs::rename(&base_tmp, &base_path).unwrap();
+
+    let ev1 = wait_ipc_event(&sub, Duration::from_secs(3), |ev| {
+        matches!(ev, ipc_event::Kind::ConfigReloaded(_))
+    });
+    assert!(matches!(ev1, ipc_event::Kind::ConfigReloaded(_)));
+
+    let st1 = client.status().unwrap();
+    let tgt1 = st1.peers.iter().find(|p| p.name == "target").unwrap();
+    assert!((tgt1.pointer_speed_factor - 2.0).abs() < 1e-9);
+    assert_eq!(tgt1.pointer_speed_source, ConfigValueSource::Base as i32);
+    assert_eq!(
+        tgt1.pointer_speed_source_file,
+        base_path.display().to_string()
+    );
+
+    // 2. Write invalid syntax on line 2 of base file -> keeps previous 2.0x + F12 x2
+    //    and reports exact base file + line 2 in event and status.
+    fs::write(&base_path, "pointer: (\n  speed: \"unterminated\n)\n").unwrap();
+
+    let ev_err = wait_ipc_event(&sub, Duration::from_secs(3), |ev| {
+        matches!(ev, ipc_event::Kind::ConfigReloadFailed(_))
+    });
+    let ipc_event::Kind::ConfigReloadFailed(fail) = ev_err else {
+        panic!("expected ConfigReloadFailed");
+    };
+    assert_eq!(fail.file_path, base_path.display().to_string());
+    assert!(fail.has_location);
+    assert_eq!(fail.line, 2);
+
+    let st_err = client.status().unwrap();
+    let cfg_err = st_err.config.unwrap();
+    assert_eq!(cfg_err.state, ConfigLoadState::Error as i32);
+    let err_info = cfg_err.error.unwrap();
+    assert_eq!(err_info.file_path, base_path.display().to_string());
+    assert!(err_info.has_location);
+    assert_eq!(err_info.line, 2);
+
+    // Previous 2.0x speed from base and F12 x2 emergency must still work in capture.
+    client.go_peer("target").unwrap();
+    cap_ctrl.wait_grabbed(true, Duration::from_secs(2));
+    cap_ctrl.push_raw(Event::PointerMotion { dx: 5, dy: 5 });
+    emit_tgt.wait_for_event(
+        |e| *e == Event::PointerMotion { dx: 10, dy: 10 },
+        Duration::from_secs(2),
+    );
+    cap_ctrl.push_raw(Event::Key {
+        code: KeyCode::F12,
+        state: KeyState::Press,
+    });
+    cap_ctrl.push_raw(Event::Key {
+        code: KeyCode::F12,
+        state: KeyState::Release,
+    });
+    cap_ctrl.push_raw(Event::Key {
+        code: KeyCode::F12,
+        state: KeyState::Press,
+    });
+    cap_ctrl.wait_grabbed(false, Duration::from_secs(2));
+
+    // 3. Fix base file, then override `target` speed in top file -> top wins (`Config`).
+    fs::write(
+        &base_path,
+        "emergency: (\n  key: F12\n  count: 2\n)\npointer: (\n  speed: (\n    target: 2.0\n  )\n)\n",
+    )
+    .unwrap();
+    let _ = wait_ipc_event(&sub, Duration::from_secs(3), |ev| {
+        matches!(ev, ipc_event::Kind::ConfigReloaded(_))
+    });
+
+    let top_tmp = dir.0.join("config.ctmt.tmp");
+    fs::write(
+        &top_tmp,
+        "pointer: (\n  speed: (\n    target: 3.0\n  )\n)\n",
+    )
+    .unwrap();
+    fs::rename(&top_tmp, &top_path).unwrap();
+
+    let _ = wait_ipc_event(&sub, Duration::from_secs(3), |ev| {
+        matches!(ev, ipc_event::Kind::ConfigReloaded(_))
+    });
+    let st_top = client.status().unwrap();
+    assert_eq!(st_top.config.unwrap().state, ConfigLoadState::Loaded as i32);
+    let tgt_top = st_top.peers.iter().find(|p| p.name == "target").unwrap();
+    assert!((tgt_top.pointer_speed_factor - 3.0).abs() < 1e-9);
+    assert_eq!(
+        tgt_top.pointer_speed_source,
+        ConfigValueSource::Config as i32
+    );
+
+    drop(sub);
+    daemon_ctrl.shutdown();
     daemon_tgt.shutdown();
 }
