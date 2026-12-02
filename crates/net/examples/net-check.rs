@@ -275,6 +275,7 @@ fn run_responder(
                 peer_name,
                 peer_fingerprint,
                 code,
+                ..
             }) => {
                 println!(
                     "\nPairing request from `{peer_name}` ({addr}, fp={peer_fingerprint})\nVerification code: {code}"

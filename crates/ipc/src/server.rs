@@ -64,12 +64,18 @@ impl ClientHandle {
 
     /// Sends an [`ErrorResponse`] for `request_id`.
     pub fn send_error(&self, request_id: u64, message: impl Into<String>) {
-        self.send_result(
+        self.send_error_response(
             request_id,
-            daemon_response::Result::Error(ErrorResponse {
+            ErrorResponse {
                 message: message.into(),
-            }),
+                ..Default::default()
+            },
         );
+    }
+
+    /// Sends a structured [`ErrorResponse`] for `request_id`.
+    pub fn send_error_response(&self, request_id: u64, error: ErrorResponse) {
+        self.send_result(request_id, daemon_response::Result::Error(error));
     }
 
     /// Pushes a subscription [`IpcEvent`] to this client, returning `false` if

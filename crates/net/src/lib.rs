@@ -249,7 +249,9 @@ pub use discovery::{
     DiscoveredPeer, DiscoveryError, MdnsDiscovery, PROTOCOL_VERSION_STR, SERVICE_TYPE,
     ServiceAdvertisement, parse_discovered_peer, validate_device_name,
 };
-pub use node::{DisconnectKind, NetEvent, NetNode, PairingFailure, PairingId, SendScratch};
+pub use node::{
+    DisconnectKind, NetEvent, NetNode, PairingFailure, PairingId, PairingReplacement, SendScratch,
+};
 pub use omniput_config::{GroupInfo, TrustMode, TrustScope};
 pub use omniput_proto::net_wire::net::NetEdge;
 pub use pairing::{Fingerprint, derive_group_id, derive_pairing_code, fingerprint_from_pubkey};

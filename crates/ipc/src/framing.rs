@@ -122,6 +122,7 @@ mod tests {
                         peer_fingerprint: "aa".repeat(16),
                         addr: "127.0.0.1:24950".into(),
                         code: "123456".into(),
+                        replaces: Vec::new(),
                     },
                 )),
             })),

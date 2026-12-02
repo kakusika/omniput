@@ -259,5 +259,20 @@ mod tests {
         encode_control_into(&measure_res, &mut buf).unwrap();
         decode_control_into(&buf, &mut decoded).unwrap();
         assert_eq!(decoded, measure_res);
+
+        let prep = net::ControlPacket {
+            kind: Some(net::control_packet::Kind::PairPrepare(net::PairPrepare {
+                refused: false,
+                refuse_reason: String::new(),
+                replaces: vec![net::PairConflictMember {
+                    name: "windows".to_string(),
+                    fingerprint: "ba".repeat(16),
+                    online: false,
+                }],
+            })),
+        };
+        encode_control_into(&prep, &mut buf).unwrap();
+        decode_control_into(&buf, &mut decoded).unwrap();
+        assert_eq!(decoded, prep);
     }
 }

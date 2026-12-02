@@ -324,9 +324,29 @@ impl ManagedState {
     }
 
     /// Marks `fingerprint` as removed (tombstone) and tombstones any active
-    /// layout entries referencing that PC's name. Returns the removed member's
-    /// name if it was active.
+    /// layout entries referencing that PC's name unless another active member
+    /// still uses that name. Returns the removed member's name if it was active.
     pub fn remove_member(&mut self, fingerprint: &str, actor_fp: &str) -> Option<String> {
+        self.remove_member_internal(fingerprint, actor_fp, false)
+    }
+
+    /// Marks `fingerprint` as removed (tombstone) while keeping existing layout
+    /// entries intact (used when replacing an offline member with a newly paired
+    /// identity that takes over the same name).
+    pub fn remove_member_preserving_layout(
+        &mut self,
+        fingerprint: &str,
+        actor_fp: &str,
+    ) -> Option<String> {
+        self.remove_member_internal(fingerprint, actor_fp, true)
+    }
+
+    fn remove_member_internal(
+        &mut self,
+        fingerprint: &str,
+        actor_fp: &str,
+        preserve_layout: bool,
+    ) -> Option<String> {
         let idx = self
             .members
             .iter()
@@ -335,10 +355,13 @@ impl ManagedState {
         let name = self.members[idx].name.clone();
         self.members[idx].removed = true;
         self.members[idx].stamp = stamp.clone();
-        for entry in &mut self.layout_entries {
-            if entry.active && (entry.first == name || entry.second == name) {
-                entry.active = false;
-                entry.stamp = stamp.clone();
+        let name_still_active = self.members.iter().any(|m| !m.removed && m.name == name);
+        if !preserve_layout && !name_still_active {
+            for entry in &mut self.layout_entries {
+                if entry.active && (entry.first == name || entry.second == name) {
+                    entry.active = false;
+                    entry.stamp = stamp.clone();
+                }
             }
         }
         self.recompute_adjacencies();
@@ -1130,5 +1153,62 @@ mod tests {
         let _ = s_c.update_member_addr_hints(&fp_c, vec!["127.0.0.1:9999".into()], &fp_b);
         let _ = s_a.merge_from(&s_c).unwrap();
         assert!(!s_a.is_active_member(&fp_c));
+    }
+
+    #[test]
+    fn removing_duplicate_member_preserves_layout_for_remaining_active_member() {
+        let fp_live = fp(0x5E);
+        let fp_stale = fp(0xBA);
+        let fp_other = fp(0x11);
+
+        let mut state = ManagedState::default();
+        state.set_group(Some(GroupInfo {
+            id: "grp-dup".to_string(),
+            name: "default".to_string(),
+        }));
+        state.upsert_member(
+            fp_other.clone(),
+            "hyprland".into(),
+            pk(1),
+            None,
+            Vec::new(),
+            &fp_other,
+        );
+        state.upsert_member(
+            fp_live.clone(),
+            "windows".into(),
+            pk(2),
+            None,
+            Vec::new(),
+            &fp_other,
+        );
+        state.upsert_member(
+            fp_stale.clone(),
+            "windows".into(),
+            pk(3),
+            None,
+            Vec::new(),
+            &fp_other,
+        );
+        state
+            .set_layout_as("hyprland", LayoutRelation::LeftOf, "windows", &fp_other)
+            .unwrap();
+        assert_eq!(state.adjacencies.len(), 1);
+
+        // Removing the stale duplicate keeps the layout entry for the live member.
+        assert_eq!(
+            state.remove_member(&fp_stale, &fp_other),
+            Some("windows".to_string())
+        );
+        assert_eq!(state.adjacencies.len(), 1);
+        assert!(state.is_active_member(&fp_live));
+        assert!(!state.is_active_member(&fp_stale));
+
+        // Removing the last active member with that name tombstones the layout entry.
+        assert_eq!(
+            state.remove_member(&fp_live, &fp_other),
+            Some("windows".to_string())
+        );
+        assert!(state.adjacencies.is_empty());
     }
 }

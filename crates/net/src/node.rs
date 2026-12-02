@@ -12,10 +12,10 @@ use omniput_config::{GroupInfo, TrustMode, TrustScope};
 use omniput_proto::net_wire::net::{
     ControlPacket, Disconnect, DisconnectReason, EdgeReached, EdgeReachedAck, FocusControlAck,
     FocusEnter, FocusLeave, GroupStateAck, GroupStateSync, HandshakePacket, HandshakePattern,
-    HandshakeReject, NetEdge, NetPointerSettings, PairDecision, PairDecisionAck, PairMetadata,
-    Ping, PointerMeasureResult, PointerMeasureResultAck, PointerMeasureStart,
-    PointerMeasureStartAck, PointerSettingsAck, PointerSettingsUpdate, Pong, RejectReason,
-    control_packet,
+    HandshakeReject, NetEdge, NetPointerSettings, PairConflictMember, PairDecision,
+    PairDecisionAck, PairMetadata, PairPrepare, PairPrepareAck, Ping, PointerMeasureResult,
+    PointerMeasureResultAck, PointerMeasureStart, PointerMeasureStartAck, PointerSettingsAck,
+    PointerSettingsUpdate, Pong, RejectReason, control_packet,
 };
 use omniput_proto::wire::input::{Ack, HeldStateSnapshot, InputEvent, InputPacket, input_packet};
 use omniput_proto::{
@@ -47,6 +47,14 @@ const TIMER_POLL_CAP: Duration = Duration::from_millis(50);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PairingId(pub u64);
 
+/// Existing member with the same name that a confirmed pairing will replace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingReplacement {
+    pub name: String,
+    pub fingerprint: Fingerprint,
+    pub online: bool,
+}
+
 /// Reason a pairing attempt failed before storing trust.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PairingFailure {
@@ -58,6 +66,8 @@ pub enum PairingFailure {
     RemoteRejected,
     /// Handshake or code confirmation timed out.
     TimedOut,
+    /// An online member with the same name already exists in the group.
+    DuplicateOnlineName(String),
     /// Protocol version mismatch or cryptographic handshake error.
     ProtocolError(String),
 }
@@ -86,6 +96,7 @@ pub enum NetEvent {
         peer_name: String,
         peer_fingerprint: Fingerprint,
         code: String,
+        replaces: Vec<PairingReplacement>,
     },
     /// Both peers confirmed the 6-digit code and persisted the peer's static key.
     PairingSucceeded {
@@ -93,6 +104,7 @@ pub enum NetEvent {
         peer: TrustedPeer,
         addr: SocketAddr,
         remote_group: Option<GroupInfo>,
+        replaced_peers: Vec<PairingReplacement>,
     },
     /// Pairing failed or was refused; nothing was persisted.
     PairingFailed {
@@ -294,6 +306,24 @@ enum XxPhase {
         last_sent: Instant,
         started_at: Instant,
     },
+    /// Encrypted channel established; exchanging `PairPrepare` conflict checks
+    /// before displaying confirmation prompts on both sides.
+    PreConfirm {
+        peer_pubkey: [u8; 32],
+        peer_fp: Fingerprint,
+        peer_name: String,
+        remote_group: Option<GroupInfo>,
+        code: String,
+        cipher: Arc<StatelessTransportState>,
+        replay: Box<ReplayWindow>,
+        tx_counter: u64,
+        local_refused: Option<String>,
+        local_replaces: Vec<PairingReplacement>,
+        local_prepare_wire: Vec<u8>,
+        remote_acked_prepare: bool,
+        started_at: Instant,
+        last_prepare_sent: Instant,
+    },
     AwaitingConfirm {
         peer_pubkey: [u8; 32],
         peer_fp: Fingerprint,
@@ -302,6 +332,9 @@ enum XxPhase {
         cipher: Arc<StatelessTransportState>,
         replay: Box<ReplayWindow>,
         tx_counter: u64,
+        local_prepare_wire: Vec<u8>,
+        remote_acked_prepare: bool,
+        last_prepare_sent: Instant,
         local_decision: Option<bool>,
         remote_decision: Option<bool>,
         remote_acked_ours: bool,
@@ -1048,7 +1081,7 @@ impl NetNode {
                     *both_accepted_at = Some(now);
                 }
             }
-            XxPhase::Handshaking { .. } => {
+            XxPhase::Handshaking { .. } | XxPhase::PreConfirm { .. } => {
                 return Err(NetError::InvalidFrame(
                     "pairing handshake has not finished yet",
                 ));
@@ -1639,7 +1672,7 @@ fn handle_xx_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
             let code = derive_pairing_code(&handshake_hash);
             let peer_fp = fingerprint_from_pubkey(&remote_static);
 
-            // Replace Handshaking with AwaitingConfirm after extracting StatelessTransportState.
+            // Replace Handshaking with PreConfirm after extracting StatelessTransportState.
             let local_sid = pending.local_sid;
             let remote_sid = pkt.sender_session_id;
             let taken = table.xx_pairings.remove(&id).unwrap();
@@ -1650,6 +1683,7 @@ fn handle_xx_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
                 table.sid_to_pairing.remove(&local_sid);
                 return;
             };
+            let cipher = Arc::new(stateless);
 
             let m3_pkt = HandshakePacket {
                 protocol_version: PROTOCOL_VERSION,
@@ -1670,6 +1704,21 @@ fn handle_xx_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
                 return;
             }
 
+            let (local_refused, local_replaces, local_prepare_wire) = match build_local_pair_prepare(
+                inner,
+                &table,
+                &remote_meta.device_name,
+                peer_fp,
+                remote_sid,
+                &cipher,
+            ) {
+                Some(res) => res,
+                None => {
+                    table.sid_to_pairing.remove(&local_sid);
+                    return;
+                }
+            };
+
             table.cache_reply(remote_sid, &pkt.noise_payload, &wire_buf, now);
             table.xx_pairings.insert(
                 id,
@@ -1678,33 +1727,28 @@ fn handle_xx_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
                     local_sid,
                     remote_sid,
                     addr: src_addr,
-                    phase: XxPhase::AwaitingConfirm {
+                    phase: XxPhase::PreConfirm {
                         peer_pubkey: remote_static,
                         peer_fp,
-                        peer_name: remote_meta.device_name.clone(),
+                        peer_name: remote_meta.device_name,
                         remote_group,
-                        cipher: Arc::new(stateless),
+                        code,
+                        cipher,
                         replay: Box::new(ReplayWindow::new()),
-                        tx_counter: 0,
-                        local_decision: None,
-                        remote_decision: None,
-                        remote_acked_ours: false,
+                        tx_counter: 1,
+                        local_refused,
+                        local_replaces,
+                        local_prepare_wire: local_prepare_wire.clone(),
+                        remote_acked_prepare: false,
                         started_at: now,
-                        both_accepted_at: None,
-                        last_decision_sent: None,
+                        last_prepare_sent: now,
                     },
                 },
             );
             drop(table);
 
             inner.send_bytes(&wire_buf, src_addr);
-            inner.emit(NetEvent::PairingRequested {
-                id,
-                addr: src_addr,
-                peer_name: remote_meta.device_name,
-                peer_fingerprint: peer_fp,
-                code,
-            });
+            inner.send_bytes(&local_prepare_wire, src_addr);
             inner.wake_timer();
         }
         // M3 (Initiator -> Responder): `-> s, se`
@@ -1755,6 +1799,22 @@ fn handle_xx_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
                 table.sid_to_pairing.remove(&taken.local_sid);
                 return;
             };
+            let cipher = Arc::new(stateless);
+
+            let (local_refused, local_replaces, local_prepare_wire) = match build_local_pair_prepare(
+                inner,
+                &table,
+                &remote_meta.device_name,
+                peer_fp,
+                taken.remote_sid,
+                &cipher,
+            ) {
+                Some(res) => res,
+                None => {
+                    table.sid_to_pairing.remove(&taken.local_sid);
+                    return;
+                }
+            };
 
             table.xx_pairings.insert(
                 id,
@@ -1763,32 +1823,27 @@ fn handle_xx_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
                     local_sid: taken.local_sid,
                     remote_sid: taken.remote_sid,
                     addr: src_addr,
-                    phase: XxPhase::AwaitingConfirm {
+                    phase: XxPhase::PreConfirm {
                         peer_pubkey: remote_static,
                         peer_fp,
-                        peer_name: remote_meta.device_name.clone(),
+                        peer_name: remote_meta.device_name,
                         remote_group,
-                        cipher: Arc::new(stateless),
+                        code,
+                        cipher,
                         replay: Box::new(ReplayWindow::new()),
-                        tx_counter: 0,
-                        local_decision: None,
-                        remote_decision: None,
-                        remote_acked_ours: false,
+                        tx_counter: 1,
+                        local_refused,
+                        local_replaces,
+                        local_prepare_wire: local_prepare_wire.clone(),
+                        remote_acked_prepare: false,
                         started_at: now,
-                        both_accepted_at: None,
-                        last_decision_sent: None,
+                        last_prepare_sent: now,
                     },
                 },
             );
             drop(table);
 
-            inner.emit(NetEvent::PairingRequested {
-                id,
-                addr: src_addr,
-                peer_name: remote_meta.device_name,
-                peer_fingerprint: peer_fp,
-                code,
-            });
+            inner.send_bytes(&local_prepare_wire, src_addr);
             inner.wake_timer();
         }
         _ => {}
@@ -2122,12 +2177,117 @@ fn encode_control_frame_into(
         .is_ok()
 }
 
+fn evaluate_local_pairing_conflict(
+    inner: &NodeInner,
+    table: &SessionTable,
+    remote_name: &str,
+    remote_fp: Fingerprint,
+) -> Result<Vec<PairingReplacement>, String> {
+    if inner.config.device_name == remote_name && inner.local_fingerprint != remote_fp {
+        return Err(format!(
+            "cannot pair with `{remote_name}` (fp={remote_fp}): this PC is already online with name `{remote_name}` (fp={}); rename one of the PCs before pairing",
+            inner.local_fingerprint
+        ));
+    }
+
+    let trust = inner.trust.lock().unwrap();
+    let mut replaces = Vec::new();
+    for p in trust.peers() {
+        if p.name == remote_name && p.fingerprint != remote_fp {
+            let online = table
+                .peers
+                .get(&p.fingerprint)
+                .is_some_and(|slot| slot.tx.is_some());
+            if online {
+                return Err(format!(
+                    "cannot pair with `{remote_name}` (fp={remote_fp}): existing member `{}` (fp={}, online) already uses this name; rename one of the PCs before pairing",
+                    p.name, p.fingerprint
+                ));
+            }
+            replaces.push(PairingReplacement {
+                name: p.name,
+                fingerprint: p.fingerprint,
+                online: false,
+            });
+        }
+    }
+    Ok(replaces)
+}
+
+fn build_local_pair_prepare(
+    inner: &NodeInner,
+    table: &SessionTable,
+    remote_name: &str,
+    remote_fp: Fingerprint,
+    remote_sid: u32,
+    cipher: &StatelessTransportState,
+) -> Option<(Option<String>, Vec<PairingReplacement>, Vec<u8>)> {
+    let (local_refused, local_replaces, msg) =
+        match evaluate_local_pairing_conflict(inner, table, remote_name, remote_fp) {
+            Ok(replaces) => {
+                let proto_replaces = replaces
+                    .iter()
+                    .map(|r| PairConflictMember {
+                        name: r.name.clone(),
+                        fingerprint: r.fingerprint.to_hex(),
+                        online: r.online,
+                    })
+                    .collect();
+                (
+                    None,
+                    replaces,
+                    PairPrepare {
+                        refused: false,
+                        refuse_reason: String::new(),
+                        replaces: proto_replaces,
+                    },
+                )
+            }
+            Err(reason) => (
+                Some(reason.clone()),
+                Vec::new(),
+                PairPrepare {
+                    refused: true,
+                    refuse_reason: reason,
+                    replaces: Vec::new(),
+                },
+            ),
+        };
+    let mut plain = Vec::with_capacity(128);
+    let mut wire = Vec::with_capacity(160);
+    if !encode_control_frame_into(
+        control_packet::Kind::PairPrepare(msg),
+        remote_sid,
+        0,
+        cipher,
+        &mut plain,
+        &mut wire,
+    ) {
+        return None;
+    }
+    Some((local_refused, local_replaces, wire))
+}
+
+fn merge_pairing_replacements(
+    local: Vec<PairingReplacement>,
+    remote: Vec<PairingReplacement>,
+) -> Vec<PairingReplacement> {
+    let mut out = local;
+    for r in remote {
+        if !out.iter().any(|x| x.fingerprint == r.fingerprint) {
+            out.push(r);
+        }
+    }
+    out.sort_by_key(|r| r.fingerprint);
+    out
+}
+
 fn promote_confirmed_pairing(
     inner: &NodeInner,
     table: &mut SessionTable,
     pending: PendingXx,
     now: Instant,
-) -> Option<(NetEvent, NetEvent)> {
+) -> Vec<NetEvent> {
     let XxPhase::AwaitingConfirm {
         peer_pubkey,
         peer_fp,
@@ -2139,25 +2299,48 @@ fn promote_confirmed_pairing(
         ..
     } = pending.phase
     else {
-        return None;
+        return Vec::new();
+    };
+
+    let local_replaces = match evaluate_local_pairing_conflict(inner, table, &peer_name, peer_fp) {
+        Ok(replaces) => replaces,
+        Err(reason) => {
+            return vec![NetEvent::PairingFailed {
+                id: Some(pending.id),
+                addr: pending.addr,
+                reason: PairingFailure::DuplicateOnlineName(reason),
+            }];
+        }
     };
 
     let peer = {
         let mut trust = inner.trust.lock().unwrap();
+        for old in &local_replaces {
+            trust.remove_peer(&old.fingerprint);
+        }
         let peer = trust.insert_direct_peer(peer_name.clone(), peer_pubkey, Some(pending.addr));
         if let Err(err) = trust.save_atomic() {
-            drop(trust);
-            inner.emit(NetEvent::PairingFailed {
+            return vec![NetEvent::PairingFailed {
                 id: Some(pending.id),
                 addr: pending.addr,
                 reason: PairingFailure::ProtocolError(format!(
                     "failed to persist trust store: {err}"
                 )),
-            });
-            return None;
+            }];
         }
         peer
     };
+
+    for old in &local_replaces {
+        table
+            .kk_handshakes
+            .retain(|_, k| k.peer_fp != old.fingerprint);
+        if let Some(slot) = table.peers.remove(&old.fingerprint)
+            && let Some(rx) = slot.rx
+        {
+            table.sid_to_peer.remove(&rx.local_sid);
+        }
+    }
 
     install_active_session(
         inner,
@@ -2172,18 +2355,19 @@ fn promote_confirmed_pairing(
         now,
     );
 
-    Some((
+    vec![
         NetEvent::PairingSucceeded {
             id: pending.id,
             peer,
             addr: pending.addr,
             remote_group,
+            replaced_peers: local_replaces,
         },
         NetEvent::PeerConnected {
             peer: peer_fp,
             addr: pending.addr,
         },
-    ))
+    ]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2781,11 +2965,209 @@ fn handle_transport(
                     _ => {}
                 }
             }
+            XxPhase::PreConfirm {
+                peer_pubkey,
+                peer_fp,
+                peer_name,
+                remote_group,
+                code,
+                cipher,
+                replay,
+                tx_counter,
+                local_refused,
+                local_replaces,
+                local_prepare_wire,
+                remote_acked_prepare,
+                started_at,
+                last_prepare_sent,
+            } => {
+                if hdr.kind != PacketKind::Control {
+                    return;
+                }
+                if replay.check(hdr.counter).is_err() {
+                    return;
+                }
+                if decrypt_transport_into(&hdr, cipher, plain_buf).is_err() {
+                    return;
+                }
+                replay.accept(hdr.counter);
+                pending.addr = src_addr;
+
+                if decode_control_into(plain_buf, ctrl_pkt).is_err() {
+                    return;
+                }
+                match ctrl_pkt.kind.take() {
+                    Some(control_packet::Kind::PairPrepare(prep)) => {
+                        let ack_ok = *tx_counter < COUNTER_HARD_LIMIT && {
+                            let ctr = *tx_counter;
+                            *tx_counter += 1;
+                            encode_control_frame_into(
+                                control_packet::Kind::PairPrepareAck(PairPrepareAck {}),
+                                remote_sid,
+                                ctr,
+                                cipher,
+                                ack_plain_buf,
+                                ack_wire_buf,
+                            )
+                        };
+
+                        if prep.refused {
+                            let reason = if prep.refuse_reason.trim().is_empty() {
+                                "pairing refused due to name collision with an online member"
+                                    .to_string()
+                            } else {
+                                prep.refuse_reason
+                            };
+                            let removed = table.xx_pairings.remove(&pairing_id).unwrap();
+                            table.sid_to_pairing.remove(&removed.local_sid);
+                            drop(table);
+                            if ack_ok {
+                                inner.send_bytes(ack_wire_buf, src_addr);
+                            }
+                            inner.emit(NetEvent::PairingFailed {
+                                id: Some(pairing_id),
+                                addr: src_addr,
+                                reason: PairingFailure::DuplicateOnlineName(reason),
+                            });
+                            return;
+                        }
+
+                        if let Some(reason) = local_refused.clone() {
+                            if *remote_acked_prepare {
+                                let removed = table.xx_pairings.remove(&pairing_id).unwrap();
+                                table.sid_to_pairing.remove(&removed.local_sid);
+                                drop(table);
+                                if ack_ok {
+                                    inner.send_bytes(ack_wire_buf, src_addr);
+                                }
+                                inner.emit(NetEvent::PairingFailed {
+                                    id: Some(pairing_id),
+                                    addr: src_addr,
+                                    reason: PairingFailure::DuplicateOnlineName(reason),
+                                });
+                            } else {
+                                drop(table);
+                                if ack_ok {
+                                    inner.send_bytes(ack_wire_buf, src_addr);
+                                }
+                            }
+                            return;
+                        }
+
+                        let remote_replaces: Vec<PairingReplacement> = prep
+                            .replaces
+                            .into_iter()
+                            .filter_map(|m| {
+                                Fingerprint::from_hex(&m.fingerprint).ok().map(|fp| {
+                                    PairingReplacement {
+                                        name: m.name,
+                                        fingerprint: fp,
+                                        online: m.online,
+                                    }
+                                })
+                            })
+                            .collect();
+                        let replaces = merge_pairing_replacements(
+                            std::mem::take(local_replaces),
+                            remote_replaces,
+                        );
+                        let peer_pubkey = *peer_pubkey;
+                        let peer_fp = *peer_fp;
+                        let peer_name = peer_name.clone();
+                        let remote_group = remote_group.clone();
+                        let code = code.clone();
+                        let cipher = Arc::clone(cipher);
+                        let tx_counter = *tx_counter;
+                        let local_prepare_wire = std::mem::take(local_prepare_wire);
+                        let remote_acked_prepare = *remote_acked_prepare;
+                        let started_at = *started_at;
+                        let last_prepare_sent = *last_prepare_sent;
+
+                        let taken = table.xx_pairings.remove(&pairing_id).unwrap();
+                        let XxPhase::PreConfirm { replay, .. } = taken.phase else {
+                            unreachable!();
+                        };
+                        table.xx_pairings.insert(
+                            pairing_id,
+                            PendingXx {
+                                id: taken.id,
+                                local_sid: taken.local_sid,
+                                remote_sid: taken.remote_sid,
+                                addr: src_addr,
+                                phase: XxPhase::AwaitingConfirm {
+                                    peer_pubkey,
+                                    peer_fp,
+                                    peer_name: peer_name.clone(),
+                                    remote_group,
+                                    cipher,
+                                    replay,
+                                    tx_counter,
+                                    local_prepare_wire,
+                                    remote_acked_prepare,
+                                    last_prepare_sent,
+                                    local_decision: None,
+                                    remote_decision: None,
+                                    remote_acked_ours: false,
+                                    started_at,
+                                    both_accepted_at: None,
+                                    last_decision_sent: None,
+                                },
+                            },
+                        );
+                        drop(table);
+                        if ack_ok {
+                            inner.send_bytes(ack_wire_buf, src_addr);
+                        }
+                        inner.emit(NetEvent::PairingRequested {
+                            id: pairing_id,
+                            addr: src_addr,
+                            peer_name,
+                            peer_fingerprint: peer_fp,
+                            code,
+                            replaces,
+                        });
+                        inner.wake_timer();
+                    }
+                    Some(control_packet::Kind::PairPrepareAck(_)) => {
+                        *remote_acked_prepare = true;
+                        if let Some(reason) = local_refused.clone() {
+                            let removed = table.xx_pairings.remove(&pairing_id).unwrap();
+                            table.sid_to_pairing.remove(&removed.local_sid);
+                            drop(table);
+                            inner.emit(NetEvent::PairingFailed {
+                                id: Some(pairing_id),
+                                addr: src_addr,
+                                reason: PairingFailure::DuplicateOnlineName(reason),
+                            });
+                        }
+                    }
+                    Some(control_packet::Kind::Ping(ping)) if *tx_counter < COUNTER_HARD_LIMIT => {
+                        let ctr = *tx_counter;
+                        *tx_counter += 1;
+                        if encode_control_frame_into(
+                            control_packet::Kind::Pong(Pong {
+                                seq: ping.seq,
+                                echo_timestamp_nanos: ping.timestamp_nanos,
+                            }),
+                            remote_sid,
+                            ctr,
+                            cipher,
+                            ack_plain_buf,
+                            ack_wire_buf,
+                        ) {
+                            drop(table);
+                            inner.send_bytes(ack_wire_buf, src_addr);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             XxPhase::AwaitingConfirm {
                 peer_fp,
                 cipher,
                 replay,
                 tx_counter,
+                remote_acked_prepare,
                 local_decision,
                 remote_decision,
                 remote_acked_ours,
@@ -2832,11 +3214,10 @@ fn handle_transport(
                     if send_ack {
                         inner.send_bytes(ack_wire_buf, src_addr);
                     }
-                    if let Some((ev_ok, ev_conn)) = promote_events {
-                        inner.emit(ev_ok);
-                        inner.emit(ev_conn);
-                        inner.wake_timer();
+                    for ev in promote_events {
+                        inner.emit(ev);
                     }
+                    inner.wake_timer();
                     for ev in out_events.drain(..) {
                         inner.emit(NetEvent::InputReceived {
                             peer: peer_fp,
@@ -2903,34 +3284,58 @@ fn handle_transport(
                             table.sid_to_pairing.remove(&completed.local_sid);
                             promote_confirmed_pairing(inner, &mut table, completed, now)
                         } else {
-                            None
+                            Vec::new()
                         };
                         drop(table);
                         if ack_ok {
                             inner.send_bytes(ack_wire_buf, src_addr);
                         }
-                        if let Some((ev_ok, ev_conn)) = promote_events {
-                            inner.emit(ev_ok);
-                            inner.emit(ev_conn);
+                        if !promote_events.is_empty() {
+                            for ev in promote_events {
+                                inner.emit(ev);
+                            }
                             inner.wake_timer();
                         }
                     }
                     Some(control_packet::Kind::PairDecisionAck(ack)) if ack.accepted => {
                         *remote_acked_ours = true;
+                        *remote_acked_prepare = true;
                         let ready = *local_decision == Some(true) && *remote_decision == Some(true);
                         let promote_events = if ready {
                             let completed = table.xx_pairings.remove(&pairing_id).unwrap();
                             table.sid_to_pairing.remove(&completed.local_sid);
                             promote_confirmed_pairing(inner, &mut table, completed, now)
                         } else {
-                            None
+                            Vec::new()
                         };
                         drop(table);
-                        if let Some((ev_ok, ev_conn)) = promote_events {
-                            inner.emit(ev_ok);
-                            inner.emit(ev_conn);
+                        if !promote_events.is_empty() {
+                            for ev in promote_events {
+                                inner.emit(ev);
+                            }
                             inner.wake_timer();
                         }
+                    }
+                    Some(control_packet::Kind::PairPrepare(_)) => {
+                        let ack_ok = *tx_counter < COUNTER_HARD_LIMIT && {
+                            let ctr = *tx_counter;
+                            *tx_counter += 1;
+                            encode_control_frame_into(
+                                control_packet::Kind::PairPrepareAck(PairPrepareAck {}),
+                                remote_sid,
+                                ctr,
+                                cipher,
+                                ack_plain_buf,
+                                ack_wire_buf,
+                            )
+                        };
+                        drop(table);
+                        if ack_ok {
+                            inner.send_bytes(ack_wire_buf, src_addr);
+                        }
+                    }
+                    Some(control_packet::Kind::PairPrepareAck(_)) => {
+                        *remote_acked_prepare = true;
                     }
                     Some(control_packet::Kind::Ping(ping)) if *tx_counter < COUNTER_HARD_LIMIT => {
                         let ctr = *tx_counter;
@@ -3000,8 +3405,8 @@ fn timer_loop(inner: &NodeInner) {
                 }
             }
 
-            // 3. Drive pending XX pairings (retransmit handshake, retransmit PairDecision, or timeout).
-            let mut expired_xx = Vec::new();
+            // 3. Drive pending XX pairings (retransmit handshake, PairPrepare, PairDecision, or timeout).
+            let mut expired_xx: Vec<(PairingId, Option<String>)> = Vec::new();
             let mut expired_rejecting = Vec::new();
             for (&id, pending) in &mut table.xx_pairings {
                 let remote_sid = pending.remote_sid;
@@ -3016,7 +3421,7 @@ fn timer_loop(inner: &NodeInner) {
                         if now.saturating_duration_since(*started_at)
                             >= timing.handshake_total_timeout
                         {
-                            expired_xx.push(id);
+                            expired_xx.push((id, None));
                         } else if now.saturating_duration_since(*last_sent)
                             >= timing.handshake_retransmit_interval
                         {
@@ -3024,10 +3429,34 @@ fn timer_loop(inner: &NodeInner) {
                             outbound.push((last_wire_bytes.clone(), addr));
                         }
                     }
+                    XxPhase::PreConfirm {
+                        local_refused,
+                        local_prepare_wire,
+                        remote_acked_prepare,
+                        started_at,
+                        last_prepare_sent,
+                        ..
+                    } => {
+                        if now.saturating_duration_since(*started_at)
+                            >= timing.handshake_total_timeout
+                        {
+                            expired_xx.push((id, local_refused.clone()));
+                        } else if !*remote_acked_prepare
+                            && now.saturating_duration_since(*last_prepare_sent)
+                                >= timing.handshake_retransmit_interval
+                        {
+                            *last_prepare_sent = now;
+                            outbound.push((local_prepare_wire.clone(), addr));
+                        }
+                    }
                     XxPhase::AwaitingConfirm {
                         cipher,
                         tx_counter,
+                        local_prepare_wire,
+                        remote_acked_prepare,
+                        last_prepare_sent,
                         local_decision,
+                        remote_decision,
                         remote_acked_ours,
                         started_at,
                         both_accepted_at,
@@ -3040,27 +3469,39 @@ fn timer_loop(inner: &NodeInner) {
                             None => base_deadline,
                         };
                         if now >= deadline {
-                            expired_xx.push(id);
-                        } else if *local_decision == Some(true)
-                            && !*remote_acked_ours
-                            && *tx_counter < COUNTER_HARD_LIMIT
-                            && last_decision_sent.is_some_and(|t| {
-                                now.saturating_duration_since(t)
+                            expired_xx.push((id, None));
+                        } else {
+                            if !*remote_acked_prepare
+                                && remote_decision.is_none()
+                                && now.saturating_duration_since(*last_prepare_sent)
                                     >= timing.handshake_retransmit_interval
-                            })
-                        {
-                            let ctr = *tx_counter;
-                            *tx_counter += 1;
-                            if encode_control_frame_into(
-                                control_packet::Kind::PairDecision(PairDecision { accepted: true }),
-                                remote_sid,
-                                ctr,
-                                cipher,
-                                &mut plain_buf,
-                                &mut wire_buf,
-                            ) {
-                                *last_decision_sent = Some(now);
-                                outbound.push((wire_buf.clone(), addr));
+                            {
+                                *last_prepare_sent = now;
+                                outbound.push((local_prepare_wire.clone(), addr));
+                            }
+                            if *local_decision == Some(true)
+                                && !*remote_acked_ours
+                                && *tx_counter < COUNTER_HARD_LIMIT
+                                && last_decision_sent.is_some_and(|t| {
+                                    now.saturating_duration_since(t)
+                                        >= timing.handshake_retransmit_interval
+                                })
+                            {
+                                let ctr = *tx_counter;
+                                *tx_counter += 1;
+                                if encode_control_frame_into(
+                                    control_packet::Kind::PairDecision(PairDecision {
+                                        accepted: true,
+                                    }),
+                                    remote_sid,
+                                    ctr,
+                                    cipher,
+                                    &mut plain_buf,
+                                    &mut wire_buf,
+                                ) {
+                                    *last_decision_sent = Some(now);
+                                    outbound.push((wire_buf.clone(), addr));
+                                }
                             }
                         }
                     }
@@ -3098,13 +3539,16 @@ fn timer_loop(inner: &NodeInner) {
                     }
                 }
             }
-            for id in expired_xx {
+            for (id, refused_reason) in expired_xx {
                 if let Some(removed) = table.xx_pairings.remove(&id) {
                     table.sid_to_pairing.remove(&removed.local_sid);
                     inner.emit(NetEvent::PairingFailed {
                         id: Some(id),
                         addr: removed.addr,
-                        reason: PairingFailure::TimedOut,
+                        reason: match refused_reason {
+                            Some(reason) => PairingFailure::DuplicateOnlineName(reason),
+                            None => PairingFailure::TimedOut,
+                        },
                     });
                 }
             }
@@ -4978,5 +5422,110 @@ mod tests {
         let _ = t_ba.join();
         node_a.shutdown();
         node_b.shutdown();
+    }
+
+    #[test]
+    fn pairing_refuses_online_duplicate_and_replaces_offline_duplicate() {
+        let dir = TempDir::new("pair-dup-name");
+        let path_a = dir.0.join("a.ctmt");
+        let path_old = dir.0.join("old_win.ctmt");
+        let path_new = dir.0.join("new_win.ctmt");
+
+        let (mut node_a, rx_a) = NetNode::bind(
+            fast_config("laptop"),
+            TrustStore::load_or_create(path_a.clone(), "laptop").unwrap(),
+        )
+        .unwrap();
+        let (mut node_old, rx_old) = NetNode::bind(
+            fast_config("windows"),
+            TrustStore::load_or_create(path_old.clone(), "windows").unwrap(),
+        )
+        .unwrap();
+        let (mut node_new, rx_new) = NetNode::bind(
+            fast_config("windows"),
+            TrustStore::load_or_create(path_new.clone(), "windows").unwrap(),
+        )
+        .unwrap();
+
+        // Pair laptop <-> windows(old) so windows(old) is ONLINE.
+        let old_addr = node_old.local_addr();
+        pair_two_nodes(&node_a, &rx_a, &node_old, &rx_old, old_addr);
+        let old_fp = node_old.local_fingerprint();
+
+        // Attempt pairing laptop <-> windows(new) while windows(old) is ONLINE -> refused on both sides!
+        node_a.open_default_pairing_window();
+        let _id = node_new.start_pairing(node_a.local_addr()).unwrap();
+        let fail_a = wait_for_event(&rx_a, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PairingFailed { .. })
+        });
+        let fail_new = wait_for_event(&rx_new, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PairingFailed { .. })
+        });
+        assert!(matches!(
+            fail_a,
+            NetEvent::PairingFailed {
+                reason: PairingFailure::DuplicateOnlineName(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            fail_new,
+            NetEvent::PairingFailed {
+                reason: PairingFailure::DuplicateOnlineName(_),
+                ..
+            }
+        ));
+
+        // Shut down windows(old) so it becomes OFFLINE.
+        node_old.shutdown();
+        wait_for_event(
+            &rx_a,
+            Duration::from_secs(2),
+            |e| matches!(e, NetEvent::PeerDisconnected { peer, .. } if *peer == old_fp),
+        );
+
+        // Pair laptop <-> windows(new) now -> both sides get `replaces` warning and replace old_fp.
+        node_a.open_default_pairing_window();
+        let id_new = node_new.start_pairing(node_a.local_addr()).unwrap();
+        let (id_a, replaces_a) = match wait_for_event(&rx_a, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PairingRequested { .. })
+        }) {
+            NetEvent::PairingRequested { id, replaces, .. } => (id, replaces),
+            _ => unreachable!(),
+        };
+        let replaces_new = match wait_for_event(&rx_new, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PairingRequested { .. })
+        }) {
+            NetEvent::PairingRequested { replaces, .. } => replaces,
+            _ => unreachable!(),
+        };
+        assert_eq!(replaces_a.len(), 1);
+        assert_eq!(replaces_a[0].fingerprint, old_fp);
+        assert!(!replaces_a[0].online);
+        assert_eq!(replaces_new, replaces_a);
+
+        node_a.respond_pairing(id_a, true).unwrap();
+        node_new.respond_pairing(id_new, true).unwrap();
+
+        let replaced_on_a = match wait_for_event(&rx_a, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PairingSucceeded { .. })
+        }) {
+            NetEvent::PairingSucceeded { replaced_peers, .. } => replaced_peers,
+            _ => unreachable!(),
+        };
+        assert_eq!(replaced_on_a.len(), 1);
+        assert_eq!(replaced_on_a[0].fingerprint, old_fp);
+
+        wait_for_event(&rx_new, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PairingSucceeded { .. })
+        });
+
+        // TrustStore on laptop now contains ONLY windows(new), not windows(old).
+        let peers_a = node_a.trusted_peers();
+        assert_eq!(peers_a.len(), 1);
+        assert_eq!(peers_a[0].fingerprint, node_new.local_fingerprint());
+
+        node_a.shutdown();
+        node_new.shutdown();
     }
 }

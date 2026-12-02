@@ -35,6 +35,7 @@ Early workspace: shared protocol (`omniput.input.v1`, `omniput.net.v1`, `omniput
 
 - `omniput daemon` starts the core daemon (`config.ctmt` is read-only; `state.ctmt` and `trust.ctmt` are managed by the core).
 - `omniput status` shows online peers, layout, focus state, and each online PC's live read-only OS pointer settings and screen outputs (Hyprland `input:sensitivity`, `input:accel_profile`, per-device mouse settings; Windows pointer speed `1..=20` and "Enhance pointer precision").
+- Commands that select a PC (`go`, `layout`, `remove`, `pointer measure`) accept either its unique device name or its fingerprint (full 32-char hex or a unique prefix of at least 8 hex characters).
 - `omniput pointer measure <pc> [--seconds N]` measures cursor pixels-per-count across input speed buckets (`<0.5`, `0.5-2.0`, `2.0-5.0`, `>=5.0` counts/ms) while driving `<pc>` from this PC over a measuring window (default `10` seconds), excluding edge-clamped moves and reporting whether OS acceleration is applied along with `<pc>`'s screen outputs.
 - **Bidirectional screen-edge crossing**: Moving the cursor across a configured screen edge enters the neighboring PC on its opposite edge at the same relative ratio `[0, 1]`; moving to an outer edge on the controlled PC returns home (placing the local cursor at the matching ratio) or hands off to a third configured PC.
 - **Test-only safety option**: `omniput daemon --max-grab <seconds>` automatically releases any active input grab after `<seconds>` seconds. Use this during initial real-hardware testing.

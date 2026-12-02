@@ -1,7 +1,7 @@
 //! Core daemon runtime: synchronous capture/emit threads, focus state machine,
 //! mDNS/KK peer lifecycle, and local IPC request/subscription routing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
@@ -22,16 +22,17 @@ use omniput_config::{
 use omniput_net::discovery::DiscoveryEvent;
 use omniput_net::{
     DisconnectKind, DiscoveredPeer, EvdevBitset, Fingerprint, MdnsDiscovery, NetConfig, NetEdge,
-    NetError, NetEvent, NetNode, PAIRING_WINDOW_DURATION, PairingFailure, PairingId, SendScratch,
-    ServiceAdvertisement, TrustStore, default_trust_store_path, derive_group_id,
+    NetError, NetEvent, NetNode, PAIRING_WINDOW_DURATION, PairingFailure, PairingId,
+    PairingReplacement, SendScratch, ServiceAdvertisement, TrustStore, default_trust_store_path,
+    derive_group_id,
 };
 use omniput_proto::ipc_wire::ipc::{
     self, AcceptPairingResponse, DaemonResponse, DaemonStoppingEvent, DiscoveredPeerInfo,
-    ErrorResponse, FocusChangedEvent, FocusKind, FocusState, GroupMemberJoinedEvent,
-    GroupMemberRemovedEvent, GroupNotice, IpcEvent, LayoutChangedEvent, ListPeersResponse,
-    OkResponse, PairingFailedEvent, PairingRequestedEvent, PairingSucceededEvent, PeerChangedEvent,
-    PeerStatus, SetLayoutResponse, StartPairingResponse, StatusResponse, SubscribeResponse,
-    client_message, daemon_response, ipc_event,
+    DuplicateMemberCandidate, DuplicateNameWarning, ErrorCode, ErrorResponse, FocusChangedEvent,
+    FocusKind, FocusState, GroupMemberJoinedEvent, GroupMemberRemovedEvent, GroupNotice, IpcEvent,
+    LayoutChangedEvent, ListPeersResponse, OkResponse, PairingFailedEvent, PairingRequestedEvent,
+    PairingSucceededEvent, PeerChangedEvent, PeerStatus, SetLayoutResponse, StartPairingResponse,
+    StatusResponse, SubscribeResponse, TargetCandidate, client_message, daemon_response, ipc_event,
 };
 use omniput_proto::net_wire::net::{GroupStateSync, NetPointerSettings, PointerMeasureResult};
 use omniput_proto::{Event, KeyCode, KeyState};
@@ -204,6 +205,7 @@ struct CaptureRoutes {
     local_name: String,
     layout: ManagedState,
     connected_by_name: HashMap<String, Fingerprint>,
+    ambiguous_names: HashSet<String>,
     connected_fps: HashSet<Fingerprint>,
 }
 
@@ -219,7 +221,13 @@ impl CaptureRoutes {
     fn connected_neighbor_on(&self, pc: &str, dir: LayoutDirection) -> Option<FocusTarget> {
         let neighbor = self.layout.neighbor_on(pc, dir)?;
         if neighbor == self.local_name {
+            if self.ambiguous_names.contains(neighbor) {
+                return None;
+            }
             return Some(FocusTarget::Local);
+        }
+        if self.ambiguous_names.contains(neighbor) {
+            return None;
         }
         let &fp = self.connected_by_name.get(neighbor)?;
         Some(FocusTarget::Remote {
@@ -302,6 +310,16 @@ impl CoreDaemon {
         let local_addr = net_node_raw.local_addr();
         let local_fingerprint = net_node_raw.local_fingerprint();
         let net_node = Arc::new(net_node_raw);
+
+        for w in collect_duplicate_warnings_from_peers(
+            &config.device_name,
+            local_fingerprint,
+            local_addr,
+            &net_node.trusted_peers(),
+            &net_node,
+        ) {
+            log_duplicate_warning(&w);
+        }
 
         if !local_addr.ip().is_unspecified() {
             let local_fp_hex = local_fingerprint.to_hex();
@@ -396,6 +414,7 @@ impl CoreDaemon {
             local_name: config.device_name.clone(),
             layout: managed_state.clone(),
             connected_by_name: HashMap::new(),
+            ambiguous_names: HashSet::new(),
             connected_fps: HashSet::new(),
         };
         let capture_ctrl = Arc::new(SharedCaptureCtrl {
@@ -1035,6 +1054,7 @@ impl ControlLoop {
                 peer_name,
                 peer_fingerprint,
                 code,
+                replaces,
             } => {
                 self.broadcast_event(&IpcEvent {
                     kind: Some(ipc_event::Kind::PairingRequested(PairingRequestedEvent {
@@ -1043,6 +1063,14 @@ impl ControlLoop {
                         peer_fingerprint: peer_fingerprint.to_hex(),
                         addr: addr.to_string(),
                         code,
+                        replaces: replaces
+                            .into_iter()
+                            .map(|r| ipc::PairingReplacement {
+                                name: r.name,
+                                fingerprint: r.fingerprint.to_hex(),
+                                online: r.online,
+                            })
+                            .collect(),
                     })),
                 });
             }
@@ -1051,9 +1079,10 @@ impl ControlLoop {
                 peer,
                 addr,
                 remote_group,
+                replaced_peers,
             } => {
                 self.pairing_window_deadline = None;
-                self.on_pairing_succeeded_group(&peer, addr, remote_group);
+                self.on_pairing_succeeded_group(&peer, addr, remote_group, &replaced_peers);
                 self.refresh_capture_routes();
                 self.broadcast_event(&IpcEvent {
                     kind: Some(ipc_event::Kind::PairingSucceeded(PairingSucceededEvent {
@@ -1266,7 +1295,7 @@ impl ControlLoop {
                         }
                         Err(err) => client.send_response(error_resp(req_id, &err.to_string())),
                     },
-                    Err(err) => client.send_response(error_resp(req_id, &err)),
+                    Err(err) => send_resolve_error(&client, req_id, err),
                 }
             }
             client_message::Kind::RespondPairing(msg) => {
@@ -1286,18 +1315,17 @@ impl ControlLoop {
                     ));
                     return;
                 }
-                let target = msg.target.trim();
-                if target == self.local_name {
+                let peer = match self.resolve_member(&msg.target) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        send_resolve_error(&client, req_id, err);
+                        return;
+                    }
+                };
+                if peer.is_local {
                     self.request_capture_focus(FocusTarget::Local, Some((req_id, client)));
                     return;
                 }
-                let Some(peer) = self.find_trusted_peer(target) else {
-                    client.send_response(error_resp(
-                        req_id,
-                        &format!("unknown peer `{target}` (pair first)"),
-                    ));
-                    return;
-                };
                 if self.net_node.is_peer_connected(&peer.fingerprint) {
                     self.request_capture_focus(
                         FocusTarget::Remote {
@@ -1327,9 +1355,30 @@ impl ControlLoop {
                     client.send_response(error_resp(req_id, "invalid layout relation"));
                     return;
                 };
+                let subject = match self.resolve_member(&msg.subject) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        send_resolve_error(&client, req_id, err);
+                        return;
+                    }
+                };
+                let anchor = match self.resolve_member(&msg.anchor) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        send_resolve_error(&client, req_id, err);
+                        return;
+                    }
+                };
+                if subject.fingerprint == anchor.fingerprint {
+                    client.send_response(error_resp(
+                        req_id,
+                        &format!("cannot place `{}` relative to itself", subject.name),
+                    ));
+                    return;
+                }
                 let mut next = self.managed_state.clone();
                 let actor_hex = self.local_fingerprint.to_hex();
-                if let Err(err) = next.set_layout_as(&msg.subject, rel, &msg.anchor, &actor_hex) {
+                if let Err(err) = next.set_layout_as(&subject.name, rel, &anchor.name, &actor_hex) {
                     client.send_response(error_resp(req_id, &err.to_string()));
                     return;
                 }
@@ -1362,96 +1411,106 @@ impl ControlLoop {
             client_message::Kind::RemovePeer(msg) => {
                 let target = msg.target.trim();
                 let actor_hex = self.local_fingerprint.to_hex();
-                let mut changed = false;
                 let mut removed_peer_info: Option<(Fingerprint, String)> = None;
-                if let Some(peer) = self.find_trusted_peer(target) {
-                    let peer_hex = peer.fingerprint.to_hex();
-                    let _ = self.managed_state.remove_member(&peer_hex, &actor_hex);
-                    let _ = self.managed_state.remove_pc_as(&peer.name, &actor_hex);
-                    if let Err(err) = self.managed_state.save_atomic(&self.state_path) {
-                        client.send_response(error_resp(req_id, &err.to_string()));
+                match self.resolve_member(target) {
+                    Ok(peer) if peer.is_local => {
+                        client.send_response(error_resp(
+                            req_id,
+                            "cannot remove the local PC from itself; run `omniput remove` from another group member",
+                        ));
                         return;
                     }
-                    if let Err(err) = self.net_node.remove_peer(&peer.fingerprint) {
-                        client.send_response(error_resp(req_id, &err.to_string()));
+                    Ok(peer) => {
+                        let peer_hex = peer.fingerprint.to_hex();
+                        let _ = self.managed_state.remove_member(&peer_hex, &actor_hex);
+                        // In pairwise mode (no members list), remove layout entries unless local PC shares the name.
+                        if self.managed_state.members.is_empty() && self.local_name != peer.name {
+                            let _ = self.managed_state.remove_pc_as(&peer.name, &actor_hex);
+                        }
+                        if let Err(err) = self.managed_state.save_atomic(&self.state_path) {
+                            client.send_response(error_resp(req_id, &err.to_string()));
+                            return;
+                        }
+                        if let Err(err) = self.net_node.remove_peer(&peer.fingerprint) {
+                            client.send_response(error_resp(req_id, &err.to_string()));
+                            return;
+                        }
+                        self.pending_reconnects.remove(&peer.fingerprint);
+                        self.pending_go.remove(&peer.fingerprint);
+                        self.peer_pointer_settings.remove(&peer.fingerprint);
+                        if self.controlled_by == Some(peer.fingerprint) {
+                            self.exit_controlled_mode();
+                        }
+                        if matches!(
+                            &self.current_focus,
+                            FocusTarget::Remote { peer_fp, .. } if *peer_fp == peer.fingerprint
+                        ) {
+                            self.request_capture_focus(FocusTarget::Local, None);
+                        }
+                        self.refresh_capture_routes();
+                        removed_peer_info = Some((peer.fingerprint, peer.name));
+                    }
+                    Err(ResolveError::Unknown { .. })
+                        if self.managed_state.remove_pc_as(target, &actor_hex) =>
+                    {
+                        if let Err(err) = self.managed_state.save_atomic(&self.state_path) {
+                            client.send_response(error_resp(req_id, &err.to_string()));
+                            return;
+                        }
+                        self.refresh_capture_routes();
+                    }
+                    Err(err) => {
+                        send_resolve_error(&client, req_id, err);
                         return;
                     }
-                    self.pending_reconnects.remove(&peer.fingerprint);
-                    self.pending_go.remove(&peer.fingerprint);
-                    if self.controlled_by == Some(peer.fingerprint) {
-                        self.exit_controlled_mode();
-                    }
-                    if matches!(
-                        &self.current_focus,
-                        FocusTarget::Remote { peer_fp, .. } if *peer_fp == peer.fingerprint
-                    ) {
-                        self.request_capture_focus(FocusTarget::Local, None);
-                    }
-                    self.refresh_capture_routes();
-                    removed_peer_info = Some((peer.fingerprint, peer.name));
-                    changed = true;
-                } else if self.managed_state.remove_pc_as(target, &actor_hex) {
-                    if let Err(err) = self.managed_state.save_atomic(&self.state_path) {
-                        client.send_response(error_resp(req_id, &err.to_string()));
-                        return;
-                    }
-                    self.refresh_capture_routes();
-                    changed = true;
                 }
 
-                if changed {
-                    self.broadcast_group_sync(None);
-                    if let Some((fp, name)) = removed_peer_info {
-                        let message =
-                            format!("PC `{name}` removed from group by `{}`", self.local_name);
-                        eprintln!("omniput-core: {message}");
-                        self.push_notice(GroupNotice {
-                            kind: "removed".to_string(),
-                            peer_name: name.clone(),
-                            peer_fingerprint: fp.to_hex(),
-                            actor_name: self.local_name.clone(),
-                            actor_fingerprint: self.local_fingerprint.to_hex(),
-                            message: message.clone(),
-                        });
-                        self.broadcast_event(&IpcEvent {
-                            kind: Some(ipc_event::Kind::GroupMemberRemoved(
-                                GroupMemberRemovedEvent {
-                                    peer_name: name.clone(),
-                                    peer_fingerprint: fp.to_hex(),
-                                    removed_by_name: self.local_name.clone(),
-                                    removed_by_fingerprint: self.local_fingerprint.to_hex(),
-                                    is_self: false,
-                                    message,
-                                },
-                            )),
-                        });
-                        self.broadcast_event(&IpcEvent {
-                            kind: Some(ipc_event::Kind::PeerChanged(PeerChangedEvent {
-                                peer_name: name,
-                                peer_fingerprint: fp.to_hex(),
-                                connected: false,
-                                reason: "removed from group".to_string(),
-                            })),
-                        });
-                    }
-                    let proto_adj: Vec<_> = self
-                        .managed_state
-                        .adjacencies
-                        .iter()
-                        .map(adj_to_proto)
-                        .collect();
+                self.broadcast_group_sync(None);
+                if let Some((fp, name)) = removed_peer_info {
+                    let message =
+                        format!("PC `{name}` removed from group by `{}`", self.local_name);
+                    eprintln!("omniput-core: {message}");
+                    self.push_notice(GroupNotice {
+                        kind: "removed".to_string(),
+                        peer_name: name.clone(),
+                        peer_fingerprint: fp.to_hex(),
+                        actor_name: self.local_name.clone(),
+                        actor_fingerprint: self.local_fingerprint.to_hex(),
+                        message: message.clone(),
+                    });
                     self.broadcast_event(&IpcEvent {
-                        kind: Some(ipc_event::Kind::LayoutChanged(LayoutChangedEvent {
-                            adjacencies: proto_adj,
+                        kind: Some(ipc_event::Kind::GroupMemberRemoved(
+                            GroupMemberRemovedEvent {
+                                peer_name: name.clone(),
+                                peer_fingerprint: fp.to_hex(),
+                                removed_by_name: self.local_name.clone(),
+                                removed_by_fingerprint: self.local_fingerprint.to_hex(),
+                                is_self: false,
+                                message,
+                            },
+                        )),
+                    });
+                    self.broadcast_event(&IpcEvent {
+                        kind: Some(ipc_event::Kind::PeerChanged(PeerChangedEvent {
+                            peer_name: name,
+                            peer_fingerprint: fp.to_hex(),
+                            connected: false,
+                            reason: "removed from group".to_string(),
                         })),
                     });
-                    client.send_response(ok_resp(req_id));
-                } else {
-                    client.send_response(error_resp(
-                        req_id,
-                        &format!("no peer or layout entry matching `{target}`"),
-                    ));
                 }
+                let proto_adj: Vec<_> = self
+                    .managed_state
+                    .adjacencies
+                    .iter()
+                    .map(adj_to_proto)
+                    .collect();
+                self.broadcast_event(&IpcEvent {
+                    kind: Some(ipc_event::Kind::LayoutChanged(LayoutChangedEvent {
+                        adjacencies: proto_adj,
+                    })),
+                });
+                client.send_response(ok_resp(req_id));
             }
             client_message::Kind::Subscribe(_) => {
                 self.subscribers.push(client.clone());
@@ -1461,21 +1520,20 @@ impl ControlLoop {
                 });
             }
             client_message::Kind::MeasurePointer(msg) => {
-                let target = msg.target.trim();
-                if target == self.local_name {
+                let peer = match self.resolve_member(&msg.target) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        send_resolve_error(&client, req_id, err);
+                        return;
+                    }
+                };
+                if peer.is_local {
                     client.send_response(error_resp(
                         req_id,
                         "specify a connected remote peer to measure while driving it from this PC",
                     ));
                     return;
                 }
-                let Some(peer) = self.find_trusted_peer(target) else {
-                    client.send_response(error_resp(
-                        req_id,
-                        &format!("unknown peer `{target}` (pair first)"),
-                    ));
-                    return;
-                };
                 if !self.net_node.is_peer_connected(&peer.fingerprint) {
                     client.send_response(error_resp(
                         req_id,
@@ -1621,11 +1679,17 @@ impl ControlLoop {
             return;
         }
 
-        let Some(next_peer) = self.find_trusted_peer(&neighbor_name) else {
+        let connected_matches: Vec<_> = self
+            .net_node
+            .trusted_peers()
+            .into_iter()
+            .filter(|p| p.name == neighbor_name && self.net_node.is_peer_connected(&p.fingerprint))
+            .collect();
+        if connected_matches.len() != 1 {
             return;
-        };
-        if next_peer.fingerprint != peer && self.net_node.is_peer_connected(&next_peer.fingerprint)
-        {
+        }
+        let next_peer = connected_matches.into_iter().next().unwrap();
+        if next_peer.fingerprint != peer {
             self.request_capture_focus_with_hints(
                 FocusTarget::Remote {
                     peer_fp: next_peer.fingerprint,
@@ -1639,19 +1703,28 @@ impl ControlLoop {
     }
 
     fn refresh_capture_routes(&self) {
-        let mut connected_by_name = HashMap::new();
+        let mut connected_by_name: HashMap<String, Fingerprint> = HashMap::new();
+        let mut ambiguous_names: HashSet<String> = HashSet::new();
         let mut connected_fps = HashSet::new();
         for peer in self.net_node.trusted_peers() {
             if self.net_node.is_peer_connected(&peer.fingerprint) {
-                connected_by_name.insert(peer.name.clone(), peer.fingerprint);
                 connected_fps.insert(peer.fingerprint);
+                if peer.name == self.local_name || connected_by_name.contains_key(&peer.name) {
+                    ambiguous_names.insert(peer.name.clone());
+                } else {
+                    connected_by_name.insert(peer.name.clone(), peer.fingerprint);
+                }
             }
+        }
+        for name in &ambiguous_names {
+            connected_by_name.remove(name);
         }
         let mut guard = self.capture_ctrl.state.lock().unwrap();
         guard.routes = CaptureRoutes {
             local_name: self.local_name.clone(),
             layout: self.managed_state.clone(),
             connected_by_name,
+            ambiguous_names,
             connected_fps,
         };
         drop(guard);
@@ -1691,6 +1764,7 @@ impl ControlLoop {
             group_name,
             notices: self.notices.clone(),
             local_pointer_settings: Some(pointer_env_to_ipc(&self.local_env)),
+            duplicate_warnings: self.collect_duplicate_warnings(),
         }
     }
 
@@ -1716,7 +1790,18 @@ impl ControlLoop {
         ListPeersResponse {
             trusted: self.collect_peer_statuses(),
             discovered,
+            duplicate_warnings: self.collect_duplicate_warnings(),
         }
+    }
+
+    fn collect_duplicate_warnings(&self) -> Vec<DuplicateNameWarning> {
+        collect_duplicate_warnings_from_peers(
+            &self.local_name,
+            self.local_fingerprint,
+            self.local_addr,
+            &self.net_node.trusted_peers(),
+            &self.net_node,
+        )
     }
 
     fn collect_peer_statuses(&self) -> Vec<PeerStatus> {
@@ -1768,46 +1853,96 @@ impl ControlLoop {
         list
     }
 
-    fn find_trusted_peer(&self, target: &str) -> Option<omniput_net::TrustedPeer> {
-        let peers = self.net_node.trusted_peers();
-        if let Ok(fp) = Fingerprint::from_hex(target)
-            && let Some(p) = peers.iter().find(|p| p.fingerprint == fp)
-        {
-            return Some(p.clone());
+    fn all_member_candidates(&self) -> Vec<TargetCandidateInfo> {
+        let mut out = vec![TargetCandidateInfo {
+            name: self.local_name.clone(),
+            fingerprint: self.local_fingerprint,
+            online: true,
+            is_local: true,
+            addr: Some(self.local_addr),
+        }];
+        for p in self.net_node.trusted_peers() {
+            if p.fingerprint == self.local_fingerprint {
+                continue;
+            }
+            out.push(TargetCandidateInfo {
+                name: p.name,
+                fingerprint: p.fingerprint,
+                online: self.net_node.is_peer_connected(&p.fingerprint),
+                is_local: false,
+                addr: self.best_addr_for_peer(&p.fingerprint),
+            });
         }
-        peers
-            .iter()
-            .find(|p| p.name == target)
-            .or_else(|| peers.iter().find(|p| p.name.eq_ignore_ascii_case(target)))
-            .cloned()
+        out
     }
 
-    fn resolve_pairing_addr(&self, target: &str) -> Result<SocketAddr, String> {
-        let target = target.trim();
-        if let Ok(addr) = target.parse::<SocketAddr>() {
+    fn resolve_member(&self, target: &str) -> Result<TargetCandidateInfo, ResolveError> {
+        resolve_candidates(target, &self.all_member_candidates())
+    }
+
+    fn resolve_pairing_addr(&self, target: &str) -> Result<SocketAddr, ResolveError> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err(ResolveError::Empty);
+        }
+        if let Ok(addr) = trimmed.parse::<SocketAddr>() {
             return Ok(addr);
         }
-        if let Some(peer) = self
+
+        let discovered_candidates: Vec<TargetCandidateInfo> = self
             .discovered
             .values()
-            .find(|p| p.device_name == target)
-            .or_else(|| {
-                self.discovered
-                    .values()
-                    .find(|p| p.device_name.eq_ignore_ascii_case(target))
+            .filter_map(|d| {
+                let addr = d.preferred_addr()?;
+                Some(TargetCandidateInfo {
+                    name: d.device_name.clone(),
+                    fingerprint: d.fingerprint,
+                    online: true,
+                    is_local: false,
+                    addr: Some(addr),
+                })
             })
-            && let Some(addr) = peer.preferred_addr()
-        {
-            return Ok(addr);
+            .collect();
+        match resolve_candidates(trimmed, &discovered_candidates) {
+            Ok(c) => {
+                if let Some(addr) = c.addr {
+                    return Ok(addr);
+                }
+            }
+            Err(err @ ResolveError::Ambiguous { .. }) => return Err(err),
+            Err(ResolveError::Empty | ResolveError::Unknown { .. } | ResolveError::Custom(_)) => {}
         }
-        if let Some(trusted) = self.find_trusted_peer(target)
-            && let Some(addr) = trusted.last_addr
-        {
-            return Ok(addr);
+
+        match self.resolve_member(trimmed) {
+            Ok(m) if !m.is_local => {
+                if let Some(addr) = m.addr {
+                    return Ok(addr);
+                }
+                Err(ResolveError::Custom(format!(
+                    "peer `{}` (fp={}) is offline with no known address",
+                    m.name, m.fingerprint
+                )))
+            }
+            Ok(_) => Err(ResolveError::Custom(
+                "cannot pair with the local PC itself".to_string(),
+            )),
+            Err(err @ ResolveError::Ambiguous { .. }) => Err(err),
+            Err(ResolveError::Empty) => Err(ResolveError::Empty),
+            Err(ResolveError::Unknown {
+                query,
+                short_hex_hint,
+            }) => {
+                let hint = if short_hex_hint {
+                    " (fingerprint prefixes must be at least 8 hex characters)"
+                } else {
+                    ""
+                };
+                Err(ResolveError::Custom(format!(
+                    "could not resolve `{query}` as <ip:port> or discovered peer name{hint}"
+                )))
+            }
+            Err(err @ ResolveError::Custom(_)) => Err(err),
         }
-        Err(format!(
-            "could not resolve `{target}` as <ip:port> or discovered peer name"
-        ))
     }
 
     fn peer_name_for_fp(&self, fp: &Fingerprint) -> String {
@@ -1920,6 +2055,7 @@ impl ControlLoop {
         peer: &omniput_net::TrustedPeer,
         addr: SocketAddr,
         remote_group: Option<GroupInfo>,
+        replaced_peers: &[PairingReplacement],
     ) {
         let local_hex = self.local_fingerprint.to_hex();
         let local_pk_hex = encode_hex_32(&self.net_node.local_public_key());
@@ -1936,11 +2072,65 @@ impl ControlLoop {
             vec![addr.to_string()]
         };
 
+        // Evaluate group membership BEFORE removing replaced offline members so a
+        // 2-PC group replacing its other member preserves its group ID and layout.
         let local_has_active_group = self.managed_state.group.is_some()
             && self
                 .managed_state
                 .active_members()
                 .any(|m| m.fingerprint != local_hex);
+
+        for old in replaced_peers {
+            let old_hex = old.fingerprint.to_hex();
+            let _ = self
+                .managed_state
+                .remove_member_preserving_layout(&old_hex, &local_hex);
+            self.pending_reconnects.remove(&old.fingerprint);
+            self.pending_go.remove(&old.fingerprint);
+            self.peer_pointer_settings.remove(&old.fingerprint);
+            if self.controlled_by == Some(old.fingerprint) {
+                self.exit_controlled_mode();
+            }
+            if matches!(
+                &self.current_focus,
+                FocusTarget::Remote { peer_fp, .. } if *peer_fp == old.fingerprint
+            ) {
+                self.request_capture_focus(FocusTarget::Local, None);
+            }
+            let message = format!(
+                "PC `{}` removed from group by `{}` (replaced by new pairing)",
+                old.name, self.local_name
+            );
+            eprintln!("omniput-core: {message}");
+            self.push_notice(GroupNotice {
+                kind: "removed".to_string(),
+                peer_name: old.name.clone(),
+                peer_fingerprint: old_hex.clone(),
+                actor_name: self.local_name.clone(),
+                actor_fingerprint: local_hex.clone(),
+                message: message.clone(),
+            });
+            self.broadcast_event(&IpcEvent {
+                kind: Some(ipc_event::Kind::GroupMemberRemoved(
+                    GroupMemberRemovedEvent {
+                        peer_name: old.name.clone(),
+                        peer_fingerprint: old_hex.clone(),
+                        removed_by_name: self.local_name.clone(),
+                        removed_by_fingerprint: local_hex.clone(),
+                        is_self: false,
+                        message,
+                    },
+                )),
+            });
+            self.broadcast_event(&IpcEvent {
+                kind: Some(ipc_event::Kind::PeerChanged(PeerChangedEvent {
+                    peer_name: old.name.clone(),
+                    peer_fingerprint: old_hex,
+                    connected: false,
+                    reason: "removed from group".to_string(),
+                })),
+            });
+        }
 
         match (local_has_active_group, remote_group) {
             // Case 1: Local is already in a group and the new peer has no group.
@@ -2125,8 +2315,6 @@ impl ControlLoop {
             let _ = self.managed_state.save_atomic(&self.state_path);
         }
 
-        self.sync_trust_from_state(&sender, &outcome);
-
         for fp_hex in &outcome.removed_members {
             if let Ok(fp) = Fingerprint::from_hex(fp_hex) {
                 let name = self.member_name_for_fp(&fp);
@@ -2172,6 +2360,14 @@ impl ControlLoop {
                         reason: "removed from group".to_string(),
                     })),
                 });
+            }
+        }
+
+        self.sync_trust_from_state(&sender, &outcome);
+
+        if outcome.membership_updated || !outcome.joined_members.is_empty() {
+            for w in self.collect_duplicate_warnings() {
+                log_duplicate_warning(&w);
             }
         }
 
@@ -3317,8 +3513,246 @@ fn error_resp(request_id: u64, message: &str) -> DaemonResponse {
         request_id,
         result: Some(daemon_response::Result::Error(ErrorResponse {
             message: message.to_string(),
+            ..Default::default()
         })),
     }
+}
+
+#[derive(Debug, Clone)]
+struct TargetCandidateInfo {
+    name: String,
+    fingerprint: Fingerprint,
+    online: bool,
+    is_local: bool,
+    addr: Option<SocketAddr>,
+}
+
+#[derive(Debug)]
+enum ResolveError {
+    Empty,
+    Unknown {
+        query: String,
+        short_hex_hint: bool,
+    },
+    Ambiguous {
+        query: String,
+        candidates: Vec<TargetCandidateInfo>,
+    },
+    Custom(String),
+}
+
+fn push_unique_candidate(list: &mut Vec<TargetCandidateInfo>, cand: &TargetCandidateInfo) {
+    if !list.iter().any(|c| c.fingerprint == cand.fingerprint) {
+        list.push(cand.clone());
+    }
+}
+
+fn resolve_candidates(
+    query: &str,
+    candidates: &[TargetCandidateInfo],
+) -> Result<TargetCandidateInfo, ResolveError> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err(ResolveError::Empty);
+    }
+
+    let is_all_hex = q.bytes().all(|b| b.is_ascii_hexdigit());
+    if q.len() == 32
+        && is_all_hex
+        && let Ok(fp) = Fingerprint::from_hex(q)
+    {
+        let mut matches = Vec::new();
+        for c in candidates {
+            if c.fingerprint == fp || c.name == q {
+                push_unique_candidate(&mut matches, c);
+            }
+        }
+        return finish_candidate_match(q, matches, false);
+    }
+
+    if (8..32).contains(&q.len()) && is_all_hex {
+        let q_lower = q.to_ascii_lowercase();
+        let mut matches = Vec::new();
+        for c in candidates {
+            if c.fingerprint.to_hex().starts_with(&q_lower) || c.name.eq_ignore_ascii_case(q) {
+                push_unique_candidate(&mut matches, c);
+            }
+        }
+        return finish_candidate_match(q, matches, false);
+    }
+
+    let mut exact = Vec::new();
+    for c in candidates {
+        if c.name == q {
+            push_unique_candidate(&mut exact, c);
+        }
+    }
+    if !exact.is_empty() {
+        return finish_candidate_match(q, exact, false);
+    }
+
+    let mut ci = Vec::new();
+    for c in candidates {
+        if c.name.eq_ignore_ascii_case(q) {
+            push_unique_candidate(&mut ci, c);
+        }
+    }
+    let short_hex_hint = q.len() < 8 && is_all_hex;
+    finish_candidate_match(q, ci, short_hex_hint)
+}
+
+fn finish_candidate_match(
+    query: &str,
+    mut matches: Vec<TargetCandidateInfo>,
+    short_hex_hint: bool,
+) -> Result<TargetCandidateInfo, ResolveError> {
+    match matches.len() {
+        0 => Err(ResolveError::Unknown {
+            query: query.to_string(),
+            short_hex_hint,
+        }),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        _ => {
+            matches.sort_by_key(|c| (!c.online, c.fingerprint));
+            Err(ResolveError::Ambiguous {
+                query: query.to_string(),
+                candidates: matches,
+            })
+        }
+    }
+}
+
+fn send_resolve_error(client: &ClientHandle, req_id: u64, err: ResolveError) {
+    match err {
+        ResolveError::Empty => {
+            client.send_response(error_resp(req_id, "PC target must not be empty"));
+        }
+        ResolveError::Custom(msg) => {
+            client.send_response(error_resp(req_id, &msg));
+        }
+        ResolveError::Unknown {
+            query,
+            short_hex_hint,
+        } => {
+            let message = if short_hex_hint {
+                format!(
+                    "unknown peer `{query}` (pair first; fingerprint prefixes must be at least 8 hex characters)"
+                )
+            } else {
+                format!("unknown peer `{query}` (pair first)")
+            };
+            client.send_error_response(
+                req_id,
+                ErrorResponse {
+                    message,
+                    code: ErrorCode::UnknownTarget as i32,
+                    query,
+                    candidates: Vec::new(),
+                },
+            );
+        }
+        ResolveError::Ambiguous { query, candidates } => {
+            let mut lines = vec![format!(
+                "ambiguous PC `{query}` matches {} members:",
+                candidates.len()
+            )];
+            let mut proto_candidates = Vec::with_capacity(candidates.len());
+            for c in &candidates {
+                let state = if c.online { "online" } else { "offline" };
+                let local_tag = if c.is_local { ", this PC" } else { "" };
+                lines.push(format!(
+                    "  - {} (fp={}, {state}{local_tag})",
+                    c.name,
+                    c.fingerprint.to_hex()
+                ));
+                proto_candidates.push(TargetCandidate {
+                    name: c.name.clone(),
+                    fingerprint: c.fingerprint.to_hex(),
+                    online: c.online,
+                    is_local: c.is_local,
+                });
+            }
+            lines.push(
+                "Pass the fingerprint instead (full 32-char hex or unique >=8-char prefix)."
+                    .to_string(),
+            );
+            client.send_error_response(
+                req_id,
+                ErrorResponse {
+                    message: lines.join("\n"),
+                    code: ErrorCode::AmbiguousTarget as i32,
+                    query,
+                    candidates: proto_candidates,
+                },
+            );
+        }
+    }
+}
+
+fn collect_duplicate_warnings_from_peers(
+    local_name: &str,
+    local_fp: Fingerprint,
+    local_addr: SocketAddr,
+    trusted_peers: &[omniput_net::TrustedPeer],
+    net_node: &NetNode,
+) -> Vec<DuplicateNameWarning> {
+    let mut by_name: BTreeMap<String, Vec<DuplicateMemberCandidate>> = BTreeMap::new();
+    by_name
+        .entry(local_name.to_ascii_lowercase())
+        .or_default()
+        .push(DuplicateMemberCandidate {
+            name: local_name.to_string(),
+            fingerprint: local_fp.to_hex(),
+            online: true,
+            is_local: true,
+            last_addr: local_addr.to_string(),
+        });
+
+    for p in trusted_peers {
+        if p.fingerprint == local_fp {
+            continue;
+        }
+        by_name
+            .entry(p.name.to_ascii_lowercase())
+            .or_default()
+            .push(DuplicateMemberCandidate {
+                name: p.name.clone(),
+                fingerprint: p.fingerprint.to_hex(),
+                online: net_node.is_peer_connected(&p.fingerprint),
+                is_local: false,
+                last_addr: p.last_addr.map_or_else(String::new, |a| a.to_string()),
+            });
+    }
+
+    let mut warnings = Vec::new();
+    for (_key, mut members) in by_name {
+        if members.len() < 2 {
+            continue;
+        }
+        members.sort_by(|a, b| {
+            (!a.is_local, !a.online, &a.fingerprint).cmp(&(!b.is_local, !b.online, &b.fingerprint))
+        });
+        let name = members[0].name.clone();
+        warnings.push(DuplicateNameWarning { name, members });
+    }
+    warnings
+}
+
+fn log_duplicate_warning(w: &DuplicateNameWarning) {
+    let summary: Vec<String> = w
+        .members
+        .iter()
+        .map(|m| {
+            let state = if m.online { "online" } else { "offline" };
+            format!("fp={} [{state}]", m.fingerprint)
+        })
+        .collect();
+    eprintln!(
+        "omniput-core: WARNING: duplicate PC name `{}` shared by {} members ({}); run `omniput status` or `omniput peers` for removal command",
+        w.name,
+        w.members.len(),
+        summary.join(", ")
+    );
 }
 
 fn format_pairing_failure(reason: &PairingFailure) -> String {
@@ -3327,6 +3761,111 @@ fn format_pairing_failure(reason: &PairingFailure) -> String {
         PairingFailure::LocalRejected => "rejected locally".to_string(),
         PairingFailure::RemoteRejected => "rejected by remote peer".to_string(),
         PairingFailure::TimedOut => "pairing timed out".to_string(),
+        PairingFailure::DuplicateOnlineName(msg) => msg.clone(),
         PairingFailure::ProtocolError(msg) => format!("protocol error: {msg}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cand(name: &str, fp_hex: &str, online: bool, is_local: bool) -> TargetCandidateInfo {
+        TargetCandidateInfo {
+            name: name.to_string(),
+            fingerprint: Fingerprint::from_hex(fp_hex).unwrap(),
+            online,
+            is_local,
+            addr: None,
+        }
+    }
+
+    #[test]
+    fn resolve_candidates_handles_name_fp_prefix_and_ambiguities() {
+        let fp_live = "5e9b1111222233334444555566667777";
+        let fp_stale = "badd1111222233334444555566667777";
+        let fp_shared_prefix_a = "cafe1234000000000000000000000001";
+        let fp_shared_prefix_b = "cafe1234000000000000000000000002";
+
+        let list = vec![
+            cand("hyprland", "11111111111111111111111111111111", true, true),
+            cand("windows", fp_live, true, false),
+            cand("windows", fp_stale, false, false),
+            cand("alpha", fp_shared_prefix_a, true, false),
+            cand("beta", fp_shared_prefix_b, false, false),
+        ];
+
+        // Unique name (exact and case-insensitive).
+        assert_eq!(
+            resolve_candidates("hyprland", &list).unwrap().name,
+            "hyprland"
+        );
+        assert_eq!(resolve_candidates("ALPHA", &list).unwrap().name, "alpha");
+
+        // Full 32-char hex fingerprint (upper and lower case).
+        assert_eq!(
+            resolve_candidates(&fp_stale.to_ascii_uppercase(), &list)
+                .unwrap()
+                .fingerprint
+                .to_hex(),
+            fp_stale
+        );
+
+        // Unique >=8-char hex prefix.
+        assert_eq!(
+            resolve_candidates("5e9b1111", &list)
+                .unwrap()
+                .fingerprint
+                .to_hex(),
+            fp_live
+        );
+        assert_eq!(
+            resolve_candidates("BADD111122", &list)
+                .unwrap()
+                .fingerprint
+                .to_hex(),
+            fp_stale
+        );
+
+        // <8-char hex prefix is rejected (never matches as prefix).
+        assert!(matches!(
+            resolve_candidates("5e9b111", &list),
+            Err(ResolveError::Unknown {
+                short_hex_hint: true,
+                ..
+            })
+        ));
+
+        // Ambiguous name returns both candidates (online first).
+        match resolve_candidates("windows", &list) {
+            Err(ResolveError::Ambiguous { query, candidates }) => {
+                assert_eq!(query, "windows");
+                assert_eq!(candidates.len(), 2);
+                assert_eq!(candidates[0].fingerprint.to_hex(), fp_live);
+                assert!(candidates[0].online);
+                assert_eq!(candidates[1].fingerprint.to_hex(), fp_stale);
+                assert!(!candidates[1].online);
+            }
+            other => panic!("expected Ambiguous for `windows`, got {}", other.is_ok()),
+        }
+
+        // Ambiguous >=8-char hex prefix returns both matching fingerprints.
+        match resolve_candidates("cafe1234", &list) {
+            Err(ResolveError::Ambiguous { query, candidates }) => {
+                assert_eq!(query, "cafe1234");
+                assert_eq!(candidates.len(), 2);
+                assert_eq!(candidates[0].name, "alpha");
+                assert_eq!(candidates[1].name, "beta");
+            }
+            other => panic!("expected Ambiguous for `cafe1234`, got {}", other.is_ok()),
+        }
+
+        // Longer unique prefix disambiguates.
+        assert_eq!(
+            resolve_candidates("cafe1234000000000000000000000002", &list)
+                .unwrap()
+                .name,
+            "beta"
+        );
     }
 }

@@ -43,6 +43,15 @@ impl fmt::Display for IpcEndpoint {
     }
 }
 
+/// Candidate member returned when a PC target query matches multiple members.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmbiguousTargetCandidate {
+    pub name: String,
+    pub fingerprint: String,
+    pub online: bool,
+    pub is_local: bool,
+}
+
 /// Errors produced by local IPC client/server operations.
 #[derive(Debug, Error)]
 pub enum IpcError {
@@ -58,6 +67,14 @@ pub enum IpcError {
     DaemonNotRunning(String),
     #[error("failed to determine default IPC endpoint: {0}")]
     EndpointUnavailable(String),
+    #[error("{message}")]
+    AmbiguousTarget {
+        query: String,
+        candidates: Vec<AmbiguousTargetCandidate>,
+        message: String,
+    },
+    #[error("{message}")]
+    UnknownTarget { query: String, message: String },
     #[error("daemon returned error: {0}")]
     Remote(String),
     #[error("IPC connection closed unexpectedly")]

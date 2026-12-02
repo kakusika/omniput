@@ -13,9 +13,12 @@ use omniput_backend::{
     CaptureBackend, CaptureSession, Edge, EdgeHit, EdgeMonitor, EmitBackend, GrabGuard,
     GrabRelease, IdleEvent,
 };
-use omniput_config::{MANAGED_STATE_HEADER, parse_managed_state, parse_user_config};
+use omniput_config::{
+    GroupInfo, LayoutRelation as CfgLayoutRelation, MANAGED_STATE_HEADER, ManagedState,
+    parse_managed_state, parse_user_config,
+};
 use omniput_core::{CoreDaemon, DaemonConfig};
-use omniput_ipc::{IpcClient, IpcEndpoint, IpcSubscription};
+use omniput_ipc::{IpcClient, IpcEndpoint, IpcError, IpcSubscription};
 use omniput_net::{DisconnectKind, NetConfig, NetEvent, NetNode, TimingConfig, TrustStore};
 use omniput_proto::ipc_wire::ipc::{
     AcceptPairingRequest, GoPeerRequest, LayoutRelation, RemovePeerRequest, RespondPairingRequest,
@@ -925,4 +928,547 @@ fn partitioned_concurrent_edits_converge_across_three_daemons() {
     daemon_a.shutdown();
     daemon_b.shutdown();
     daemon_c2.shutdown();
+}
+
+#[test]
+fn p7_duplicate_state_load_warnings_resolution_and_fingerprint_removal() {
+    let dir = TempDir::new("p7-dup-state");
+    let cfg_hypr = test_daemon_config(&dir, "hyprland");
+    let mut cfg_win_live = test_daemon_config(&dir, "windows-live");
+    cfg_win_live.device_name = "windows".to_string();
+    cfg_win_live.net.device_name = "windows".to_string();
+
+    let trust_hypr = TrustStore::load_or_create(cfg_hypr.trust_path.clone(), "hyprland").unwrap();
+    let trust_live =
+        TrustStore::load_or_create(cfg_win_live.trust_path.clone(), "windows").unwrap();
+    let trust_stale =
+        TrustStore::generate(dir.0.join("windows-stale.trust.ctmt"), "windows").unwrap();
+
+    let fp_hypr = trust_hypr.local_fingerprint();
+    let fp_live = trust_live.local_fingerprint();
+    let fp_stale = trust_stale.local_fingerprint();
+    let pk_hypr_hex: String = trust_hypr
+        .local_public_key()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let pk_live_hex: String = trust_live
+        .local_public_key()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let pk_stale_hex: String = trust_stale
+        .local_public_key()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let grp = GroupInfo {
+        id: "grp-existing-dup".to_string(),
+        name: "default".to_string(),
+    };
+
+    // Populate on-disk ManagedState containing two members named `windows` (live + stale)
+    // and layout `hyprland left-of windows`.
+    let mut st_disk = ManagedState::default();
+    st_disk.set_group(Some(grp));
+    st_disk.upsert_member(
+        fp_hypr.to_hex(),
+        "hyprland".into(),
+        pk_hypr_hex.clone(),
+        None,
+        Vec::new(),
+        &fp_hypr.to_hex(),
+    );
+    st_disk.upsert_member(
+        fp_live.to_hex(),
+        "windows".into(),
+        pk_live_hex.clone(),
+        None,
+        Vec::new(),
+        &fp_hypr.to_hex(),
+    );
+    st_disk.upsert_member(
+        fp_stale.to_hex(),
+        "windows".into(),
+        pk_stale_hex.clone(),
+        None,
+        Vec::new(),
+        &fp_hypr.to_hex(),
+    );
+    st_disk
+        .set_layout_as(
+            "hyprland",
+            CfgLayoutRelation::LeftOf,
+            "windows",
+            &fp_hypr.to_hex(),
+        )
+        .unwrap();
+    st_disk.save_atomic(&cfg_hypr.state_path).unwrap();
+    st_disk.save_atomic(&cfg_win_live.state_path).unwrap();
+
+    // Start live `windows` daemon first so we know its listening port for `hyprland`'s addr_hints.
+    let (mut daemon_win, _, _) = spawn_test_daemon(cfg_win_live.clone());
+    let win_addr = daemon_win.local_addr();
+    let mut st_hypr = ManagedState::load_or_default(&cfg_hypr.state_path).unwrap();
+    assert!(st_hypr.update_member_addr_hints(
+        &fp_live.to_hex(),
+        vec![win_addr.to_string()],
+        &fp_hypr.to_hex(),
+    ));
+    st_hypr.save_atomic(&cfg_hypr.state_path).unwrap();
+
+    let (mut daemon_hypr, cap_hypr, _) = spawn_test_daemon(cfg_hypr.clone());
+    let ep_hypr = daemon_hypr.ipc_endpoint().clone();
+    let ep_win = daemon_win.ipc_endpoint().clone();
+
+    wait_until(
+        Duration::from_secs(4),
+        || {
+            get_status(&ep_hypr)
+                .peers
+                .iter()
+                .any(|p| p.fingerprint == fp_live.to_hex() && p.connected)
+        },
+        "hyprland should connect to live windows despite duplicate name on disk",
+    );
+
+    // Both `status` and `peers` must surface the duplicate warning with both members.
+    let mut cli_hypr = IpcClient::connect(&ep_hypr).unwrap();
+    let st = cli_hypr.status().unwrap();
+    assert_eq!(st.duplicate_warnings.len(), 1);
+    assert_eq!(st.duplicate_warnings[0].name, "windows");
+    assert_eq!(st.duplicate_warnings[0].members.len(), 2);
+    assert!(st.duplicate_warnings[0].members[0].online);
+    assert!(!st.duplicate_warnings[0].members[1].online);
+    assert_eq!(st.adjacencies.len(), 1);
+
+    let peers_resp = cli_hypr.list_peers().unwrap();
+    assert_eq!(peers_resp.duplicate_warnings, st.duplicate_warnings);
+
+    // Every command taking a PC fails with typed `AmbiguousTarget` when given `"windows"`.
+    for err in [
+        cli_hypr.go_peer("windows").unwrap_err(),
+        cli_hypr
+            .set_layout("hyprland", LayoutRelation::LeftOf, "windows")
+            .unwrap_err(),
+        cli_hypr.remove_peer("windows").unwrap_err(),
+        cli_hypr.measure_pointer("windows", 1).unwrap_err(),
+    ] {
+        match err {
+            IpcError::AmbiguousTarget {
+                query,
+                candidates,
+                message,
+            } => {
+                assert_eq!(query, "windows");
+                assert_eq!(candidates.len(), 2);
+                assert!(message.contains(&fp_live.to_hex()));
+                assert!(message.contains(&fp_stale.to_hex()));
+                assert!(message.contains("online"));
+                assert!(message.contains("offline"));
+                assert!(message.contains("Pass the fingerprint instead"));
+            }
+            other => panic!("expected AmbiguousTarget, got {other:?}"),
+        }
+    }
+
+    // Short (< 8 char) hex prefix must NOT match.
+    let short_prefix = &fp_stale.to_hex()[..7];
+    assert!(matches!(
+        cli_hypr.remove_peer(short_prefix),
+        Err(IpcError::UnknownTarget { .. })
+    ));
+
+    // Unique >= 8-char prefix and full fingerprint resolve cleanly across commands.
+    let live_prefix = &fp_live.to_hex()[..8];
+    cli_hypr
+        .set_layout("hyprland", LayoutRelation::Above, live_prefix)
+        .unwrap();
+    cli_hypr.go_peer(fp_live.to_hex()).unwrap();
+    cap_hypr.wait_grabbed(true, Duration::from_secs(2));
+    cli_hypr.go_home().unwrap();
+    cap_hypr.wait_grabbed(false, Duration::from_secs(2));
+
+    // Remove stale duplicate by >=8-char prefix -> removes group-wide, preserves layout!
+    let stale_prefix = &fp_stale.to_hex()[..10];
+    cli_hypr.remove_peer(stale_prefix).unwrap();
+
+    wait_until(
+        Duration::from_secs(3),
+        || {
+            let sh = get_status(&ep_hypr);
+            let sw = get_status(&ep_win);
+            sh.duplicate_warnings.is_empty()
+                && sw.duplicate_warnings.is_empty()
+                && sh.peers.len() == 1
+                && sw.peers.len() == 1
+                && sh.adjacencies.len() == 1
+                && sh.adjacencies == sw.adjacencies
+        },
+        "stale duplicate should be removed group-wide while keeping layout intact",
+    );
+
+    assert!(cli_hypr.list_peers().unwrap().duplicate_warnings.is_empty());
+
+    // Now `"windows"` is unique and works by name.
+    cli_hypr.go_peer("windows").unwrap();
+    cap_hypr.wait_grabbed(true, Duration::from_secs(2));
+    cli_hypr.go_home().unwrap();
+    cap_hypr.wait_grabbed(false, Duration::from_secs(2));
+
+    daemon_hypr.shutdown();
+    daemon_win.shutdown();
+}
+
+#[test]
+fn p7_pairing_replaces_offline_same_name_member_and_refuses_online() {
+    let dir = TempDir::new("p7-pair-replace");
+    let cfg_hypr = test_daemon_config(&dir, "hyprland");
+    let cfg_laptop = test_daemon_config(&dir, "laptop");
+    let mut cfg_win_old = test_daemon_config(&dir, "windows-old");
+    cfg_win_old.device_name = "windows".to_string();
+    cfg_win_old.net.device_name = "windows".to_string();
+    let mut cfg_win_new = test_daemon_config(&dir, "windows-new");
+    cfg_win_new.device_name = "windows".to_string();
+    cfg_win_new.net.device_name = "windows".to_string();
+
+    let (mut daemon_hypr, _, _) = spawn_test_daemon(cfg_hypr);
+    let (mut daemon_laptop, _, _) = spawn_test_daemon(cfg_laptop);
+    let (mut daemon_win_old, _, _) = spawn_test_daemon(cfg_win_old.clone());
+    let (mut daemon_win_new, _, _) = spawn_test_daemon(cfg_win_new);
+
+    let ep_hypr = daemon_hypr.ipc_endpoint().clone();
+    let ep_laptop = daemon_laptop.ipc_endpoint().clone();
+    let ep_win_old = daemon_win_old.ipc_endpoint().clone();
+    let ep_win_new = daemon_win_new.ipc_endpoint().clone();
+
+    let fp_win_old = daemon_win_old.local_fingerprint();
+    let fp_win_new = daemon_win_new.local_fingerprint();
+
+    // Form 3-PC group: { hyprland, laptop, windows(old) } with layout `hyprland left-of windows`.
+    pair_daemons_via_ipc(&ep_hypr, &ep_laptop, daemon_laptop.local_addr());
+    pair_daemons_via_ipc(&ep_laptop, &ep_win_old, daemon_win_old.local_addr());
+
+    wait_until(
+        Duration::from_secs(4),
+        || {
+            get_status(&ep_hypr)
+                .peers
+                .iter()
+                .any(|p| p.fingerprint == fp_win_old.to_hex() && p.connected)
+        },
+        "hyprland and windows(old) should connect via KK",
+    );
+
+    let mut cli_hypr = IpcClient::connect(&ep_hypr).unwrap();
+    cli_hypr
+        .set_layout("hyprland", LayoutRelation::LeftOf, "windows")
+        .unwrap();
+    wait_until(
+        Duration::from_secs(3),
+        || get_status(&ep_laptop).adjacencies.len() == 1,
+        "laptop should receive layout",
+    );
+
+    // 1. While windows(old) is ONLINE, pairing windows(new) with laptop must be REFUSED.
+    {
+        let sub_l = IpcClient::connect(&ep_laptop).unwrap().subscribe().unwrap();
+        let sub_n = IpcClient::connect(&ep_win_new)
+            .unwrap()
+            .subscribe()
+            .unwrap();
+        let mut c_l = IpcClient::connect(&ep_laptop).unwrap();
+        c_l.accept_pairing(60).unwrap();
+        let mut c_n = IpcClient::connect(&ep_win_new).unwrap();
+        c_n.start_pairing(daemon_laptop.local_addr().to_string())
+            .unwrap();
+
+        let fail_l = wait_ipc_event(&sub_l, Duration::from_secs(3), |k| {
+            matches!(
+                k,
+                ipc_event::Kind::PairingFailed(_) | ipc_event::Kind::PairingRequested(_)
+            )
+        });
+        let fail_n = wait_ipc_event(&sub_n, Duration::from_secs(3), |k| {
+            matches!(
+                k,
+                ipc_event::Kind::PairingFailed(_) | ipc_event::Kind::PairingRequested(_)
+            )
+        });
+        assert!(
+            matches!(fail_l, ipc_event::Kind::PairingFailed(ref f) if f.reason.contains("online")),
+            "expected online duplicate refusal on laptop, got {fail_l:?}"
+        );
+        assert!(
+            matches!(fail_n, ipc_event::Kind::PairingFailed(ref f) if f.reason.contains("online")),
+            "expected online duplicate refusal on windows(new), got {fail_n:?}"
+        );
+    }
+
+    // 2. Shut down windows(old) -> offline.
+    daemon_win_old.shutdown();
+    wait_until(
+        Duration::from_secs(3),
+        || {
+            get_status(&ep_laptop)
+                .peers
+                .iter()
+                .any(|p| p.fingerprint == fp_win_old.to_hex() && !p.connected)
+        },
+        "laptop should see windows(old) offline",
+    );
+
+    // Subscribe on hyprland to observe old member removal & new member join.
+    let sub_hypr = IpcClient::connect(&ep_hypr).unwrap().subscribe().unwrap();
+
+    // 3. Pair laptop <-> windows(new): both sides see replacement warning, then confirm.
+    let sub_l = IpcClient::connect(&ep_laptop).unwrap().subscribe().unwrap();
+    let sub_n = IpcClient::connect(&ep_win_new)
+        .unwrap()
+        .subscribe()
+        .unwrap();
+    let mut c_l = IpcClient::connect(&ep_laptop).unwrap();
+    c_l.accept_pairing(60).unwrap();
+    let mut c_n = IpcClient::connect(&ep_win_new).unwrap();
+    c_n.start_pairing(daemon_laptop.local_addr().to_string())
+        .unwrap();
+
+    let (id_l, rep_l) = match wait_ipc_event(&sub_l, Duration::from_secs(3), |k| {
+        matches!(k, ipc_event::Kind::PairingRequested(_))
+    }) {
+        ipc_event::Kind::PairingRequested(req) => (req.pairing_id, req.replaces),
+        _ => unreachable!(),
+    };
+    let (id_n, rep_n) = match wait_ipc_event(&sub_n, Duration::from_secs(3), |k| {
+        matches!(k, ipc_event::Kind::PairingRequested(_))
+    }) {
+        ipc_event::Kind::PairingRequested(req) => (req.pairing_id, req.replaces),
+        _ => unreachable!(),
+    };
+    assert_eq!(rep_l.len(), 1);
+    assert_eq!(rep_l[0].name, "windows");
+    assert_eq!(rep_l[0].fingerprint, fp_win_old.to_hex());
+    assert!(!rep_l[0].online);
+    assert_eq!(rep_n, rep_l);
+
+    c_l.respond_pairing(id_l, true).unwrap();
+    c_n.respond_pairing(id_n, true).unwrap();
+
+    wait_ipc_event(&sub_l, Duration::from_secs(3), |k| {
+        matches!(k, ipc_event::Kind::PairingSucceeded(_))
+    });
+    wait_ipc_event(&sub_n, Duration::from_secs(3), |k| {
+        matches!(k, ipc_event::Kind::PairingSucceeded(_))
+    });
+
+    // Hyprland receives removal notification for windows(old) and join for windows(new).
+    wait_ipc_event(&sub_hypr, Duration::from_secs(3), |k| {
+        matches!(
+            k,
+            ipc_event::Kind::GroupMemberRemoved(ev)
+                if ev.peer_fingerprint == fp_win_old.to_hex() && !ev.is_self
+        )
+    });
+    wait_ipc_event(&sub_hypr, Duration::from_secs(3), |k| {
+        matches!(
+            k,
+            ipc_event::Kind::GroupMemberJoined(ev)
+                if ev.peer_fingerprint == fp_win_new.to_hex()
+        )
+    });
+
+    // All three active members converge: old fp gone, new fp connected, layout kept, no warnings.
+    wait_until(
+        Duration::from_secs(4),
+        || {
+            let sh = get_status(&ep_hypr);
+            let sl = get_status(&ep_laptop);
+            let sn = get_status(&ep_win_new);
+            sh.duplicate_warnings.is_empty()
+                && sl.duplicate_warnings.is_empty()
+                && sn.duplicate_warnings.is_empty()
+                && !sh
+                    .peers
+                    .iter()
+                    .any(|p| p.fingerprint == fp_win_old.to_hex())
+                && !sl
+                    .peers
+                    .iter()
+                    .any(|p| p.fingerprint == fp_win_old.to_hex())
+                && sh
+                    .peers
+                    .iter()
+                    .any(|p| p.fingerprint == fp_win_new.to_hex() && p.connected)
+                && sh.adjacencies.len() == 1
+                && sh.adjacencies[0].first == "hyprland"
+                && sh.adjacencies[0].second == "windows"
+                && sl.adjacencies == sh.adjacencies
+                && sn.adjacencies == sh.adjacencies
+        },
+        "group should converge with replaced member and preserved layout",
+    );
+
+    // Old windows keypair must be rejected if it tries to reconnect via KK.
+    let mut old_trust = TrustStore::load(cfg_win_old.trust_path).unwrap();
+    let _ = old_trust.update_peer_addr(&daemon_hypr.local_fingerprint(), daemon_hypr.local_addr());
+    let (mut ex_old, rx_old) = NetNode::bind(NetConfig::loopback("windows"), old_trust).unwrap();
+    ex_old
+        .connect_peer(&daemon_hypr.local_fingerprint(), daemon_hypr.local_addr())
+        .unwrap();
+    let dl = Instant::now() + Duration::from_secs(2);
+    loop {
+        let rem = dl.saturating_duration_since(Instant::now());
+        assert!(
+            !rem.is_zero(),
+            "timed out waiting for KK rejection of old fp"
+        );
+        match rx_old.recv_timeout(rem).unwrap() {
+            NetEvent::PeerDisconnected {
+                peer,
+                kind: DisconnectKind::Error,
+                ..
+            } if peer == daemon_hypr.local_fingerprint() => break,
+            NetEvent::PeerConnected { peer, .. } if peer == daemon_hypr.local_fingerprint() => {
+                panic!("replaced peer must not connect via KK")
+            }
+            _ => {}
+        }
+    }
+    ex_old.shutdown();
+
+    daemon_hypr.shutdown();
+    daemon_laptop.shutdown();
+    daemon_win_new.shutdown();
+}
+
+#[test]
+fn p7_group_sync_collision_keeps_both_and_surfaces_warning() {
+    let dir = TempDir::new("p7-sync-collision");
+    let cfg_a = test_daemon_config(&dir, "laptop");
+    let cfg_b = test_daemon_config(&dir, "desktop");
+    let mut cfg_w1 = test_daemon_config(&dir, "windows-1");
+    cfg_w1.device_name = "windows".to_string();
+    cfg_w1.net.device_name = "windows".to_string();
+    let mut cfg_w2 = test_daemon_config(&dir, "windows-2");
+    cfg_w2.device_name = "windows".to_string();
+    cfg_w2.net.device_name = "windows".to_string();
+
+    let (mut daemon_a, _, _) = spawn_test_daemon(cfg_a);
+    let (mut daemon_b, _, _) = spawn_test_daemon(cfg_b);
+
+    // Relay A <-> B so we can partition them while each pairs with a different "windows".
+    let relay_a = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let relay_b = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let relay_a_addr = relay_a.local_addr().unwrap();
+    let b_addr = daemon_b.local_addr();
+    let partition_ab = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let a_addr_slot = Arc::new(Mutex::new(None::<SocketAddr>));
+    let fwd_b = relay_b.try_clone().unwrap();
+    let fwd_a = relay_a.try_clone().unwrap();
+
+    let t1 = {
+        let part = Arc::clone(&partition_ab);
+        let stop = Arc::clone(&stop);
+        let a_slot = Arc::clone(&a_addr_slot);
+        thread::spawn(move || {
+            relay_a
+                .set_read_timeout(Some(Duration::from_millis(10)))
+                .unwrap();
+            let mut buf = [0u8; 4096];
+            while !stop.load(Ordering::Acquire) {
+                if let Ok((n, src)) = relay_a.recv_from(&mut buf) {
+                    *a_slot.lock().unwrap() = Some(src);
+                    if !part.load(Ordering::Acquire) {
+                        let _ = fwd_b.send_to(&buf[..n], b_addr);
+                    }
+                }
+            }
+        })
+    };
+    let t2 = {
+        let part = Arc::clone(&partition_ab);
+        let stop = Arc::clone(&stop);
+        let a_slot = Arc::clone(&a_addr_slot);
+        thread::spawn(move || {
+            relay_b
+                .set_read_timeout(Some(Duration::from_millis(10)))
+                .unwrap();
+            let mut buf = [0u8; 4096];
+            while !stop.load(Ordering::Acquire) {
+                if let Ok((n, _)) = relay_b.recv_from(&mut buf)
+                    && !part.load(Ordering::Acquire)
+                    && let Some(a_addr) = *a_slot.lock().unwrap()
+                {
+                    let _ = fwd_a.send_to(&buf[..n], a_addr);
+                }
+            }
+        })
+    };
+
+    let ep_a = daemon_a.ipc_endpoint().clone();
+    let ep_b = daemon_b.ipc_endpoint().clone();
+    pair_daemons_via_ipc(&ep_a, &ep_b, relay_a_addr);
+
+    // Partition A and B, then start windows-1 and windows-2 and pair one to each.
+    partition_ab.store(true, Ordering::Release);
+    thread::sleep(Duration::from_millis(50));
+
+    let (mut daemon_w1, _, _) = spawn_test_daemon(cfg_w1);
+    let (mut daemon_w2, _, _) = spawn_test_daemon(cfg_w2);
+    let fp_w1 = daemon_w1.local_fingerprint();
+    let fp_w2 = daemon_w2.local_fingerprint();
+
+    pair_daemons_via_ipc(&ep_a, daemon_w1.ipc_endpoint(), daemon_w1.local_addr());
+    pair_daemons_via_ipc(&ep_b, daemon_w2.ipc_endpoint(), daemon_w2.local_addr());
+
+    // Shut down w1 & w2 or keep them up, then heal partition so A and B sync.
+    // Even with both colliding records, sync must keep BOTH and surface the warning.
+    partition_ab.store(false, Ordering::Release);
+    IpcClient::connect(&ep_a)
+        .unwrap()
+        .set_layout("laptop", LayoutRelation::LeftOf, "desktop")
+        .unwrap();
+
+    wait_until(
+        Duration::from_secs(5),
+        || {
+            let sa = get_status(&ep_a);
+            let sb = get_status(&ep_b);
+            sa.peers.iter().any(|p| p.fingerprint == fp_w1.to_hex())
+                && sa.peers.iter().any(|p| p.fingerprint == fp_w2.to_hex())
+                && sb.peers.iter().any(|p| p.fingerprint == fp_w1.to_hex())
+                && sb.peers.iter().any(|p| p.fingerprint == fp_w2.to_hex())
+                && sa.duplicate_warnings.len() == 1
+                && sb.duplicate_warnings.len() == 1
+        },
+        "sync collision must keep both records and surface duplicate warning on all nodes",
+    );
+
+    // Removing one by fingerprint resolves the collision across the group.
+    IpcClient::connect(&ep_a)
+        .unwrap()
+        .remove_peer(fp_w2.to_hex())
+        .unwrap();
+    wait_until(
+        Duration::from_secs(4),
+        || {
+            let sa = get_status(&ep_a);
+            let sb = get_status(&ep_b);
+            sa.duplicate_warnings.is_empty()
+                && sb.duplicate_warnings.is_empty()
+                && !sa.peers.iter().any(|p| p.fingerprint == fp_w2.to_hex())
+                && !sb.peers.iter().any(|p| p.fingerprint == fp_w2.to_hex())
+        },
+        "removing colliding member by fingerprint should resolve warning group-wide",
+    );
+
+    stop.store(true, Ordering::Release);
+    let _ = t1.join();
+    let _ = t2.join();
+    daemon_a.shutdown();
+    daemon_b.shutdown();
+    daemon_w1.shutdown();
+    daemon_w2.shutdown();
 }

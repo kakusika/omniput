@@ -17,8 +17,8 @@ use omniput_config::{UserConfig, default_user_config_path, parse_user_config};
 use omniput_core::{DaemonConfig, start_platform_daemon};
 use omniput_ipc::{IpcClient, IpcEndpoint, default_ipc_endpoint};
 use omniput_proto::ipc_wire::ipc::{
-    AccelVerdict, FocusKind, LayoutAxis, LayoutRelation, PointerSettingsInfo, ScreenOutputInfo,
-    ipc_event,
+    AccelVerdict, DuplicateNameWarning, FocusKind, LayoutAxis, LayoutRelation, PointerSettingsInfo,
+    ScreenOutputInfo, ipc_event,
 };
 
 #[derive(Debug, Parser)]
@@ -56,12 +56,12 @@ enum Command {
     Home,
     /// Arrange screens (`omniput layout <pc> <left-of|right-of|above|below> <anchor>`).
     Layout {
-        /// Subject PC name.
+        /// Subject PC name or fingerprint.
         pc: String,
         /// Placement relative to `<anchor>`.
         #[arg(value_enum)]
         relation: CliLayoutRelation,
-        /// Anchor PC name.
+        /// Anchor PC name or fingerprint.
         anchor: String,
     },
     /// Remove a PC from the trust store and layout.
@@ -352,7 +352,58 @@ fn run_status(endpoint: &IpcEndpoint, out: &mut dyn Write) -> Result<(), String>
             let _ = writeln!(out, "  - {}", n.message);
         }
     }
+    write_duplicate_warnings(&st.duplicate_warnings, out);
     Ok(())
+}
+
+fn write_duplicate_warnings(warnings: &[DuplicateNameWarning], out: &mut dyn Write) {
+    for w in warnings {
+        let _ = writeln!(
+            out,
+            "WARNING: duplicate PC name `{}` ({} members):",
+            w.name,
+            w.members.len()
+        );
+        let mut offline_remote = Vec::new();
+        let mut all_remote = Vec::new();
+        for m in &w.members {
+            let state = match (m.online, m.is_local) {
+                (true, true) => "online, this PC",
+                (true, false) => "online",
+                (false, _) => "offline",
+            };
+            let addr = if m.last_addr.is_empty() {
+                String::new()
+            } else {
+                format!(" addr={}", m.last_addr)
+            };
+            let _ = writeln!(
+                out,
+                "  - {} [{}] fp={}{}",
+                m.name, state, m.fingerprint, addr
+            );
+            if !m.is_local {
+                all_remote.push(m.fingerprint.as_str());
+                if !m.online {
+                    offline_remote.push(m.fingerprint.as_str());
+                }
+            }
+        }
+        if !offline_remote.is_empty() {
+            let _ = writeln!(out, "  Remove the stale entry with:");
+            for fp in offline_remote {
+                let _ = writeln!(out, "    omniput remove {fp}");
+            }
+        } else if !all_remote.is_empty() {
+            let _ = writeln!(
+                out,
+                "  Rename one PC in its config.ctmt, or remove one with:"
+            );
+            for fp in all_remote {
+                let _ = writeln!(out, "    omniput remove {fp}");
+            }
+        }
+    }
 }
 
 fn run_peers(endpoint: &IpcEndpoint, out: &mut dyn Write) -> Result<(), String> {
@@ -378,6 +429,7 @@ fn run_peers(endpoint: &IpcEndpoint, out: &mut dyn Write) -> Result<(), String> 
             d.name, d.addr, d.fingerprint
         );
     }
+    write_duplicate_warnings(&resp.duplicate_warnings, out);
     Ok(())
 }
 
@@ -430,9 +482,18 @@ fn run_pairing_session(
                     expected_pairing_id = Some(req.pairing_id);
                     let _ = writeln!(
                         out,
-                        "\nPairing request with `{}` ({}, fp={})\nVerification code: {}",
-                        req.peer_name, req.addr, req.peer_fingerprint, req.code
+                        "\nPairing request with `{}` ({}, fp={})",
+                        req.peer_name, req.addr, req.peer_fingerprint
                     );
+                    for r in &req.replaces {
+                        let state = if r.online { "online" } else { "offline" };
+                        let _ = writeln!(
+                            out,
+                            "WARNING: Confirming will replace existing member `{}` ({}, {state}) across the group.",
+                            r.name, r.fingerprint
+                        );
+                    }
+                    let _ = writeln!(out, "Verification code: {}", req.code);
                     let accept = stdin_lines
                         .prompt_yes_no("Does the code match on the other screen? [y/N]:", out);
                     sub.respond_pairing(req.pairing_id, accept)
@@ -1429,6 +1490,220 @@ mod tests {
         assert!(m_str.contains("20 valid (2 edge-clamped excluded)"));
         assert!(m_str.contains("DISPLAY1: 2560x1440"));
         assert!(m_str.contains("acceleration applied (slow=0.800 px/count, fast=2.400 px/count"));
+
+        srv.shutdown();
+        let _ = handler.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_formats_duplicate_name_warnings_and_pairing_replacement_prompt() {
+        use omniput_ipc::{IncomingRequest, IpcServer};
+        use omniput_proto::ipc_wire::ipc::{
+            DuplicateMemberCandidate, DuplicateNameWarning, FocusState, ListPeersResponse,
+            PairingReplacement, PairingRequestedEvent, PairingSucceededEvent, PeerStatus,
+            StartPairingResponse, StatusResponse, client_message, daemon_response,
+        };
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "omniput-cli-dup-warn-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let ep = {
+            #[cfg(unix)]
+            {
+                IpcEndpoint::from_path(dir.join("dup.sock"))
+            }
+            #[cfg(target_os = "windows")]
+            {
+                IpcEndpoint::from_path(format!(r"\\.\pipe\omniput-cli-dup-{}", std::process::id()))
+            }
+        };
+
+        let fp_live = format!("5e9b{}", "0".repeat(28));
+        let fp_stale = format!("badd{}", "0".repeat(28));
+        let dup_warning = DuplicateNameWarning {
+            name: "windows".into(),
+            members: vec![
+                DuplicateMemberCandidate {
+                    name: "windows".into(),
+                    fingerprint: fp_live.clone(),
+                    online: true,
+                    is_local: false,
+                    last_addr: "192.168.1.20:24950".into(),
+                },
+                DuplicateMemberCandidate {
+                    name: "windows".into(),
+                    fingerprint: fp_stale.clone(),
+                    online: false,
+                    is_local: false,
+                    last_addr: "192.168.1.20:24950".into(),
+                },
+            ],
+        };
+
+        let (req_tx, req_rx) = mpsc::channel::<IncomingRequest>();
+        let mut srv = IpcServer::bind(ep.clone(), req_tx).unwrap();
+        let fp_live_c = fp_live.clone();
+        let fp_stale_c = fp_stale.clone();
+        let dup_c = dup_warning.clone();
+        let handler = std::thread::spawn(move || {
+            let mut sub_client = None;
+            while let Ok(req) = req_rx.recv() {
+                let id = req.message.request_id;
+                match req.message.kind {
+                    Some(client_message::Kind::GetStatus(_)) => {
+                        req.reply.send_result(
+                            id,
+                            daemon_response::Result::Status(StatusResponse {
+                                local_name: "hyprland".into(),
+                                local_fingerprint: "11".repeat(16),
+                                listen_addr: "192.168.1.10:24950".into(),
+                                focus: Some(FocusState {
+                                    kind: FocusKind::Local as i32,
+                                    peer_name: String::new(),
+                                    peer_fingerprint: String::new(),
+                                }),
+                                peers: vec![
+                                    PeerStatus {
+                                        name: "windows".into(),
+                                        fingerprint: fp_live_c.clone(),
+                                        trusted: true,
+                                        connected: true,
+                                        last_addr: "192.168.1.20:24950".into(),
+                                        discovered: true,
+                                        trust_scope: "group".into(),
+                                        ..Default::default()
+                                    },
+                                    PeerStatus {
+                                        name: "windows".into(),
+                                        fingerprint: fp_stale_c.clone(),
+                                        trusted: true,
+                                        connected: false,
+                                        last_addr: "192.168.1.20:24950".into(),
+                                        discovered: false,
+                                        trust_scope: "group".into(),
+                                        ..Default::default()
+                                    },
+                                ],
+                                duplicate_warnings: vec![dup_c.clone()],
+                                ..Default::default()
+                            }),
+                        );
+                    }
+                    Some(client_message::Kind::ListPeers(_)) => {
+                        req.reply.send_result(
+                            id,
+                            daemon_response::Result::Peers(ListPeersResponse {
+                                trusted: vec![
+                                    PeerStatus {
+                                        name: "windows".into(),
+                                        fingerprint: fp_live_c.clone(),
+                                        trusted: true,
+                                        connected: true,
+                                        last_addr: "192.168.1.20:24950".into(),
+                                        ..Default::default()
+                                    },
+                                    PeerStatus {
+                                        name: "windows".into(),
+                                        fingerprint: fp_stale_c.clone(),
+                                        trusted: true,
+                                        connected: false,
+                                        last_addr: "192.168.1.20:24950".into(),
+                                        ..Default::default()
+                                    },
+                                ],
+                                discovered: Vec::new(),
+                                duplicate_warnings: vec![dup_c.clone()],
+                            }),
+                        );
+                    }
+                    Some(client_message::Kind::Subscribe(_)) => {
+                        req.reply.send_result(
+                            id,
+                            daemon_response::Result::Subscribe(Default::default()),
+                        );
+                        sub_client = Some(req.reply);
+                    }
+                    Some(client_message::Kind::StartPairing(_)) => {
+                        req.reply.send_result(
+                            id,
+                            daemon_response::Result::StartPairing(StartPairingResponse {
+                                pairing_id: 9,
+                                target_addr: "192.168.1.20:24950".into(),
+                            }),
+                        );
+                        if let Some(sub) = &sub_client {
+                            sub.send_event(&omniput_proto::ipc_wire::ipc::IpcEvent {
+                                kind: Some(ipc_event::Kind::PairingRequested(
+                                    PairingRequestedEvent {
+                                        pairing_id: 9,
+                                        peer_name: "windows".into(),
+                                        peer_fingerprint: fp_live_c.clone(),
+                                        addr: "192.168.1.20:24950".into(),
+                                        code: "654321".into(),
+                                        replaces: vec![PairingReplacement {
+                                            name: "windows".into(),
+                                            fingerprint: fp_stale_c.clone(),
+                                            online: false,
+                                        }],
+                                    },
+                                )),
+                            });
+                        }
+                    }
+                    Some(client_message::Kind::RespondPairing(_)) => {
+                        req.reply.send_ok(id);
+                        if let Some(sub) = &sub_client {
+                            sub.send_event(&omniput_proto::ipc_wire::ipc::IpcEvent {
+                                kind: Some(ipc_event::Kind::PairingSucceeded(
+                                    PairingSucceededEvent {
+                                        pairing_id: 9,
+                                        peer_name: "windows".into(),
+                                        peer_fingerprint: fp_live_c.clone(),
+                                        addr: "192.168.1.20:24950".into(),
+                                    },
+                                )),
+                            });
+                        }
+                    }
+                    _ => req.reply.send_ok(id),
+                }
+            }
+        });
+
+        let mut st_out = Vec::new();
+        run_status(&ep, &mut st_out).unwrap();
+        let st_str = String::from_utf8(st_out).unwrap();
+        assert!(st_str.contains("WARNING: duplicate PC name `windows` (2 members):"));
+        assert!(st_str.contains(&format!("omniput remove {fp_stale}")));
+
+        let mut peers_out = Vec::new();
+        run_peers(&ep, &mut peers_out).unwrap();
+        let peers_str = String::from_utf8(peers_out).unwrap();
+        assert!(peers_str.contains("WARNING: duplicate PC name `windows` (2 members):"));
+        assert!(peers_str.contains(&format!("omniput remove {fp_stale}")));
+
+        let (tx_in, rx_in) = mpsc::channel();
+        tx_in.send("y".to_string()).unwrap();
+        let stdin = StdinLines::from_receiver(rx_in);
+        let mut pair_out = Vec::new();
+        run_pairing_session(
+            &ep,
+            PairingMode::Initiate {
+                target: "192.168.1.20:24950".into(),
+            },
+            &stdin,
+            &mut pair_out,
+        )
+        .unwrap();
+        let pair_str = String::from_utf8(pair_out).unwrap();
+        assert!(pair_str.contains(&format!(
+            "WARNING: Confirming will replace existing member `windows` ({fp_stale}, offline) across the group."
+        )));
 
         srv.shutdown();
         let _ = handler.join();

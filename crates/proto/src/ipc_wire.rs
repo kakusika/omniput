@@ -68,6 +68,11 @@ mod tests {
                         peer_fingerprint: "aa".repeat(16),
                         addr: "127.0.0.1:24950".into(),
                         code: "123456".into(),
+                        replaces: vec![ipc::PairingReplacement {
+                            name: "desktop".into(),
+                            fingerprint: "bb".repeat(16),
+                            online: false,
+                        }],
                     },
                 )),
             })),
@@ -112,5 +117,24 @@ mod tests {
         };
         encode_daemon_message_into(&mresp, &mut buf).unwrap();
         assert_eq!(decode_daemon_message(&buf).unwrap(), mresp);
+
+        let err_resp = ipc::DaemonMessage {
+            kind: Some(ipc::daemon_message::Kind::Response(ipc::DaemonResponse {
+                request_id: 100,
+                result: Some(ipc::daemon_response::Result::Error(ipc::ErrorResponse {
+                    message: "ambiguous".into(),
+                    code: ipc::ErrorCode::AmbiguousTarget as i32,
+                    query: "windows".into(),
+                    candidates: vec![ipc::TargetCandidate {
+                        name: "windows".into(),
+                        fingerprint: "5e9b".repeat(8),
+                        online: true,
+                        is_local: false,
+                    }],
+                })),
+            })),
+        };
+        encode_daemon_message_into(&err_resp, &mut buf).unwrap();
+        assert_eq!(decode_daemon_message(&buf).unwrap(), err_resp);
     }
 }

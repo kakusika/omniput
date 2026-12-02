@@ -165,8 +165,37 @@ message ClientMessage {
   }
 }
 
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_AMBIGUOUS_TARGET = 1;
+  ERROR_CODE_UNKNOWN_TARGET = 2;
+}
+
+message TargetCandidate {
+  string name = 1;
+  string fingerprint = 2;
+  bool online = 3;
+  bool is_local = 4;
+}
+
+message DuplicateMemberCandidate {
+  string name = 1;
+  string fingerprint = 2;
+  bool online = 3;
+  bool is_local = 4;
+  string last_addr = 5;
+}
+
+message DuplicateNameWarning {
+  string name = 1;
+  repeated DuplicateMemberCandidate members = 2;
+}
+
 message ErrorResponse {
   string message = 1;
+  ErrorCode code = 2;
+  string query = 3;
+  repeated TargetCandidate candidates = 4;
 }
 
 message OkResponse {}
@@ -184,6 +213,7 @@ message StatusResponse {
   string group_name = 10;
   repeated GroupNotice notices = 11;
   PointerSettingsInfo local_pointer_settings = 12;
+  repeated DuplicateNameWarning duplicate_warnings = 13;
 }
 
 enum AccelVerdict {
@@ -229,6 +259,7 @@ message MeasurePointerResponse {
 message ListPeersResponse {
   repeated PeerStatus trusted = 1;
   repeated DiscoveredPeerInfo discovered = 2;
+  repeated DuplicateNameWarning duplicate_warnings = 3;
 }
 
 message AcceptPairingResponse {
@@ -261,12 +292,19 @@ message DaemonResponse {
   }
 }
 
+message PairingReplacement {
+  string name = 1;
+  string fingerprint = 2;
+  bool online = 3;
+}
+
 message PairingRequestedEvent {
   uint64 pairing_id = 1;
   string peer_name = 2;
   string peer_fingerprint = 3;
   string addr = 4;
   string code = 5;
+  repeated PairingReplacement replaces = 6;
 }
 
 message PairingSucceededEvent {

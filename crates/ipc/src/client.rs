@@ -8,14 +8,14 @@ use std::time::Duration;
 
 use omniput_proto::decode_daemon_message;
 use omniput_proto::ipc_wire::ipc::{
-    AcceptPairingRequest, AcceptPairingResponse, ClientMessage, DaemonResponse, GetStatusRequest,
-    GoHomeRequest, GoPeerRequest, IpcEvent, LayoutRelation, ListPeersRequest, ListPeersResponse,
-    MeasurePointerRequest, MeasurePointerResponse, RemovePeerRequest, RespondPairingRequest,
-    SetLayoutRequest, SetLayoutResponse, StartPairingRequest, StartPairingResponse, StatusResponse,
-    client_message, daemon_message, daemon_response,
+    AcceptPairingRequest, AcceptPairingResponse, ClientMessage, DaemonResponse, ErrorCode,
+    GetStatusRequest, GoHomeRequest, GoPeerRequest, IpcEvent, LayoutRelation, ListPeersRequest,
+    ListPeersResponse, MeasurePointerRequest, MeasurePointerResponse, RemovePeerRequest,
+    RespondPairingRequest, SetLayoutRequest, SetLayoutResponse, StartPairingRequest,
+    StartPairingResponse, StatusResponse, client_message, daemon_message, daemon_response,
 };
 
-use crate::endpoint::{IpcEndpoint, IpcError};
+use crate::endpoint::{AmbiguousTargetCandidate, IpcEndpoint, IpcError};
 use crate::framing::{IpcFrameError, write_ipc_frame};
 
 #[cfg(unix)]
@@ -48,7 +48,27 @@ fn connect_platform(
 
 fn unwrap_response(resp: DaemonResponse) -> Result<daemon_response::Result, IpcError> {
     match resp.result {
-        Some(daemon_response::Result::Error(err)) => Err(IpcError::Remote(err.message)),
+        Some(daemon_response::Result::Error(err)) => match ErrorCode::try_from(err.code) {
+            Ok(ErrorCode::AmbiguousTarget) => Err(IpcError::AmbiguousTarget {
+                query: err.query,
+                candidates: err
+                    .candidates
+                    .into_iter()
+                    .map(|c| AmbiguousTargetCandidate {
+                        name: c.name,
+                        fingerprint: c.fingerprint,
+                        online: c.online,
+                        is_local: c.is_local,
+                    })
+                    .collect(),
+                message: err.message,
+            }),
+            Ok(ErrorCode::UnknownTarget) => Err(IpcError::UnknownTarget {
+                query: err.query,
+                message: err.message,
+            }),
+            _ => Err(IpcError::Remote(err.message)),
+        },
         Some(other) => Ok(other),
         None => Err(IpcError::UnexpectedResponse),
     }
@@ -760,6 +780,30 @@ mod tests {
                             }),
                         );
                     }
+                    Some(client_message::Kind::GoPeer(gp)) if gp.target == "ambiguous" => {
+                        req.reply.send_error_response(
+                            id,
+                            omniput_proto::ipc_wire::ipc::ErrorResponse {
+                                message: "ambiguous PC `windows`".into(),
+                                code: ErrorCode::AmbiguousTarget as i32,
+                                query: "windows".into(),
+                                candidates: vec![
+                                    omniput_proto::ipc_wire::ipc::TargetCandidate {
+                                        name: "windows".into(),
+                                        fingerprint: "5e9b".repeat(8),
+                                        online: true,
+                                        is_local: false,
+                                    },
+                                    omniput_proto::ipc_wire::ipc::TargetCandidate {
+                                        name: "windows".into(),
+                                        fingerprint: "badd".repeat(8),
+                                        online: false,
+                                        is_local: false,
+                                    },
+                                ],
+                            },
+                        );
+                    }
                     Some(client_message::Kind::GoPeer(_)) => {
                         req.reply.send_error(id, "unknown peer");
                     }
@@ -774,6 +818,16 @@ mod tests {
 
         let err = client.go_peer("missing").unwrap_err();
         assert!(matches!(err, IpcError::Remote(ref m) if m == "unknown peer"));
+
+        let amb = client.go_peer("ambiguous").unwrap_err();
+        assert!(matches!(
+            amb,
+            IpcError::AmbiguousTarget {
+                ref query,
+                ref candidates,
+                ..
+            } if query == "windows" && candidates.len() == 2 && candidates[0].online && !candidates[1].online
+        ));
 
         client.go_home().unwrap();
         drop(client);

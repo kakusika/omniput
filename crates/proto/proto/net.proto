@@ -72,6 +72,8 @@ message ControlPacket {
     PointerMeasureStartAck pointer_measure_start_ack = 17;
     PointerMeasureResult pointer_measure_result = 18;
     PointerMeasureResultAck pointer_measure_result_ack = 19;
+    PairPrepare pair_prepare = 20;
+    PairPrepareAck pair_prepare_ack = 21;
   }
 }
 
@@ -92,6 +94,20 @@ message PairDecision {
 message PairDecisionAck {
   bool accepted = 1;
 }
+
+message PairConflictMember {
+  string name = 1;
+  string fingerprint = 2;
+  bool online = 3;
+}
+
+message PairPrepare {
+  bool refused = 1;
+  string refuse_reason = 2;
+  repeated PairConflictMember replaces = 3;
+}
+
+message PairPrepareAck {}
 
 // Reason a peer explicitly terminated a session.
 enum DisconnectReason {
