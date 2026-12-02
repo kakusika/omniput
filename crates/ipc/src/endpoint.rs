@@ -75,6 +75,12 @@ pub enum IpcError {
     },
     #[error("{message}")]
     UnknownTarget { query: String, message: String },
+    #[error("{message}")]
+    ConfigPathUnavailable { message: String },
+    #[error("{message}")]
+    ConfigInvalid { path: String, message: String },
+    #[error("{message}")]
+    ConfigWriteFailed { path: String, message: String },
     #[error("daemon returned error: {0}")]
     Remote(String),
     #[error("IPC connection closed unexpectedly")]

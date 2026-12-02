@@ -113,6 +113,8 @@ pub mod state;
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 mod sys;
+#[cfg(target_os = "windows")]
+pub mod watcher;
 
 #[cfg(target_os = "windows")]
 pub use capture::{WindowsCaptureBackend, WindowsCaptureConfig, WindowsCaptureSession};
@@ -121,3 +123,5 @@ pub use emit::WindowsEmitBackend;
 #[cfg(target_os = "windows")]
 pub use env::{WindowsEnvWaker, WindowsPointerEnvironmentReader};
 pub use error::WindowsError;
+#[cfg(target_os = "windows")]
+pub use watcher::{WindowsConfigWatcher, WindowsConfigWatcherWaker};

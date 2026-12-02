@@ -22,21 +22,31 @@ Early workspace: shared protocol (`omniput.input.v1`, `omniput.net.v1`, `omniput
 - (`crates/proto`) Shared hot-path input events, Linux evdev key/button names, and protobuf wire encoding (`prost`) for `omniput.input.v1`, `omniput.net.v1`, and `omniput.ipc.v1`.
 - (`crates/config`) Declarative `.ctmt` user config (`config.ctmt`), core-managed group & layout state (`state.ctmt`), trust-store schema, and validation via `cotomet` (`serde_cotomet`).
 - (`crates/net`) Noise-encrypted UDP transport (`snow`), reliable key/button delivery, XX/KK pairing, cotomet trust store, and mDNS/DNS-SD peer discovery.
-- (`crates/remap-engine`) Pure `Stage` trait, panic-isolating `StageChain` runner, and `remap`/`swap`/`map` stages.
+- (`crates/remap-engine`) Pure `Stage` trait, panic-isolating `StageChain` runner, and `remap`/`swap`/`map`/`PointerSpeedStage` stages.
 - (`crates/backend`) Synchronous edge-monitor, capture, and emit traits with RAII grab release and pre-stage `RawGuard`.
 - (`crates/backend-wayland`) Wayland / wlroots (Hyprland) synchronous capture and virtual-input emit backend.
 - (`crates/backend-windows`) Windows low-level hook / Raw Input capture and `SendInput` emit backend.
 - (`crates/ipc`) Local IPC (`omniput.ipc.v1`) framing, server, and client over user-restricted Unix domain sockets and current-user-DACL Windows named pipes.
 - (`crates/core`) Core daemon library wiring capture/emit threads, pre-stage Guard (mouse left+right 2 s hold and configurable rapid key presses, default `Esc` x3 within 600 ms), focus/layout state machine, group trust and state sync, and hosting the local IPC server (`omniput-ipc`).
-- (`apps/omniput`) CLI binary (`daemon`, `status`, `peers`, `pair`, `go`, `home`, `layout`, `remove`, `pointer measure`, `config check`).
+- (`apps/omniput`) CLI binary (`daemon`, `status`, `peers`, `pair`, `go`, `home`, `layout`, `remove`, `pointer measure`, `pointer speed`, `config check`).
 - (`tmtroot`) Documentation sources exported to Markdown via `just docs`.
 
 ==[ CLI & Safety Options ]
 
-- `omniput daemon` starts the core daemon (`config.ctmt` is read-only; `state.ctmt` and `trust.ctmt` are managed by the core).
-- `omniput status` shows online peers, layout, focus state, and each online PC's live read-only OS pointer settings and screen outputs (Hyprland `input:sensitivity`, `input:accel_profile`, per-device mouse settings; Windows pointer speed `1..=20` and "Enhance pointer precision").
-- Commands that select a PC (`go`, `layout`, `remove`, `pointer measure`) accept either its unique device name or its fingerprint (full 32-char hex or a unique prefix of at least 8 hex characters).
+- `omniput daemon` starts the core daemon (`config.ctmt` is user-authored and written by the core only when explicitly requested via `--save`; `state.ctmt` and `trust.ctmt` are managed by the core). Changes to `config.ctmt` (including atomic-rename saves and files created after start) are hot-reloaded off the input path: `pointer.speed`, `hotkeys`, and `emergency` apply atomically, restart-required settings (`device_name`, `listen_addr`, `rule_files`) are reported instead of half-applied, and invalid edits keep the previous configuration while reporting the error.
+- `omniput status` shows online peers, layout, focus state, `config.ctmt` load/error/restart status, each peer's effective pointer speed multiplier and source (`default`, `config`, `runtime`), and each online PC's live read-only OS pointer settings and screen outputs (Hyprland `input:sensitivity`, `input:accel_profile`, per-device mouse settings; Windows pointer speed `1..=20` and "Enhance pointer precision").
+- Commands that select a PC (`go`, `layout`, `remove`, `pointer measure`, `pointer speed`) accept either its unique device name or its fingerprint (full 32-char hex or a unique prefix of at least 8 hex characters).
 - `omniput pointer measure <pc> [--seconds N]` measures cursor pixels-per-count across input speed buckets (`<0.5`, `0.5-2.0`, `2.0-5.0`, `>=5.0` counts/ms) while driving `<pc>` from this PC over a measuring window (default `10` seconds), excluding edge-clamped moves and reporting whether OS acceleration is applied along with `<pc>`'s screen outputs.
+- `omniput pointer speed <pc> <factor|reset> [--save]` applies a runtime in-memory pointer speed multiplier (`0 < factor <= 20.0`) while driving `<pc>` from this PC (with sub-count remainders carried per axis and reset on focus target changes; wheel is unaffected) and prints a ready-to-paste `config.ctmt` snippet (`reset` drops the runtime override immediately). Passing `--save` validates and atomically writes `pointer.speed.<pc>` into `config.ctmt` (creating it if missing, or removing the entry and any empty `pointer`/`speed` sections on `reset --save`).
+
+```ctmt
+`` pointer: (
+``   speed: (
+``     windows: 1.4
+``     laptop: 0.75
+``   )
+`` )
+```
 - **Bidirectional screen-edge crossing**: Moving the cursor across a configured screen edge enters the neighboring PC on its opposite edge at the same relative ratio `[0, 1]`; moving to an outer edge on the controlled PC returns home (placing the local cursor at the matching ratio) or hands off to a third configured PC.
 - **Test-only safety option**: `omniput daemon --max-grab <seconds>` automatically releases any active input grab after `<seconds>` seconds. Use this during initial real-hardware testing.
 - **Emergency escapes (Guard)**: While grabbed on any OS, two raw pre-stage escapes release the grab immediately and place the local cursor at the center of its current monitor/output:

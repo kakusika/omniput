@@ -3,6 +3,8 @@
 //! `omniput-config` rule sets.
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use omniput_backend::{GuardVerdict, RawGuard};
@@ -12,7 +14,9 @@ use omniput_config::{
 };
 use omniput_net::EvdevBitset;
 use omniput_proto::{ButtonCode, Event, KeyCode, KeyState};
-use omniput_remap_engine::{ChordMapStage, RemapStage, StageChain, SwapStage};
+use omniput_remap_engine::{
+    ChordMapStage, PointerFactorHandle, PointerSpeedStage, RemapStage, StageChain, SwapStage,
+};
 
 /// Required simultaneous hold duration of left and right pointer buttons to
 /// trigger the mouse-only emergency escape.
@@ -25,6 +29,54 @@ pub enum EmergencyTrigger {
     Mouse,
     /// Configured keyboard emergency key pressed rapidly within its time window.
     Keyboard,
+}
+
+/// Lock-free packed [`EmergencyConfig`] handle read by [`EmergencyHomeGuard`]
+/// on the raw input path without locking or allocating.
+#[derive(Debug, Clone)]
+pub struct EmergencyConfigHandle {
+    packed: Arc<AtomicU64>,
+}
+
+impl Default for EmergencyConfigHandle {
+    fn default() -> Self {
+        Self::new(&EmergencyConfig::default())
+    }
+}
+
+impl EmergencyConfigHandle {
+    /// Creates a handle initialized from `cfg`.
+    #[must_use]
+    pub fn new(cfg: &EmergencyConfig) -> Self {
+        Self {
+            packed: Arc::new(AtomicU64::new(pack_emergency_config(cfg))),
+        }
+    }
+
+    /// Atomically publishes an updated [`EmergencyConfig`].
+    pub fn set(&self, cfg: &EmergencyConfig) {
+        self.packed
+            .store(pack_emergency_config(cfg), Ordering::Release);
+    }
+
+    #[inline]
+    fn get_packed(&self) -> u64 {
+        self.packed.load(Ordering::Acquire)
+    }
+}
+
+fn pack_emergency_config(cfg: &EmergencyConfig) -> u64 {
+    let key = u64::from(cfg.key.code().raw());
+    let count = u64::from(cfg.count.clamp(1, MAX_EMERGENCY_COUNT));
+    let window_ms = cfg.window_ms.clamp(1, 10_000);
+    (key << 48) | (count << 32) | window_ms
+}
+
+fn unpack_emergency_config(packed: u64) -> (KeyCode, usize, Duration) {
+    let key = KeyCode::from_raw((packed >> 48) as u16);
+    let count = (((packed >> 32) & 0xFFFF) as usize).clamp(1, MAX_EMERGENCY_COUNT as usize);
+    let window_ms = (packed & 0xFFFF_FFFF).max(1);
+    (key, count, Duration::from_millis(window_ms))
 }
 
 /// Pre-stage emergency escape guard evaluated on raw input before any remap
@@ -48,6 +100,8 @@ pub struct EmergencyHomeGuard {
     tap_ring: [Option<Instant>; MAX_EMERGENCY_COUNT as usize],
     tap_len: usize,
     last_trigger: Option<EmergencyTrigger>,
+    shared_cfg: Option<EmergencyConfigHandle>,
+    last_packed: u64,
 }
 
 impl Default for EmergencyHomeGuard {
@@ -67,18 +121,58 @@ impl EmergencyHomeGuard {
     /// Creates a guard configured from [`EmergencyConfig`].
     #[must_use]
     pub fn from_config(cfg: &EmergencyConfig) -> Self {
-        let count = (cfg.count as usize).clamp(1, MAX_EMERGENCY_COUNT as usize);
-        let window = Duration::from_millis(cfg.window_ms.max(1));
+        let packed = pack_emergency_config(cfg);
+        let (key, required_count, window) = unpack_emergency_config(packed);
         Self {
             left_held: false,
             right_held: false,
             both_held_since: None,
-            key: cfg.key.code(),
-            required_count: count,
+            key,
+            required_count,
             window,
             tap_ring: [None; MAX_EMERGENCY_COUNT as usize],
             tap_len: 0,
             last_trigger: None,
+            shared_cfg: None,
+            last_packed: packed,
+        }
+    }
+
+    /// Creates a guard backed by a live atomic [`EmergencyConfigHandle`].
+    #[must_use]
+    pub fn from_handle(handle: EmergencyConfigHandle) -> Self {
+        let packed = handle.get_packed();
+        let (key, required_count, window) = unpack_emergency_config(packed);
+        Self {
+            left_held: false,
+            right_held: false,
+            both_held_since: None,
+            key,
+            required_count,
+            window,
+            tap_ring: [None; MAX_EMERGENCY_COUNT as usize],
+            tap_len: 0,
+            last_trigger: None,
+            shared_cfg: Some(handle),
+            last_packed: packed,
+        }
+    }
+
+    #[inline]
+    fn sync_shared_config(&mut self) {
+        if let Some(handle) = &self.shared_cfg {
+            let packed = handle.get_packed();
+            if packed != self.last_packed {
+                self.last_packed = packed;
+                let (next_key, count, window) = unpack_emergency_config(packed);
+                if self.key != next_key {
+                    self.tap_ring = [None; MAX_EMERGENCY_COUNT as usize];
+                    self.tap_len = 0;
+                }
+                self.key = next_key;
+                self.required_count = count;
+                self.window = window;
+            }
         }
     }
 
@@ -92,6 +186,18 @@ impl EmergencyHomeGuard {
         self.last_trigger = None;
     }
 
+    /// Applies an updated [`EmergencyConfig`] atomically (used by config hot reload).
+    pub fn update_config(&mut self, cfg: &EmergencyConfig) {
+        let next_key = cfg.key.code();
+        if self.key != next_key {
+            self.tap_ring = [None; MAX_EMERGENCY_COUNT as usize];
+            self.tap_len = 0;
+        }
+        self.key = next_key;
+        self.required_count = (cfg.count as usize).clamp(1, MAX_EMERGENCY_COUNT as usize);
+        self.window = Duration::from_millis(cfg.window_ms.max(1));
+    }
+
     /// Returns which emergency gesture triggered most recently in this grab
     /// session, if any.
     #[must_use]
@@ -101,6 +207,7 @@ impl EmergencyHomeGuard {
 
     /// Evaluates a raw [`Event`] at explicit timestamp `now`.
     pub fn inspect_raw_at(&mut self, event: Event, now: Instant) -> GuardVerdict {
+        self.sync_shared_config();
         match event {
             Event::Button {
                 code: ButtonCode::LEFT,
@@ -307,6 +414,12 @@ impl HotkeyDetector {
         self.suppressed_release = None;
     }
 
+    /// Replaces the active hotkey bindings from `cfg` (used by config hot reload).
+    pub fn update_config(&mut self, cfg: &HotkeyConfig) {
+        let next = Self::from_config(cfg);
+        self.bindings = next.bindings;
+    }
+
     /// Updates held state and checks whether `ev` triggers a focus hotkey.
     pub fn on_event(&mut self, ev: Event) -> HotkeyOutcome {
         match ev {
@@ -383,6 +496,23 @@ pub fn load_stage_chains(
     user_cfg: &UserConfig,
     config_path: Option<&Path>,
 ) -> (StageChain, StageChain) {
+    load_stage_chains_with_pointer_factor(
+        local_name,
+        user_cfg,
+        config_path,
+        PointerFactorHandle::default(),
+    )
+}
+
+/// Loads all parseable rule files referenced by `user_cfg` and builds
+/// `(source_chain, target_chain)`, inserting [`PointerSpeedStage`] at the front
+/// of `source_chain` backed by `pointer_factor`.
+pub fn load_stage_chains_with_pointer_factor(
+    local_name: &str,
+    user_cfg: &UserConfig,
+    config_path: Option<&Path>,
+    pointer_factor: PointerFactorHandle,
+) -> (StageChain, StageChain) {
     let paths = match config_path {
         Some(p) => user_cfg.resolved_rule_files(p),
         None => user_cfg.rule_files.clone(),
@@ -409,7 +539,11 @@ pub fn load_stage_chains(
         }
     }
 
-    build_stage_chains(local_name, &rulesets)
+    let (rules_source, target_chain) = build_stage_chains(local_name, &rulesets);
+    let mut source_chain = StageChain::new();
+    source_chain.push(Box::new(PointerSpeedStage::with_handle(pointer_factor)));
+    source_chain.push(Box::new(rules_source));
+    (source_chain, target_chain)
 }
 
 fn contains_to_condition(cond: &Condition) -> bool {

@@ -57,13 +57,18 @@ pub use trust::{
     TrustedPeerRecord, parse_trust_store, render_trust_store,
 };
 pub use user::{
-    DEFAULT_EMERGENCY_WINDOW_MS, EmergencyConfig, HotkeyConfig, MAX_EMERGENCY_COUNT, UserConfig,
-    default_device_name, default_user_config_path, parse_user_config,
+    DEFAULT_EMERGENCY_WINDOW_MS, DEFAULT_POINTER_SPEED_FACTOR, EmergencyConfig, HotkeyConfig,
+    MAX_EMERGENCY_COUNT, MAX_POINTER_SPEED_FACTOR, PointerConfig, UserConfig, default_device_name,
+    default_user_config_path, format_pointer_speed_snippet, parse_user_config, render_user_config,
+    validate_pointer_speed_factor,
 };
 
 use std::collections::HashSet;
 use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use omniput_proto::KeyCode;
 use serde::de::{self, MapAccess, Visitor};
@@ -287,6 +292,73 @@ mod one_or_many {
     }
 }
 
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically writes `bytes` to `path` via a unique temp file in the same
+/// directory, `sync_all`, and `rename`, creating parent directories if needed.
+pub(crate) fn atomic_write_file(
+    path: &Path,
+    bytes: &[u8],
+    fallback_name: &str,
+    dir_mode: Option<u32>,
+    file_mode: Option<u32>,
+) -> std::io::Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        Some(_) => Path::new("."),
+        None => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path has no parent directory",
+            ));
+        }
+    };
+    if !parent.exists() {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        if let Some(mode) = dir_mode {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(mode);
+        }
+        #[cfg(not(unix))]
+        let _ = dir_mode;
+        builder.create(parent)?;
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(fallback_name);
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(mode) = file_mode {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = file_mode;
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Errors produced when parsing or validating a `.ctmt` configuration file.
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -306,13 +378,61 @@ pub enum ConfigError {
         key_path: Option<String>,
         message: String,
     },
-    /// Semantic validation error inside a parsed rule.
+    /// Semantic validation error inside a parsed rule or config.
     #[error("{}", format_validation_error(.file.as_deref(), .rule, .message))]
     Validation {
         file: Option<PathBuf>,
         rule: String,
         message: String,
     },
+    /// Filesystem I/O error reading or writing a `.ctmt` file.
+    #[error("{}", format_io_error(.file.as_deref(), .message))]
+    Io {
+        file: Option<PathBuf>,
+        message: String,
+    },
+}
+
+impl ConfigError {
+    /// Returns the file path associated with this error, if any.
+    #[must_use]
+    pub fn file_path(&self) -> Option<&Path> {
+        match self {
+            Self::Syntax { file, .. }
+            | Self::Data { file, .. }
+            | Self::Validation { file, .. }
+            | Self::Io { file, .. } => file.as_deref(),
+        }
+    }
+
+    /// Returns `(line, column)` (1-based) when reported by the parser.
+    #[must_use]
+    pub const fn location(&self) -> Option<(usize, usize)> {
+        match self {
+            Self::Syntax { line, column, .. } => Some((*line, *column)),
+            Self::Data { .. } | Self::Validation { .. } | Self::Io { .. } => None,
+        }
+    }
+
+    /// Returns a concise error description without repeating file path or line/column.
+    #[must_use]
+    pub fn detail_message(&self) -> String {
+        match self {
+            Self::Syntax { message, .. } => message.clone(),
+            Self::Data {
+                key_path: Some(kp),
+                message,
+                ..
+            } => format!("{kp}: {message}"),
+            Self::Data {
+                key_path: None,
+                message,
+                ..
+            } => message.clone(),
+            Self::Validation { rule, message, .. } => format!("{rule}: {message}"),
+            Self::Io { message, .. } => message.clone(),
+        }
+    }
 }
 
 fn format_syntax_error(file: Option<&Path>, line: usize, column: usize, message: &str) -> String {
@@ -335,6 +455,13 @@ fn format_validation_error(file: Option<&Path>, rule: &str, message: &str) -> St
     match file {
         Some(path) => format!("{}: rule `{rule}`: {message}", path.display()),
         None => format!("rule `{rule}`: {message}"),
+    }
+}
+
+fn format_io_error(file: Option<&Path>, message: &str) -> String {
+    match file {
+        Some(path) => format!("{}: {message}", path.display()),
+        None => message.to_string(),
     }
 }
 

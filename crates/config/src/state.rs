@@ -21,22 +21,19 @@
 //!   directional slots, acyclicity per axis, and exclusion of removed members.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
-use crate::{ConfigError, GroupInfo, from_cotomet_str};
+use crate::{ConfigError, GroupInfo, atomic_write_file, from_cotomet_str};
 
 /// Current schema version for `state.ctmt`.
 pub const STATE_VERSION: u32 = 2;
 
 const STATE_FILE_NAME: &str = "state.ctmt";
 const LOCAL_FALLBACK_ACTOR: &str = "00000000000000000000000000000000";
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Header prepended to every rendered `state.ctmt` file.
 pub const MANAGED_STATE_HEADER: &str =
@@ -961,52 +958,7 @@ fn is_valid_hex(s: &str, expected_len: usize) -> bool {
 }
 
 fn atomic_write_state(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "state path has no parent directory",
-        )
-    })?;
-    if !parent.exists() {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(parent)?;
-    }
-
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(STATE_FILE_NAME);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, path)?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
+    atomic_write_file(path, bytes, STATE_FILE_NAME, Some(0o700), Some(0o600))
 }
 
 #[cfg(test)]

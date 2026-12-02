@@ -24,10 +24,15 @@
 //!     temporarily released, `to` is pressed, and modifiers are restored when
 //!     the trigger is released (if still physically held) so chained chord rules
 //!     compose cleanly.
+//! - [`PointerSpeedStage`]: source-side per-target pointer motion multiplier
+//!   driven by an atomic [`PointerFactorHandle`], carrying sub-count
+//!   remainders per axis and resetting them on focus change.
 //! - `tap_hold` and layer switching are intentionally absent in P2 (their
 //!   configuration types live in `omniput-config`, with no runtime stage yet).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use omniput_proto::{Event, KeyCode, KeyState};
@@ -566,6 +571,138 @@ impl Stage for ChordMapStage {
     }
 }
 
+fn sanitize_factor(factor: f64) -> f64 {
+    if factor.is_finite() && factor > 0.0 {
+        factor
+    } else {
+        1.0
+    }
+}
+
+fn trunc_clamped_i32(v: f64) -> i32 {
+    if !v.is_finite() {
+        return 0;
+    }
+    let t = v.trunc();
+    if t >= f64::from(i32::MAX) {
+        i32::MAX
+    } else if t <= f64::from(i32::MIN) {
+        i32::MIN
+    } else {
+        t as i32
+    }
+}
+
+/// Lock-free shared pointer speed multiplier read on the input hot path.
+///
+/// Stores `f64` bit patterns inside an [`AtomicU64`] so switching targets or
+/// applying live overrides/reloads never locks, blocks, or allocates per event.
+#[derive(Debug, Clone)]
+pub struct PointerFactorHandle {
+    bits: Arc<AtomicU64>,
+}
+
+impl Default for PointerFactorHandle {
+    fn default() -> Self {
+        Self::new(1.0)
+    }
+}
+
+impl PointerFactorHandle {
+    /// Creates a handle initialized to `factor` (defaulting to `1.0` if non-finite or `<= 0.0`).
+    #[must_use]
+    pub fn new(factor: f64) -> Self {
+        Self {
+            bits: Arc::new(AtomicU64::new(sanitize_factor(factor).to_bits())),
+        }
+    }
+
+    /// Reads the current multiplier atomically without locking.
+    #[must_use]
+    pub fn get(&self) -> f64 {
+        f64::from_bits(self.bits.load(Ordering::Acquire))
+    }
+
+    /// Updates the multiplier atomically (`1.0` if non-finite or `<= 0.0`).
+    pub fn set(&self, factor: f64) {
+        self.bits
+            .store(sanitize_factor(factor).to_bits(), Ordering::Release);
+    }
+}
+
+/// Source-side pipeline [`Stage`] that scales relative pointer motion
+/// ([`Event::PointerMotion`]) by the active target's multiplier while carrying
+/// sub-count remainders per axis.
+///
+/// Wheel ([`Event::Scroll`]), keyboard, and button events pass through
+/// untouched. Focus transitions reset both axis remainders so fractional motion
+/// from one target never leaks into another.
+#[derive(Debug)]
+pub struct PointerSpeedStage {
+    factor: PointerFactorHandle,
+    rem_x: f64,
+    rem_y: f64,
+}
+
+impl PointerSpeedStage {
+    /// Creates a stage with a fixed initial `factor`.
+    #[must_use]
+    pub fn new(factor: f64) -> Self {
+        Self::with_handle(PointerFactorHandle::new(factor))
+    }
+
+    /// Creates a stage backed by a shared [`PointerFactorHandle`].
+    #[must_use]
+    pub const fn with_handle(factor: PointerFactorHandle) -> Self {
+        Self {
+            factor,
+            rem_x: 0.0,
+            rem_y: 0.0,
+        }
+    }
+}
+
+impl Stage for PointerSpeedStage {
+    fn on_event(&mut self, ev: Event, cx: &mut StageCx) {
+        let Event::PointerMotion { dx, dy } = ev else {
+            cx.emit(ev);
+            return;
+        };
+
+        let factor = sanitize_factor(self.factor.get());
+        if factor.to_bits() == 1.0_f64.to_bits() && self.rem_x == 0.0 && self.rem_y == 0.0 {
+            cx.emit(ev);
+            return;
+        }
+
+        self.rem_x += f64::from(dx) * factor;
+        self.rem_y += f64::from(dy) * factor;
+        if !self.rem_x.is_finite() {
+            self.rem_x = 0.0;
+        }
+        if !self.rem_y.is_finite() {
+            self.rem_y = 0.0;
+        }
+
+        let out_dx = trunc_clamped_i32(self.rem_x);
+        let out_dy = trunc_clamped_i32(self.rem_y);
+        self.rem_x -= f64::from(out_dx);
+        self.rem_y -= f64::from(out_dy);
+
+        if out_dx != 0 || out_dy != 0 {
+            cx.emit(Event::PointerMotion {
+                dx: out_dx,
+                dy: out_dy,
+            });
+        }
+    }
+
+    fn on_focus_change(&mut self, _change: FocusChange, _cx: &mut StageCx) {
+        self.rem_x = 0.0;
+        self.rem_y = 0.0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -766,5 +903,64 @@ mod tests {
         assert_eq!(chain.is_faulted(0), Some(true));
         assert_eq!(cx.as_slice(), &[key(KeyCode::ESC, KeyState::Press)]);
         assert_eq!(chain.next_deadline(), None);
+    }
+
+    #[test]
+    fn pointer_speed_stage_carries_remainders_symmetrically_and_resets_on_focus_change() {
+        let handle = PointerFactorHandle::new(1.5);
+        let mut chain = StageChain::new();
+        chain.push(Box::new(PointerSpeedStage::with_handle(handle.clone())));
+
+        // Factor 1.5 over 100 positive 1-count moves sums to exactly 150 on both axes.
+        let mut total_x = 0i32;
+        let mut total_y = 0i32;
+        for _ in 0..100 {
+            for ev in run_event(&mut chain, Event::PointerMotion { dx: 1, dy: 1 }) {
+                if let Event::PointerMotion { dx, dy } = ev {
+                    total_x += dx;
+                    total_y += dy;
+                }
+            }
+        }
+        assert_eq!((total_x, total_y), (150, 150));
+
+        // Negative directions mirror positive directions with zero directional bias.
+        let mut neg_x = 0i32;
+        let mut neg_y = 0i32;
+        for _ in 0..100 {
+            for ev in run_event(&mut chain, Event::PointerMotion { dx: -1, dy: -1 }) {
+                if let Event::PointerMotion { dx, dy } = ev {
+                    neg_x += dx;
+                    neg_y += dy;
+                }
+            }
+        }
+        assert_eq!((neg_x, neg_y), (-150, -150));
+
+        // Slow fractional motion (< 1.0) accumulates sub-count remainders instead of dropping them.
+        handle.set(0.5);
+        assert!(run_event(&mut chain, Event::PointerMotion { dx: 1, dy: 0 }).is_empty());
+        assert_eq!(
+            run_event(&mut chain, Event::PointerMotion { dx: 1, dy: 0 }),
+            vec![Event::PointerMotion { dx: 1, dy: 0 }]
+        );
+
+        // Leave a 0.5 remainder on X and -0.5 on Y, then change focus: remainder must reset.
+        assert!(run_event(&mut chain, Event::PointerMotion { dx: 1, dy: -1 }).is_empty());
+        let mut cx = StageCx::new();
+        chain.on_focus_change(FocusChange::Lost, &mut cx);
+        assert!(cx.is_empty());
+        // With fresh zero remainder at 0.5x, a single 1-count move does not emit 1.
+        assert!(run_event(&mut chain, Event::PointerMotion { dx: 1, dy: -1 }).is_empty());
+
+        // Wheel scroll, keys, and buttons pass through untouched regardless of factor.
+        handle.set(3.0);
+        let scroll = Event::Scroll {
+            vertical: 120,
+            horizontal: -60,
+        };
+        assert_eq!(run_event(&mut chain, scroll), vec![scroll]);
+        let k = key(KeyCode::A, KeyState::Press);
+        assert_eq!(run_event(&mut chain, k), vec![k]);
     }
 }

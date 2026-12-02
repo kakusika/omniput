@@ -21,9 +21,10 @@ use omniput_core::{CoreDaemon, DaemonConfig};
 use omniput_ipc::{IpcClient, IpcEndpoint, IpcSubscription};
 use omniput_net::{NetConfig, TimingConfig};
 use omniput_proto::ipc_wire::ipc::{
-    AccelVerdict, AcceptPairingRequest, FocusKind, FocusReturnReason, GetStatusRequest,
-    GoPeerRequest, LayoutRelation, RemovePeerRequest, RespondPairingRequest, SetLayoutRequest,
-    StartPairingRequest, client_message, daemon_response, ipc_event,
+    AccelVerdict, AcceptPairingRequest, ConfigLoadState, FocusKind, FocusReturnReason,
+    GetStatusRequest, GoPeerRequest, LayoutRelation, PointerFactorSource, RemovePeerRequest,
+    RespondPairingRequest, SetLayoutRequest, StartPairingRequest, client_message, daemon_response,
+    ipc_event,
 };
 use omniput_proto::{ButtonCode, Event, KeyCode, KeyState};
 use thiserror::Error;
@@ -2777,4 +2778,674 @@ fn p7_mouse_two_button_hold_and_custom_keyboard_emergency_center_cursor_and_rele
 
     daemon_a.shutdown();
     daemon_b.shutdown();
+}
+
+#[test]
+fn p7b1_per_target_pointer_speed_remainder_carry_wheel_and_target_switch() {
+    let dir = TempDir::new("p7b1-speed");
+    let mut cfg_ctrl = test_daemon_config(&dir, "controller");
+    let cfg_path = cfg_ctrl.config_path.clone().unwrap();
+    let cfg_src =
+        "device_name: \"controller\"\npointer: (\n  speed: (\n    target_a: 1.5\n  )\n)\n";
+    fs::write(&cfg_path, cfg_src).unwrap();
+    cfg_ctrl.user_config = omniput_config::parse_user_config(Some(&cfg_path), cfg_src).unwrap();
+
+    let (mut daemon_ctrl, cap_ctrl, _emit_ctrl, _scr_ctrl) =
+        spawn_test_daemon_screen(cfg_ctrl, 1920, 1080);
+    let (mut daemon_a, _cap_a, emit_a, _scr_a) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "target_a"), 1920, 1080);
+    let (mut daemon_b, _cap_b, emit_b, _scr_b) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "target_b"), 1920, 1080);
+
+    pair_daemons_via_ipc(
+        daemon_ctrl.ipc_endpoint(),
+        daemon_a.ipc_endpoint(),
+        daemon_a.local_addr(),
+        None,
+        true,
+    );
+    pair_daemons_via_ipc(
+        daemon_ctrl.ipc_endpoint(),
+        daemon_b.ipc_endpoint(),
+        daemon_b.local_addr(),
+        None,
+        true,
+    );
+
+    let mut client = IpcClient::connect(daemon_ctrl.ipc_endpoint()).unwrap();
+    let st = client.status().unwrap();
+    let peer_a = st.peers.iter().find(|p| p.name == "target_a").unwrap();
+    let peer_b = st.peers.iter().find(|p| p.name == "target_b").unwrap();
+    assert!((peer_a.pointer_speed_factor - 1.5).abs() < 1e-9);
+    assert_eq!(
+        peer_a.pointer_speed_source,
+        PointerFactorSource::Config as i32
+    );
+    assert!((peer_b.pointer_speed_factor - 1.0).abs() < 1e-9);
+    assert_eq!(
+        peer_b.pointer_speed_source,
+        PointerFactorSource::Default as i32
+    );
+
+    // Focus target_a (1.5x): 10 moves of (1, -1) -> total (15, -15); wheel is untouched.
+    client.go_peer("target_a").unwrap();
+    cap_ctrl.wait_grabbed(true, Duration::from_secs(2));
+
+    let before_a = emit_a.emitted.lock().unwrap().len();
+    for _ in 0..10 {
+        cap_ctrl.push_raw(Event::PointerMotion { dx: 1, dy: -1 });
+    }
+    // Leave a 0.5 remainder on X before switching, plus a wheel scroll event.
+    cap_ctrl.push_raw(Event::PointerMotion { dx: 1, dy: 0 });
+    cap_ctrl.push_raw(Event::Scroll {
+        vertical: 120,
+        horizontal: -60,
+    });
+    emit_a.wait_for_event(
+        |e| {
+            *e == Event::Scroll {
+                vertical: 120,
+                horizontal: -60,
+            }
+        },
+        Duration::from_secs(2),
+    );
+    let (sum_ax, sum_ay) = emit_a.emitted.lock().unwrap()[before_a..].iter().fold(
+        (0i32, 0i32),
+        |(sx, sy), ev| match ev {
+            Event::PointerMotion { dx, dy } => (sx + dx, sy + dy),
+            _ => (sx, sy),
+        },
+    );
+    assert_eq!((sum_ax, sum_ay), (16, -15));
+
+    // Switch directly to unlisted target_b (default 1.0x): remainder must reset so (1, 0) -> (1, 0).
+    client.go_peer("target_b").unwrap();
+    // Wait until controller has finished switching focus to target_b.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let cur = client.status().unwrap().focus.unwrap();
+        if cur.peer_name == "target_b" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out switching to target_b");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let before_b = emit_b.emitted.lock().unwrap().len();
+    cap_ctrl.push_raw(Event::PointerMotion { dx: 1, dy: 0 });
+    cap_ctrl.push_raw(Event::Scroll {
+        vertical: -120,
+        horizontal: 0,
+    });
+    emit_b.wait_for_event(
+        |e| {
+            *e == Event::Scroll {
+                vertical: -120,
+                horizontal: 0,
+            }
+        },
+        Duration::from_secs(2),
+    );
+    let motions_b: Vec<(i32, i32)> = emit_b.emitted.lock().unwrap()[before_b..]
+        .iter()
+        .filter_map(|ev| match *ev {
+            Event::PointerMotion { dx, dy } => Some((dx, dy)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(motions_b, vec![(1, 0)]);
+
+    daemon_ctrl.shutdown();
+    daemon_a.shutdown();
+    daemon_b.shutdown();
+}
+
+#[test]
+fn p7b1_pointer_speed_runtime_override_reset_and_cleared_by_config_change() {
+    let dir = TempDir::new("p7b1-speed-override");
+    let mut cfg_ctrl = test_daemon_config(&dir, "controller");
+    let cfg_path = cfg_ctrl.config_path.clone().unwrap();
+    let cfg_src = "device_name: \"controller\"\npointer: (\n  speed: (\n    winbox: 1.4\n    linuxbox: 0.8\n  )\n)\n";
+    fs::write(&cfg_path, cfg_src).unwrap();
+    cfg_ctrl.user_config = omniput_config::parse_user_config(Some(&cfg_path), cfg_src).unwrap();
+
+    let (mut daemon_ctrl, cap_ctrl, _emit_ctrl, _scr_ctrl) =
+        spawn_test_daemon_screen(cfg_ctrl, 1920, 1080);
+    let (mut daemon_win, _cap_win, emit_win, _scr_win) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "winbox"), 1920, 1080);
+    let (mut daemon_lin, _cap_lin, _emit_lin, _scr_lin) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "linuxbox"), 1920, 1080);
+
+    pair_daemons_via_ipc(
+        daemon_ctrl.ipc_endpoint(),
+        daemon_win.ipc_endpoint(),
+        daemon_win.local_addr(),
+        None,
+        true,
+    );
+    pair_daemons_via_ipc(
+        daemon_ctrl.ipc_endpoint(),
+        daemon_lin.ipc_endpoint(),
+        daemon_lin.local_addr(),
+        None,
+        true,
+    );
+
+    let mut client = IpcClient::connect(daemon_ctrl.ipc_endpoint()).unwrap();
+    let sub = IpcClient::connect(daemon_ctrl.ipc_endpoint())
+        .unwrap()
+        .subscribe()
+        .unwrap();
+
+    // Start driving winbox, then apply `pointer speed winbox 2.0` live.
+    client.go_peer("winbox").unwrap();
+    cap_ctrl.wait_grabbed(true, Duration::from_secs(2));
+
+    let speed_resp = client
+        .set_pointer_speed("winbox", Some(2.0), false)
+        .unwrap();
+    assert!((speed_resp.effective_factor - 2.0).abs() < 1e-9);
+    assert_eq!(speed_resp.source, PointerFactorSource::Runtime as i32);
+    assert!(!speed_resp.saved);
+
+    let before = emit_win.emitted.lock().unwrap().len();
+    cap_ctrl.push_raw(Event::PointerMotion { dx: 3, dy: -2 });
+    emit_win.wait_for_event(
+        |e| *e == Event::PointerMotion { dx: 6, dy: -4 },
+        Duration::from_secs(2),
+    );
+    assert!(
+        emit_win.emitted.lock().unwrap()[before..]
+            .contains(&Event::PointerMotion { dx: 6, dy: -4 })
+    );
+
+    // Edit config via atomic rename changing only linuxbox's factor -> winbox runtime override MUST stay!
+    let tmp_path = dir.0.join("config.ctmt.tmp");
+    fs::write(
+        &tmp_path,
+        "device_name: \"controller\"\npointer: (\n  speed: (\n    winbox: 1.4\n    linuxbox: 0.9\n  )\n)\n",
+    )
+    .unwrap();
+    fs::rename(&tmp_path, &cfg_path).unwrap();
+    wait_ipc_event(&sub, Duration::from_secs(3), |e| {
+        matches!(e, ipc_event::Kind::ConfigReloaded(_))
+    });
+
+    let st1 = client.status().unwrap();
+    let win1 = st1.peers.iter().find(|p| p.name == "winbox").unwrap();
+    let lin1 = st1.peers.iter().find(|p| p.name == "linuxbox").unwrap();
+    assert!((win1.pointer_speed_factor - 2.0).abs() < 1e-9);
+    assert_eq!(
+        win1.pointer_speed_source,
+        PointerFactorSource::Runtime as i32
+    );
+    assert!((lin1.pointer_speed_factor - 0.9).abs() < 1e-9);
+    assert_eq!(
+        lin1.pointer_speed_source,
+        PointerFactorSource::Config as i32
+    );
+
+    // Edit config changing winbox's factor to 1.6 -> winbox runtime override MUST be cleared!
+    fs::write(
+        &tmp_path,
+        "device_name: \"controller\"\npointer: (\n  speed: (\n    winbox: 1.6\n    linuxbox: 0.9\n  )\n)\n",
+    )
+    .unwrap();
+    fs::rename(&tmp_path, &cfg_path).unwrap();
+    wait_ipc_event(&sub, Duration::from_secs(3), |e| {
+        matches!(e, ipc_event::Kind::ConfigReloaded(_))
+    });
+
+    let st2 = client.status().unwrap();
+    let win2 = st2.peers.iter().find(|p| p.name == "winbox").unwrap();
+    assert!((win2.pointer_speed_factor - 1.6).abs() < 1e-9);
+    assert_eq!(
+        win2.pointer_speed_source,
+        PointerFactorSource::Config as i32
+    );
+
+    // Explicit `pointer speed <pc> reset` drops a runtime override back to config (1.6).
+    let set2 = client
+        .set_pointer_speed("winbox", Some(2.5), false)
+        .unwrap();
+    assert_eq!(set2.source, PointerFactorSource::Runtime as i32);
+    let reset = client.set_pointer_speed("winbox", None, false).unwrap();
+    assert!((reset.effective_factor - 1.6).abs() < 1e-9);
+    assert_eq!(reset.source, PointerFactorSource::Config as i32);
+
+    daemon_ctrl.shutdown();
+    daemon_win.shutdown();
+    daemon_lin.shutdown();
+}
+
+#[test]
+fn p7b1_hot_reload_created_later_invalid_retention_and_restart_required() {
+    let dir = TempDir::new("p7b1-hot-reload");
+    let cfg_ctrl = test_daemon_config(&dir, "controller");
+    let cfg_path = cfg_ctrl.config_path.clone().unwrap();
+    assert!(
+        !cfg_path.exists(),
+        "config.ctmt should not exist before daemon start"
+    );
+
+    let (mut daemon_ctrl, cap_ctrl, _emit_ctrl, _scr_ctrl) =
+        spawn_test_daemon_screen(cfg_ctrl, 1920, 1080);
+    let original_listen = daemon_ctrl.local_addr().to_string();
+    let (mut daemon_tgt, _cap_tgt, emit_tgt, _scr_tgt) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "target"), 1920, 1080);
+
+    pair_daemons_via_ipc(
+        daemon_ctrl.ipc_endpoint(),
+        daemon_tgt.ipc_endpoint(),
+        daemon_tgt.local_addr(),
+        None,
+        true,
+    );
+
+    let mut client = IpcClient::connect(daemon_ctrl.ipc_endpoint()).unwrap();
+    let sub = IpcClient::connect(daemon_ctrl.ipc_endpoint())
+        .unwrap()
+        .subscribe()
+        .unwrap();
+
+    // Initially loaded from built-in defaults (file absent).
+    let st0 = client.status().unwrap();
+    let cfg0 = st0.config.unwrap();
+    assert_eq!(cfg0.state, ConfigLoadState::Loaded as i32);
+    assert!(!cfg0.file_exists);
+
+    // 1. Create config.ctmt AFTER daemon start with custom speed, hotkeys, and emergency.
+    let valid_v1 = r#"device_name: "controller"
+hotkeys: (
+  switch_left: (LeftCtrl, LeftAlt, Left)
+  switch_right: (LeftCtrl, LeftAlt, Right)
+  home: (LeftCtrl, LeftAlt, End)
+)
+emergency: (
+  key: F12
+  count: 2
+  window_ms: 400
+)
+pointer: (
+  speed: (
+    target: 2.0
+  )
+)
+"#;
+    fs::write(&cfg_path, valid_v1).unwrap();
+    wait_ipc_event(
+        &sub,
+        Duration::from_secs(3),
+        |e| matches!(e, ipc_event::Kind::ConfigReloaded(ev) if ev.restart_required.is_empty()),
+    );
+
+    let st1 = client.status().unwrap();
+    assert!(st1.config.as_ref().unwrap().file_exists);
+    assert_eq!(
+        st1.config.as_ref().unwrap().state,
+        ConfigLoadState::Loaded as i32
+    );
+
+    // Verify new factor (2.0x) and new hotkey (Ctrl+Alt+End) and new emergency (F12 x2).
+    client.go_peer("target").unwrap();
+    cap_ctrl.wait_grabbed(true, Duration::from_secs(2));
+    cap_ctrl.push_raw(Event::PointerMotion { dx: 4, dy: -3 });
+    emit_tgt.wait_for_event(
+        |e| *e == Event::PointerMotion { dx: 8, dy: -6 },
+        Duration::from_secs(2),
+    );
+    // Custom home hotkey (LeftCtrl + LeftAlt + End) returns home.
+    for code in [KeyCode::LEFT_CTRL, KeyCode::LEFT_ALT, KeyCode::END] {
+        cap_ctrl.push_raw(Event::Key {
+            code,
+            state: KeyState::Press,
+        });
+    }
+    cap_ctrl.wait_grabbed(false, Duration::from_secs(2));
+    wait_ipc_event(&sub, Duration::from_secs(2), |e| {
+        matches!(
+            e,
+            ipc_event::Kind::FocusReturned(fr) if fr.reason == FocusReturnReason::Hotkey as i32
+        )
+    });
+
+    // 2. Write invalid config.ctmt (syntax error on line 2): keeps previous config & surfaces typed error.
+    fs::write(
+        &cfg_path,
+        "device_name: \"controller\"\nbroken: \"unterminated\n",
+    )
+    .unwrap();
+    wait_ipc_event(&sub, Duration::from_secs(3), |e| {
+        matches!(
+            e,
+            ipc_event::Kind::ConfigReloadFailed(err)
+                if err.file_path == cfg_path.display().to_string()
+                    && err.has_location
+                    && err.line == 2
+        )
+    });
+
+    let st_err = client.status().unwrap();
+    let cfg_err = st_err.config.unwrap();
+    assert_eq!(cfg_err.state, ConfigLoadState::Error as i32);
+    assert_eq!(cfg_err.error.as_ref().unwrap().line, 2);
+
+    // Previous valid config (2.0x speed + F12 x2 emergency) must still be active!
+    client.go_peer("target").unwrap();
+    cap_ctrl.wait_grabbed(true, Duration::from_secs(2));
+    cap_ctrl.push_raw(Event::PointerMotion { dx: 5, dy: 5 });
+    emit_tgt.wait_for_event(
+        |e| *e == Event::PointerMotion { dx: 10, dy: 10 },
+        Duration::from_secs(2),
+    );
+    cap_ctrl.push_raw(Event::Key {
+        code: KeyCode::F12,
+        state: KeyState::Press,
+    });
+    cap_ctrl.push_raw(Event::Key {
+        code: KeyCode::F12,
+        state: KeyState::Release,
+    });
+    cap_ctrl.push_raw(Event::Key {
+        code: KeyCode::F12,
+        state: KeyState::Press,
+    });
+    cap_ctrl.wait_grabbed(false, Duration::from_secs(2));
+    wait_ipc_event(&sub, Duration::from_secs(2), |e| {
+        matches!(
+            e,
+            ipc_event::Kind::FocusReturned(fr)
+                if fr.reason == FocusReturnReason::EmergencyKeyboard as i32
+        )
+    });
+
+    // 3. Atomic-rename save changing restart-required fields (`device_name`, `listen_addr`) AND `pointer.speed`.
+    let tmp_path = dir.0.join("config.ctmt.atomic");
+    fs::write(
+        &tmp_path,
+        r#"device_name: "renamed-pc"
+listen_addr: "127.0.0.1:29999"
+pointer: (
+  speed: (
+    target: 3.0
+  )
+)
+"#,
+    )
+    .unwrap();
+    fs::rename(&tmp_path, &cfg_path).unwrap();
+    wait_ipc_event(&sub, Duration::from_secs(3), |e| {
+        matches!(
+            e,
+            ipc_event::Kind::ConfigReloaded(ev)
+                if ev.restart_required.iter().any(|f| f == "device_name")
+                    && ev.restart_required.iter().any(|f| f == "listen_addr")
+        )
+    });
+
+    let st_reloaded = client.status().unwrap();
+    assert_eq!(st_reloaded.local_name, "controller");
+    assert_eq!(st_reloaded.listen_addr, original_listen);
+    let cfg_reloaded = st_reloaded.config.unwrap();
+    assert_eq!(cfg_reloaded.state, ConfigLoadState::Loaded as i32);
+    assert!(
+        cfg_reloaded
+            .restart_required
+            .contains(&"device_name".to_string())
+    );
+    assert!(
+        cfg_reloaded
+            .restart_required
+            .contains(&"listen_addr".to_string())
+    );
+    let peer_t = st_reloaded
+        .peers
+        .iter()
+        .find(|p| p.name == "target")
+        .unwrap();
+    assert!((peer_t.pointer_speed_factor - 3.0).abs() < 1e-9);
+
+    daemon_ctrl.shutdown();
+    daemon_tgt.shutdown();
+}
+
+#[test]
+fn p7b1_pointer_speed_save_creates_dir_updates_resets_by_fingerprint_and_watcher_consistent() {
+    let dir = TempDir::new("p7b1-save");
+    let mut cfg_ctrl = test_daemon_config(&dir, "controller");
+    let cfg_path = dir.0.join("nested").join("cfg").join("config.ctmt");
+    cfg_ctrl.config_path = Some(cfg_path.clone());
+    assert!(!cfg_path.exists());
+
+    let (mut daemon_ctrl, cap_ctrl, _emit_ctrl, _scr_ctrl) =
+        spawn_test_daemon_screen(cfg_ctrl, 1920, 1080);
+    let (mut daemon_win, _cap_win, emit_win, _scr_win) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "winbox"), 1920, 1080);
+    let (mut daemon_lin, _cap_lin, _emit_lin, _scr_lin) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "linuxbox"), 1920, 1080);
+
+    pair_daemons_via_ipc(
+        daemon_ctrl.ipc_endpoint(),
+        daemon_win.ipc_endpoint(),
+        daemon_win.local_addr(),
+        None,
+        true,
+    );
+    pair_daemons_via_ipc(
+        daemon_ctrl.ipc_endpoint(),
+        daemon_lin.ipc_endpoint(),
+        daemon_lin.local_addr(),
+        None,
+        true,
+    );
+
+    let mut client = IpcClient::connect(daemon_ctrl.ipc_endpoint()).unwrap();
+    let sub = IpcClient::connect(daemon_ctrl.ipc_endpoint())
+        .unwrap()
+        .subscribe()
+        .unwrap();
+    let win_fp = daemon_win.local_fingerprint().to_hex();
+
+    // Runtime override first -> config.ctmt still does not exist.
+    let rt_resp = client
+        .set_pointer_speed("winbox", Some(2.0), false)
+        .unwrap();
+    assert_eq!(rt_resp.source, PointerFactorSource::Runtime as i32);
+    assert!(!rt_resp.saved);
+    assert!(!cfg_path.exists());
+
+    // `--save` by fingerprint prefix creates missing directory + config.ctmt using canonical name `winbox`.
+    let save_resp = client
+        .set_pointer_speed(&win_fp[..10], Some(1.75), true)
+        .unwrap();
+    assert!(save_resp.saved);
+    assert_eq!(save_resp.saved_path, cfg_path.display().to_string());
+    assert_eq!(save_resp.peer_name, "winbox");
+    assert!((save_resp.effective_factor - 1.75).abs() < 1e-9);
+    assert_eq!(save_resp.source, PointerFactorSource::Config as i32);
+    assert!(save_resp.has_config_factor);
+    assert!((save_resp.config_factor - 1.75).abs() < 1e-9);
+    assert!(cfg_path.exists());
+
+    let disk_src_1 = fs::read_to_string(&cfg_path).unwrap();
+    assert!(disk_src_1.contains("winbox"));
+    assert!(!disk_src_1.contains(&win_fp[..10]));
+    let parsed_1 = omniput_config::parse_user_config(Some(&cfg_path), &disk_src_1).unwrap();
+    assert_eq!(parsed_1.pointer.speed_for("winbox"), Some(1.75));
+
+    // Wait past watcher debounce and assert no ConfigReloadFailed event was emitted.
+    thread::sleep(Duration::from_millis(150));
+    while let Ok(Some(ev)) = sub.try_recv_event() {
+        assert!(
+            !matches!(ev.kind, Some(ipc_event::Kind::ConfigReloadFailed(_))),
+            "unexpected reload error after --save: {ev:?}"
+        );
+    }
+
+    // Running daemon reports source `config` and applies 1.75x in capture.
+    let st1 = client.status().unwrap();
+    let cfg_st1 = st1.config.unwrap();
+    assert!(cfg_st1.file_exists);
+    assert_eq!(cfg_st1.state, ConfigLoadState::Loaded as i32);
+    let win_st1 = st1.peers.iter().find(|p| p.name == "winbox").unwrap();
+    assert!((win_st1.pointer_speed_factor - 1.75).abs() < 1e-9);
+    assert_eq!(
+        win_st1.pointer_speed_source,
+        PointerFactorSource::Config as i32
+    );
+
+    client.go_peer("winbox").unwrap();
+    cap_ctrl.wait_grabbed(true, Duration::from_secs(2));
+    cap_ctrl.push_raw(Event::PointerMotion { dx: 4, dy: -4 });
+    emit_win.wait_for_event(
+        |e| *e == Event::PointerMotion { dx: 7, dy: -7 },
+        Duration::from_secs(2),
+    );
+
+    // Save a second PC and update the first in the existing file.
+    client
+        .set_pointer_speed("linuxbox", Some(0.85), true)
+        .unwrap();
+    client
+        .set_pointer_speed("winbox", Some(1.25), true)
+        .unwrap();
+    let disk_src_2 = fs::read_to_string(&cfg_path).unwrap();
+    let parsed_2 = omniput_config::parse_user_config(Some(&cfg_path), &disk_src_2).unwrap();
+    assert_eq!(parsed_2.pointer.speed_for("winbox"), Some(1.25));
+    assert_eq!(parsed_2.pointer.speed_for("linuxbox"), Some(0.85));
+
+    // `reset --save` removes linuxbox while keeping winbox.
+    let reset_lin = client.set_pointer_speed("linuxbox", None, true).unwrap();
+    assert!(reset_lin.saved);
+    assert!((reset_lin.effective_factor - 1.0).abs() < 1e-9);
+    assert_eq!(reset_lin.source, PointerFactorSource::Default as i32);
+    assert!(!reset_lin.has_config_factor);
+
+    let disk_src_3 = fs::read_to_string(&cfg_path).unwrap();
+    let parsed_3 = omniput_config::parse_user_config(Some(&cfg_path), &disk_src_3).unwrap();
+    assert_eq!(parsed_3.pointer.speed_for("winbox"), Some(1.25));
+    assert_eq!(parsed_3.pointer.speed_for("linuxbox"), None);
+
+    // `reset --save` on the last PC removes the empty `pointer`/`speed` sections too.
+    let reset_win = client.set_pointer_speed("winbox", None, true).unwrap();
+    assert!(reset_win.saved);
+    assert!((reset_win.effective_factor - 1.0).abs() < 1e-9);
+    assert_eq!(reset_win.source, PointerFactorSource::Default as i32);
+    let disk_src_4 = fs::read_to_string(&cfg_path).unwrap();
+    assert!(
+        !disk_src_4.contains("pointer") && !disk_src_4.contains("speed"),
+        "expected empty pointer/speed sections to be removed, got:\n{disk_src_4}"
+    );
+    let parsed_4 = omniput_config::parse_user_config(Some(&cfg_path), &disk_src_4).unwrap();
+    assert!(parsed_4.pointer.speed.is_empty());
+
+    thread::sleep(Duration::from_millis(150));
+    while let Ok(Some(ev)) = sub.try_recv_event() {
+        assert!(
+            !matches!(ev.kind, Some(ipc_event::Kind::ConfigReloadFailed(_))),
+            "unexpected reload error after reset --save: {ev:?}"
+        );
+    }
+
+    let st_final = client.status().unwrap();
+    assert_eq!(
+        st_final.config.unwrap().state,
+        ConfigLoadState::Loaded as i32
+    );
+    let win_final = st_final.peers.iter().find(|p| p.name == "winbox").unwrap();
+    assert!((win_final.pointer_speed_factor - 1.0).abs() < 1e-9);
+    assert_eq!(
+        win_final.pointer_speed_source,
+        PointerFactorSource::Default as i32
+    );
+
+    daemon_ctrl.shutdown();
+    daemon_win.shutdown();
+    daemon_lin.shutdown();
+}
+
+#[test]
+fn p7b1_pointer_speed_save_without_config_path_and_invalid_errors_change_nothing() {
+    let dir = TempDir::new("p7b1-save-err");
+    let mut cfg_no_path = test_daemon_config(&dir, "no_path_ctrl");
+    cfg_no_path.config_path = None;
+
+    let (mut daemon_no_path, _cap_np, _emit_np, _scr_np) =
+        spawn_test_daemon_screen(cfg_no_path, 1920, 1080);
+    let (mut daemon_tgt, _cap_tgt, _emit_tgt, _scr_tgt) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "winbox"), 1920, 1080);
+
+    pair_daemons_via_ipc(
+        daemon_no_path.ipc_endpoint(),
+        daemon_tgt.ipc_endpoint(),
+        daemon_tgt.local_addr(),
+        None,
+        true,
+    );
+
+    let mut client_np = IpcClient::connect(daemon_no_path.ipc_endpoint()).unwrap();
+    client_np
+        .set_pointer_speed("winbox", Some(1.8), false)
+        .unwrap();
+
+    // No config path -> typed ConfigPathUnavailable error, existing runtime override stays untouched.
+    assert!(matches!(
+        client_np.set_pointer_speed("winbox", Some(1.4), true),
+        Err(omniput_ipc::IpcError::ConfigPathUnavailable { .. })
+    ));
+    assert!(matches!(
+        client_np.set_pointer_speed("winbox", None, true),
+        Err(omniput_ipc::IpcError::ConfigPathUnavailable { .. })
+    ));
+    let st_np = client_np.status().unwrap();
+    let win_np = st_np.peers.iter().find(|p| p.name == "winbox").unwrap();
+    assert!((win_np.pointer_speed_factor - 1.8).abs() < 1e-9);
+    assert_eq!(
+        win_np.pointer_speed_source,
+        PointerFactorSource::Runtime as i32
+    );
+    daemon_no_path.shutdown();
+
+    // Daemon with a config_path: invalid factor and invalid on-disk config must never write or overwrite.
+    let cfg_with_path = test_daemon_config(&dir, "path_ctrl");
+    let cfg_path = cfg_with_path.config_path.clone().unwrap();
+    let initial_src =
+        "device_name: \"path_ctrl\"\npointer: (\n  speed: (\n    winbox: 1.4\n  )\n)\n";
+    fs::write(&cfg_path, initial_src).unwrap();
+
+    let (mut daemon_p, _cap_p, _emit_p, _scr_p) =
+        spawn_test_daemon_screen(cfg_with_path, 1920, 1080);
+    pair_daemons_via_ipc(
+        daemon_p.ipc_endpoint(),
+        daemon_tgt.ipc_endpoint(),
+        daemon_tgt.local_addr(),
+        None,
+        true,
+    );
+
+    let mut client_p = IpcClient::connect(daemon_p.ipc_endpoint()).unwrap();
+    assert!(
+        client_p
+            .set_pointer_speed("winbox", Some(0.0), true)
+            .is_err()
+    );
+    assert!(
+        client_p
+            .set_pointer_speed("winbox", Some(25.0), true)
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), initial_src);
+
+    // Broken file on disk -> ConfigInvalid typed error, broken file not overwritten.
+    let broken_src = "broken: \"unterminated\n";
+    fs::write(&cfg_path, broken_src).unwrap();
+    assert!(matches!(
+        client_p.set_pointer_speed("winbox", Some(1.6), true),
+        Err(omniput_ipc::IpcError::ConfigInvalid { .. })
+    ));
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), broken_src);
+
+    daemon_p.shutdown();
+    daemon_tgt.shutdown();
 }

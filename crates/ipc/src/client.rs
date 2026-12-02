@@ -11,8 +11,9 @@ use omniput_proto::ipc_wire::ipc::{
     AcceptPairingRequest, AcceptPairingResponse, ClientMessage, DaemonResponse, ErrorCode,
     GetStatusRequest, GoHomeRequest, GoPeerRequest, IpcEvent, LayoutRelation, ListPeersRequest,
     ListPeersResponse, MeasurePointerRequest, MeasurePointerResponse, RemovePeerRequest,
-    RespondPairingRequest, SetLayoutRequest, SetLayoutResponse, StartPairingRequest,
-    StartPairingResponse, StatusResponse, client_message, daemon_message, daemon_response,
+    RespondPairingRequest, SetLayoutRequest, SetLayoutResponse, SetPointerSpeedRequest,
+    SetPointerSpeedResponse, StartPairingRequest, StartPairingResponse, StatusResponse,
+    client_message, daemon_message, daemon_response,
 };
 
 use crate::endpoint::{AmbiguousTargetCandidate, IpcEndpoint, IpcError};
@@ -65,6 +66,17 @@ fn unwrap_response(resp: DaemonResponse) -> Result<daemon_response::Result, IpcE
             }),
             Ok(ErrorCode::UnknownTarget) => Err(IpcError::UnknownTarget {
                 query: err.query,
+                message: err.message,
+            }),
+            Ok(ErrorCode::ConfigPathUnavailable) => Err(IpcError::ConfigPathUnavailable {
+                message: err.message,
+            }),
+            Ok(ErrorCode::ConfigInvalid) => Err(IpcError::ConfigInvalid {
+                path: err.path,
+                message: err.message,
+            }),
+            Ok(ErrorCode::ConfigWriteFailed) => Err(IpcError::ConfigWriteFailed {
+                path: err.path,
                 message: err.message,
             }),
             _ => Err(IpcError::Remote(err.message)),
@@ -199,6 +211,29 @@ mod ops {
             _ => Err(IpcError::UnexpectedResponse),
         }
     }
+
+    pub(super) fn set_pointer_speed(
+        send: impl FnOnce(client_message::Kind) -> Result<daemon_response::Result, IpcError>,
+        target: impl Into<String>,
+        factor: Option<f64>,
+        save: bool,
+    ) -> Result<SetPointerSpeedResponse, IpcError> {
+        let (reset, factor) = match factor {
+            Some(f) => (false, f),
+            None => (true, 0.0),
+        };
+        match send(client_message::Kind::SetPointerSpeed(
+            SetPointerSpeedRequest {
+                target: target.into(),
+                reset,
+                factor,
+                save,
+            },
+        ))? {
+            daemon_response::Result::SetPointerSpeed(resp) => Ok(resp),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
 }
 
 /// Synchronous local IPC client used by `apps/omniput`, future GUIs, and modules.
@@ -330,6 +365,18 @@ impl IpcClient {
         duration_secs: u32,
     ) -> Result<MeasurePointerResponse, IpcError> {
         ops::measure_pointer(|k| self.request(k), target, duration_secs)
+    }
+
+    /// Sets (`Some(factor)`) or resets (`None`) the pointer speed multiplier
+    /// for `target`, either as a runtime override in memory (`save == false`) or
+    /// persisted into `config.ctmt` (`save == true`).
+    pub fn set_pointer_speed(
+        &mut self,
+        target: impl Into<String>,
+        factor: Option<f64>,
+        save: bool,
+    ) -> Result<SetPointerSpeedResponse, IpcError> {
+        ops::set_pointer_speed(|k| self.request(k), target, factor, save)
     }
 
     /// Subscribes to daemon [`IpcEvent`] notifications, spawning a background
@@ -520,6 +567,18 @@ impl IpcClientWriter {
     ) -> Result<MeasurePointerResponse, IpcError> {
         ops::measure_pointer(|k| self.request(k), target, duration_secs)
     }
+
+    /// Sets (`Some(factor)`) or resets (`None`) the pointer speed multiplier
+    /// for `target`, either as a runtime override in memory (`save == false`) or
+    /// persisted into `config.ctmt` (`save == true`).
+    pub fn set_pointer_speed(
+        &self,
+        target: impl Into<String>,
+        factor: Option<f64>,
+        save: bool,
+    ) -> Result<SetPointerSpeedResponse, IpcError> {
+        ops::set_pointer_speed(|k| self.request(k), target, factor, save)
+    }
 }
 
 /// Event stream half of a subscribed IPC connection.
@@ -649,6 +708,18 @@ impl IpcSubscription {
         duration_secs: u32,
     ) -> Result<MeasurePointerResponse, IpcError> {
         self.writer.measure_pointer(target, duration_secs)
+    }
+
+    /// Sets (`Some(factor)`) or resets (`None`) the pointer speed multiplier
+    /// for `target`, either as a runtime override in memory (`save == false`) or
+    /// persisted into `config.ctmt` (`save == true`).
+    pub fn set_pointer_speed(
+        &self,
+        target: impl Into<String>,
+        factor: Option<f64>,
+        save: bool,
+    ) -> Result<SetPointerSpeedResponse, IpcError> {
+        self.writer.set_pointer_speed(target, factor, save)
     }
 
     /// Blocks until the next [`IpcEvent`] arrives or the daemon disconnects.
@@ -801,11 +872,44 @@ mod tests {
                                         is_local: false,
                                     },
                                 ],
+                                path: String::new(),
                             },
                         );
                     }
                     Some(client_message::Kind::GoPeer(_)) => {
                         req.reply.send_error(id, "unknown peer");
+                    }
+                    Some(client_message::Kind::SetPointerSpeed(sp)) if sp.target == "nopath" => {
+                        req.reply.send_error_response(
+                            id,
+                            omniput_proto::ipc_wire::ipc::ErrorResponse {
+                                message: "no config path".into(),
+                                code: ErrorCode::ConfigPathUnavailable as i32,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    Some(client_message::Kind::SetPointerSpeed(sp)) if sp.target == "badcfg" => {
+                        req.reply.send_error_response(
+                            id,
+                            omniput_proto::ipc_wire::ipc::ErrorResponse {
+                                message: "invalid config".into(),
+                                code: ErrorCode::ConfigInvalid as i32,
+                                path: "/tmp/config.ctmt".into(),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    Some(client_message::Kind::SetPointerSpeed(sp)) if sp.target == "ioerr" => {
+                        req.reply.send_error_response(
+                            id,
+                            omniput_proto::ipc_wire::ipc::ErrorResponse {
+                                message: "permission denied".into(),
+                                code: ErrorCode::ConfigWriteFailed as i32,
+                                path: "/tmp/config.ctmt".into(),
+                                ..Default::default()
+                            },
+                        );
                     }
                     _ => req.reply.send_ok(id),
                 }
@@ -827,6 +931,19 @@ mod tests {
                 ref candidates,
                 ..
             } if query == "windows" && candidates.len() == 2 && candidates[0].online && !candidates[1].online
+        ));
+
+        assert!(matches!(
+            client.set_pointer_speed("nopath", Some(1.5), true),
+            Err(IpcError::ConfigPathUnavailable { ref message }) if message == "no config path"
+        ));
+        assert!(matches!(
+            client.set_pointer_speed("badcfg", Some(1.5), true),
+            Err(IpcError::ConfigInvalid { ref path, .. }) if path == "/tmp/config.ctmt"
+        ));
+        assert!(matches!(
+            client.set_pointer_speed("ioerr", Some(1.5), true),
+            Err(IpcError::ConfigWriteFailed { ref path, .. }) if path == "/tmp/config.ctmt"
         ));
 
         client.go_home().unwrap();

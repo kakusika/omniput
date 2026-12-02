@@ -131,11 +131,27 @@ mod tests {
                         online: true,
                         is_local: false,
                     }],
+                    path: String::new(),
                 })),
             })),
         };
         encode_daemon_message_into(&err_resp, &mut buf).unwrap();
         assert_eq!(decode_daemon_message(&buf).unwrap(), err_resp);
+
+        let cfg_err_resp = ipc::DaemonMessage {
+            kind: Some(ipc::daemon_message::Kind::Response(ipc::DaemonResponse {
+                request_id: 102,
+                result: Some(ipc::daemon_response::Result::Error(ipc::ErrorResponse {
+                    message: "cannot save config".into(),
+                    code: ipc::ErrorCode::ConfigPathUnavailable as i32,
+                    query: String::new(),
+                    candidates: Vec::new(),
+                    path: "/tmp/config.ctmt".into(),
+                })),
+            })),
+        };
+        encode_daemon_message_into(&cfg_err_resp, &mut buf).unwrap();
+        assert_eq!(decode_daemon_message(&buf).unwrap(), cfg_err_resp);
 
         let ret_ev = ipc::DaemonMessage {
             kind: Some(ipc::daemon_message::Kind::Event(ipc::IpcEvent {
@@ -152,5 +168,55 @@ mod tests {
         };
         encode_daemon_message_into(&ret_ev, &mut buf).unwrap();
         assert_eq!(decode_daemon_message(&buf).unwrap(), ret_ev);
+
+        let speed_req = ipc::ClientMessage {
+            request_id: 101,
+            kind: Some(ipc::client_message::Kind::SetPointerSpeed(
+                ipc::SetPointerSpeedRequest {
+                    target: "windows".into(),
+                    reset: false,
+                    factor: 1.4,
+                    save: true,
+                },
+            )),
+        };
+        encode_client_message_into(&speed_req, &mut buf).unwrap();
+        assert_eq!(decode_client_message(&buf).unwrap(), speed_req);
+
+        let speed_resp = ipc::DaemonMessage {
+            kind: Some(ipc::daemon_message::Kind::Response(ipc::DaemonResponse {
+                request_id: 101,
+                result: Some(ipc::daemon_response::Result::SetPointerSpeed(
+                    ipc::SetPointerSpeedResponse {
+                        peer_name: "windows".into(),
+                        peer_fingerprint: "cc".repeat(16),
+                        effective_factor: 1.4,
+                        source: ipc::PointerFactorSource::Config as i32,
+                        config_factor: 1.4,
+                        has_config_factor: true,
+                        saved: true,
+                        saved_path: "/tmp/config.ctmt".into(),
+                    },
+                )),
+            })),
+        };
+        encode_daemon_message_into(&speed_resp, &mut buf).unwrap();
+        assert_eq!(decode_daemon_message(&buf).unwrap(), speed_resp);
+
+        let cfg_err = ipc::DaemonMessage {
+            kind: Some(ipc::daemon_message::Kind::Event(ipc::IpcEvent {
+                kind: Some(ipc::ipc_event::Kind::ConfigReloadFailed(
+                    ipc::ConfigReloadFailedEvent {
+                        file_path: "/tmp/config.ctmt".into(),
+                        line: 3,
+                        column: 5,
+                        has_location: true,
+                        message: "unexpected token".into(),
+                    },
+                )),
+            })),
+        };
+        encode_daemon_message_into(&cfg_err, &mut buf).unwrap();
+        assert_eq!(decode_daemon_message(&buf).unwrap(), cfg_err);
     }
 }

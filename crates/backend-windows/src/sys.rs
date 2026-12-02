@@ -20,8 +20,9 @@ use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     HID_USAGE_GENERIC_KEYBOARD, HID_USAGE_GENERIC_MOUSE, HID_USAGE_PAGE_GENERIC,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_HOOK_HANDLE, GetLastError, HANDLE, HMODULE,
-    HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_HOOK_HANDLE, ERROR_IO_PENDING,
+    ERROR_OPERATION_ABORTED, GetLastError, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+    LRESULT, POINT, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
@@ -30,10 +31,18 @@ use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY, TokenIntegrityLevel, TokenUIAccess,
 };
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
+    FILE_NOTIFY_CHANGE_CREATION, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+    FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
+};
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentThreadId, INFINITE, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_LIMITED_INFORMATION, SetEvent, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, ResetEvent, SetEvent, WaitForMultipleObjects,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::{
@@ -1639,4 +1648,287 @@ pub fn run_foreground_monitor_loop(
         *slot = None;
     });
     res
+}
+
+/// Outcome of waiting on [`OverlappedDirWatcher::wait`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirWaitOutcome {
+    Changed { overflow: bool },
+    Timeout,
+    Stopped,
+}
+
+/// Thread-safe waker for [`OverlappedDirWatcher`].
+#[derive(Clone)]
+pub struct DirWatcherWaker {
+    stopped: Arc<AtomicBool>,
+    event: Arc<ManualResetEvent>,
+}
+
+struct ManualResetEvent(HANDLE);
+
+// SAFETY: Win32 event kernel handles are thread-safe to signal/wait across threads.
+unsafe impl Send for ManualResetEvent {}
+// SAFETY: Sharing a manual-reset event handle across threads for `SetEvent`/`WaitForMultipleObjects`
+// requires no additional synchronization.
+unsafe impl Sync for ManualResetEvent {}
+
+impl ManualResetEvent {
+    fn new() -> Result<Self, WindowsError> {
+        // SAFETY: Passing null attributes/name with `bManualReset = 1` creates a private manual-reset event.
+        let handle = unsafe { CreateEventW(null(), 1, 0, null()) };
+        if handle.is_null() {
+            return Err(win32_err("CreateEventW(manual)"));
+        }
+        Ok(Self(handle))
+    }
+
+    fn signal(&self) {
+        // SAFETY: `self.0` is a valid event handle owned until `Drop`.
+        unsafe {
+            SetEvent(self.0);
+        }
+    }
+
+    fn reset(&self) {
+        // SAFETY: `self.0` is a valid event handle owned until `Drop`.
+        unsafe {
+            ResetEvent(self.0);
+        }
+    }
+}
+
+impl Drop for ManualResetEvent {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was created by `CreateEventW` and is closed once on drop.
+            unsafe {
+                CloseHandle(self.0);
+            }
+            self.0 = null_mut();
+        }
+    }
+}
+
+impl DirWatcherWaker {
+    /// Creates a new waker pair for [`OverlappedDirWatcher`].
+    pub fn new() -> Result<Self, WindowsError> {
+        Ok(Self {
+            stopped: Arc::new(AtomicBool::new(false)),
+            event: Arc::new(ManualResetEvent::new()?),
+        })
+    }
+
+    /// Signals shutdown and wakes any active `WaitForMultipleObjects`.
+    pub fn wake(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.event.signal();
+    }
+
+    /// Returns `true` once [`Self::wake`] has been called.
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+}
+
+/// Safe wrapper around an overlapped `ReadDirectoryChangesW` handle on one directory.
+pub struct OverlappedDirWatcher {
+    dir: OwnedHandle,
+    io_event: ManualResetEvent,
+    overlapped: Box<OVERLAPPED>,
+    buf: Box<[u32; 1024]>,
+    pending: bool,
+}
+
+impl OverlappedDirWatcher {
+    /// Opens `dir` for non-recursive change notifications (`ReadDirectoryChangesW`).
+    pub fn open(dir: &std::path::Path) -> Result<Self, WindowsError> {
+        use std::os::windows::ffi::OsStrExt;
+
+        let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+        wide.push(0);
+
+        // SAFETY: `wide` is null-terminated UTF-16; `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED`
+        // opens a directory handle suitable for asynchronous `ReadDirectoryChangesW`.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return Err(win32_err("CreateFileW(watch_dir)"));
+        }
+        let dir_handle = OwnedHandle(handle);
+        let io_event = ManualResetEvent::new()?;
+        // SAFETY: `OVERLAPPED` is a plain C struct where zero-initialization is valid.
+        let overlapped = Box::new(unsafe { std::mem::zeroed::<OVERLAPPED>() });
+        let buf = Box::new([0u32; 1024]);
+
+        Ok(Self {
+            dir: dir_handle,
+            io_event,
+            overlapped,
+            buf,
+            pending: false,
+        })
+    }
+
+    fn start_read(&mut self) -> Result<(), WindowsError> {
+        self.io_event.reset();
+        // SAFETY: `OVERLAPPED` is re-initialized cleanly before a new asynchronous call.
+        *self.overlapped = unsafe { std::mem::zeroed::<OVERLAPPED>() };
+        self.overlapped.hEvent = self.io_event.0;
+
+        let buf_bytes = (self.buf.len() * size_of::<u32>()) as u32;
+        let filter = FILE_NOTIFY_CHANGE_FILE_NAME
+            | FILE_NOTIFY_CHANGE_LAST_WRITE
+            | FILE_NOTIFY_CHANGE_SIZE
+            | FILE_NOTIFY_CHANGE_CREATION;
+
+        // SAFETY: `self.dir.0` is an open overlapped directory handle, `self.buf` and
+        // `self.overlapped` are heap-allocated at stable addresses kept alive until any
+        // pending I/O is completed or cancelled in `Drop`.
+        let ok = unsafe {
+            ReadDirectoryChangesW(
+                self.dir.0,
+                self.buf.as_mut_ptr().cast::<c_void>(),
+                buf_bytes,
+                0,
+                filter,
+                null_mut(),
+                (&raw mut *self.overlapped).cast::<OVERLAPPED>(),
+                None,
+            )
+        };
+        if ok == 0 {
+            // SAFETY: `GetLastError` reads the calling thread's error code.
+            let err = unsafe { GetLastError() };
+            if err != ERROR_IO_PENDING {
+                return Err(WindowsError::Win32 {
+                    api: "ReadDirectoryChangesW",
+                    source: std::io::Error::from_raw_os_error(err as i32),
+                });
+            }
+        }
+        self.pending = true;
+        Ok(())
+    }
+
+    /// Waits up to `timeout` for directory change notifications or `waker` signal.
+    pub fn wait(
+        &mut self,
+        waker: &DirWatcherWaker,
+        timeout: Option<Duration>,
+        out_names: &mut Vec<String>,
+    ) -> Result<DirWaitOutcome, WindowsError> {
+        out_names.clear();
+        if waker.is_stopped() {
+            return Ok(DirWaitOutcome::Stopped);
+        }
+        if !self.pending {
+            self.start_read()?;
+        }
+
+        let ms = match timeout {
+            Some(d) => d.as_millis().min(u128::from(INFINITE - 1)) as u32,
+            None => INFINITE,
+        };
+        let handles = [self.io_event.0, waker.event.0];
+        // SAFETY: Both handles in `handles` are valid Win32 event handles alive for this wait.
+        let wait_res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, ms) };
+        if wait_res == WAIT_OBJECT_0 {
+            let mut bytes: u32 = 0;
+            // SAFETY: `self.overlapped` was submitted to `ReadDirectoryChangesW` on `self.dir.0`.
+            let ok = unsafe {
+                GetOverlappedResult(
+                    self.dir.0,
+                    (&raw const *self.overlapped).cast::<OVERLAPPED>(),
+                    &mut bytes,
+                    0,
+                )
+            };
+            self.pending = false;
+            if ok == 0 {
+                // SAFETY: `GetLastError` reads the calling thread's error code.
+                let err = unsafe { GetLastError() };
+                if err == ERROR_OPERATION_ABORTED {
+                    return Ok(DirWaitOutcome::Stopped);
+                }
+                return Err(WindowsError::Win32 {
+                    api: "GetOverlappedResult(ReadDirectoryChangesW)",
+                    source: std::io::Error::from_raw_os_error(err as i32),
+                });
+            }
+            if bytes == 0 {
+                return Ok(DirWaitOutcome::Changed { overflow: true });
+            }
+            self.collect_notify_names(bytes as usize, out_names);
+            Ok(DirWaitOutcome::Changed { overflow: false })
+        } else if wait_res == WAIT_OBJECT_0 + 1 {
+            Ok(DirWaitOutcome::Stopped)
+        } else if wait_res == WAIT_TIMEOUT {
+            Ok(DirWaitOutcome::Timeout)
+        } else {
+            Err(win32_err("WaitForMultipleObjects(dir_watcher)"))
+        }
+    }
+
+    fn collect_notify_names(&self, bytes_len: usize, out_names: &mut Vec<String>) {
+        let max_bytes = bytes_len.min(self.buf.len() * size_of::<u32>());
+        let base_ptr = self.buf.as_ptr().cast::<u8>();
+        let mut offset = 0usize;
+
+        while offset + size_of::<FILE_NOTIFY_INFORMATION>() <= max_bytes {
+            // SAFETY: `base_ptr` is 4-byte aligned (from `[u32; 1024]`) and `NextEntryOffset`
+            // advances by 4-byte-aligned offsets within `max_bytes`.
+            let info = unsafe { &*(base_ptr.add(offset).cast::<FILE_NOTIFY_INFORMATION>()) };
+            let name_bytes = info.FileNameLength as usize;
+            let name_off = offset + std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
+            if name_bytes > 0 && name_bytes.is_multiple_of(2) && name_off + name_bytes <= max_bytes
+            {
+                // SAFETY: `name_off` is 2-byte aligned inside `self.buf` and bounded by `max_bytes`.
+                let wide = unsafe {
+                    std::slice::from_raw_parts(base_ptr.add(name_off).cast::<u16>(), name_bytes / 2)
+                };
+                out_names.push(String::from_utf16_lossy(wide));
+            }
+            if info.NextEntryOffset == 0 {
+                break;
+            }
+            let next = offset.saturating_add(info.NextEntryOffset as usize);
+            if next <= offset || !next.is_multiple_of(align_of::<FILE_NOTIFY_INFORMATION>()) {
+                break;
+            }
+            offset = next;
+        }
+    }
+}
+
+impl Drop for OverlappedDirWatcher {
+    fn drop(&mut self) {
+        if self.pending && !self.dir.0.is_null() {
+            // SAFETY: Cancel any in-flight `ReadDirectoryChangesW` and wait synchronously for the
+            // kernel to stop referencing `self.buf` and `self.overlapped` before dropping them.
+            unsafe {
+                CancelIoEx(
+                    self.dir.0,
+                    (&raw const *self.overlapped).cast::<OVERLAPPED>(),
+                );
+                let mut bytes: u32 = 0;
+                GetOverlappedResult(
+                    self.dir.0,
+                    (&raw const *self.overlapped).cast::<OVERLAPPED>(),
+                    &mut bytes,
+                    1,
+                );
+            }
+            self.pending = false;
+        }
+    }
 }

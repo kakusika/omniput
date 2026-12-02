@@ -47,7 +47,11 @@
 //!     `0o600` socket) or a Windows named pipe protected by a current-user SID
 //!     DACL.
 //! - **Two separate `.ctmt` files:**
-//!   - User-authored `config.ctmt` is strictly read-only for the core.
+//!   - User-authored `config.ctmt` stores per-PC preferences (such as
+//!     `pointer.speed`, `hotkeys`, `emergency`, `device_name`, `listen_addr`,
+//!     and `rule_files`). The core reads and hot-reloads it, and only writes
+//!     it atomically (validating first) when a client explicitly requests
+//!     persistence over IPC (`--save`).
 //!   - Core-managed `state.ctmt` stores group identity, group membership
 //!     (with `introduced_by`, `addr_hints`, and `removed` tombstones), and N-PC
 //!     screen adjacency using map-only cotomet syntax, prepended with a
@@ -61,12 +65,19 @@
 //!   connects peers directly via Noise KK without re-pairing. `omniput remove`
 //!   propagates a tombstone group-wide so every member drops and refuses the
 //!   removed PC.
-//! - **Rule chain limitation:** Remap chains are built from whatever parses via
-//!   `omniput_config::check_str`; rule files written with cotomet call syntax
-//!   cannot be deserialized until upstream `tomet` supports `Value::Call` serde
-//!   mapping (`crates/config`), and are skipped with a warning rather than
-//!   worked around.
+//!   - *Config watcher thread* (`omniput-core-config`): watches user-authored
+//!     `config.ctmt`'s containing directory off the input hot path (Linux
+//!     `inotify` via `rustix`, Windows `ReadDirectoryChangesW` via
+//!     `omniput-backend-windows`), debounces bursts, validates the whole file,
+//!     and applies pointer speed factors, hotkeys, and keyboard emergency
+//!     settings atomically while retaining the previous config on error.
+//!   - *Rule chain limitation:* Remap chains are built from whatever parses via
+//!     `omniput_config::check_str`; rule files written with cotomet call syntax
+//!     cannot be deserialized until upstream `tomet` supports `Value::Call` serde
+//!     mapping (`crates/config`), and are skipped with a warning rather than
+//!     worked around.
 
+mod config_watch;
 pub mod daemon;
 pub mod pipeline;
 mod pointer;
@@ -74,8 +85,8 @@ mod sync;
 
 pub use daemon::{CoreDaemon, CoreError, DaemonConfig, FocusTarget};
 pub use pipeline::{
-    EmergencyHomeGuard, EmergencyTrigger, HotkeyAction, HotkeyDetector, HotkeyOutcome,
-    MOUSE_EMERGENCY_HOLD,
+    EmergencyConfigHandle, EmergencyHomeGuard, EmergencyTrigger, HotkeyAction, HotkeyDetector,
+    HotkeyOutcome, MOUSE_EMERGENCY_HOLD,
 };
 
 /// Starts [`CoreDaemon`] with the platform-native capture, emit, and pointer

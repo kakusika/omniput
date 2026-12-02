@@ -13,12 +13,15 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use omniput_config::{UserConfig, default_user_config_path, parse_user_config};
+use omniput_config::{
+    UserConfig, default_user_config_path, format_pointer_speed_snippet, parse_user_config,
+    validate_pointer_speed_factor,
+};
 use omniput_core::{DaemonConfig, start_platform_daemon};
 use omniput_ipc::{IpcClient, IpcEndpoint, default_ipc_endpoint};
 use omniput_proto::ipc_wire::ipc::{
-    AccelVerdict, DuplicateNameWarning, FocusKind, LayoutAxis, LayoutRelation, PointerSettingsInfo,
-    ScreenOutputInfo, ipc_event,
+    AccelVerdict, ConfigLoadState, DuplicateNameWarning, FocusKind, LayoutAxis, LayoutRelation,
+    PointerFactorSource, PointerSettingsInfo, ScreenOutputInfo, ipc_event,
 };
 
 #[derive(Debug, Parser)]
@@ -83,7 +86,7 @@ enum Command {
 
 #[derive(Debug, Args)]
 struct DaemonArgs {
-    /// Path to user-authored config.ctmt (read-only for the core).
+    /// Path to user-authored config.ctmt.
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
     /// Path to core-managed state.ctmt.
@@ -157,6 +160,17 @@ enum PointerCommand {
         /// Measuring window duration in seconds (default 10).
         #[arg(long, default_value_t = 10, value_name = "N")]
         seconds: u32,
+    },
+    /// Set or reset the pointer speed multiplier for `<pc>` (runtime override, or `--save` to write `config.ctmt`).
+    Speed {
+        /// Target peer PC name or fingerprint.
+        pc: String,
+        /// Speed factor in `(0, 20]` (e.g. `1.4`) or `reset` to drop the runtime override.
+        #[arg(value_name = "FACTOR|reset", allow_hyphen_values = true)]
+        value: String,
+        /// Write the change into the daemon's `config.ctmt` (creating it if missing).
+        #[arg(long)]
+        save: bool,
     },
 }
 
@@ -306,6 +320,45 @@ fn run_status(endpoint: &IpcEndpoint, out: &mut dyn Write) -> Result<(), String>
     } else {
         let _ = writeln!(out, "Pairing    : closed");
     }
+    if let Some(cfg) = &st.config {
+        match ConfigLoadState::try_from(cfg.state) {
+            Ok(ConfigLoadState::Error) => {
+                let err_detail = match &cfg.error {
+                    Some(err) if err.has_location => {
+                        format!(
+                            "{}:{}:{}: {}",
+                            err.file_path, err.line, err.column, err.message
+                        )
+                    }
+                    Some(err) if !err.file_path.is_empty() => {
+                        format!("{}: {}", err.file_path, err.message)
+                    }
+                    Some(err) => err.message.clone(),
+                    None => "invalid configuration".to_string(),
+                };
+                let _ = writeln!(
+                    out,
+                    "Config     : error ({err_detail}; keeping previous configuration)"
+                );
+            }
+            _ => {
+                if cfg.file_exists {
+                    let _ = writeln!(out, "Config     : loaded ({})", cfg.file_path);
+                } else if !cfg.file_path.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "Config     : loaded (defaults; {} not present)",
+                        cfg.file_path
+                    );
+                } else {
+                    let _ = writeln!(out, "Config     : loaded (defaults)");
+                }
+            }
+        }
+        if !cfg.restart_required.is_empty() {
+            let _ = writeln!(out, "Restart req: {}", cfg.restart_required.join(", "));
+        }
+    }
     if let Some(ps) = &st.local_pointer_settings {
         write_pointer_settings_lines("Pointer    :", "  ", ps, out);
     }
@@ -330,6 +383,13 @@ fn run_status(endpoint: &IpcEndpoint, out: &mut dyn Write) -> Result<(), String>
             "  - {} [{}] addr={} fp={}{}{}",
             p.name, state, p.last_addr, p.fingerprint, scope, rtt
         );
+        let factor = if p.pointer_speed_factor > 0.0 {
+            p.pointer_speed_factor
+        } else {
+            1.0
+        };
+        let source_label = factor_source_label(p.pointer_speed_source);
+        let _ = writeln!(out, "    speed  : {factor:.2}x ({source_label})");
         if p.connected
             && let Some(ps) = &p.pointer_settings
         {
@@ -663,6 +723,74 @@ fn write_pointer_settings_lines(
     }
 }
 
+fn factor_source_label(raw: i32) -> &'static str {
+    match PointerFactorSource::try_from(raw) {
+        Ok(PointerFactorSource::Config) => "config",
+        Ok(PointerFactorSource::Runtime) => "runtime",
+        _ => "default",
+    }
+}
+
+fn run_pointer_speed(
+    endpoint: &IpcEndpoint,
+    pc: String,
+    value: String,
+    save: bool,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let trimmed = value.trim();
+    let requested_factor = if trimmed.eq_ignore_ascii_case("reset") {
+        None
+    } else {
+        let factor = trimmed.parse::<f64>().map_err(|_| {
+            format!("invalid factor `{trimmed}` (expected a positive number or `reset`)")
+        })?;
+        validate_pointer_speed_factor(factor)?;
+        Some(factor)
+    };
+
+    let mut client = IpcClient::connect(endpoint).map_err(|e| e.to_string())?;
+    let resp = client
+        .set_pointer_speed(&pc, requested_factor, save)
+        .map_err(|e| e.to_string())?;
+
+    let source = factor_source_label(resp.source);
+    if requested_factor.is_some() {
+        if resp.saved {
+            let _ = writeln!(
+                out,
+                "Pointer speed factor for `{}` set to {:.2}x and saved to `{}` (source: {source}).",
+                resp.peer_name, resp.effective_factor, resp.saved_path
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "Runtime pointer speed factor for `{}` set to {:.2}x (in memory only; lost on restart).",
+                resp.peer_name, resp.effective_factor
+            );
+            let _ = writeln!(
+                out,
+                "Pass `--save` to write it to config.ctmt, or add this snippet manually:\n"
+            );
+            let snippet = format_pointer_speed_snippet(&resp.peer_name, resp.effective_factor);
+            let _ = writeln!(out, "{snippet}");
+        }
+    } else if resp.saved {
+        let _ = writeln!(
+            out,
+            "Removed pointer speed entry for `{}` from `{}` (now {:.2}x from {source}).",
+            resp.peer_name, resp.saved_path, resp.effective_factor
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Cleared runtime pointer speed override for `{}` (now {:.2}x from {source}; pass `--save` to remove any entry from config.ctmt).",
+            resp.peer_name, resp.effective_factor
+        );
+    }
+    Ok(())
+}
+
 fn run_pointer_measure(
     endpoint: &IpcEndpoint,
     pc: String,
@@ -928,6 +1056,9 @@ fn main() -> ExitCode {
                     Command::Pointer {
                         command: PointerCommand::Measure { pc, seconds },
                     } => run_pointer_measure(&ep, pc, seconds, &mut stdout),
+                    Command::Pointer {
+                        command: PointerCommand::Speed { pc, value, save },
+                    } => run_pointer_speed(&ep, pc, value, save, &mut stdout),
                     Command::Daemon(_) | Command::Config { .. } => unreachable!(),
                 },
             }
@@ -1051,6 +1182,54 @@ mod tests {
             Command::Pointer {
                 command: PointerCommand::Measure { ref pc, seconds: 5 }
             } if pc == "desktop"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["omniput", "pointer", "speed", "windows", "1.4"])
+                .unwrap()
+                .command,
+            Command::Pointer {
+                command: PointerCommand::Speed {
+                    ref pc,
+                    ref value,
+                    save: false,
+                }
+            } if pc == "windows" && value == "1.4"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["omniput", "pointer", "speed", "windows", "1.4", "--save"])
+                .unwrap()
+                .command,
+            Command::Pointer {
+                command: PointerCommand::Speed {
+                    ref pc,
+                    ref value,
+                    save: true,
+                }
+            } if pc == "windows" && value == "1.4"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["omniput", "pointer", "speed", "windows", "reset"])
+                .unwrap()
+                .command,
+            Command::Pointer {
+                command: PointerCommand::Speed {
+                    ref pc,
+                    ref value,
+                    save: false,
+                }
+            } if pc == "windows" && value == "reset"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["omniput", "pointer", "speed", "windows", "reset", "--save"])
+                .unwrap()
+                .command,
+            Command::Pointer {
+                command: PointerCommand::Speed {
+                    ref pc,
+                    ref value,
+                    save: true,
+                }
+            } if pc == "windows" && value == "reset"
         ));
     }
 
@@ -1407,10 +1586,62 @@ mod tests {
                                             primary: true,
                                         }],
                                     }),
+                                    pointer_speed_factor: 1.4,
+                                    pointer_speed_source: PointerFactorSource::Config as i32,
                                 }],
+                                config: Some(omniput_proto::ipc_wire::ipc::ConfigStatusInfo {
+                                    file_path: "/tmp/config.ctmt".into(),
+                                    file_exists: true,
+                                    state: ConfigLoadState::Loaded as i32,
+                                    error: None,
+                                    restart_required: vec!["device_name".into()],
+                                }),
                                 ..Default::default()
                             }),
                         );
+                    }
+                    Some(client_message::Kind::SetPointerSpeed(msg)) => {
+                        let resp = if msg.reset {
+                            omniput_proto::ipc_wire::ipc::SetPointerSpeedResponse {
+                                peer_name: "desktop".into(),
+                                peer_fingerprint: "22".repeat(16),
+                                effective_factor: if msg.save { 1.0 } else { 1.4 },
+                                source: if msg.save {
+                                    PointerFactorSource::Default as i32
+                                } else {
+                                    PointerFactorSource::Config as i32
+                                },
+                                config_factor: if msg.save { 1.0 } else { 1.4 },
+                                has_config_factor: !msg.save,
+                                saved: msg.save,
+                                saved_path: if msg.save {
+                                    "/tmp/config.ctmt".into()
+                                } else {
+                                    String::new()
+                                },
+                            }
+                        } else {
+                            omniput_proto::ipc_wire::ipc::SetPointerSpeedResponse {
+                                peer_name: "desktop".into(),
+                                peer_fingerprint: "22".repeat(16),
+                                effective_factor: msg.factor,
+                                source: if msg.save {
+                                    PointerFactorSource::Config as i32
+                                } else {
+                                    PointerFactorSource::Runtime as i32
+                                },
+                                config_factor: if msg.save { msg.factor } else { 1.4 },
+                                has_config_factor: true,
+                                saved: msg.save,
+                                saved_path: if msg.save {
+                                    "/tmp/config.ctmt".into()
+                                } else {
+                                    String::new()
+                                },
+                            }
+                        };
+                        req.reply
+                            .send_result(id, daemon_response::Result::SetPointerSpeed(resp));
                     }
                     Some(client_message::Kind::MeasurePointer(_)) => {
                         req.reply.send_result(
@@ -1481,8 +1712,55 @@ mod tests {
         let mut st_out = Vec::new();
         run_status(&ep, &mut st_out).unwrap();
         let st_str = String::from_utf8(st_out).unwrap();
+        assert!(st_str.contains("Config     : loaded (/tmp/config.ctmt)"));
+        assert!(st_str.contains("Restart req: device_name"));
+        assert!(st_str.contains("speed  : 1.40x (config)"));
         assert!(st_str.contains("hyprland input:sensitivity=-0.200 input:accel_profile=flat"));
         assert!(st_str.contains("windows speed=12/20 enhance_pointer_precision=on"));
+
+        let mut speed_out = Vec::new();
+        run_pointer_speed(&ep, "desktop".into(), "1.75".into(), false, &mut speed_out).unwrap();
+        let speed_str = String::from_utf8(speed_out).unwrap();
+        assert!(speed_str.contains("Runtime pointer speed factor"));
+        assert!(speed_str.contains("1.75x"));
+        assert!(speed_str.contains("--save"));
+        assert!(speed_str.contains("pointer:"));
+        assert!(speed_str.contains("desktop: 1.75"));
+
+        let mut save_out = Vec::new();
+        run_pointer_speed(&ep, "desktop".into(), "1.75".into(), true, &mut save_out).unwrap();
+        let save_str = String::from_utf8(save_out).unwrap();
+        assert!(save_str.contains("1.75x"));
+        assert!(save_str.contains("/tmp/config.ctmt"));
+        assert!(save_str.contains("source: config"));
+
+        let mut reset_out = Vec::new();
+        run_pointer_speed(&ep, "desktop".into(), "reset".into(), false, &mut reset_out).unwrap();
+        let reset_str = String::from_utf8(reset_out).unwrap();
+        assert!(reset_str.contains("Cleared runtime pointer speed override"));
+        assert!(reset_str.contains("1.40x from config"));
+        assert!(reset_str.contains("--save"));
+
+        let mut reset_save_out = Vec::new();
+        run_pointer_speed(
+            &ep,
+            "desktop".into(),
+            "reset".into(),
+            true,
+            &mut reset_save_out,
+        )
+        .unwrap();
+        let reset_save_str = String::from_utf8(reset_save_out).unwrap();
+        assert!(reset_save_str.contains("Removed pointer speed entry"));
+        assert!(reset_save_str.contains("/tmp/config.ctmt"));
+        assert!(reset_save_str.contains("1.00x from default"));
+
+        assert!(
+            run_pointer_speed(&ep, "desktop".into(), "-1".into(), false, &mut Vec::new()).is_err()
+        );
+        assert!(
+            run_pointer_speed(&ep, "desktop".into(), "0".into(), false, &mut Vec::new()).is_err()
+        );
 
         let mut m_out = Vec::new();
         run_pointer_measure(&ep, "desktop".into(), 2, &mut m_out).unwrap();

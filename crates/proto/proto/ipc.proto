@@ -34,6 +34,13 @@ message LayoutAdjacency {
   string second = 3;
 }
 
+enum PointerFactorSource {
+  POINTER_FACTOR_SOURCE_UNSPECIFIED = 0;
+  POINTER_FACTOR_SOURCE_DEFAULT = 1;
+  POINTER_FACTOR_SOURCE_CONFIG = 2;
+  POINTER_FACTOR_SOURCE_RUNTIME = 3;
+}
+
 message PeerStatus {
   string name = 1;
   string fingerprint = 2;
@@ -47,6 +54,8 @@ message PeerStatus {
   string introduced_by_name = 10;
   string introduced_by_fingerprint = 11;
   PointerSettingsInfo pointer_settings = 12;
+  double pointer_speed_factor = 13;
+  PointerFactorSource pointer_speed_source = 14;
 }
 
 message ScreenOutputInfo {
@@ -148,6 +157,13 @@ message MeasurePointerRequest {
   uint32 duration_secs = 2;
 }
 
+message SetPointerSpeedRequest {
+  string target = 1;
+  bool reset = 2;
+  double factor = 3;
+  bool save = 4;
+}
+
 message ClientMessage {
   uint64 request_id = 1;
   oneof kind {
@@ -162,6 +178,7 @@ message ClientMessage {
     RemovePeerRequest remove_peer = 10;
     SubscribeRequest subscribe = 11;
     MeasurePointerRequest measure_pointer = 12;
+    SetPointerSpeedRequest set_pointer_speed = 13;
   }
 }
 
@@ -169,6 +186,9 @@ enum ErrorCode {
   ERROR_CODE_UNSPECIFIED = 0;
   ERROR_CODE_AMBIGUOUS_TARGET = 1;
   ERROR_CODE_UNKNOWN_TARGET = 2;
+  ERROR_CODE_CONFIG_PATH_UNAVAILABLE = 3;
+  ERROR_CODE_CONFIG_INVALID = 4;
+  ERROR_CODE_CONFIG_WRITE_FAILED = 5;
 }
 
 message TargetCandidate {
@@ -196,9 +216,32 @@ message ErrorResponse {
   ErrorCode code = 2;
   string query = 3;
   repeated TargetCandidate candidates = 4;
+  string path = 5;
 }
 
 message OkResponse {}
+
+enum ConfigLoadState {
+  CONFIG_LOAD_STATE_UNSPECIFIED = 0;
+  CONFIG_LOAD_STATE_LOADED = 1;
+  CONFIG_LOAD_STATE_ERROR = 2;
+}
+
+message ConfigErrorInfo {
+  string file_path = 1;
+  uint32 line = 2;
+  uint32 column = 3;
+  bool has_location = 4;
+  string message = 5;
+}
+
+message ConfigStatusInfo {
+  string file_path = 1;
+  bool file_exists = 2;
+  ConfigLoadState state = 3;
+  ConfigErrorInfo error = 4;
+  repeated string restart_required = 5;
+}
 
 message StatusResponse {
   string local_name = 1;
@@ -214,6 +257,7 @@ message StatusResponse {
   repeated GroupNotice notices = 11;
   PointerSettingsInfo local_pointer_settings = 12;
   repeated DuplicateNameWarning duplicate_warnings = 13;
+  ConfigStatusInfo config = 14;
 }
 
 enum AccelVerdict {
@@ -277,6 +321,17 @@ message SetLayoutResponse {
 
 message SubscribeResponse {}
 
+message SetPointerSpeedResponse {
+  string peer_name = 1;
+  string peer_fingerprint = 2;
+  double effective_factor = 3;
+  PointerFactorSource source = 4;
+  double config_factor = 5;
+  bool has_config_factor = 6;
+  bool saved = 7;
+  string saved_path = 8;
+}
+
 message DaemonResponse {
   uint64 request_id = 1;
   oneof result {
@@ -289,6 +344,7 @@ message DaemonResponse {
     SetLayoutResponse set_layout = 8;
     SubscribeResponse subscribe = 9;
     MeasurePointerResponse measure_pointer = 10;
+    SetPointerSpeedResponse set_pointer_speed = 11;
   }
 }
 
@@ -382,6 +438,19 @@ message FocusReturnedEvent {
   bool centered_cursor = 5;
 }
 
+message ConfigReloadedEvent {
+  string file_path = 1;
+  repeated string restart_required = 2;
+}
+
+message ConfigReloadFailedEvent {
+  string file_path = 1;
+  uint32 line = 2;
+  uint32 column = 3;
+  bool has_location = 4;
+  string message = 5;
+}
+
 message IpcEvent {
   oneof kind {
     PairingRequestedEvent pairing_requested = 1;
@@ -394,6 +463,8 @@ message IpcEvent {
     GroupMemberJoinedEvent group_member_joined = 8;
     GroupMemberRemovedEvent group_member_removed = 9;
     FocusReturnedEvent focus_returned = 10;
+    ConfigReloadedEvent config_reloaded = 11;
+    ConfigReloadFailedEvent config_reload_failed = 12;
   }
 }
 

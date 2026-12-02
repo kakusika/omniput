@@ -17,9 +17,9 @@ use omniput_backend::{
     run_guarded_with_release_hint,
 };
 use omniput_config::{
-    EmergencyConfig, GroupInfo, LayoutAdjacency, LayoutAxis, LayoutDirection, LayoutRelation,
-    ManagedState, TrustMode, TrustScope, UserConfig, default_managed_state_path,
-    default_user_config_path,
+    ConfigError, GroupInfo, HotkeyConfig, LayoutAdjacency, LayoutAxis, LayoutDirection,
+    LayoutRelation, ManagedState, TrustMode, TrustScope, UserConfig, default_managed_state_path,
+    default_user_config_path, validate_pointer_speed_factor,
 };
 use omniput_net::discovery::DiscoveryEvent;
 use omniput_net::{
@@ -29,22 +29,25 @@ use omniput_net::{
     default_trust_store_path, derive_group_id,
 };
 use omniput_proto::ipc_wire::ipc::{
-    self, AcceptPairingResponse, DaemonResponse, DaemonStoppingEvent, DiscoveredPeerInfo,
+    self, AcceptPairingResponse, ConfigErrorInfo, ConfigLoadState, ConfigReloadFailedEvent,
+    ConfigReloadedEvent, ConfigStatusInfo, DaemonResponse, DaemonStoppingEvent, DiscoveredPeerInfo,
     DuplicateMemberCandidate, DuplicateNameWarning, ErrorCode, ErrorResponse, FocusChangedEvent,
     FocusKind, FocusReturnReason, FocusReturnedEvent, FocusState, GroupMemberJoinedEvent,
     GroupMemberRemovedEvent, GroupNotice, IpcEvent, LayoutChangedEvent, ListPeersResponse,
     OkResponse, PairingFailedEvent, PairingRequestedEvent, PairingSucceededEvent, PeerChangedEvent,
-    PeerStatus, SetLayoutResponse, StartPairingResponse, StatusResponse, SubscribeResponse,
-    TargetCandidate, client_message, daemon_response, ipc_event,
+    PeerStatus, PointerFactorSource, SetLayoutResponse, SetPointerSpeedResponse,
+    StartPairingResponse, StatusResponse, SubscribeResponse, TargetCandidate, client_message,
+    daemon_response, ipc_event,
 };
 use omniput_proto::net_wire::net::{GroupStateSync, NetPointerSettings, PointerMeasureResult};
 use omniput_proto::{Event, KeyCode, KeyState};
-use omniput_remap_engine::{FocusChange, Stage, StageChain, StageCx};
+use omniput_remap_engine::{FocusChange, PointerFactorHandle, Stage, StageChain, StageCx};
 use thiserror::Error;
 
+use crate::config_watch::ConfigWatcherHandle;
 use crate::pipeline::{
-    EmergencyHomeGuard, EmergencyTrigger, HotkeyAction, HotkeyDetector, HotkeyOutcome,
-    load_stage_chains,
+    EmergencyConfigHandle, EmergencyHomeGuard, EmergencyTrigger, HotkeyAction, HotkeyDetector,
+    HotkeyOutcome, load_stage_chains_with_pointer_factor,
 };
 use crate::pointer::{
     MeasureWorkerParams, net_result_to_ipc_response, net_settings_to_ipc, pointer_env_to_ipc,
@@ -110,8 +113,8 @@ pub struct DaemonConfig {
 }
 
 impl DaemonConfig {
-    /// Loads read-only `UserConfig` (if present) and resolves default or
-    /// overridden paths for `state.ctmt`, `trust.ctmt`, and the local IPC endpoint.
+    /// Loads `UserConfig` (if present) and resolves default or overridden paths
+    /// for `state.ctmt`, `trust.ctmt`, and the local IPC endpoint.
     pub fn load(
         config_path: Option<PathBuf>,
         state_path: Option<PathBuf>,
@@ -121,8 +124,8 @@ impl DaemonConfig {
         listen_override: Option<SocketAddr>,
     ) -> Result<Self, CoreError> {
         let resolved_config_path = match config_path {
-            Some(p) => Some(p),
-            None => default_user_config_path().ok(),
+            Some(p) => Some(normalize_config_path(p)),
+            None => default_user_config_path().ok().map(normalize_config_path),
         };
         let user_config = match &resolved_config_path {
             Some(p) => UserConfig::load_optional(p)?.unwrap_or_default(),
@@ -199,6 +202,7 @@ pub(crate) enum CoreMsg {
         detail: String,
     },
     LocalPointerEnv(PointerEnvironment),
+    ConfigWatched(Result<Option<UserConfig>, ConfigError>),
     PointerMeasureCompleted {
         controller_fp: Fingerprint,
         session_id: u64,
@@ -265,12 +269,28 @@ struct CaptureSharedState {
     controlled_entry_edge: Option<Edge>,
     routes: CaptureRoutes,
     pending_client_ack: Option<(u64, u64, ClientHandle)>,
+    active_grab_fp: Option<Fingerprint>,
+    peer_factors: HashMap<Fingerprint, f64>,
+    config_gen: u64,
+    hotkeys: HotkeyConfig,
+}
+
+impl CaptureSharedState {
+    fn sync_active_factor(&self, active_factor: &PointerFactorHandle) {
+        let factor = self
+            .active_grab_fp
+            .and_then(|fp| self.peer_factors.get(&fp).copied())
+            .unwrap_or(1.0);
+        active_factor.set(factor);
+    }
 }
 
 struct SharedCaptureCtrl {
     shutdown: AtomicBool,
     dirty: AtomicBool,
     controlled: AtomicBool,
+    active_factor: PointerFactorHandle,
+    emergency_handle: EmergencyConfigHandle,
     state: Mutex<CaptureSharedState>,
 }
 
@@ -284,6 +304,7 @@ pub struct CoreDaemon {
     capture_ctrl: Arc<SharedCaptureCtrl>,
     env_shutdown: Arc<AtomicBool>,
     env_waker: Option<Arc<dyn EnvironmentReaderWaker>>,
+    config_watcher: Option<ConfigWatcherHandle>,
     net_node: Option<Arc<NetNode>>,
     mdns: Option<MdnsCleanup>,
     ipc_server: Option<IpcServer>,
@@ -351,16 +372,27 @@ impl CoreDaemon {
             }
         }
 
-        let (source_chain, target_chain) = load_stage_chains(
+        let normalized_config_path = config.config_path.clone().map(normalize_config_path);
+        let config_file_exists = normalized_config_path.as_ref().is_some_and(|p| p.exists());
+
+        let active_factor = PointerFactorHandle::new(1.0);
+        let emergency_handle = EmergencyConfigHandle::new(&config.user_config.emergency);
+
+        let (source_chain, target_chain) = load_stage_chains_with_pointer_factor(
             &config.device_name,
             &config.user_config,
-            config.config_path.as_deref(),
+            normalized_config_path.as_deref(),
+            active_factor.clone(),
         );
 
         let (core_tx, core_rx) = mpsc::channel::<CoreMsg>();
         let (ipc_tx, ipc_rx) = mpsc::channel::<IncomingRequest>();
         let ipc_server = IpcServer::bind(config.ipc_endpoint.clone(), ipc_tx)?;
         let ipc_endpoint = ipc_server.endpoint().clone();
+        let config_watcher = normalized_config_path
+            .clone()
+            .map(|p| ConfigWatcherHandle::spawn(p, core_tx.clone()))
+            .transpose()?;
 
         // Start mDNS advertisement & browse if enabled.
         let mut mdns_cleanup = None;
@@ -444,10 +476,22 @@ impl CoreDaemon {
             ambiguous_names: HashSet::new(),
             connected_fps: HashSet::new(),
         };
+        let initial_peer_factors: HashMap<Fingerprint, f64> = net_node
+            .trusted_peers()
+            .into_iter()
+            .map(|p| {
+                (
+                    p.fingerprint,
+                    config.user_config.pointer.effective_speed_for(&p.name),
+                )
+            })
+            .collect();
         let capture_ctrl = Arc::new(SharedCaptureCtrl {
             shutdown: AtomicBool::new(false),
             dirty: AtomicBool::new(true),
             controlled: AtomicBool::new(false),
+            active_factor,
+            emergency_handle,
             state: Mutex::new(CaptureSharedState {
                 desired_focus: FocusTarget::Local,
                 desired_seq: 0,
@@ -458,6 +502,10 @@ impl CoreDaemon {
                 controlled_entry_edge: None,
                 routes: initial_routes,
                 pending_client_ack: None,
+                active_grab_fp: None,
+                peer_factors: initial_peer_factors,
+                config_gen: 0,
+                hotkeys: config.user_config.hotkeys.clone(),
             }),
         });
 
@@ -466,7 +514,6 @@ impl CoreDaemon {
         let cap_net = Arc::clone(&net_node);
         let cap_core_tx = core_tx.clone();
         let hotkey_cfg = config.user_config.hotkeys.clone();
-        let emergency_cfg = config.user_config.emergency.clone();
         let max_grab = config.max_grab;
         let idle_step = config.idle_dispatch_step;
         let grab_step = config.grab_dispatch_step;
@@ -478,7 +525,6 @@ impl CoreDaemon {
                     make_capture,
                     source_chain,
                     HotkeyDetector::from_config(&hotkey_cfg),
-                    emergency_cfg,
                     cap_ctrl_clone,
                     cap_net,
                     cap_core_tx,
@@ -623,6 +669,7 @@ impl CoreDaemon {
         let ctrl_device_name = config.device_name.clone();
         let ctrl_tap = Arc::clone(&measure_tap);
         let ctrl_core_tx = core_tx.clone();
+        let ctrl_user_config = config.user_config.clone();
         let control_thread = thread::Builder::new()
             .name("omniput-core-control".to_string())
             .spawn(move || {
@@ -632,6 +679,13 @@ impl CoreDaemon {
                     local_fingerprint,
                     state_path: ctrl_state_path,
                     managed_state,
+                    config_path: normalized_config_path,
+                    startup_user_config: ctrl_user_config.clone(),
+                    active_user_config: ctrl_user_config,
+                    config_file_exists,
+                    config_error: None,
+                    restart_required: Vec::new(),
+                    runtime_speed_overrides: HashMap::new(),
                     net_node: ctrl_net,
                     capture_ctrl: ctrl_cap,
                     emit_tx,
@@ -670,6 +724,7 @@ impl CoreDaemon {
             capture_ctrl,
             env_shutdown,
             env_waker: Some(env_waker),
+            config_watcher,
             net_node: Some(net_node),
             mdns: mdns_cleanup,
             ipc_server: Some(ipc_server),
@@ -731,6 +786,9 @@ impl CoreDaemon {
         }
         let _ = self.core_tx.send(CoreMsg::Shutdown);
 
+        if let Some(mut watcher) = self.config_watcher.take() {
+            watcher.shutdown();
+        }
         if let Some(h) = self.capture_thread.take() {
             let _ = h.join();
         }
@@ -797,6 +855,13 @@ struct ControlLoop {
     local_fingerprint: Fingerprint,
     state_path: PathBuf,
     managed_state: ManagedState,
+    config_path: Option<PathBuf>,
+    startup_user_config: UserConfig,
+    active_user_config: UserConfig,
+    config_file_exists: bool,
+    config_error: Option<ConfigErrorInfo>,
+    restart_required: Vec<String>,
+    runtime_speed_overrides: HashMap<Fingerprint, f64>,
     net_node: Arc<NetNode>,
     capture_ctrl: Arc<SharedCaptureCtrl>,
     emit_tx: mpsc::Sender<EmitCmd>,
@@ -984,6 +1049,9 @@ impl ControlLoop {
                                 .send_pointer_settings(&fp, net_settings.clone());
                         }
                     }
+                }
+                CoreMsg::ConfigWatched(res) => {
+                    self.handle_config_watched(res);
                 }
                 CoreMsg::PointerMeasureCompleted {
                     controller_fp,
@@ -1588,6 +1656,7 @@ impl ControlLoop {
                         self.pending_reconnects.remove(&peer.fingerprint);
                         self.pending_go.remove(&peer.fingerprint);
                         self.peer_pointer_settings.remove(&peer.fingerprint);
+                        self.runtime_speed_overrides.remove(&peer.fingerprint);
                         if self.controlled_by == Some(peer.fingerprint) {
                             self.exit_controlled_mode();
                         }
@@ -1728,6 +1797,136 @@ impl ControlLoop {
                     deadline: Instant::now()
                         + Duration::from_millis(u64::from(duration_ms))
                         + MEASURE_RESULT_GRACE,
+                });
+            }
+            client_message::Kind::SetPointerSpeed(msg) => {
+                let peer = match self.resolve_member(&msg.target) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        send_resolve_error(&client, req_id, err);
+                        return;
+                    }
+                };
+                if peer.is_local {
+                    client.send_response(error_resp(
+                        req_id,
+                        "specify a remote peer PC to set a pointer speed factor",
+                    ));
+                    return;
+                }
+                if !msg.reset
+                    && let Err(err) = validate_pointer_speed_factor(msg.factor)
+                {
+                    client.send_response(error_resp(req_id, &err));
+                    return;
+                }
+
+                let saved_path = if msg.save {
+                    let Some(config_path) = self.config_path.clone() else {
+                        client.send_error_response(
+                            req_id,
+                            ErrorResponse {
+                                message: "cannot save config: daemon was started without a resolvable config.ctmt path".to_string(),
+                                code: ErrorCode::ConfigPathUnavailable as i32,
+                                ..Default::default()
+                            },
+                        );
+                        return;
+                    };
+                    let path_str = config_path.display().to_string();
+                    let mut next_cfg = match UserConfig::load_optional(&config_path) {
+                        Ok(maybe) => maybe.unwrap_or_default(),
+                        Err(err) => {
+                            let code = match err {
+                                ConfigError::Io { .. } => ErrorCode::ConfigWriteFailed,
+                                _ => ErrorCode::ConfigInvalid,
+                            };
+                            client.send_error_response(
+                                req_id,
+                                ErrorResponse {
+                                    message: format!("cannot save config: {err}"),
+                                    code: code as i32,
+                                    path: path_str,
+                                    ..Default::default()
+                                },
+                            );
+                            return;
+                        }
+                    };
+                    if msg.reset {
+                        next_cfg.pointer.remove_speed(&peer.name);
+                    } else if let Err(err) = next_cfg.pointer.set_speed(&peer.name, msg.factor) {
+                        client.send_error_response(
+                            req_id,
+                            ErrorResponse {
+                                message: format!("cannot save config: {err}"),
+                                code: ErrorCode::ConfigInvalid as i32,
+                                path: path_str,
+                                ..Default::default()
+                            },
+                        );
+                        return;
+                    }
+                    if let Err(err) = next_cfg.save_atomic(&config_path) {
+                        let code = match err {
+                            ConfigError::Io { .. } => ErrorCode::ConfigWriteFailed,
+                            _ => ErrorCode::ConfigInvalid,
+                        };
+                        client.send_error_response(
+                            req_id,
+                            ErrorResponse {
+                                message: format!("failed to write config: {err}"),
+                                code: code as i32,
+                                path: path_str,
+                                ..Default::default()
+                            },
+                        );
+                        return;
+                    }
+
+                    // Drop any runtime override for this PC so effective source becomes
+                    // `config` (or `default` on `reset`), matching the written file.
+                    self.runtime_speed_overrides.remove(&peer.fingerprint);
+                    let hotkeys_or_emergency_changed = next_cfg.hotkeys
+                        != self.active_user_config.hotkeys
+                        || next_cfg.emergency != self.active_user_config.emergency;
+                    self.restart_required = self.compute_restart_required(&next_cfg);
+                    self.active_user_config = next_cfg;
+                    self.config_file_exists = true;
+                    self.config_error = None;
+                    if hotkeys_or_emergency_changed {
+                        self.push_capture_config();
+                    } else {
+                        self.push_capture_factors();
+                    }
+                    Some(path_str)
+                } else {
+                    if msg.reset {
+                        self.runtime_speed_overrides.remove(&peer.fingerprint);
+                    } else {
+                        self.runtime_speed_overrides
+                            .insert(peer.fingerprint, msg.factor);
+                    }
+                    self.push_capture_factors();
+                    None
+                };
+
+                let (effective_factor, source, cfg_factor) =
+                    self.effective_factor_for(&peer.fingerprint, &peer.name);
+                client.send_response(DaemonResponse {
+                    request_id: req_id,
+                    result: Some(daemon_response::Result::SetPointerSpeed(
+                        SetPointerSpeedResponse {
+                            peer_name: peer.name,
+                            peer_fingerprint: peer.fingerprint.to_hex(),
+                            effective_factor,
+                            source: source as i32,
+                            config_factor: cfg_factor.unwrap_or(1.0),
+                            has_config_factor: cfg_factor.is_some(),
+                            saved: saved_path.is_some(),
+                            saved_path: saved_path.unwrap_or_default(),
+                        },
+                    )),
                 });
             }
         }
@@ -1938,8 +2137,188 @@ impl ControlLoop {
             ambiguous_names,
             connected_fps,
         };
+        guard.peer_factors = self.compute_peer_factors();
+        guard.sync_active_factor(&self.capture_ctrl.active_factor);
         drop(guard);
         self.capture_ctrl.dirty.store(true, Ordering::Release);
+    }
+
+    fn effective_factor_for(
+        &self,
+        fp: &Fingerprint,
+        name: &str,
+    ) -> (f64, PointerFactorSource, Option<f64>) {
+        let cfg_factor = self.active_user_config.pointer.speed_for(name);
+        if let Some(&runtime_factor) = self.runtime_speed_overrides.get(fp) {
+            return (runtime_factor, PointerFactorSource::Runtime, cfg_factor);
+        }
+        if let Some(f) = cfg_factor {
+            return (f, PointerFactorSource::Config, Some(f));
+        }
+        (1.0, PointerFactorSource::Default, None)
+    }
+
+    fn compute_peer_factors(&self) -> HashMap<Fingerprint, f64> {
+        self.net_node
+            .trusted_peers()
+            .into_iter()
+            .map(|p| {
+                let (factor, _, _) = self.effective_factor_for(&p.fingerprint, &p.name);
+                (p.fingerprint, factor)
+            })
+            .collect()
+    }
+
+    fn push_capture_factors(&self) {
+        let mut guard = self.capture_ctrl.state.lock().unwrap();
+        guard.peer_factors = self.compute_peer_factors();
+        guard.sync_active_factor(&self.capture_ctrl.active_factor);
+        drop(guard);
+        self.capture_ctrl.dirty.store(true, Ordering::Release);
+    }
+
+    fn push_capture_config(&self) {
+        self.capture_ctrl
+            .emergency_handle
+            .set(&self.active_user_config.emergency);
+        let mut guard = self.capture_ctrl.state.lock().unwrap();
+        guard.config_gen = guard.config_gen.wrapping_add(1);
+        guard.hotkeys = self.active_user_config.hotkeys.clone();
+        guard.peer_factors = self.compute_peer_factors();
+        guard.sync_active_factor(&self.capture_ctrl.active_factor);
+        drop(guard);
+        self.capture_ctrl.dirty.store(true, Ordering::Release);
+    }
+
+    fn compute_restart_required(&self, next_cfg: &UserConfig) -> Vec<String> {
+        let mut restart_required = Vec::new();
+        if next_cfg.device_name != self.startup_user_config.device_name
+            && next_cfg.effective_device_name() != self.local_name
+        {
+            restart_required.push("device_name".to_string());
+        }
+        if next_cfg.listen_addr != self.startup_user_config.listen_addr {
+            let parsed_next = next_cfg.parsed_listen_addr().ok().flatten();
+            if parsed_next != Some(self.local_addr) {
+                restart_required.push("listen_addr".to_string());
+            }
+        }
+        if next_cfg.rule_files != self.startup_user_config.rule_files {
+            restart_required.push("rule_files".to_string());
+        }
+        restart_required
+    }
+
+    fn handle_config_watched(&mut self, res: Result<Option<UserConfig>, ConfigError>) {
+        let file_path = self
+            .config_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+
+        match res {
+            Ok(maybe_cfg) => {
+                let file_exists = maybe_cfg.is_some();
+                let next_cfg = maybe_cfg.unwrap_or_default();
+
+                if self.config_error.is_none()
+                    && self.config_file_exists == file_exists
+                    && self.active_user_config == next_cfg
+                {
+                    // Skip re-applying when the watcher observes our own `--save`
+                    // write (already applied atomically in the IPC handler).
+                    return;
+                }
+
+                // Clear runtime `pointer speed` overrides only for PCs whose
+                // configured factor in `config.ctmt` actually changed.
+                for p in self.net_node.trusted_peers() {
+                    let old_f = self.active_user_config.pointer.speed_for(&p.name);
+                    let new_f = next_cfg.pointer.speed_for(&p.name);
+                    if old_f != new_f {
+                        self.runtime_speed_overrides.remove(&p.fingerprint);
+                    }
+                }
+
+                let restart_required = self.compute_restart_required(&next_cfg);
+
+                self.active_user_config = next_cfg;
+                self.config_file_exists = file_exists;
+                self.config_error = None;
+                self.restart_required = restart_required.clone();
+
+                self.push_capture_config();
+
+                if !restart_required.is_empty() {
+                    eprintln!(
+                        "omniput-core: config reloaded from `{file_path}` (restart required for: {})",
+                        restart_required.join(", ")
+                    );
+                }
+
+                self.broadcast_event(&IpcEvent {
+                    kind: Some(ipc_event::Kind::ConfigReloaded(ConfigReloadedEvent {
+                        file_path,
+                        restart_required,
+                    })),
+                });
+            }
+            Err(err) => {
+                let err_path = err
+                    .file_path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| file_path.clone());
+                let (line, column, has_location) = match err.location() {
+                    Some((l, c)) => (l as u32, c as u32, true),
+                    None => (0, 0, false),
+                };
+                let message = err.detail_message().replace(['\r', '\n'], " ");
+                let single_line = err.to_string().replace(['\r', '\n'], " ");
+
+                eprintln!(
+                    "omniput-core: config reload failed ({single_line}); keeping previous configuration"
+                );
+
+                self.config_file_exists = self.config_path.as_ref().is_some_and(|p| p.exists());
+                self.config_error = Some(ConfigErrorInfo {
+                    file_path: err_path.clone(),
+                    line,
+                    column,
+                    has_location,
+                    message: message.clone(),
+                });
+
+                self.broadcast_event(&IpcEvent {
+                    kind: Some(ipc_event::Kind::ConfigReloadFailed(
+                        ConfigReloadFailedEvent {
+                            file_path: err_path,
+                            line,
+                            column,
+                            has_location,
+                            message,
+                        },
+                    )),
+                });
+            }
+        }
+    }
+
+    fn build_config_status(&self) -> ConfigStatusInfo {
+        ConfigStatusInfo {
+            file_path: self
+                .config_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            file_exists: self.config_file_exists,
+            state: if self.config_error.is_some() {
+                ConfigLoadState::Error as i32
+            } else {
+                ConfigLoadState::Loaded as i32
+            },
+            error: self.config_error.clone(),
+            restart_required: self.restart_required.clone(),
+        }
     }
 
     fn build_status_response(&self) -> StatusResponse {
@@ -1976,6 +2355,7 @@ impl ControlLoop {
             notices: self.notices.clone(),
             local_pointer_settings: Some(pointer_env_to_ipc(&self.local_env)),
             duplicate_warnings: self.collect_duplicate_warnings(),
+            config: Some(self.build_config_status()),
         }
     }
 
@@ -2038,6 +2418,8 @@ impl ControlLoop {
                     Some(fp) => (self.member_name_for_fp(&fp), fp.to_hex()),
                     None => (String::new(), String::new()),
                 };
+                let (pointer_speed_factor, pointer_speed_source, _) =
+                    self.effective_factor_for(&p.fingerprint, &p.name);
                 PeerStatus {
                     name: p.name,
                     fingerprint: p.fingerprint.to_hex(),
@@ -2057,6 +2439,8 @@ impl ControlLoop {
                     } else {
                         None
                     },
+                    pointer_speed_factor,
+                    pointer_speed_source: pointer_speed_source as i32,
                 }
             })
             .collect();
@@ -2299,6 +2683,7 @@ impl ControlLoop {
             self.pending_reconnects.remove(&old.fingerprint);
             self.pending_go.remove(&old.fingerprint);
             self.peer_pointer_settings.remove(&old.fingerprint);
+            self.runtime_speed_overrides.remove(&old.fingerprint);
             if self.controlled_by == Some(old.fingerprint) {
                 self.exit_controlled_mode();
             }
@@ -2537,6 +2922,7 @@ impl ControlLoop {
                 let _ = self.net_node.remove_peer(&fp);
                 self.pending_reconnects.remove(&fp);
                 self.pending_go.remove(&fp);
+                self.runtime_speed_overrides.remove(&fp);
                 if self.controlled_by == Some(fp) {
                     self.exit_controlled_mode();
                 }
@@ -2753,6 +3139,7 @@ impl ControlLoop {
         self.managed_state = ManagedState::default();
         let _ = self.managed_state.save_atomic(&self.state_path);
         self.pending_reconnects.clear();
+        self.runtime_speed_overrides.clear();
         for (_, (req_id, client)) in self.pending_go.drain() {
             client.send_response(error_resp(req_id, "removed from group"));
         }
@@ -2913,7 +3300,6 @@ fn run_capture_thread<C, CF>(
     make_capture: CF,
     mut source_chain: StageChain,
     mut hotkey: HotkeyDetector,
-    emergency_cfg: EmergencyConfig,
     ctrl: Arc<SharedCaptureCtrl>,
     net_node: Arc<NetNode>,
     core_tx: mpsc::Sender<CoreMsg>,
@@ -2938,7 +3324,7 @@ fn run_capture_thread<C, CF>(
     };
     let _ = ready_tx.send(Ok(()));
 
-    let mut guard = EmergencyHomeGuard::from_config(&emergency_cfg);
+    let mut guard = EmergencyHomeGuard::from_handle(ctrl.emergency_handle.clone());
     let mut scratch = SendScratch::new();
     let mut stage_cx = StageCx::new();
     let mut sent_keys = EvdevBitset::new();
@@ -2951,12 +3337,14 @@ fn run_capture_thread<C, CF>(
     let mut pending_return_info: Option<FocusReturnInfo> = None;
     let mut last_controlled = false;
     let mut last_controlled_seq;
+    let mut last_config_gen;
     {
         let g = ctrl.state.lock().unwrap();
         routes = g.routes.clone();
         last_seq = g.desired_seq;
         desired_focus = g.desired_focus.clone();
         last_controlled_seq = g.controlled_seq;
+        last_config_gen = g.config_gen;
     }
     let mut last_monitored = routes.monitored_edges();
     let _ = backend.set_monitored_edges(&last_monitored);
@@ -2966,6 +3354,10 @@ fn run_capture_thread<C, CF>(
         if ctrl.dirty.swap(false, Ordering::AcqRel) {
             let mut g = ctrl.state.lock().unwrap();
             routes = g.routes.clone();
+            if g.config_gen != last_config_gen {
+                last_config_gen = g.config_gen;
+                hotkey.update_config(&g.hotkeys);
+            }
             if g.desired_seq != last_seq {
                 last_seq = g.desired_seq;
                 desired_focus = g.desired_focus.clone();
@@ -3070,6 +3462,10 @@ fn run_capture_thread<C, CF>(
                 if dirty_now {
                     let mut g = ctrl.state.lock().unwrap();
                     routes = g.routes.clone();
+                    if g.config_gen != last_config_gen {
+                        last_config_gen = g.config_gen;
+                        hotkey.update_config(&g.hotkeys);
+                    }
                     if g.desired_seq != last_seq {
                         last_seq = g.desired_seq;
                         desired_focus = g.desired_focus.clone();
@@ -3179,6 +3575,7 @@ fn run_capture_thread<C, CF>(
             focus_gen: &'a mut u64,
             last_seq: &'a mut u64,
             last_controlled_seq: u64,
+            last_config_gen: &'a mut u64,
             desired_focus: &'a mut FocusTarget,
             routes: &'a mut CaptureRoutes,
             last_monitored: &'a mut Vec<Edge>,
@@ -3193,6 +3590,7 @@ fn run_capture_thread<C, CF>(
         impl GrabLoopState<'_> {
             fn switch_target(
                 &mut self,
+                ctrl: &SharedCaptureCtrl,
                 net_node: &NetNode,
                 core_tx: &mpsc::Sender<CoreMsg>,
                 new_fp: Fingerprint,
@@ -3210,6 +3608,15 @@ fn run_capture_thread<C, CF>(
                 let _ = net_node.send_focus_leave(&self.active_fp);
                 self.active_fp = new_fp;
                 self.active_name = new_name;
+                {
+                    let mut g = ctrl.state.lock().unwrap();
+                    g.active_grab_fp = Some(self.active_fp);
+                    g.sync_active_factor(&ctrl.active_factor);
+                }
+                self.stage_cx.clear();
+                self.source_chain
+                    .on_focus_change(FocusChange::Gained, self.stage_cx);
+                let _ = self.forward_stage_output(net_node);
                 let _ = net_node.send_focus_enter(
                     &self.active_fp,
                     entry_hint.map(|(e, _)| edge_to_net(e)),
@@ -3241,6 +3648,12 @@ fn run_capture_thread<C, CF>(
             }
         }
 
+        {
+            let mut g = ctrl.state.lock().unwrap();
+            g.active_grab_fp = Some(initial_fp);
+            g.sync_active_factor(&ctrl.active_factor);
+        }
+
         let _ = net_node.send_focus_enter(
             &initial_fp,
             entry_hint.map(|(e, _)| edge_to_net(e)),
@@ -3256,6 +3669,7 @@ fn run_capture_thread<C, CF>(
             focus_gen: &mut focus_gen,
             last_seq: &mut last_seq,
             last_controlled_seq,
+            last_config_gen: &mut last_config_gen,
             desired_focus: &mut desired_focus,
             routes: &mut routes,
             last_monitored: &mut last_monitored,
@@ -3340,6 +3754,10 @@ fn run_capture_thread<C, CF>(
                     if ctrl.dirty.swap(false, Ordering::AcqRel) {
                         let mut g = ctrl.state.lock().unwrap();
                         *st.routes = g.routes.clone();
+                        if g.config_gen != *st.last_config_gen {
+                            *st.last_config_gen = g.config_gen;
+                            st.hotkey.update_config(&g.hotkeys);
+                        }
                         let seq_changed = g.desired_seq != *st.last_seq;
                         let mut next_entry_hint = None;
                         let mut release_hint = None;
@@ -3393,6 +3811,7 @@ fn run_capture_thread<C, CF>(
                                 FocusTarget::Remote { peer_fp, peer_name } => {
                                     if peer_fp != st.active_fp {
                                         st.switch_target(
+                                            &ctrl,
                                             &net_node,
                                             &core_tx,
                                             peer_fp,
@@ -3482,7 +3901,7 @@ fn run_capture_thread<C, CF>(
                                         if peer_fp != st.active_fp =>
                                     {
                                         st.switch_target(
-                                            &net_node, &core_tx, peer_fp, peer_name, None,
+                                            &ctrl, &net_node, &core_tx, peer_fp, peer_name, None,
                                         );
                                     }
                                     _ => {}
@@ -3570,6 +3989,8 @@ fn run_capture_thread<C, CF>(
         // Return desired_focus to Local unless a newer GoPeer command superseded it.
         {
             let mut g = ctrl.state.lock().unwrap();
+            g.active_grab_fp = None;
+            g.sync_active_factor(&ctrl.active_factor);
             if g.desired_seq == last_seq {
                 g.desired_focus = FocusTarget::Local;
                 desired_focus = FocusTarget::Local;
@@ -3883,6 +4304,16 @@ const fn net_to_edge(edge: NetEdge) -> Edge {
     }
 }
 
+fn normalize_config_path(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        return path;
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => cwd.join(path),
+        Err(_) => path,
+    }
+}
+
 fn focus_to_proto(focus: &FocusTarget) -> FocusState {
     match focus {
         FocusTarget::Local => FocusState {
@@ -4066,6 +4497,7 @@ fn send_resolve_error(client: &ClientHandle, req_id: u64, err: ResolveError) {
                     code: ErrorCode::UnknownTarget as i32,
                     query,
                     candidates: Vec::new(),
+                    path: String::new(),
                 },
             );
         }
@@ -4101,6 +4533,7 @@ fn send_resolve_error(client: &ClientHandle, req_id: u64, err: ResolveError) {
                     code: ErrorCode::AmbiguousTarget as i32,
                     query,
                     candidates: proto_candidates,
+                    path: String::new(),
                 },
             );
         }
