@@ -39,17 +39,18 @@ const LOCAL_FALLBACK_ACTOR: &str = "00000000000000000000000000000000";
 pub const MANAGED_STATE_HEADER: &str =
     "// Managed by omniput. Do not edit manually while the daemon is running.\n";
 
-/// Returns the OS-appropriate per-user path for `state.ctmt`, matching
-/// `trust.ctmt`'s state directory:
-/// - Linux / Unix: `$XDG_STATE_HOME/omniput/state.ctmt`
+/// Returns the OS-appropriate per-user path for `state.ctmt`, next to
+/// `trust.ctmt` in the data directory (the group state must survive reboots,
+/// and some systems clear `$XDG_STATE_HOME` at boot):
+/// - Linux / Unix: `$XDG_DATA_HOME/omniput/state.ctmt`
 /// - Windows: `%LOCALAPPDATA%\omniput\data\state.ctmt`
 pub fn default_managed_state_path() -> Result<PathBuf, ConfigError> {
     let proj = ProjectDirs::from("", "", "omniput").ok_or_else(|| ConfigError::Validation {
         file: None,
-        rule: "state_dir".to_string(),
-        message: "could not determine per-user state directory".to_string(),
+        rule: "data_dir".to_string(),
+        message: "could not determine per-user data directory".to_string(),
     })?;
-    let dir = proj.state_dir().unwrap_or_else(|| proj.data_local_dir());
+    let dir = proj.data_local_dir();
     Ok(dir.join(STATE_FILE_NAME))
 }
 

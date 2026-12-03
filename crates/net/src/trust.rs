@@ -1,10 +1,12 @@
 //! Persistent trust store backed by cotomet (`.ctmt`) via `omniput-config`.
 //!
 //! Stores the local Curve25519 static keypair and trusted remote peers in the
-//! OS-appropriate per-user state location:
-//! - Linux / Unix: `$XDG_STATE_HOME/omniput/trust.ctmt` (default `~/.local/state/omniput/trust.ctmt`)
-//! - Windows: `%LOCALAPPDATA%\omniput\data\trust.ctmt` (via `directories::ProjectDirs::data_local_dir()`,
-//!   avoiding roaming profiles for secret key material)
+//! OS-appropriate per-user data location (`directories::ProjectDirs::data_local_dir()`).
+//! The key and the trusted peers must survive reboots, so they are data, not
+//! state (some systems clear `$XDG_STATE_HOME` at boot):
+//! - Linux / Unix: `$XDG_DATA_HOME/omniput/trust.ctmt` (default `~/.local/share/omniput/trust.ctmt`)
+//! - Windows: `%LOCALAPPDATA%\omniput\data\trust.ctmt` (local, not roaming, for
+//!   secret key material)
 //!
 //! Writes are atomic (`tmp` file in the same directory + `0o600` mode on Unix
 //! before writing key bytes + `fsync` + `rename`) so a crash never truncates
@@ -33,9 +35,9 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Returns the OS-appropriate per-user path for `trust.ctmt`.
 pub fn default_trust_store_path() -> Result<PathBuf, NetError> {
     let proj = ProjectDirs::from("", "", "omniput").ok_or_else(|| {
-        NetError::Trust("could not determine per-user home/state directory".to_string())
+        NetError::Trust("could not determine per-user data directory".to_string())
     })?;
-    let dir = proj.state_dir().unwrap_or_else(|| proj.data_local_dir());
+    let dir = proj.data_local_dir();
     Ok(dir.join(TRUST_FILE_NAME))
 }
 
