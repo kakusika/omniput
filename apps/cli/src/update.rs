@@ -1,14 +1,17 @@
 #![allow(dead_code)]
 
-//! Self-update command (`omniput update <files...>`).
+//! Self-update command (`omniput update <DIR|FILE...>`).
 //!
-//! - **Windows:** validates that the supplied files are genuine `omniput.exe`
-//!   and `omniput-daemon.exe` PE executables carrying matching build-time
-//!   embedded markers, elevates via UAC, stops the scheduled task, waits for
-//!   `omniput-daemon.exe` to exit, replaces both files atomically per file via
-//!   same-directory staging and rename while keeping `.old` backups, starts the
-//!   task, and removes `.old` once the new daemon answers on IPC (or restores
-//!   `.old` and restarts the previous daemon on timeout).
+//! - **Windows:** validates that the supplied directory or file paths contain
+//!   genuine `omniput.exe`, `omniput-daemon.exe`, and `omniput-clipboard.exe`
+//!   (unless `--no-clipboard`) PE executables carrying matching build-time
+//!   embedded markers, elevates via UAC, stops both scheduled tasks (`Omniput`
+//!   and `Omniput Clipboard`), waits for `omniput-daemon.exe` and
+//!   `omniput-clipboard.exe` to exit, replaces all files atomically per file via
+//!   same-directory staging and rename while keeping `.old` backups, starts both
+//!   tasks, and removes `.old` once the new daemon answers on IPC and the
+//!   `clipboard` module is registered with core (or stops both tasks, restores
+//!   all `.old` binaries, and restarts the previous tasks on failure).
 //! - **Linux:** prints package-manager / local-build guidance and service
 //!   restart commands without modifying any files.
 
@@ -19,7 +22,10 @@ use std::time::{Duration, Instant};
 
 use omniput_ipc::IpcEndpoint;
 
-use crate::service::{CommandRunner, IpcProbe, ProcessWaiter, WINDOWS_TASK_NAME};
+use crate::service::{
+    CommandRunner, IpcProbe, IpcStatusReport, ProcessWaiter, WINDOWS_CLIPBOARD_TASK_NAME,
+    WINDOWS_TASK_NAME,
+};
 #[cfg(not(target_os = "linux"))]
 use crate::service::{
     InstallScope, PlatformProcessWaiter, ProcessEnv, RealIpcProbe, SystemCommandRunner,
@@ -64,6 +70,7 @@ const MARKER_MAGIC_XORED: [u8; 16] = [
 pub(crate) enum BinaryKind {
     Cli,
     Daemon,
+    Clipboard,
 }
 
 impl BinaryKind {
@@ -71,13 +78,14 @@ impl BinaryKind {
         match self {
             Self::Cli => b'C',
             Self::Daemon => b'D',
+            Self::Clipboard => b'L',
         }
     }
 
     const fn expected_pe_subsystem(self) -> u16 {
         match self {
             Self::Cli => IMAGE_SUBSYSTEM_WINDOWS_CUI,
-            Self::Daemon => IMAGE_SUBSYSTEM_WINDOWS_GUI,
+            Self::Daemon | Self::Clipboard => IMAGE_SUBSYSTEM_WINDOWS_GUI,
         }
     }
 
@@ -85,6 +93,7 @@ impl BinaryKind {
         match self {
             Self::Cli => "omniput.exe (CLI)",
             Self::Daemon => "omniput-daemon.exe (daemon)",
+            Self::Clipboard => "omniput-clipboard.exe (clipboard)",
         }
     }
 }
@@ -97,9 +106,10 @@ pub(crate) struct VerifiedBinary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct UpdatePair {
+pub(crate) struct UpdateBundle {
     pub(crate) cli: VerifiedBinary,
     pub(crate) daemon: VerifiedBinary,
+    pub(crate) clipboard: Option<VerifiedBinary>,
 }
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
@@ -183,6 +193,7 @@ fn find_embedded_markers(bytes: &[u8]) -> Vec<(BinaryKind, String)> {
                 let kind = match chunk[16] {
                     b'C' => Some(BinaryKind::Cli),
                     b'D' => Some(BinaryKind::Daemon),
+                    b'L' => Some(BinaryKind::Clipboard),
                     _ => None,
                 };
                 let ver_len = chunk[17] as usize;
@@ -201,9 +212,9 @@ fn find_embedded_markers(bytes: &[u8]) -> Vec<(BinaryKind, String)> {
     found
 }
 
-/// Validates that `bytes` represent an omniput Windows PE binary (`omniput.exe`
-/// or `omniput-daemon.exe`), verifying PE headers, subsystem, and the
-/// build-time embedded binary marker + checksum.
+/// Validates that `bytes` represent an omniput Windows PE binary (`omniput.exe`,
+/// `omniput-daemon.exe`, or `omniput-clipboard.exe`), verifying PE headers,
+/// subsystem, and the build-time embedded binary marker + checksum.
 pub(crate) fn inspect_omniput_pe_bytes(
     path: &Path,
     bytes: &[u8],
@@ -246,70 +257,225 @@ pub(crate) fn inspect_omniput_pe_file(path: &Path) -> Result<VerifiedBinary, Str
     inspect_omniput_pe_bytes(path, &bytes)
 }
 
-pub(crate) fn resolve_update_pair(files: &[PathBuf]) -> Result<UpdatePair, String> {
-    if files.len() != 2 {
+fn expect_binary_in_dir(
+    dir: &Path,
+    filename: &str,
+    expected: BinaryKind,
+) -> Result<VerifiedBinary, String> {
+    let p = dir.join(filename);
+    if !p.exists() {
         return Err(format!(
-            "expected exactly 2 files (<omniput.exe> and <omniput-daemon.exe>), got {}",
-            files.len()
+            "missing `{}` in update directory `{}`",
+            p.display(),
+            dir.display()
         ));
     }
-    let a = inspect_omniput_pe_file(&files[0])?;
-    let b = inspect_omniput_pe_file(&files[1])?;
-    match (a.kind, b.kind) {
-        (BinaryKind::Cli, BinaryKind::Daemon) => Ok(UpdatePair { cli: a, daemon: b }),
-        (BinaryKind::Daemon, BinaryKind::Cli) => Ok(UpdatePair { cli: b, daemon: a }),
-        (same, _) => Err(format!(
-            "both files are {}; supply one omniput.exe and one omniput-daemon.exe",
-            same.label()
-        )),
+    let verified = inspect_omniput_pe_file(&p)?;
+    if verified.kind != expected {
+        return Err(format!(
+            "`{}` has marker for {}, expected {}",
+            p.display(),
+            verified.kind.label(),
+            expected.label()
+        ));
     }
+    Ok(verified)
+}
+
+/// Resolves `omniput update [--no-clipboard] <DIR|FILE...>` inputs into a
+/// validated [`UpdateBundle`].
+///
+/// Accepts either:
+/// - A single directory path containing `omniput.exe`, `omniput-daemon.exe`,
+///   and `omniput-clipboard.exe` (unless `--no-clipboard`).
+/// - Explicit binary paths in any order (3 files normally, or 2 files with
+///   `--no-clipboard`).
+pub(crate) fn resolve_update_bundle(
+    paths: &[PathBuf],
+    no_clipboard: bool,
+) -> Result<UpdateBundle, String> {
+    if paths.len() == 1 {
+        let single = &paths[0];
+        if single.is_dir() {
+            let cli = expect_binary_in_dir(single, "omniput.exe", BinaryKind::Cli)?;
+            let daemon = expect_binary_in_dir(single, "omniput-daemon.exe", BinaryKind::Daemon)?;
+            let clipboard = if no_clipboard {
+                None
+            } else {
+                Some(expect_binary_in_dir(
+                    single,
+                    "omniput-clipboard.exe",
+                    BinaryKind::Clipboard,
+                )?)
+            };
+            return Ok(UpdateBundle {
+                cli,
+                daemon,
+                clipboard,
+            });
+        }
+        if !single.exists() {
+            return Err(format!("update path `{}` does not exist", single.display()));
+        }
+        return Err(
+            "pass a directory containing omniput.exe, omniput-daemon.exe, and omniput-clipboard.exe, \
+             or pass all 3 binary paths explicitly (use --no-clipboard for 2-binary installs)"
+                .to_string(),
+        );
+    }
+
+    let expected_count = if no_clipboard { 2 } else { 3 };
+    if paths.len() != expected_count {
+        return Err(if no_clipboard {
+            format!(
+                "expected 1 directory or 2 binary files (<omniput.exe> <omniput-daemon.exe>) with --no-clipboard, got {}",
+                paths.len()
+            )
+        } else {
+            format!(
+                "expected 1 directory or 3 binary files (<omniput.exe> <omniput-daemon.exe> <omniput-clipboard.exe>), got {} (pass --no-clipboard for 2-binary installs)",
+                paths.len()
+            )
+        });
+    }
+
+    let mut cli: Option<VerifiedBinary> = None;
+    let mut daemon: Option<VerifiedBinary> = None;
+    let mut clipboard: Option<VerifiedBinary> = None;
+
+    for p in paths {
+        let verified = inspect_omniput_pe_file(p)?;
+        match verified.kind {
+            BinaryKind::Cli => {
+                if cli.is_some() {
+                    return Err("duplicate omniput.exe (CLI) binary supplied".to_string());
+                }
+                cli = Some(verified);
+            }
+            BinaryKind::Daemon => {
+                if daemon.is_some() {
+                    return Err("duplicate omniput-daemon.exe (daemon) binary supplied".to_string());
+                }
+                daemon = Some(verified);
+            }
+            BinaryKind::Clipboard => {
+                if no_clipboard {
+                    return Err(format!(
+                        "`{}` is {}, which cannot be included when --no-clipboard is set",
+                        p.display(),
+                        BinaryKind::Clipboard.label()
+                    ));
+                }
+                if clipboard.is_some() {
+                    return Err(
+                        "duplicate omniput-clipboard.exe (clipboard) binary supplied".to_string(),
+                    );
+                }
+                clipboard = Some(verified);
+            }
+        }
+    }
+
+    Ok(UpdateBundle {
+        cli: cli.ok_or_else(|| "missing omniput.exe (CLI) binary".to_string())?,
+        daemon: daemon.ok_or_else(|| "missing omniput-daemon.exe (daemon) binary".to_string())?,
+        clipboard,
+    })
 }
 
 pub(crate) trait ServiceTaskControl {
-    fn stop_task(&self) -> Result<(), String>;
-    fn start_task(&self) -> Result<(), String>;
+    fn stop_tasks(&self, include_clipboard: bool) -> Result<(), String>;
+    fn start_tasks(&self, include_clipboard: bool) -> Result<(), String>;
 }
 
 pub(crate) struct SchtasksControl<'a> {
     pub(crate) runner: &'a dyn CommandRunner,
 }
 
-impl ServiceTaskControl for SchtasksControl<'_> {
-    fn stop_task(&self) -> Result<(), String> {
+impl SchtasksControl<'_> {
+    fn stop_one(&self, task_name: &str) -> Result<(), String> {
         let q = self
             .runner
             .run(
                 "schtasks.exe",
-                &["/Query".into(), "/TN".into(), WINDOWS_TASK_NAME.into()],
+                &["/Query".into(), "/TN".into(), task_name.into()],
             )
             .map_err(|e| format!("failed to run schtasks.exe: {e}"))?;
         if !q.success() {
             return Err(format!(
-                "Task Scheduler task `{WINDOWS_TASK_NAME}` is not registered ({}); install first with `omniput service install`",
+                "Task Scheduler task `{task_name}` is not registered ({}); install first with `omniput service install`",
                 q.combined_detail()
             ));
         }
         // `/End` returns non-zero if the task is already Ready (not running),
-        // which is fine because we also wait for the daemon process to exit.
+        // which is fine because we also wait for the executable process to exit.
         let _ = self.runner.run(
             "schtasks.exe",
-            &["/End".into(), "/TN".into(), WINDOWS_TASK_NAME.into()],
+            &["/End".into(), "/TN".into(), task_name.into()],
         );
         Ok(())
     }
 
-    fn start_task(&self) -> Result<(), String> {
+    fn start_one(&self, task_name: &str) -> Result<(), String> {
         let out = self
             .runner
             .run(
                 "schtasks.exe",
-                &["/Run".into(), "/TN".into(), WINDOWS_TASK_NAME.into()],
+                &["/Run".into(), "/TN".into(), task_name.into()],
             )
             .map_err(|e| format!("failed to run schtasks.exe: {e}"))?;
         if !out.success() {
-            return Err(format!("schtasks /Run failed: {}", out.combined_detail()));
+            return Err(format!(
+                "schtasks /Run ({task_name}) failed: {}",
+                out.combined_detail()
+            ));
         }
         Ok(())
+    }
+}
+
+impl ServiceTaskControl for SchtasksControl<'_> {
+    fn stop_tasks(&self, include_clipboard: bool) -> Result<(), String> {
+        if include_clipboard {
+            self.stop_one(WINDOWS_CLIPBOARD_TASK_NAME)?;
+        }
+        self.stop_one(WINDOWS_TASK_NAME)
+    }
+
+    fn start_tasks(&self, include_clipboard: bool) -> Result<(), String> {
+        self.start_one(WINDOWS_TASK_NAME)?;
+        if include_clipboard {
+            self.start_one(WINDOWS_CLIPBOARD_TASK_NAME)?;
+        }
+        Ok(())
+    }
+}
+
+struct SwapTarget {
+    src: PathBuf,
+    live: PathBuf,
+    old: PathBuf,
+    new: PathBuf,
+    wait_exit: bool,
+    is_cli: bool,
+}
+
+impl SwapTarget {
+    fn new(
+        install_dir: &Path,
+        filename: &str,
+        src: PathBuf,
+        wait_exit: bool,
+        is_cli: bool,
+    ) -> Self {
+        Self {
+            src,
+            live: install_dir.join(filename),
+            old: install_dir.join(format!("{filename}.old")),
+            new: install_dir.join(format!("{filename}.new")),
+            wait_exit,
+            is_cli,
+        }
     }
 }
 
@@ -326,34 +492,29 @@ fn stage_new_binary(src: &Path, dst_new: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn rollback_swap(
-    daemon_live: &Path,
-    daemon_old: &Path,
-    cli_live: &Path,
-    cli_old: &Path,
-) -> Result<(), String> {
+fn rollback_targets(targets: &[SwapTarget]) -> Result<(), String> {
     let mut errs = Vec::new();
-    for (live, old) in [(daemon_live, daemon_old), (cli_live, cli_old)] {
-        if old.exists() {
-            let failed = live.with_extension("exe.failed");
+    for t in targets {
+        if t.old.exists() {
+            let failed = t.live.with_extension("exe.failed");
             if failed.exists() {
                 let _ = fs::remove_file(&failed);
             }
-            if live.exists()
-                && let Err(e) = fs::rename(live, &failed)
+            if t.live.exists()
+                && let Err(e) = fs::rename(&t.live, &failed)
             {
                 errs.push(format!(
                     "rename `{}` -> `{}`: {e}",
-                    live.display(),
+                    t.live.display(),
                     failed.display()
                 ));
                 continue;
             }
-            if let Err(e) = fs::rename(old, live) {
+            if let Err(e) = fs::rename(&t.old, &t.live) {
                 errs.push(format!(
                     "restore `{}` -> `{}`: {e}",
-                    old.display(),
-                    live.display()
+                    t.old.display(),
+                    t.live.display()
                 ));
             }
             if failed.exists() {
@@ -368,17 +529,25 @@ fn rollback_swap(
     }
 }
 
-fn wait_for_ipc_ready(
+fn wait_for_health_check(
     probe: &dyn IpcProbe,
     endpoint: &IpcEndpoint,
+    require_clipboard: bool,
     timeout: Duration,
     poll_interval: Duration,
-) -> Result<String, String> {
+) -> Result<IpcStatusReport, String> {
     let deadline = Instant::now() + timeout;
     let mut last_err;
     loop {
         match probe.check_status(endpoint) {
-            Ok(summary) => return Ok(summary),
+            Ok(report) => {
+                if !require_clipboard || report.find_module("clipboard").is_some() {
+                    return Ok(report);
+                }
+                last_err =
+                    "omniput-daemon answered on IPC, but clipboard module did not register with core"
+                        .to_string();
+            }
             Err(err) => last_err = err,
         }
         let now = Instant::now();
@@ -402,7 +571,7 @@ pub(crate) struct WindowsUpdateEnv<'a> {
 }
 
 pub(crate) fn perform_windows_update(
-    pair: &UpdatePair,
+    bundle: &UpdateBundle,
     ctx: &WindowsUpdateEnv<'_>,
     out: &mut dyn Write,
 ) -> Result<(), String> {
@@ -414,164 +583,220 @@ pub(crate) fn perform_windows_update(
     let exit_timeout = ctx.exit_timeout;
     let ipc_timeout = ctx.ipc_timeout;
     let ipc_poll = ctx.ipc_poll;
-    let cli_live = install_dir.join("omniput.exe");
-    let daemon_live = install_dir.join("omniput-daemon.exe");
-    if !cli_live.is_file() || !daemon_live.is_file() {
-        return Err(format!(
-            "omniput is not installed in `{}`; run `omniput service install` first",
-            install_dir.display()
+
+    let has_clipboard = bundle.clipboard.is_some();
+    let mut targets = vec![SwapTarget::new(
+        install_dir,
+        "omniput-daemon.exe",
+        bundle.daemon.path.clone(),
+        true,
+        false,
+    )];
+    if let Some(clip) = &bundle.clipboard {
+        targets.push(SwapTarget::new(
+            install_dir,
+            "omniput-clipboard.exe",
+            clip.path.clone(),
+            true,
+            false,
         ));
     }
+    targets.push(SwapTarget::new(
+        install_dir,
+        "omniput.exe",
+        bundle.cli.path.clone(),
+        false,
+        true,
+    ));
 
-    let cli_old = install_dir.join("omniput.exe.old");
-    let daemon_old = install_dir.join("omniput-daemon.exe.old");
-    let cli_new = install_dir.join("omniput.exe.new");
-    let daemon_new = install_dir.join("omniput-daemon.exe.new");
+    for t in &targets {
+        if !t.live.is_file() {
+            return Err(format!(
+                "`{}` is not installed in `{}`; run `omniput service install` first{}",
+                t.live.display(),
+                install_dir.display(),
+                if t.wait_exit && t.live.ends_with("omniput-clipboard.exe") {
+                    " (or pass --no-clipboard if installed without clipboard)"
+                } else {
+                    ""
+                }
+            ));
+        }
+    }
 
     // Clean up any leftover `.old` / `.new` files from prior updates before touching live files.
-    for stale in [&cli_old, &daemon_old, &cli_new, &daemon_new] {
-        if stale.exists() {
-            fs::remove_file(stale).map_err(|e| {
-                format!(
-                    "cannot remove leftover `{}` before update: {e}",
-                    stale.display()
-                )
-            })?;
+    for t in &targets {
+        for stale in [&t.old, &t.new] {
+            if stale.exists() {
+                fs::remove_file(stale).map_err(|e| {
+                    format!(
+                        "cannot remove leftover `{}` before update: {e}",
+                        stale.display()
+                    )
+                })?;
+            }
         }
     }
 
     // Stage new files next to the targets on the same filesystem before stopping.
-    if let Err(err) = stage_new_binary(&pair.daemon.path, &daemon_new)
-        .and_then(|()| stage_new_binary(&pair.cli.path, &cli_new))
-    {
-        let _ = fs::remove_file(&daemon_new);
-        let _ = fs::remove_file(&cli_new);
-        return Err(err);
+    for t in &targets {
+        if let Err(err) = stage_new_binary(&t.src, &t.new) {
+            for cleanup in &targets {
+                let _ = fs::remove_file(&cleanup.new);
+            }
+            return Err(err);
+        }
     }
 
-    // Stop the task and wait until `omniput-daemon.exe` has exited.
-    if let Err(err) = task_ctrl.stop_task() {
-        let _ = fs::remove_file(&daemon_new);
-        let _ = fs::remove_file(&cli_new);
+    // Stop tasks and wait for running daemon/clipboard executables to exit.
+    if let Err(err) = task_ctrl.stop_tasks(has_clipboard) {
+        for cleanup in &targets {
+            let _ = fs::remove_file(&cleanup.new);
+        }
         return Err(err);
     }
-    match waiter.wait_for_exit(&daemon_live, exit_timeout) {
-        Ok(true) => {}
-        Ok(false) => {
-            let _ = fs::remove_file(&daemon_new);
-            let _ = fs::remove_file(&cli_new);
-            return Err(format!(
-                "timed out waiting for `{}` to exit after stopping task",
-                daemon_live.display()
-            ));
-        }
-        Err(err) => {
-            let _ = fs::remove_file(&daemon_new);
-            let _ = fs::remove_file(&cli_new);
-            return Err(format!("failed waiting for daemon exit: {err}"));
+    for t in targets.iter().filter(|t| t.wait_exit) {
+        match waiter.wait_for_exit(&t.live, exit_timeout) {
+            Ok(true) => {}
+            Ok(false) => {
+                for cleanup in &targets {
+                    let _ = fs::remove_file(&cleanup.new);
+                }
+                return Err(format!(
+                    "timed out waiting for `{}` to exit after stopping task",
+                    t.live.display()
+                ));
+            }
+            Err(err) => {
+                for cleanup in &targets {
+                    let _ = fs::remove_file(&cleanup.new);
+                }
+                return Err(format!(
+                    "failed waiting for `{}` exit: {err}",
+                    t.live.display()
+                ));
+            }
         }
     }
 
     // Atomically swap each file: live -> .old, .new -> live.
     let swap_res: Result<(), String> = (|| {
-        fs::rename(&daemon_live, &daemon_old).map_err(|e| {
-            format!(
-                "failed to back up `{}` to `{}`: {e}",
-                daemon_live.display(),
-                daemon_old.display()
-            )
-        })?;
-        fs::rename(&daemon_new, &daemon_live)
-            .map_err(|e| format!("failed to activate `{}`: {e}", daemon_live.display()))?;
-        fs::rename(&cli_live, &cli_old).map_err(|e| {
-            format!(
-                "failed to back up `{}` to `{}`: {e}",
-                cli_live.display(),
-                cli_old.display()
-            )
-        })?;
-        fs::rename(&cli_new, &cli_live)
-            .map_err(|e| format!("failed to activate `{}`: {e}", cli_live.display()))?;
+        for t in &targets {
+            fs::rename(&t.live, &t.old).map_err(|e| {
+                format!(
+                    "failed to back up `{}` to `{}`: {e}",
+                    t.live.display(),
+                    t.old.display()
+                )
+            })?;
+            fs::rename(&t.new, &t.live)
+                .map_err(|e| format!("failed to activate `{}`: {e}", t.live.display()))?;
+        }
         Ok(())
     })();
 
     if let Err(err) = swap_res {
-        let _ = fs::remove_file(&daemon_new);
-        let _ = fs::remove_file(&cli_new);
-        let rb = rollback_swap(&daemon_live, &daemon_old, &cli_live, &cli_old);
-        let _ = task_ctrl.start_task();
+        for cleanup in &targets {
+            let _ = fs::remove_file(&cleanup.new);
+        }
+        let rb = rollback_targets(&targets);
+        let _ = task_ctrl.start_tasks(has_clipboard);
         return match rb {
             Ok(()) => Err(format!("{err} (previous binaries restored)")),
             Err(rb_err) => Err(format!("{err}; rollback also failed: {rb_err}")),
         };
     }
 
-    if let Err(start_err) = task_ctrl.start_task() {
-        let rb = rollback_swap(&daemon_live, &daemon_old, &cli_live, &cli_old);
-        let _ = task_ctrl.start_task();
+    if let Err(start_err) = task_ctrl.start_tasks(has_clipboard) {
+        let _ = task_ctrl.stop_tasks(has_clipboard);
+        for t in targets.iter().filter(|t| t.wait_exit) {
+            let _ = waiter.wait_for_exit(&t.live, exit_timeout);
+        }
+        let rb = rollback_targets(&targets);
+        let _ = task_ctrl.start_tasks(has_clipboard);
         return match rb {
             Ok(()) => Err(format!(
-                "failed to start updated daemon ({start_err}); restored previous binaries"
+                "failed to start updated service ({start_err}); restored previous binaries"
             )),
             Err(rb_err) => Err(format!(
-                "failed to start updated daemon ({start_err}); rollback also failed: {rb_err}"
+                "failed to start updated service ({start_err}); rollback also failed: {rb_err}"
             )),
         };
     }
 
-    match wait_for_ipc_ready(ipc_probe, endpoint, ipc_timeout, ipc_poll) {
-        Ok(summary) => {
-            if let Err(err) = fs::remove_file(&daemon_old) {
-                let _ = writeln!(
-                    out,
-                    "Note: could not remove `{}` ({err}).",
-                    daemon_old.display()
-                );
-            }
-            if let Err(err) = fs::remove_file(&cli_old) {
-                #[cfg(target_os = "windows")]
-                let scheduled = crate::sys::schedule_delete_on_reboot(&cli_old).is_ok();
-                #[cfg(not(target_os = "windows"))]
-                let scheduled = false;
-                if scheduled {
-                    let _ = writeln!(
-                        out,
-                        "Note: `{}` is in use by this CLI process and was scheduled for deletion on reboot.",
-                        cli_old.display()
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "Note: `{}` could not be removed immediately ({err}); it will be cleaned up on the next update.",
-                        cli_old.display()
-                    );
+    match wait_for_health_check(ipc_probe, endpoint, has_clipboard, ipc_timeout, ipc_poll) {
+        Ok(report) => {
+            for t in &targets {
+                if let Err(err) = fs::remove_file(&t.old) {
+                    if t.is_cli {
+                        #[cfg(target_os = "windows")]
+                        let scheduled = crate::sys::schedule_delete_on_reboot(&t.old).is_ok();
+                        #[cfg(not(target_os = "windows"))]
+                        let scheduled = false;
+                        if scheduled {
+                            let _ = writeln!(
+                                out,
+                                "Note: `{}` is in use by this CLI process and was scheduled for deletion on reboot.",
+                                t.old.display()
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "Note: `{}` could not be removed immediately ({err}); it will be cleaned up on the next update.",
+                                t.old.display()
+                            );
+                        }
+                    } else {
+                        let _ =
+                            writeln!(out, "Note: could not remove `{}` ({err}).", t.old.display());
+                    }
                 }
             }
-            let _ = writeln!(
-                out,
-                "Updated omniput (CLI {}, daemon {}) in `{}`.",
-                pair.cli.version,
-                pair.daemon.version,
-                install_dir.display()
-            );
-            let _ = writeln!(out, "Daemon IPC ({endpoint}): {summary}");
+            if let Some(clip) = &bundle.clipboard {
+                let _ = writeln!(
+                    out,
+                    "Updated omniput (CLI {}, daemon {}, clipboard {}) in `{}`.",
+                    bundle.cli.version,
+                    bundle.daemon.version,
+                    clip.version,
+                    install_dir.display()
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "Updated omniput (CLI {}, daemon {}) in `{}`.",
+                    bundle.cli.version,
+                    bundle.daemon.version,
+                    install_dir.display()
+                );
+            }
+            let _ = writeln!(out, "Daemon IPC ({endpoint}): {}", report.summary);
+            if let Some(m) = report.find_module("clipboard") {
+                let _ = writeln!(
+                    out,
+                    "Clipboard module: registered (v{})",
+                    m.protocol_version
+                );
+            }
             Ok(())
         }
-        Err(ipc_err) => {
-            let _ = task_ctrl.stop_task();
-            let _ = waiter.wait_for_exit(&daemon_live, exit_timeout);
-            let rb = rollback_swap(&daemon_live, &daemon_old, &cli_live, &cli_old);
-            let restart_res = task_ctrl.start_task();
+        Err(health_err) => {
+            let _ = task_ctrl.stop_tasks(has_clipboard);
+            for t in targets.iter().filter(|t| t.wait_exit) {
+                let _ = waiter.wait_for_exit(&t.live, exit_timeout);
+            }
+            let rb = rollback_targets(&targets);
+            let restart_res = task_ctrl.start_tasks(has_clipboard);
             match (rb, restart_res) {
                 (Ok(()), Ok(())) => Err(format!(
-                    "updated daemon did not answer on IPC within {}s ({ipc_err}); restored previous binaries and restarted task",
+                    "updated install failed health check within {}s ({health_err}); restored previous binaries and restarted tasks",
                     ipc_timeout.as_secs()
                 )),
                 (Ok(()), Err(re)) => Err(format!(
-                    "updated daemon did not answer on IPC ({ipc_err}); restored previous binaries, but failed to restart task: {re}"
+                    "updated install failed health check ({health_err}); restored previous binaries, but failed to restart tasks: {re}"
                 )),
                 (Err(rb_err), _) => Err(format!(
-                    "updated daemon did not answer on IPC ({ipc_err}); rollback failed: {rb_err}"
+                    "updated install failed health check ({health_err}); rollback failed: {rb_err}"
                 )),
             }
         }
@@ -600,12 +825,13 @@ pub(crate) fn run_update_linux(files: &[PathBuf], out: &mut dyn Write) -> Result
 
 pub(crate) fn run_update_command(
     files: Vec<PathBuf>,
+    no_clipboard: bool,
     endpoint: &IpcEndpoint,
     out: &mut dyn Write,
 ) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        let pair = resolve_update_pair(&files)?;
+        let bundle = resolve_update_bundle(&files, no_clipboard)?;
         let env = ProcessEnv;
         let install_dir = windows_install_dir(InstallScope::System, &env)?;
         let runner = SystemCommandRunner;
@@ -613,7 +839,7 @@ pub(crate) fn run_update_command(
         let waiter = PlatformProcessWaiter;
         let probe = RealIpcProbe;
         perform_windows_update(
-            &pair,
+            &bundle,
             &WindowsUpdateEnv {
                 install_dir: &install_dir,
                 task_ctrl: &task_ctrl,
@@ -630,7 +856,7 @@ pub(crate) fn run_update_command(
 
     #[cfg(target_os = "linux")]
     {
-        let _ = endpoint;
+        let _ = (no_clipboard, endpoint);
         run_update_linux(&files, out)
     }
 
@@ -638,6 +864,7 @@ pub(crate) fn run_update_command(
     {
         let _ = (
             files,
+            no_clipboard,
             endpoint,
             out,
             ProcessEnv,
@@ -657,6 +884,7 @@ pub(crate) fn run_update_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::{CommandOutput, RegisteredModuleSummary};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -722,6 +950,11 @@ mod tests {
             false,
             &build_test_marker(b'D', b"0.2.0"),
         );
+        let clip_pe = build_synthetic_pe(
+            IMAGE_SUBSYSTEM_WINDOWS_GUI,
+            false,
+            &build_test_marker(b'L', b"0.2.0"),
+        );
 
         let v_cli = inspect_omniput_pe_bytes(Path::new("omniput.exe"), &cli_pe).unwrap();
         assert_eq!(v_cli.kind, BinaryKind::Cli);
@@ -731,6 +964,11 @@ mod tests {
             inspect_omniput_pe_bytes(Path::new("omniput-daemon.exe"), &daemon_pe).unwrap();
         assert_eq!(v_daemon.kind, BinaryKind::Daemon);
         assert_eq!(v_daemon.version, "0.2.0");
+
+        let v_clip =
+            inspect_omniput_pe_bytes(Path::new("omniput-clipboard.exe"), &clip_pe).unwrap();
+        assert_eq!(v_clip.kind, BinaryKind::Clipboard);
+        assert_eq!(v_clip.version, "0.2.0");
 
         // Rejects non-PE even if marker bytes appear inside
         let mut not_pe = b"#!/bin/sh\n".to_vec();
@@ -749,71 +987,105 @@ mod tests {
         );
         assert!(inspect_omniput_pe_bytes(Path::new("plugin.dll"), &dll_pe).is_err());
 
-        // Rejects wrong subsystem (e.g. daemon marker in CUI binary)
+        // Rejects wrong subsystem (e.g. clipboard marker in CUI binary)
         let wrong_sub = build_synthetic_pe(
             IMAGE_SUBSYSTEM_WINDOWS_CUI,
             false,
-            &build_test_marker(b'D', b"0.2.0"),
+            &build_test_marker(b'L', b"0.2.0"),
         );
         assert!(inspect_omniput_pe_bytes(Path::new("bad.exe"), &wrong_sub).is_err());
     }
 
     #[test]
-    fn resolve_update_pair_accepts_either_order_and_rejects_duplicates() {
-        let dir = temp_dir_for("pair");
+    fn resolve_update_bundle_supports_dir_and_explicit_files_and_rejects_wrong_kind_or_missing() {
+        let dir = temp_dir_for("bundle");
         let cli_path = dir.join("omniput.exe");
         let daemon_path = dir.join("omniput-daemon.exe");
-        fs::write(
-            &cli_path,
-            build_synthetic_pe(
-                IMAGE_SUBSYSTEM_WINDOWS_CUI,
-                false,
-                &build_test_marker(b'C', b"0.2.0"),
-            ),
+        let clip_path = dir.join("omniput-clipboard.exe");
+
+        let cli_bytes = build_synthetic_pe(
+            IMAGE_SUBSYSTEM_WINDOWS_CUI,
+            false,
+            &build_test_marker(b'C', b"0.2.0"),
+        );
+        let daemon_bytes = build_synthetic_pe(
+            IMAGE_SUBSYSTEM_WINDOWS_GUI,
+            false,
+            &build_test_marker(b'D', b"0.2.0"),
+        );
+        let clip_bytes = build_synthetic_pe(
+            IMAGE_SUBSYSTEM_WINDOWS_GUI,
+            false,
+            &build_test_marker(b'L', b"0.2.0"),
+        );
+
+        fs::write(&cli_path, &cli_bytes).unwrap();
+        fs::write(&daemon_path, &daemon_bytes).unwrap();
+        // Missing omniput-clipboard.exe in dir is rejected unless --no-clipboard
+        let err_missing = resolve_update_bundle(std::slice::from_ref(&dir), false).unwrap_err();
+        assert!(err_missing.contains("omniput-clipboard.exe"));
+
+        // With --no-clipboard, 2 binaries in dir or explicit args succeed
+        let b_noclip_dir = resolve_update_bundle(std::slice::from_ref(&dir), true).unwrap();
+        assert!(b_noclip_dir.clipboard.is_none());
+        let b_noclip_files =
+            resolve_update_bundle(&[daemon_path.clone(), cli_path.clone()], true).unwrap();
+        assert!(b_noclip_files.clipboard.is_none());
+
+        // Write omniput-clipboard.exe -> directory and 3-file modes both work in any order
+        fs::write(&clip_path, &clip_bytes).unwrap();
+        let b_dir = resolve_update_bundle(std::slice::from_ref(&dir), false).unwrap();
+        assert_eq!(b_dir.cli.path, cli_path);
+        assert_eq!(b_dir.daemon.path, daemon_path);
+        assert_eq!(b_dir.clipboard.as_ref().unwrap().path, clip_path);
+
+        let b_reordered = resolve_update_bundle(
+            &[clip_path.clone(), daemon_path.clone(), cli_path.clone()],
+            false,
         )
         .unwrap();
-        fs::write(
-            &daemon_path,
-            build_synthetic_pe(
-                IMAGE_SUBSYSTEM_WINDOWS_GUI,
-                false,
-                &build_test_marker(b'D', b"0.2.0"),
-            ),
-        )
-        .unwrap();
+        assert_eq!(b_reordered, b_dir);
 
-        let pair1 = resolve_update_pair(&[cli_path.clone(), daemon_path.clone()]).unwrap();
-        assert_eq!(pair1.cli.path, cli_path);
-        assert_eq!(pair1.daemon.path, daemon_path);
+        // Rejects wrong binary kind in dir (e.g. daemon bytes placed at omniput-clipboard.exe)
+        fs::write(&clip_path, &daemon_bytes).unwrap();
+        let err_wrong_kind = resolve_update_bundle(std::slice::from_ref(&dir), false).unwrap_err();
+        assert!(err_wrong_kind.contains("expected omniput-clipboard.exe"));
 
-        let pair2 = resolve_update_pair(&[daemon_path.clone(), cli_path.clone()]).unwrap();
-        assert_eq!(pair2.cli.path, cli_path);
-        assert_eq!(pair2.daemon.path, daemon_path);
-
-        assert!(resolve_update_pair(&[cli_path.clone(), cli_path.clone()]).is_err());
-        assert!(resolve_update_pair(std::slice::from_ref(&cli_path)).is_err());
+        // Rejects duplicate explicit kinds or missing count
+        assert!(
+            resolve_update_bundle(
+                &[cli_path.clone(), cli_path.clone(), daemon_path.clone()],
+                false
+            )
+            .is_err()
+        );
+        assert!(resolve_update_bundle(&[cli_path.clone(), daemon_path], false).is_err());
+        assert!(resolve_update_bundle(std::slice::from_ref(&dir.join("missing")), false).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
 
-    struct MockTaskCtrl {
-        events: Mutex<Vec<&'static str>>,
+    struct RecordingRunner {
+        calls: Mutex<Vec<Vec<String>>>,
     }
-    impl MockTaskCtrl {
+    impl RecordingRunner {
         fn new() -> Self {
             Self {
-                events: Mutex::new(Vec::new()),
+                calls: Mutex::new(Vec::new()),
             }
         }
-    }
-    impl ServiceTaskControl for MockTaskCtrl {
-        fn stop_task(&self) -> Result<(), String> {
-            self.events.lock().unwrap().push("stop");
-            Ok(())
+        fn calls(&self) -> Vec<Vec<String>> {
+            self.calls.lock().unwrap().clone()
         }
-        fn start_task(&self) -> Result<(), String> {
-            self.events.lock().unwrap().push("start");
-            Ok(())
+    }
+    impl CommandRunner for RecordingRunner {
+        fn run(&self, _program: &str, args: &[String]) -> std::io::Result<CommandOutput> {
+            self.calls.lock().unwrap().push(args.to_vec());
+            Ok(CommandOutput {
+                status_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
         }
     }
 
@@ -824,34 +1096,34 @@ mod tests {
         }
     }
 
-    struct CountingProbe {
-        succeed_on_attempt: usize,
+    struct ScriptedProbe {
         attempts: AtomicUsize,
+        daemon_ready_on: usize,
+        clipboard_ready_on: usize,
     }
-    impl IpcProbe for CountingProbe {
-        fn check_status(&self, _endpoint: &IpcEndpoint) -> Result<String, String> {
+    impl IpcProbe for ScriptedProbe {
+        fn check_status(&self, _endpoint: &IpcEndpoint) -> Result<IpcStatusReport, String> {
             let n = self.attempts.fetch_add(1, Ordering::Relaxed) + 1;
-            if n >= self.succeed_on_attempt {
-                Ok("answering (device=desktop)".to_string())
-            } else {
-                Err("starting".to_string())
+            if n < self.daemon_ready_on {
+                return Err("starting".to_string());
             }
+            let local_modules = if n >= self.clipboard_ready_on {
+                vec![RegisteredModuleSummary {
+                    name: "clipboard".to_string(),
+                    protocol_version: 1,
+                    config_error_count: 0,
+                }]
+            } else {
+                Vec::new()
+            };
+            Ok(IpcStatusReport {
+                summary: "answering (device=desktop)".to_string(),
+                local_modules,
+            })
         }
     }
 
-    #[test]
-    fn windows_update_swaps_atomically_and_cleans_old_after_ipc_answers() {
-        let root = temp_dir_for("upd-ok");
-        let install_dir = root.join("install");
-        let stage_dir = root.join("new");
-        fs::create_dir_all(&install_dir).unwrap();
-        fs::create_dir_all(&stage_dir).unwrap();
-
-        let old_cli = b"old-cli-bytes";
-        let old_daemon = b"old-daemon-bytes";
-        fs::write(install_dir.join("omniput.exe"), old_cli).unwrap();
-        fs::write(install_dir.join("omniput-daemon.exe"), old_daemon).unwrap();
-
+    fn write_three_new_binaries(stage_dir: &Path) -> UpdateBundle {
         let new_cli_bytes = build_synthetic_pe(
             IMAGE_SUBSYSTEM_WINDOWS_CUI,
             false,
@@ -862,20 +1134,40 @@ mod tests {
             false,
             &build_test_marker(b'D', b"0.2.0"),
         );
-        let new_cli_path = stage_dir.join("omniput.exe");
-        let new_daemon_path = stage_dir.join("omniput-daemon.exe");
-        fs::write(&new_cli_path, &new_cli_bytes).unwrap();
-        fs::write(&new_daemon_path, &new_daemon_bytes).unwrap();
+        let new_clip_bytes = build_synthetic_pe(
+            IMAGE_SUBSYSTEM_WINDOWS_GUI,
+            false,
+            &build_test_marker(b'L', b"0.2.0"),
+        );
+        fs::write(stage_dir.join("omniput.exe"), &new_cli_bytes).unwrap();
+        fs::write(stage_dir.join("omniput-daemon.exe"), &new_daemon_bytes).unwrap();
+        fs::write(stage_dir.join("omniput-clipboard.exe"), &new_clip_bytes).unwrap();
+        resolve_update_bundle(std::slice::from_ref(&stage_dir.to_path_buf()), false).unwrap()
+    }
 
-        let pair = resolve_update_pair(&[new_cli_path, new_daemon_path]).unwrap();
-        let ctrl = MockTaskCtrl::new();
-        let probe = CountingProbe {
-            succeed_on_attempt: 2,
+    #[test]
+    fn windows_update_swaps_all_three_and_cleans_old_after_daemon_and_clipboard_ready() {
+        let root = temp_dir_for("upd-ok");
+        let install_dir = root.join("install");
+        let stage_dir = root.join("new");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+
+        fs::write(install_dir.join("omniput.exe"), b"old-cli").unwrap();
+        fs::write(install_dir.join("omniput-daemon.exe"), b"old-daemon").unwrap();
+        fs::write(install_dir.join("omniput-clipboard.exe"), b"old-clip").unwrap();
+
+        let bundle = write_three_new_binaries(&stage_dir);
+        let runner = RecordingRunner::new();
+        let ctrl = SchtasksControl { runner: &runner };
+        let probe = ScriptedProbe {
             attempts: AtomicUsize::new(0),
+            daemon_ready_on: 1,
+            clipboard_ready_on: 2,
         };
         let mut out = Vec::new();
         perform_windows_update(
-            &pair,
+            &bundle,
             &WindowsUpdateEnv {
                 install_dir: &install_dir,
                 task_ctrl: &ctrl,
@@ -892,86 +1184,132 @@ mod tests {
 
         assert_eq!(
             fs::read(install_dir.join("omniput.exe")).unwrap(),
-            new_cli_bytes
+            fs::read(&bundle.cli.path).unwrap()
         );
         assert_eq!(
             fs::read(install_dir.join("omniput-daemon.exe")).unwrap(),
-            new_daemon_bytes
+            fs::read(&bundle.daemon.path).unwrap()
+        );
+        assert_eq!(
+            fs::read(install_dir.join("omniput-clipboard.exe")).unwrap(),
+            fs::read(&bundle.clipboard.as_ref().unwrap().path).unwrap()
         );
         assert!(!install_dir.join("omniput.exe.old").exists());
         assert!(!install_dir.join("omniput-daemon.exe.old").exists());
-        assert_eq!(*ctrl.events.lock().unwrap(), vec!["stop", "start"]);
+        assert!(!install_dir.join("omniput-clipboard.exe.old").exists());
+
+        let calls = runner.calls();
+        assert_eq!(
+            calls,
+            vec![
+                vec![
+                    "/Query".to_string(),
+                    "/TN".to_string(),
+                    "Omniput Clipboard".to_string()
+                ],
+                vec![
+                    "/End".to_string(),
+                    "/TN".to_string(),
+                    "Omniput Clipboard".to_string()
+                ],
+                vec![
+                    "/Query".to_string(),
+                    "/TN".to_string(),
+                    "Omniput".to_string()
+                ],
+                vec!["/End".to_string(), "/TN".to_string(), "Omniput".to_string()],
+                vec!["/Run".to_string(), "/TN".to_string(), "Omniput".to_string()],
+                vec![
+                    "/Run".to_string(),
+                    "/TN".to_string(),
+                    "Omniput Clipboard".to_string()
+                ],
+            ]
+        );
 
         let out_str = String::from_utf8(out).unwrap();
-        assert!(out_str.contains("Updated omniput (CLI 0.2.0, daemon 0.2.0)"));
+        assert!(out_str.contains("Updated omniput (CLI 0.2.0, daemon 0.2.0, clipboard 0.2.0)"));
+        assert!(out_str.contains("Clipboard module: registered (v1)"));
 
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn windows_update_rolls_back_to_old_and_restarts_when_ipc_times_out() {
-        let root = temp_dir_for("upd-rollback");
-        let install_dir = root.join("install");
-        let stage_dir = root.join("new");
-        fs::create_dir_all(&install_dir).unwrap();
-        fs::create_dir_all(&stage_dir).unwrap();
+    fn windows_update_rolls_back_all_three_when_ipc_or_clipboard_module_fails_health_check() {
+        for (tag, daemon_ready_on) in [("ipc-timeout", usize::MAX), ("clip-absent", 1)] {
+            let root = temp_dir_for(tag);
+            let install_dir = root.join("install");
+            let stage_dir = root.join("new");
+            fs::create_dir_all(&install_dir).unwrap();
+            fs::create_dir_all(&stage_dir).unwrap();
 
-        let old_cli = b"old-cli-bytes";
-        let old_daemon = b"old-daemon-bytes";
-        fs::write(install_dir.join("omniput.exe"), old_cli).unwrap();
-        fs::write(install_dir.join("omniput-daemon.exe"), old_daemon).unwrap();
+            let old_cli = b"old-cli-bytes";
+            let old_daemon = b"old-daemon-bytes";
+            let old_clip = b"old-clip-bytes";
+            fs::write(install_dir.join("omniput.exe"), old_cli).unwrap();
+            fs::write(install_dir.join("omniput-daemon.exe"), old_daemon).unwrap();
+            fs::write(install_dir.join("omniput-clipboard.exe"), old_clip).unwrap();
 
-        let new_cli_bytes = build_synthetic_pe(
-            IMAGE_SUBSYSTEM_WINDOWS_CUI,
-            false,
-            &build_test_marker(b'C', b"0.2.0"),
-        );
-        let new_daemon_bytes = build_synthetic_pe(
-            IMAGE_SUBSYSTEM_WINDOWS_GUI,
-            false,
-            &build_test_marker(b'D', b"0.2.0"),
-        );
-        let new_cli_path = stage_dir.join("omniput.exe");
-        let new_daemon_path = stage_dir.join("omniput-daemon.exe");
-        fs::write(&new_cli_path, &new_cli_bytes).unwrap();
-        fs::write(&new_daemon_path, &new_daemon_bytes).unwrap();
+            let bundle = write_three_new_binaries(&stage_dir);
+            let runner = RecordingRunner::new();
+            let ctrl = SchtasksControl { runner: &runner };
+            let probe = ScriptedProbe {
+                attempts: AtomicUsize::new(0),
+                daemon_ready_on,
+                clipboard_ready_on: usize::MAX,
+            };
+            let err = perform_windows_update(
+                &bundle,
+                &WindowsUpdateEnv {
+                    install_dir: &install_dir,
+                    task_ctrl: &ctrl,
+                    waiter: &OkWaiter,
+                    ipc_probe: &probe,
+                    endpoint: &IpcEndpoint::from_path(r"\\.\pipe\omniput-ipc-test"),
+                    exit_timeout: Duration::from_secs(1),
+                    ipc_timeout: Duration::from_millis(20),
+                    ipc_poll: Duration::from_millis(5),
+                },
+                &mut Vec::new(),
+            )
+            .unwrap_err();
 
-        let pair = resolve_update_pair(&[new_cli_path, new_daemon_path]).unwrap();
-        let ctrl = MockTaskCtrl::new();
-        let probe = CountingProbe {
-            succeed_on_attempt: usize::MAX,
-            attempts: AtomicUsize::new(0),
-        };
-        let err = perform_windows_update(
-            &pair,
-            &WindowsUpdateEnv {
-                install_dir: &install_dir,
-                task_ctrl: &ctrl,
-                waiter: &OkWaiter,
-                ipc_probe: &probe,
-                endpoint: &IpcEndpoint::from_path(r"\\.\pipe\omniput-ipc-test"),
-                exit_timeout: Duration::from_secs(1),
-                ipc_timeout: Duration::from_millis(20),
-                ipc_poll: Duration::from_millis(5),
-            },
-            &mut Vec::new(),
-        )
-        .unwrap_err();
+            assert!(err.contains("restored previous binaries"));
+            if daemon_ready_on == 1 {
+                assert!(err.contains("clipboard module did not register"));
+            }
+            assert_eq!(fs::read(install_dir.join("omniput.exe")).unwrap(), old_cli);
+            assert_eq!(
+                fs::read(install_dir.join("omniput-daemon.exe")).unwrap(),
+                old_daemon
+            );
+            assert_eq!(
+                fs::read(install_dir.join("omniput-clipboard.exe")).unwrap(),
+                old_clip
+            );
+            assert!(!install_dir.join("omniput.exe.old").exists());
+            assert!(!install_dir.join("omniput-daemon.exe.old").exists());
+            assert!(!install_dir.join("omniput-clipboard.exe.old").exists());
 
-        assert!(err.contains("restored previous binaries"));
-        assert_eq!(fs::read(install_dir.join("omniput.exe")).unwrap(), old_cli);
-        assert_eq!(
-            fs::read(install_dir.join("omniput-daemon.exe")).unwrap(),
-            old_daemon
-        );
-        assert!(!install_dir.join("omniput.exe.old").exists());
-        assert!(!install_dir.join("omniput-daemon.exe.old").exists());
-        assert_eq!(
-            *ctrl.events.lock().unwrap(),
-            vec!["stop", "start", "stop", "start"]
-        );
+            // Verify stop->start->stop->start sequence across both tasks
+            let calls = runner.calls();
+            let run_tasks: Vec<&str> = calls
+                .iter()
+                .filter(|c| c.first().map(String::as_str) == Some("/Run"))
+                .map(|c| c[2].as_str())
+                .collect();
+            assert_eq!(
+                run_tasks,
+                vec![
+                    "Omniput",
+                    "Omniput Clipboard",
+                    "Omniput",
+                    "Omniput Clipboard"
+                ]
+            );
 
-        let _ = fs::remove_dir_all(&root);
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 
     #[test]

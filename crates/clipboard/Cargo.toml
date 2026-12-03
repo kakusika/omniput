@@ -1,0 +1,26 @@
+[package]
+name              = "omniput-clipboard-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+image.workspace              = true
+omniput-module-sdk.workspace = true
+omniput-proto.workspace      = true
+prost.workspace              = true
+serde.workspace              = true
+thiserror.workspace          = true
+
+[build-dependencies]
+prost-build.workspace = true
+
+[dev-dependencies]
+omniput-backend.workspace = true
+omniput-config.workspace  = true
+omniput-core.workspace    = true
+omniput-ipc.workspace     = true
+omniput-net.workspace     = true

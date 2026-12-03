@@ -12,12 +12,13 @@ use omniput_proto::ipc_wire::ipc::{
     CheckModuleConfigsResponse, ClientMessage, DaemonResponse, ErrorCode, GetStatusRequest,
     GoHomeRequest, GoPeerRequest, IpcEvent, LayoutRelation, ListPeersRequest, ListPeersResponse,
     MeasurePointerRequest, MeasurePointerResponse, ModuleCancelBlobRequest, ModuleConfigError,
-    ModuleConfigSection, ModuleSendBlobChunkRequest, ModuleSendMessageRequest,
-    ModuleStartBlobRequest, ModuleStartBlobResponse, RegisterModuleRequest, RegisterModuleResponse,
-    RemovePeerRequest, ReplyModuleConfigValidationRequest, ReportModuleConfigErrorsRequest,
-    RespondPairingRequest, SetLayoutRequest, SetLayoutResponse, SetPointerSpeedRequest,
-    SetPointerSpeedResponse, StartPairingRequest, StartPairingResponse, StatusResponse,
-    client_message, daemon_message, daemon_response,
+    ModuleConfigSection, ModuleEmitNoticeRequest, ModuleNoticeSeverity, ModuleSendBlobChunkRequest,
+    ModuleSendMessageRequest, ModuleStartBlobRequest, ModuleStartBlobResponse,
+    RegisterModuleRequest, RegisterModuleResponse, RemovePeerRequest,
+    ReplyModuleConfigValidationRequest, ReportModuleConfigErrorsRequest, RespondPairingRequest,
+    SetLayoutRequest, SetLayoutResponse, SetPointerSpeedRequest, SetPointerSpeedResponse,
+    StartPairingRequest, StartPairingResponse, StatusResponse, client_message, daemon_message,
+    daemon_response,
 };
 
 use crate::endpoint::{AmbiguousTargetCandidate, IpcEndpoint, IpcError};
@@ -379,6 +380,26 @@ mod ops {
         match send(client_message::Kind::ModuleCancelBlob(
             ModuleCancelBlobRequest {
                 transfer_id,
+                reason: reason.into(),
+            },
+        ))? {
+            daemon_response::Result::Ok(_) => Ok(()),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    pub(super) fn module_emit_notice(
+        send: impl FnOnce(client_message::Kind) -> Result<daemon_response::Result, IpcError>,
+        event_kind: impl Into<String>,
+        severity: ModuleNoticeSeverity,
+        peer_fingerprint: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Result<(), IpcError> {
+        match send(client_message::Kind::ModuleEmitNotice(
+            ModuleEmitNoticeRequest {
+                event_kind: event_kind.into(),
+                severity: severity as i32,
+                peer_fingerprint: peer_fingerprint.into(),
                 reason: reason.into(),
             },
         ))? {
@@ -803,6 +824,23 @@ impl IpcClientWriter {
         reason: impl Into<String>,
     ) -> Result<(), IpcError> {
         ops::module_cancel_blob(|k| self.request(k), transfer_id, reason)
+    }
+
+    /// Emits a typed IPC-visible module notice to subscribers.
+    pub fn module_emit_notice(
+        &self,
+        event_kind: impl Into<String>,
+        severity: ModuleNoticeSeverity,
+        peer_fingerprint: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Result<(), IpcError> {
+        ops::module_emit_notice(
+            |k| self.request(k),
+            event_kind,
+            severity,
+            peer_fingerprint,
+            reason,
+        )
     }
 }
 

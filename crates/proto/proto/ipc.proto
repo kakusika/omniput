@@ -250,6 +250,20 @@ message ModuleCancelBlobRequest {
   string reason = 2;
 }
 
+enum ModuleNoticeSeverity {
+  MODULE_NOTICE_SEVERITY_UNSPECIFIED = 0;
+  MODULE_NOTICE_SEVERITY_INFO = 1;
+  MODULE_NOTICE_SEVERITY_WARNING = 2;
+  MODULE_NOTICE_SEVERITY_ERROR = 3;
+}
+
+message ModuleEmitNoticeRequest {
+  string event_kind = 1;
+  ModuleNoticeSeverity severity = 2;
+  string peer_fingerprint = 3;
+  string reason = 4;
+}
+
 message ClientMessage {
   uint64 request_id = 1;
   oneof kind {
@@ -273,6 +287,7 @@ message ClientMessage {
     ModuleStartBlobRequest module_start_blob = 19;
     ModuleSendBlobChunkRequest module_send_blob_chunk = 20;
     ModuleCancelBlobRequest module_cancel_blob = 21;
+    ModuleEmitNoticeRequest module_emit_notice = 22;
   }
 }
 
@@ -696,6 +711,15 @@ message ModuleBlobFinishedEvent {
   string reason = 7;
 }
 
+message ModuleNoticeEvent {
+  string module_name = 1;
+  string event_kind = 2;
+  ModuleNoticeSeverity severity = 3;
+  string peer_name = 4;
+  string peer_fingerprint = 5;
+  string reason = 6;
+}
+
 message IpcEvent {
   oneof kind {
     PairingRequestedEvent pairing_requested = 1;
@@ -718,6 +742,7 @@ message IpcEvent {
     ModuleBlobProgressEvent module_blob_progress = 18;
     ModuleBlobReceiveChunkEvent module_blob_receive_chunk = 19;
     ModuleBlobFinishedEvent module_blob_finished = 20;
+    ModuleNoticeEvent module_notice = 21;
   }
 }
 

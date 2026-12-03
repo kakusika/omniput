@@ -42,6 +42,7 @@
 //! awaiting upstream `tomet` support for `Value::Call` serde mapping and
 //! span-bearing data errors.
 
+pub mod logging;
 pub mod state;
 pub mod trust;
 pub mod user;

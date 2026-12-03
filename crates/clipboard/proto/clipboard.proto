@@ -1,0 +1,62 @@
+syntax = "proto3";
+
+package omniput.clipboard.v1;
+
+enum ClipboardFormat {
+  CLIPBOARD_FORMAT_UNSPECIFIED = 0;
+  CLIPBOARD_FORMAT_TEXT = 1;
+  CLIPBOARD_FORMAT_HTML = 2;
+  CLIPBOARD_FORMAT_IMAGE_PNG = 3;
+}
+
+enum FetchRefusalReason {
+  FETCH_REFUSAL_REASON_UNSPECIFIED = 0;
+  FETCH_REFUSAL_REASON_STALE_SEQ = 1;
+  FETCH_REFUSAL_REASON_GONE = 2;
+  FETCH_REFUSAL_REASON_TOO_LARGE = 3;
+}
+
+message FormatEntry {
+  ClipboardFormat format = 1;
+  uint64 size = 2;
+}
+
+message InlinePayload {
+  ClipboardFormat format = 1;
+  bytes data = 2;
+}
+
+message ClipboardOffer {
+  uint64 seq = 1;
+  repeated FormatEntry formats = 2;
+  bool secret = 3;
+  repeated InlinePayload inline_payloads = 4;
+}
+
+message ClipboardFetch {
+  uint64 seq = 1;
+  ClipboardFormat format = 2;
+}
+
+message ClipboardFetchResponse {
+  uint64 seq = 1;
+  ClipboardFormat format = 2;
+  oneof outcome {
+    bytes data = 3;
+    FetchRefusalReason refusal = 4;
+  }
+}
+
+message ClipboardClear {
+  uint64 seq = 1;
+}
+
+message ClipboardPacket {
+  uint32 version = 1;
+  oneof kind {
+    ClipboardOffer offer = 2;
+    ClipboardFetch fetch = 3;
+    ClipboardFetchResponse fetch_response = 4;
+    ClipboardClear clear = 5;
+  }
+}

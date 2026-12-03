@@ -1759,6 +1759,10 @@ impl ControlLoop {
                     let net_settings = pointer_env_to_net(&self.local_env);
                     let _ = self.net_node.send_pointer_settings(&peer, net_settings);
                 }
+                let local_mods = self.module_registry.net_module_infos();
+                if !local_mods.is_empty() && self.net_node.is_peer_connected(&peer) {
+                    let _ = self.net_node.send_module_presence(&peer, local_mods);
+                }
                 if self.managed_state.group.is_some()
                     && self.managed_state.is_active_member(&peer.to_hex())
                 {
@@ -2886,6 +2890,31 @@ impl ControlLoop {
                     },
                 ) {
                     Ok(()) => client.send_response(ok_resp(req_id)),
+                    Err(err) => {
+                        client.send_response(module_err_resp(req_id, err));
+                    }
+                }
+            }
+            client_message::Kind::ModuleEmitNotice(msg) => {
+                let trust_peers = self.net_node.trusted_peers();
+                match self.module_registry.build_notice_event(
+                    client.id(),
+                    &msg.event_kind,
+                    msg.severity,
+                    &msg.peer_fingerprint,
+                    &msg.reason,
+                    |fp| {
+                        trust_peers
+                            .iter()
+                            .find(|p| &p.fingerprint == fp)
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| fp.to_hex())
+                    },
+                ) {
+                    Ok(ev) => {
+                        client.send_response(ok_resp(req_id));
+                        self.broadcast_event(&ev);
+                    }
                     Err(err) => {
                         client.send_response(module_err_resp(req_id, err));
                     }

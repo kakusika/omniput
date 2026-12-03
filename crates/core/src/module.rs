@@ -21,10 +21,10 @@ use omniput_proto::ipc_wire::ipc::{
     self, CheckModuleConfigsResponse, ConfigValueSource, DaemonResponse, ErrorCode, ErrorResponse,
     IpcEvent, ModuleBlobFinishedEvent, ModuleBlobIncomingEvent, ModuleBlobOutcome,
     ModuleBlobProgressEvent, ModuleBlobReceiveChunkEvent, ModuleConfigError, ModuleConfigLayer,
-    ModuleConfigSection, ModuleConfigUpdatedEvent, ModuleInfo, ModulePeerInfo,
-    ModulePresenceChangedEvent, ModuleStartBlobResponse, ModuleStatusInfo,
-    ModuleValidateConfigEvent, ModuleValidationReport, RegisterModuleResponse, daemon_response,
-    ipc_event,
+    ModuleConfigSection, ModuleConfigUpdatedEvent, ModuleInfo, ModuleNoticeEvent,
+    ModuleNoticeSeverity, ModulePeerInfo, ModulePresenceChangedEvent, ModuleStartBlobResponse,
+    ModuleStatusInfo, ModuleValidateConfigEvent, ModuleValidationReport, RegisterModuleResponse,
+    daemon_response, ipc_event,
 };
 use omniput_proto::{
     IPC_BLOB_CHUNK_BYTES, MAX_BLOB_BYTES, MAX_MODULE_MESSAGE_BYTES, validate_module_name,
@@ -520,6 +520,54 @@ impl ModuleRegistry {
             send_validation_response(chk);
         }
         self.next_check_deadline()
+    }
+
+    /// Builds an IPC-visible [`ModuleNoticeEvent`] for a registered module.
+    pub(crate) fn build_notice_event(
+        &self,
+        client_id: u64,
+        event_kind: &str,
+        severity: i32,
+        peer_fingerprint: &str,
+        reason: &str,
+        peer_name_lookup: impl Fn(&Fingerprint) -> String,
+    ) -> Result<IpcEvent, ModuleOpError> {
+        let Some(module_name) = self.by_client_id.get(&client_id).cloned() else {
+            return Err(ModuleOpError::simple(
+                ErrorCode::ModuleNotRegistered,
+                "IPC client has not registered a module",
+            ));
+        };
+        let kind_trimmed = event_kind.trim();
+        if kind_trimmed.is_empty() || kind_trimmed.len() > 64 {
+            return Err(ModuleOpError::simple(
+                ErrorCode::Unspecified,
+                "module event_kind must be 1..=64 bytes",
+            ));
+        }
+        let reason_bounded: String = reason.chars().take(512).collect();
+        let (peer_name, norm_fp) = if peer_fingerprint.is_empty() {
+            (String::new(), String::new())
+        } else {
+            let fp = decode_peer_fp(peer_fingerprint)?;
+            (peer_name_lookup(&fp), fp.to_hex())
+        };
+        let sev = match ModuleNoticeSeverity::try_from(severity) {
+            Ok(ModuleNoticeSeverity::Info) => ModuleNoticeSeverity::Info,
+            Ok(ModuleNoticeSeverity::Warning) => ModuleNoticeSeverity::Warning,
+            Ok(ModuleNoticeSeverity::Error) => ModuleNoticeSeverity::Error,
+            _ => ModuleNoticeSeverity::Info,
+        };
+        Ok(IpcEvent {
+            kind: Some(ipc_event::Kind::ModuleNotice(ModuleNoticeEvent {
+                module_name,
+                event_kind: kind_trimmed.to_string(),
+                severity: sev as i32,
+                peer_name,
+                peer_fingerprint: norm_fp,
+                reason: reason_bounded,
+            })),
+        })
     }
 
     /// Relays a small reliable message from a registered module to a peer.

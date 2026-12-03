@@ -36,7 +36,7 @@ let
     ];
 
     # Both binaries share one dependency build.
-    cargoExtraArgs = "--locked -p omniput-cli -p omniput-daemon";
+    cargoExtraArgs = "--locked -p omniput-cli -p omniput-daemon -p omniput-clipboard";
   };
 
   meta = {

@@ -158,6 +158,22 @@ in
       description = "The package providing `omniput-daemon`, run by the user service.";
     };
 
+    clipboard = {
+      enable = mkOption {
+        type = types.bool;
+        default = cfg.enable;
+        defaultText = literalExpression "config.services.omniput.enable";
+        description = "Whether to run `omniput-clipboard` alongside `omniput-daemon`.";
+      };
+
+      package = mkOption {
+        type = types.package;
+        default = self.packages.${pkgs.stdenv.hostPlatform.system}.omniput-clipboard;
+        defaultText = literalExpression "omniput.packages.\${system}.omniput-clipboard";
+        description = "The package providing `omniput-clipboard`, run by the clipboard user service.";
+      };
+    };
+
     name = mkOption {
       type = types.nullOr types.str;
       default = null;
@@ -273,6 +289,23 @@ in
         RestartSec = 2;
       };
       Install.WantedBy = [ "graphical-session.target" ];
+    };
+
+    systemd.user.services.omniput-clipboard = mkIf cfg.clipboard.enable {
+      Unit = {
+        Description = "omniput clipboard sharing module";
+        PartOf = [ "omniput.service" ];
+        After = [ "omniput.service" ];
+        StartLimitIntervalSec = 120;
+        StartLimitBurst = 25;
+      };
+      Service = {
+        Type = "simple";
+        ExecStart = "${lib.getExe cfg.clipboard.package}";
+        Restart = "on-failure";
+        RestartSec = 2;
+      };
+      Install.WantedBy = [ "omniput.service" ];
     };
   };
 }

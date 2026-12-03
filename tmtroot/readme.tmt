@@ -29,23 +29,26 @@ Early workspace: shared protocol (`omniput.input.v1`, `omniput.net.v1`, `omniput
 - (`crates/ipc`) Local IPC (`omniput.ipc.v1`) framing, server, and client over user-restricted Unix domain sockets and current-user-DACL Windows named pipes.
 - (`crates/module-sdk`) Client SDK for external OS-managed modules: capped-backoff startup wait and auto-reconnect across core restarts, unique per-name registration, declarative config section delivery and validation error reporting, peer/module presence tracking, focus-change events (`from`, `to`, `reason`), small ordered messages, and chunked SACK-windowed blobs with strict input priority.
 - (`crates/core`) Core daemon library wiring capture/emit threads, pre-stage Guard (mouse left+right 2 s hold and configurable rapid key presses, default `Esc` x3 within 600 ms), focus/layout state machine, group trust and state sync, named module channels/presence relay, and hosting the local IPC server (`omniput-ipc`).
+- (`crates/clipboard`) OS-independent clipboard module core: versioned protobuf wire protocol (`omniput.clipboard.v1`), sync state machine, PNG normalization (`image` with decoded limit), secret propagation, `clipboard` config validation, `ClipboardBackend` trait, and `FakeClipboardBackend`.
 - (`apps/cli`) CLI binary `omniput` (`service`, `update`, `status`, `peers`, `pair`, `go`, `home`, `layout`, `remove`, `pointer measure`, `pointer speed`, `config check`).
 - (`apps/daemon`) Core daemon binary `omniput-daemon` (launched directly or via `omniput service`, taking `--name`, `--ipc`, `--base-config`, `--config`, `--state`, `--trust-store`, `--listen`, `--no-mdns`, `--max-grab`).
+- (`apps/clipboard`) Clipboard module binary `omniput-clipboard` (Linux Wayland `ext-data-control-v1` / `zwlr-data-control-unstable-v1` and Windows message-only delayed-rendering backends).
 - (`tmtroot`) Documentation sources exported to Markdown via `just docs`.
 
 ==[ Autostart, Service & Updating ]
 
 - **Windows (`omniput service`)**:
-  - Put `omniput.exe` and `omniput-daemon.exe` in the same folder and run `omniput service install [--name <NAME> ...]`. This prompts UAC once, copies both binaries into the admin-only install directory `C:\Program Files\omniput\` (preventing unprivileged file replacement of an elevated auto-started binary), registers Task Scheduler task `Omniput` (logon trigger for the current user, highest privileges, interactive session only, no execution time limit, runs on battery, restarts on failure every 1 minute up to 3 times, single instance), and starts it.
-  - `omniput service uninstall` removes the Task Scheduler task and installed binaries (prompts UAC).
-  - `omniput service start|stop|restart|status` manage the Task Scheduler task without UAC (`status` also checks whether `omniput-daemon` answers on IPC).
-  - Daemon options (`--name`, `--config`, `--ipc`, etc.) chosen at `install` time are recorded in the Task Scheduler action. To change them, rerun `omniput service install [options...]`.
-  - **Windows logging**: `omniput-daemon.exe` is built with the Windows subsystem (no console window) and writes size-rotated logs to `%LOCALAPPDATA%\omniput\logs\omniput-daemon.log` (keeping rotated `.1`–`.3` files), while also writing to `stderr` when one is attached during developer runs.
-- **Windows updates (`omniput update <omniput.exe> <omniput-daemon.exe>`)**:
-  - Validates that both supplied files are Windows PE executables carrying omniput's build-time embedded binary marker (`OMNIPUT_BIN_V1` + kind + FNV-1a checksum) and matching PE subsystem (`CUI` for `omniput.exe`, `GUI` for `omniput-daemon.exe`), rejecting any other files before elevating.
-  - Prompts UAC once (until signed releases are added), stops the scheduled task, waits for `omniput-daemon.exe` to exit, replaces both files atomically per file in `C:\Program Files\omniput\` while keeping `.old` backups, starts the task, and removes `.old` once the new daemon answers on IPC — or restores `.old` and restarts the previous daemon if IPC does not answer within the timeout.
+  - Put `omniput.exe`, `omniput-daemon.exe`, and `omniput-clipboard.exe` in the same folder and run `omniput service install [--name <NAME> ...] [--no-clipboard]`. This prompts UAC once, copies the binaries into the admin-only install directory `C:\Program Files\omniput\` (preventing unprivileged file replacement of an elevated auto-started binary), registers Task Scheduler task `Omniput` (logon trigger for the current user, highest privileges `HighestAvailable`, interactive session only, no execution time limit, runs on battery, restarts on failure every 1 minute up to 3 times, single instance) and — unless `--no-clipboard` is passed — a second Task Scheduler task `Omniput Clipboard` (logon trigger for the current user, normal privileges `LeastPrivilege`, interactive session only, no execution time limit, runs on battery, restarts on failure every 1 minute up to 3 times, single instance), and starts both.
+  - `omniput service uninstall` stops and removes both Task Scheduler tasks and the installed binaries (prompts UAC).
+  - `omniput service start|stop|restart|status` manage both Task Scheduler tasks without UAC (`status` also checks whether `omniput-daemon` answers on IPC and whether the `clipboard` module is registered with core).
+  - Daemon options (`--name`, `--config`, `--ipc`, etc.) chosen at `install` time are recorded in the Task Scheduler actions. To change them, rerun `omniput service install [options...]`.
+  - **Windows logging**: Both `omniput-daemon.exe` and `omniput-clipboard.exe` are built with the Windows subsystem (no console window) and write size-rotated logs to `%LOCALAPPDATA%\omniput\logs\omniput-daemon.log` and `%LOCALAPPDATA%\omniput\logs\omniput-clipboard.log` (keeping rotated `.1`–`.3` files), while also writing to `stderr` when one is attached during developer runs. Clipboard contents are never logged.
+- **Windows updates (`omniput update [--no-clipboard] <DIR|FILE...>`)**:
+  - Accepts either a single directory containing `omniput.exe`, `omniput-daemon.exe`, and `omniput-clipboard.exe`, or explicit file paths in any order (3 files normally, or 2 files with `--no-clipboard`).
+  - Validates that every supplied file is a Windows PE executable carrying omniput's build-time embedded binary marker (`OMNIPUT_BIN_V1` + kind + FNV-1a checksum) and matching PE subsystem (`CUI` for `omniput.exe`, `GUI` for `omniput-daemon.exe` and `omniput-clipboard.exe`), rejecting any other files before elevating.
+  - Prompts UAC once (until signed releases are added), stops both scheduled tasks, waits for `omniput-daemon.exe` and `omniput-clipboard.exe` to exit, replaces all binaries atomically per file in `C:\Program Files\omniput\` while keeping `.old` backups, starts both tasks, and removes `.old` once the new daemon answers on IPC and the `clipboard` module is registered with core — or stops both tasks, restores all `.old` binaries, and restarts the previous tasks if either health check fails.
 - **Linux (`omniput service` & `omniput update`)**:
-  - `omniput service install [--name <NAME> ...]` writes `$XDG_CONFIG_HOME/systemd/user/omniput.service` (fallback `~/.config/systemd/user/omniput.service`) with `ExecStart` pointing to the `omniput-daemon` binary next to `omniput`, `PartOf=graphical-session.target`, `After=graphical-session.target`, `WantedBy=graphical-session.target`, and `Restart=on-failure`, then runs `systemctl --user daemon-reload` and `systemctl --user enable --now omniput.service` (restarting on reinstall so updated options take effect). To change recorded daemon options, rerun `omniput service install [options...]`.
+  - `omniput service install [--name <NAME> ...] [--no-clipboard]` writes `$XDG_CONFIG_HOME/systemd/user/omniput.service` (fallback `~/.config/systemd/user/omniput.service`) with `ExecStart` pointing to the `omniput-daemon` binary next to `omniput`, `PartOf=graphical-session.target`, `After=graphical-session.target`, `WantedBy=graphical-session.target`, and `Restart=on-failure`, and unless `--no-clipboard` is passed also writes and enables `omniput-clipboard.service` (`ExecStart` pointing to `omniput-clipboard` next to `omniput`, `PartOf=omniput.service`, `After=omniput.service`, `WantedBy=omniput.service`, `Restart=on-failure`), then runs `systemctl --user daemon-reload` and `systemctl --user enable --now`. To change recorded options, rerun `omniput service install [options...]`.
   - **Wayland / Hyprland environment import**: `systemd --user` does not automatically inherit `WAYLAND_DISPLAY` unless your compositor exports it. Add the following to `hyprland.conf` (before or alongside starting `graphical-session.target`):
 
 ```conf
@@ -53,7 +56,7 @@ Early workspace: shared protocol (`omniput.input.v1`, `omniput.net.v1`, `omniput
 ```
 
   - If the Wayland environment is missing, `omniput-daemon` exits immediately with a clear error rather than hanging.
-  - `omniput service uninstall|start|stop|restart|status` map to `systemctl --user` (`status` also checks IPC), and `omniput-daemon` logs to `stderr` (view with `journalctl --user -u omniput.service`).
+  - `omniput service uninstall|start|stop|restart|status` map to `systemctl --user` (covering `omniput-clipboard.service` when installed; `status` also checks IPC), and `omniput-daemon` / `omniput-clipboard` log to `stderr` (view with `journalctl --user -u omniput.service -u omniput-clipboard.service`).
   - `omniput update` prints package-manager / local-build upgrade guidance and how to restart the user service; it does not replace files on Linux.
 
 ==[ NixOS / home-manager ]
@@ -79,9 +82,40 @@ Import `inputs.omniput.nixosModules.default` in your NixOS configuration (instal
 ``   name = "hyprland";
 ``   settings.pointer.speed.windows = 1.4;
 ``   # Optional generic configuration sections forwarded to external modules:
-``   settings.modules.clipboard.max_bytes = 33554432;
+``   settings.modules.clipboard = {
+``     enabled = true;
+``     max_bytes = 33554432;
+``     inline_max_bytes = 65536;
+``     send_secrets = true;
+``   };
+``   # `omniput-clipboard` service is enabled by default when `services.omniput.enable = true`:
+``   # clipboard.enable = false;
 `` };
 ```
+
+==[ Clipboard Sharing (`omniput-clipboard`) ]
+
+`omniput-clipboard` is an external module (name `clipboard`, protocol v1) that shares the regular clipboard bidirectionally across paired PCs without touching `omniput-core`'s input hot path:
+
+- **Focus-driven offers & lazy large fetches**: When keyboard/mouse focus moves from this PC to a peer running `clipboard` and the local clipboard changed since the last offer to that peer, `omniput-clipboard` sends an `Offer`. Payloads at or below `inline_max_bytes` (default `64 KiB`) travel with the `Offer`; larger payloads are fetched lazily via core's rate-capped blob channel only when an application on the receiving PC actually pastes. On failure or timeout, the paste closes empty and an IPC-visible notice explains why.
+- **Supported formats**: Plain UTF-8 text (standard text MIME aliases on Linux; `CF_UNICODETEXT` on Windows), HTML (`text/html` fragment, converted to/from Windows `HTML Format` / `CF_HTML`), and images normalized to PNG (on Windows, reading `PNG` or `CF_DIBV5`/`CF_DIB` and offering both `PNG` and `CF_DIB` with decoded memory bounded to `max_bytes`).
+- **Secrets & confidentiality**: Items marked secret on Linux (`x-kde-passwordManagerHint = secret`) or Windows (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory` = 0, `CanUploadToCloudClipboard` = 0) are offered with the secret flag (unless `send_secrets: false`), re-marked on the receiver with the platform's secret markers, and cleared on the receiver only if it still holds that offer when cleared or replaced on the source. Clipboard contents are never logged or written to disk, and self-placed selections never echo back.
+- **Backends**:
+  - Linux: Uses Wayland `ext-data-control-v1` when available, falling back to `zwlr-data-control-unstable-v1`, on a dedicated non-blocking Wayland thread.
+  - Windows: Uses a hidden message-only window (`HWND_MESSAGE`) with `AddClipboardFormatListener` (`WM_CLIPBOARDUPDATE`), `GetClipboardOwner()` + private marker echo detection, and delayed rendering (`WM_RENDERFORMAT` bounded to `5 s` / `4.5 s` fetch deadline, `WM_RENDERALLFORMATS` on shutdown).
+- **Configuration (`config.ctmt`)**:
+
+```ctmt
+`` clipboard: (
+``   enabled: true           # set false to pause offering/serving while keeping registered
+``   max_bytes: 33554432     # 32 MiB default (must not exceed core's 64 MiB blob limit)
+``   inline_max_bytes: 65536 # 64 KiB default (must be <= max_bytes)
+``   send_secrets: true      # set false to never offer secret items
+`` )
+```
+
+- **Install**: On Windows, `omniput service install` installs `omniput-clipboard.exe` and registers the normal-privilege `Omniput Clipboard` logon task alongside `Omniput` (pass `--no-clipboard` to omit it). On Linux, `omniput service install` installs and enables `omniput-clipboard.service` alongside `omniput.service` (pass `--no-clipboard` to omit it); in home-manager, `services.omniput.clipboard.enable` defaults to `true` when `services.omniput.enable = true` (package configurable via `services.omniput.clipboard.package`).
+- **What is not shared**: Linux `PRIMARY` selection (select-to-copy / middle-click paste), file copies (`text/uri-list` / `CF_HDROP`), and application-private clipboard formats are not shared.
 
 ==[ External Modules & Config Sections ]
 

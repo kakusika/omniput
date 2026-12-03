@@ -37,12 +37,12 @@ use std::time::Duration;
 
 pub use cotomet;
 use omniput_config::{is_core_config_key, parse_module_section_value};
-use omniput_ipc::{IpcClient, IpcClientWriter, IpcError, IpcEventReceiver};
-pub use omniput_ipc::{IpcEndpoint, default_ipc_endpoint};
+use omniput_ipc::{IpcClient, IpcClientWriter, IpcEventReceiver};
+pub use omniput_ipc::{IpcEndpoint, IpcError, default_ipc_endpoint};
 use omniput_proto::ipc_wire::ipc::{
     self, ConfigValueSource, FocusKind, ModuleBlobOutcome as ProtoBlobOutcome,
     ModuleConfigError as ProtoConfigError, ModuleConfigSection as ProtoConfigSection,
-    RegisterModuleResponse, ipc_event,
+    ModuleNoticeSeverity as ProtoNoticeSeverity, RegisterModuleResponse, ipc_event,
 };
 pub use omniput_proto::{
     IPC_BLOB_CHUNK_BYTES, MAX_BLOB_BYTES, MAX_MODULE_MESSAGE_BYTES, ModuleNameError,
@@ -295,6 +295,14 @@ pub enum FocusChangeReason {
     TargetLocked,
     RemoteEnter,
     RemoteLeave,
+}
+
+/// Severity level for a module-emitted IPC-visible notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleNoticeSeverity {
+    Info,
+    Warning,
+    Error,
 }
 
 /// Terminal outcome of an inbound or outbound blob transfer.
@@ -686,6 +694,25 @@ impl ModuleHandle {
             .map_err(ModuleError::from)
     }
 
+    /// Emits a typed IPC-visible notice to subscribers (for example CLI/GUI).
+    pub fn emit_notice(
+        &self,
+        event_kind: &str,
+        severity: ModuleNoticeSeverity,
+        peer_fingerprint: &str,
+        reason: &str,
+    ) -> Result<(), ModuleError> {
+        let writer = self.active_writer()?;
+        let proto_sev = match severity {
+            ModuleNoticeSeverity::Info => ProtoNoticeSeverity::Info,
+            ModuleNoticeSeverity::Warning => ProtoNoticeSeverity::Warning,
+            ModuleNoticeSeverity::Error => ProtoNoticeSeverity::Error,
+        };
+        writer
+            .module_emit_notice(event_kind, proto_sev, peer_fingerprint, reason)
+            .map_err(ModuleError::from)
+    }
+
     /// Reports configuration validation errors for the currently active config
     /// generation back to core (`omniput status`).
     pub fn report_config_errors(
@@ -915,6 +942,18 @@ impl ModuleClient {
     /// Cancels an active inbound or outbound blob transfer.
     pub fn cancel_blob(&self, transfer_id: u64, reason: &str) -> Result<(), ModuleError> {
         self.handle.cancel_blob(transfer_id, reason)
+    }
+
+    /// Emits a typed IPC-visible notice to subscribers (for example CLI/GUI).
+    pub fn emit_notice(
+        &self,
+        event_kind: &str,
+        severity: ModuleNoticeSeverity,
+        peer_fingerprint: &str,
+        reason: &str,
+    ) -> Result<(), ModuleError> {
+        self.handle
+            .emit_notice(event_kind, severity, peer_fingerprint, reason)
     }
 
     /// Reports configuration validation errors for the currently active config

@@ -11,8 +11,10 @@ members = [
   "crates/ipc",
   "crates/module-sdk",
   "crates/core",
+  "crates/clipboard",
   "apps/cli",
   "apps/daemon",
+  "apps/clipboard",
 ]
 
 [workspace.package]
@@ -24,17 +26,19 @@ license = "GPL-3.0-or-later"
 unsafe_code = "forbid"
 
 [workspace.dependencies]
-omniput-backend      = { path = "crates/backend" }
-omniput-config       = { path = "crates/config" }
-omniput-core         = { path = "crates/core" }
-omniput-ipc          = { path = "crates/ipc" }
-omniput-module-sdk   = { path = "crates/module-sdk" }
-omniput-net          = { path = "crates/net" }
-omniput-proto        = { path = "crates/proto" }
-omniput-remap-engine = { path = "crates/remap-engine" }
-
+omniput-backend        = { path = "crates/backend" }
+omniput-clipboard-core = { path = "crates/clipboard" }
+omniput-config         = { path = "crates/config" }
+omniput-core           = { path = "crates/core" }
+omniput-ipc            = { path = "crates/ipc" }
+omniput-module-sdk     = { path = "crates/module-sdk" }
+omniput-net            = { path = "crates/net" }
+omniput-proto          = { path = "crates/proto" }
+omniput-remap-engine   = { path = "crates/remap-engine" }
+# --- Crates.io ---
 clap        = { version = "4.6", features = ["derive"] }
 cotomet     = { git = "https://github.com/tomet-lang/tomet.git", package = "cotomet" }
+image       = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "pnm", "tga"] }
 prost       = "0.14"
 prost-build = "0.14"
 serde       = { version = "1.0", features = ["derive"] }
