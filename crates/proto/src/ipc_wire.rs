@@ -219,5 +219,44 @@ mod tests {
         };
         encode_daemon_message_into(&cfg_err, &mut buf).unwrap();
         assert_eq!(decode_daemon_message(&buf).unwrap(), cfg_err);
+
+        let reg_req = ipc::ClientMessage {
+            request_id: 201,
+            kind: Some(ipc::client_message::Kind::RegisterModule(
+                ipc::RegisterModuleRequest {
+                    name: "clipboard".into(),
+                    protocol_version: 1,
+                    max_blob_bytes: 32 * 1024 * 1024,
+                },
+            )),
+        };
+        encode_client_message_into(&reg_req, &mut buf).unwrap();
+        assert_eq!(decode_client_message(&buf).unwrap(), reg_req);
+
+        let focus_ev = ipc::DaemonMessage {
+            kind: Some(ipc::daemon_message::Kind::Event(ipc::IpcEvent {
+                kind: Some(ipc::ipc_event::Kind::FocusChanged(ipc::FocusChangedEvent {
+                    focus: Some(ipc::FocusState {
+                        kind: ipc::FocusKind::Remote as i32,
+                        peer_name: "desktop".into(),
+                        peer_fingerprint: "bb".repeat(16),
+                    }),
+                    from: Some(ipc::FocusEndpoint {
+                        name: "laptop".into(),
+                        fingerprint: "aa".repeat(16),
+                        is_local: true,
+                    }),
+                    to: Some(ipc::FocusEndpoint {
+                        name: "desktop".into(),
+                        fingerprint: "bb".repeat(16),
+                        is_local: false,
+                    }),
+                    reason: ipc::FocusChangeReason::EdgeCrossing as i32,
+                    detail: String::new(),
+                })),
+            })),
+        };
+        encode_daemon_message_into(&focus_ev, &mut buf).unwrap();
+        assert_eq!(decode_daemon_message(&buf).unwrap(), focus_ev);
     }
 }

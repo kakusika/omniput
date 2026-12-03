@@ -58,6 +58,49 @@ message PeerStatus {
   double pointer_speed_factor = 13;
   ConfigValueSource pointer_speed_source = 14;
   string pointer_speed_source_file = 15;
+  repeated ModuleInfo modules = 16;
+}
+
+message ModuleInfo {
+  string name = 1;
+  uint32 protocol_version = 2;
+}
+
+message ModuleConfigLayer {
+  ConfigValueSource source = 1;
+  string file_path = 2;
+  string ctmt = 3;
+}
+
+message ModuleConfigSection {
+  string module_name = 1;
+  bool present = 2;
+  string merged_ctmt = 3;
+  repeated ModuleConfigLayer layers = 4;
+}
+
+message ModuleConfigError {
+  string file_path = 1;
+  string key_path = 2;
+  string message = 3;
+}
+
+message ModuleStatusInfo {
+  string name = 1;
+  uint32 protocol_version = 2;
+  repeated ModuleConfigError config_errors = 3;
+}
+
+message ModulePeerInfo {
+  string name = 1;
+  string fingerprint = 2;
+  bool connected = 3;
+  repeated ModuleInfo modules = 4;
+}
+
+message ModuleValidationReport {
+  string module_name = 1;
+  repeated ModuleConfigError errors = 2;
 }
 
 message ScreenOutputInfo {
@@ -166,6 +209,47 @@ message SetPointerSpeedRequest {
   bool save = 4;
 }
 
+message RegisterModuleRequest {
+  string name = 1;
+  uint32 protocol_version = 2;
+  uint64 max_blob_bytes = 3;
+}
+
+message ReportModuleConfigErrorsRequest {
+  uint64 generation = 1;
+  repeated ModuleConfigError errors = 2;
+}
+
+message ReplyModuleConfigValidationRequest {
+  uint64 validation_id = 1;
+  repeated ModuleConfigError errors = 2;
+}
+
+message CheckModuleConfigsRequest {
+  repeated ModuleConfigSection sections = 1;
+}
+
+message ModuleSendMessageRequest {
+  string peer_fingerprint = 1;
+  bytes payload = 2;
+}
+
+message ModuleStartBlobRequest {
+  string peer_fingerprint = 1;
+  uint64 total_bytes = 2;
+}
+
+message ModuleSendBlobChunkRequest {
+  uint64 transfer_id = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+}
+
+message ModuleCancelBlobRequest {
+  uint64 transfer_id = 1;
+  string reason = 2;
+}
+
 message ClientMessage {
   uint64 request_id = 1;
   oneof kind {
@@ -181,6 +265,14 @@ message ClientMessage {
     SubscribeRequest subscribe = 11;
     MeasurePointerRequest measure_pointer = 12;
     SetPointerSpeedRequest set_pointer_speed = 13;
+    RegisterModuleRequest register_module = 14;
+    ReportModuleConfigErrorsRequest report_module_config_errors = 15;
+    ReplyModuleConfigValidationRequest reply_module_config_validation = 16;
+    CheckModuleConfigsRequest check_module_configs = 17;
+    ModuleSendMessageRequest module_send_message = 18;
+    ModuleStartBlobRequest module_start_blob = 19;
+    ModuleSendBlobChunkRequest module_send_blob_chunk = 20;
+    ModuleCancelBlobRequest module_cancel_blob = 21;
   }
 }
 
@@ -191,6 +283,15 @@ enum ErrorCode {
   ERROR_CODE_CONFIG_PATH_UNAVAILABLE = 3;
   ERROR_CODE_CONFIG_INVALID = 4;
   ERROR_CODE_CONFIG_WRITE_FAILED = 5;
+  ERROR_CODE_MODULE_INVALID_NAME = 6;
+  ERROR_CODE_MODULE_ALREADY_REGISTERED = 7;
+  ERROR_CODE_MODULE_NOT_REGISTERED = 8;
+  ERROR_CODE_MODULE_PEER_OFFLINE = 9;
+  ERROR_CODE_MODULE_PEER_ABSENT = 10;
+  ERROR_CODE_MODULE_QUEUE_FULL = 11;
+  ERROR_CODE_MODULE_PAYLOAD_TOO_LARGE = 12;
+  ERROR_CODE_MODULE_TRANSFER_NOT_FOUND = 13;
+  ERROR_CODE_MODULE_BUSY = 14;
 }
 
 message TargetCandidate {
@@ -258,6 +359,7 @@ message ConfigStatusInfo {
   repeated string restart_required = 5;
   repeated ConfigLayerInfo base_layers = 6;
   repeated EffectiveConfigEntry effective_values = 7;
+  repeated string unclaimed_modules = 8;
 }
 
 message StatusResponse {
@@ -275,6 +377,7 @@ message StatusResponse {
   PointerSettingsInfo local_pointer_settings = 12;
   repeated DuplicateNameWarning duplicate_warnings = 13;
   ConfigStatusInfo config = 14;
+  repeated ModuleStatusInfo local_modules = 15;
 }
 
 enum AccelVerdict {
@@ -350,6 +453,24 @@ message SetPointerSpeedResponse {
   string source_file = 9;
 }
 
+message RegisterModuleResponse {
+  string local_name = 1;
+  string local_fingerprint = 2;
+  FocusState focus = 3;
+  repeated ModulePeerInfo peers = 4;
+  uint64 config_generation = 5;
+  ModuleConfigSection config = 6;
+}
+
+message CheckModuleConfigsResponse {
+  repeated ModuleValidationReport reports = 1;
+  repeated string unclaimed_sections = 2;
+}
+
+message ModuleStartBlobResponse {
+  uint64 transfer_id = 1;
+}
+
 message DaemonResponse {
   uint64 request_id = 1;
   oneof result {
@@ -363,6 +484,9 @@ message DaemonResponse {
     SubscribeResponse subscribe = 9;
     MeasurePointerResponse measure_pointer = 10;
     SetPointerSpeedResponse set_pointer_speed = 11;
+    RegisterModuleResponse register_module = 12;
+    CheckModuleConfigsResponse check_module_configs = 13;
+    ModuleStartBlobResponse module_start_blob = 14;
   }
 }
 
@@ -395,8 +519,39 @@ message PairingFailedEvent {
   string reason = 4;
 }
 
+enum FocusChangeReason {
+  FOCUS_CHANGE_REASON_UNSPECIFIED = 0;
+  FOCUS_CHANGE_REASON_EDGE_CROSSING = 1;
+  FOCUS_CHANGE_REASON_HOTKEY = 2;
+  FOCUS_CHANGE_REASON_CLI_OR_IPC = 3;
+  FOCUS_CHANGE_REASON_EMERGENCY_MOUSE = 4;
+  FOCUS_CHANGE_REASON_EMERGENCY_KEYBOARD = 5;
+  FOCUS_CHANGE_REASON_PEER_TIMEOUT = 6;
+  FOCUS_CHANGE_REASON_TARGET_HIGHER_INTEGRITY = 7;
+  FOCUS_CHANGE_REASON_TARGET_EMIT_FAILED = 8;
+  FOCUS_CHANGE_REASON_TARGET_LOCAL_TAKEOVER = 9;
+  FOCUS_CHANGE_REASON_TARGET_SHUTDOWN = 10;
+  FOCUS_CHANGE_REASON_TARGET_DISCONNECTED = 11;
+  FOCUS_CHANGE_REASON_CAPTURE_FAILED = 12;
+  FOCUS_CHANGE_REASON_MAX_GRAB = 13;
+  FOCUS_CHANGE_REASON_DAEMON_SHUTDOWN = 14;
+  FOCUS_CHANGE_REASON_TARGET_LOCKED = 15;
+  FOCUS_CHANGE_REASON_REMOTE_ENTER = 16;
+  FOCUS_CHANGE_REASON_REMOTE_LEAVE = 17;
+}
+
+message FocusEndpoint {
+  string name = 1;
+  string fingerprint = 2;
+  bool is_local = 3;
+}
+
 message FocusChangedEvent {
   FocusState focus = 1;
+  FocusEndpoint from = 2;
+  FocusEndpoint to = 3;
+  FocusChangeReason reason = 4;
+  string detail = 5;
 }
 
 message PeerChangedEvent {
@@ -470,6 +625,77 @@ message ConfigReloadFailedEvent {
   string message = 5;
 }
 
+message ModuleConfigUpdatedEvent {
+  uint64 generation = 1;
+  ModuleConfigSection config = 2;
+}
+
+message ModuleValidateConfigEvent {
+  uint64 validation_id = 1;
+  ModuleConfigSection config = 2;
+}
+
+message ModulePresenceChangedEvent {
+  string peer_name = 1;
+  string peer_fingerprint = 2;
+  bool connected = 3;
+  repeated ModuleInfo modules = 4;
+}
+
+message ModuleMessageReceivedEvent {
+  string module_name = 1;
+  string peer_name = 2;
+  string peer_fingerprint = 3;
+  bytes payload = 4;
+}
+
+message ModuleBlobIncomingEvent {
+  uint64 transfer_id = 1;
+  string module_name = 2;
+  string peer_name = 3;
+  string peer_fingerprint = 4;
+  uint64 total_bytes = 5;
+}
+
+message ModuleBlobProgressEvent {
+  uint64 transfer_id = 1;
+  string module_name = 2;
+  string peer_fingerprint = 3;
+  bool is_outbound = 4;
+  uint64 bytes_transferred = 5;
+  uint64 total_bytes = 6;
+}
+
+message ModuleBlobReceiveChunkEvent {
+  uint64 transfer_id = 1;
+  string module_name = 2;
+  uint64 offset = 3;
+  bytes data = 4;
+}
+
+enum ModuleBlobOutcome {
+  MODULE_BLOB_OUTCOME_UNSPECIFIED = 0;
+  MODULE_BLOB_OUTCOME_COMPLETED = 1;
+  MODULE_BLOB_OUTCOME_CANCELLED_LOCAL = 2;
+  MODULE_BLOB_OUTCOME_CANCELLED_BY_PEER = 3;
+  MODULE_BLOB_OUTCOME_PEER_OFFLINE = 4;
+  MODULE_BLOB_OUTCOME_PEER_MODULE_ABSENT = 5;
+  MODULE_BLOB_OUTCOME_TIMED_OUT = 6;
+  MODULE_BLOB_OUTCOME_TOO_LARGE = 7;
+  MODULE_BLOB_OUTCOME_REJECTED = 8;
+  MODULE_BLOB_OUTCOME_PROTOCOL_ERROR = 9;
+}
+
+message ModuleBlobFinishedEvent {
+  uint64 transfer_id = 1;
+  string module_name = 2;
+  string peer_name = 3;
+  string peer_fingerprint = 4;
+  bool is_outbound = 5;
+  ModuleBlobOutcome outcome = 6;
+  string reason = 7;
+}
+
 message IpcEvent {
   oneof kind {
     PairingRequestedEvent pairing_requested = 1;
@@ -484,6 +710,14 @@ message IpcEvent {
     FocusReturnedEvent focus_returned = 10;
     ConfigReloadedEvent config_reloaded = 11;
     ConfigReloadFailedEvent config_reload_failed = 12;
+    ModuleConfigUpdatedEvent module_config_updated = 13;
+    ModuleValidateConfigEvent module_validate_config = 14;
+    ModulePresenceChangedEvent module_presence_changed = 15;
+    ModuleMessageReceivedEvent module_message_received = 16;
+    ModuleBlobIncomingEvent module_blob_incoming = 17;
+    ModuleBlobProgressEvent module_blob_progress = 18;
+    ModuleBlobReceiveChunkEvent module_blob_receive_chunk = 19;
+    ModuleBlobFinishedEvent module_blob_finished = 20;
   }
 }
 

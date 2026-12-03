@@ -81,6 +81,28 @@ pub enum IpcError {
     ConfigInvalid { path: String, message: String },
     #[error("{message}")]
     ConfigWriteFailed { path: String, message: String },
+    #[error("{0}")]
+    ModuleInvalidName(String),
+    #[error("{message}")]
+    ModuleAlreadyRegistered { name: String, message: String },
+    #[error("{0}")]
+    ModuleNotRegistered(String),
+    #[error("{message}")]
+    ModulePeerOffline { peer: String, message: String },
+    #[error("{message}")]
+    ModulePeerAbsent {
+        peer: String,
+        module: String,
+        message: String,
+    },
+    #[error("{0}")]
+    ModuleQueueFull(String),
+    #[error("{0}")]
+    ModulePayloadTooLarge(String),
+    #[error("{0}")]
+    ModuleTransferNotFound(String),
+    #[error("{0}")]
+    ModuleBusy(String),
     #[error("daemon returned error: {0}")]
     Remote(String),
     #[error("IPC connection closed unexpectedly")]

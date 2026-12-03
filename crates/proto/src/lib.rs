@@ -31,6 +31,7 @@
 pub mod event;
 pub mod ipc_wire;
 pub mod key;
+pub mod module;
 pub mod net_wire;
 pub mod wire;
 
@@ -40,6 +41,10 @@ pub use ipc_wire::{
     encode_daemon_message_into,
 };
 pub use key::{ButtonCode, KeyCode};
+pub use module::{
+    BLOB_CHUNK_BYTES, IPC_BLOB_CHUNK_BYTES, MAX_BLOB_BYTES, MAX_MODULE_MESSAGE_BYTES,
+    MAX_MODULE_NAME_LEN, ModuleNameError, validate_module_name,
+};
 pub use net_wire::{
     decode_control, decode_control_into, decode_handshake, decode_handshake_reject,
     decode_pair_metadata, encode_control_into, encode_handshake_into, encode_handshake_reject_into,

@@ -46,6 +46,7 @@ pub mod state;
 pub mod trust;
 pub mod user;
 
+pub use cotomet;
 pub use state::{
     GroupMemberState, LayoutAdjacency, LayoutAxis, LayoutDirection, LayoutEntry, LayoutRelation,
     MANAGED_STATE_HEADER, ManagedState, MergeOutcome, STATE_VERSION, SyncStamp,
@@ -57,13 +58,15 @@ pub use trust::{
     TrustedPeerRecord, parse_trust_store, render_trust_store,
 };
 pub use user::{
-    ConfigLayerInput, DEFAULT_EMERGENCY_WINDOW_MS, DEFAULT_POINTER_SPEED_FACTOR, EmergencyConfig,
-    EmergencyProvenance, HotkeyConfig, HotkeyProvenance, LayerKind, MAX_EMERGENCY_COUNT,
-    MAX_POINTER_SPEED_FACTOR, MergedUserConfig, PartialEmergencyConfig, PartialHotkeyConfig,
-    PartialPointerConfig, PartialUserConfig, PointerConfig, UserConfig, UserConfigProvenance,
-    ValueOrigin, default_device_name, default_user_config_path, format_pointer_speed_snippet,
-    load_layered_user_config, merge_user_config_layers, parse_partial_user_config,
-    parse_user_config, render_partial_user_config, render_user_config,
+    CORE_CONFIG_KEYS, ConfigLayerInput, DEFAULT_EMERGENCY_WINDOW_MS, DEFAULT_POINTER_SPEED_FACTOR,
+    EmergencyConfig, EmergencyProvenance, HotkeyConfig, HotkeyProvenance, LayerKind,
+    MAX_EMERGENCY_COUNT, MAX_POINTER_SPEED_FACTOR, MergedUserConfig, ModuleSectionLayer,
+    PartialEmergencyConfig, PartialHotkeyConfig, PartialPointerConfig, PartialUserConfig,
+    PointerConfig, UserConfig, UserConfigProvenance, ValueOrigin, default_device_name,
+    default_user_config_path, format_pointer_speed_snippet, is_core_config_key,
+    load_layered_user_config, merge_cotomet_values, merge_user_config_layers,
+    parse_module_section_value, parse_partial_user_config, parse_user_config,
+    render_module_section_value, render_partial_user_config, render_user_config,
     validate_pointer_speed_factor,
 };
 

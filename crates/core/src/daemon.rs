@@ -52,12 +52,13 @@ use omniput_proto::ipc_wire::ipc::{
     self, AcceptPairingResponse, ConfigErrorInfo, ConfigLayerInfo, ConfigLoadState,
     ConfigReloadFailedEvent, ConfigReloadedEvent, ConfigStatusInfo, ConfigValueSource,
     DaemonResponse, DaemonStoppingEvent, DiscoveredPeerInfo, DuplicateMemberCandidate,
-    DuplicateNameWarning, EffectiveConfigEntry, ErrorCode, ErrorResponse, FocusChangedEvent,
-    FocusKind, FocusReturnReason, FocusReturnedEvent, FocusState, GroupMemberJoinedEvent,
-    GroupMemberRemovedEvent, GroupNotice, IpcEvent, LayoutChangedEvent, ListPeersResponse,
-    OkResponse, PairingFailedEvent, PairingRequestedEvent, PairingSucceededEvent, PeerChangedEvent,
-    PeerStatus, SetLayoutResponse, SetPointerSpeedResponse, StartPairingResponse, StatusResponse,
-    SubscribeResponse, TargetCandidate, client_message, daemon_response, ipc_event,
+    DuplicateNameWarning, EffectiveConfigEntry, ErrorCode, ErrorResponse, FocusChangeReason,
+    FocusChangedEvent, FocusEndpoint, FocusKind, FocusReturnReason, FocusReturnedEvent, FocusState,
+    GroupMemberJoinedEvent, GroupMemberRemovedEvent, GroupNotice, IpcEvent, LayoutChangedEvent,
+    ListPeersResponse, ModuleInfo, ModulePeerInfo, OkResponse, PairingFailedEvent,
+    PairingRequestedEvent, PairingSucceededEvent, PeerChangedEvent, PeerStatus, SetLayoutResponse,
+    SetPointerSpeedResponse, StartPairingResponse, StatusResponse, SubscribeResponse,
+    TargetCandidate, client_message, daemon_response, ipc_event,
 };
 use omniput_proto::net_wire::net::{GroupStateSync, NetPointerSettings, PointerMeasureResult};
 use omniput_proto::{Event, KeyCode, KeyState};
@@ -65,6 +66,7 @@ use omniput_remap_engine::{FocusChange, PointerFactorHandle, Stage, StageChain, 
 use thiserror::Error;
 
 use crate::config_watch::ConfigWatcherHandle;
+use crate::module::{ModuleRegistry, module_err_resp, unclaimed_module_names};
 use crate::net_watch::{NetWatchHandle, NetworkWatcherSource};
 use crate::pipeline::{
     EmergencyConfigHandle, EmergencyHomeGuard, EmergencyTrigger, HotkeyAction, HotkeyDetector,
@@ -406,6 +408,8 @@ pub(crate) enum CoreMsg {
         focus: FocusTarget,
         seq: u64,
         return_info: Option<FocusReturnInfo>,
+        reason: FocusChangeReason,
+        detail: String,
     },
     CaptureControlledReady {
         seq: u64,
@@ -440,6 +444,7 @@ pub(crate) enum CoreMsg {
         detail: String,
     },
     Tick,
+    IpcDisconnected(u64),
     Shutdown,
 }
 
@@ -493,6 +498,8 @@ impl CaptureRoutes {
 struct CaptureSharedState {
     desired_focus: FocusTarget,
     desired_seq: u64,
+    desired_reason: FocusChangeReason,
+    desired_detail: String,
     entry_hint: Option<(Edge, f64)>,
     release_hint: Option<ReleaseCursorHint>,
     return_info: Option<(u64, FocusReturnInfo)>,
@@ -749,7 +756,12 @@ impl CoreDaemon {
 
         let (core_tx, core_rx) = mpsc::channel::<CoreMsg>();
         let (ipc_tx, ipc_rx) = mpsc::channel::<IncomingRequest>();
-        let ipc_server = IpcServer::bind(config.ipc_endpoint.clone(), ipc_tx)?;
+        let (ipc_disc_tx, ipc_disc_rx) = mpsc::channel::<u64>();
+        let ipc_server = IpcServer::bind_with_disconnect(
+            config.ipc_endpoint.clone(),
+            ipc_tx,
+            Some(ipc_disc_tx),
+        )?;
         let ipc_endpoint = ipc_server.endpoint().clone();
         let config_write_seq = Arc::new(AtomicU64::new(0));
         let config_watcher = if normalized_base_paths.is_empty() && normalized_config_path.is_none()
@@ -842,6 +854,8 @@ impl CoreDaemon {
             state: Mutex::new(CaptureSharedState {
                 desired_focus: FocusTarget::Local,
                 desired_seq: 0,
+                desired_reason: FocusChangeReason::Unspecified,
+                desired_detail: String::new(),
                 entry_hint: None,
                 release_hint: None,
                 return_info: None,
@@ -1064,6 +1078,20 @@ impl CoreDaemon {
                     })?,
             );
         }
+        {
+            let tx = core_tx.clone();
+            bridge_threads.push(
+                thread::Builder::new()
+                    .name("omniput-bridge-ipc-disc".to_string())
+                    .spawn(move || {
+                        while let Ok(cid) = ipc_disc_rx.recv() {
+                            if tx.send(CoreMsg::IpcDisconnected(cid)).is_err() {
+                                break;
+                            }
+                        }
+                    })?,
+            );
+        }
         if let Some(rx) = mdns_rx {
             let tx = core_tx.clone();
             let b_fatal = Arc::clone(&fatal);
@@ -1189,6 +1217,7 @@ impl CoreDaemon {
                     pending_controlled_place: None,
                     pending_controlled_inputs: Vec::new(),
                     subscribers: Vec::new(),
+                    module_registry: ModuleRegistry::default(),
                     notices: Vec::new(),
                     pending_reconnects: initial_reconnects,
                     jitter_seq: 1,
@@ -1418,6 +1447,7 @@ struct ControlLoop {
     pending_controlled_place: Option<(u64, Edge, f64)>,
     pending_controlled_inputs: Vec<Event>,
     subscribers: Vec<ClientHandle>,
+    module_registry: ModuleRegistry,
     notices: Vec<GroupNotice>,
     pending_reconnects: HashMap<Fingerprint, ReconnectBackoff>,
     jitter_seq: u64,
@@ -1426,13 +1456,20 @@ struct ControlLoop {
 
 impl ControlLoop {
     fn next_deadline(&self) -> Option<BootTime> {
-        [
+        let mut min_dl = [
             self.next_reconnect_deadline(),
             self.pending_measure.as_ref().map(|m| m.deadline),
         ]
         .into_iter()
         .flatten()
-        .min()
+        .min();
+        if let Some(mod_dl) = self.module_registry.next_check_deadline() {
+            min_dl = Some(match min_dl {
+                Some(cur) => cur.min(mod_dl),
+                None => mod_dl,
+            });
+        }
+        min_dl
     }
 
     fn run(&mut self) {
@@ -1452,6 +1489,7 @@ impl ControlLoop {
                             let now = self.clock.now();
                             self.drive_reconnects();
                             self.check_pending_measure_timeout(now);
+                            self.module_registry.drive_check_timeouts(now);
                             continue;
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1470,6 +1508,11 @@ impl ControlLoop {
                     let now = self.clock.now();
                     self.drive_reconnects();
                     self.check_pending_measure_timeout(now);
+                    self.module_registry.drive_check_timeouts(now);
+                }
+                CoreMsg::IpcDisconnected(cid) => {
+                    self.subscribers.retain(|sub| sub.id() != cid);
+                    self.unregister_module_client(cid);
                 }
                 CoreMsg::PowerSuspend => {
                     self.handle_power_suspend();
@@ -1508,9 +1551,12 @@ impl ControlLoop {
                     focus,
                     seq,
                     return_info,
+                    reason,
+                    detail,
                 } => {
                     if seq >= self.focus_seq && focus != self.current_focus {
-                        let prev_remote = match &self.current_focus {
+                        let prev_focus = self.current_focus.clone();
+                        let prev_remote = match &prev_focus {
                             FocusTarget::Remote { peer_fp, peer_name } => {
                                 Some((*peer_fp, peer_name.clone()))
                             }
@@ -1520,11 +1566,19 @@ impl ControlLoop {
                         self.current_focus = focus.clone();
                         // Release any held target-side keys on focus transition.
                         let _ = self.emit_tx.send(EmitCmd::ReleaseAll);
-                        self.broadcast_event(&IpcEvent {
-                            kind: Some(ipc_event::Kind::FocusChanged(FocusChangedEvent {
-                                focus: Some(focus_to_proto(&focus)),
-                            })),
-                        });
+                        let (eff_reason, eff_detail) = if focus == FocusTarget::Local
+                            && let Some(ref info) = return_info
+                        {
+                            (
+                                return_reason_to_change_reason(info.reason),
+                                info.detail.clone(),
+                            )
+                        } else {
+                            (reason, detail)
+                        };
+                        let from = self.focus_endpoint_for(&prev_focus);
+                        let to = self.focus_endpoint_for(&focus);
+                        self.broadcast_focus_changed(from, to, eff_reason, eff_detail);
                         if focus == FocusTarget::Local
                             && let Some((peer_fp, peer_name)) = prev_remote
                         {
@@ -1713,12 +1767,15 @@ impl ControlLoop {
                 let name = self.peer_name_for_fp(&peer);
                 self.broadcast_event(&IpcEvent {
                     kind: Some(ipc_event::Kind::PeerChanged(PeerChangedEvent {
-                        peer_name: name,
+                        peer_name: name.clone(),
                         peer_fingerprint: peer.to_hex(),
                         connected: true,
                         reason: "connected".to_string(),
                     })),
                 });
+                let peer_mods = self.net_node.peer_modules(&peer);
+                self.module_registry
+                    .broadcast_presence_changed(name, peer, true, peer_mods);
             }
             NetEvent::PeerAddrChanged { peer, addr } => {
                 if !addr.ip().is_unspecified() {
@@ -1764,12 +1821,14 @@ impl ControlLoop {
                 let name = self.peer_name_for_fp(&peer);
                 self.broadcast_event(&IpcEvent {
                     kind: Some(ipc_event::Kind::PeerChanged(PeerChangedEvent {
-                        peer_name: name,
+                        peer_name: name.clone(),
                         peer_fingerprint: peer.to_hex(),
                         connected: false,
                         reason: "liveness lost".to_string(),
                     })),
                 });
+                self.module_registry
+                    .broadcast_presence_changed(name, peer, false, Vec::new());
             }
             NetEvent::PeerDisconnected { peer, kind, reason } => {
                 self.last_ended_focus_seq.remove(&peer);
@@ -1816,12 +1875,14 @@ impl ControlLoop {
                 let name = self.peer_name_for_fp(&peer);
                 self.broadcast_event(&IpcEvent {
                     kind: Some(ipc_event::Kind::PeerChanged(PeerChangedEvent {
-                        peer_name: name,
+                        peer_name: name.clone(),
                         peer_fingerprint: peer.to_hex(),
                         connected: false,
                         reason: label,
                     })),
                 });
+                self.module_registry
+                    .broadcast_presence_changed(name, peer, false, Vec::new());
             }
             NetEvent::PairingRequested {
                 id,
@@ -2027,6 +2088,96 @@ impl ControlLoop {
                     }
                 }
             }
+            NetEvent::ModulePresenceReceived { peer, modules } => {
+                let name = self.peer_name_for_fp(&peer);
+                self.module_registry.broadcast_presence_changed(
+                    name,
+                    peer,
+                    self.net_node.is_peer_connected(&peer),
+                    modules,
+                );
+            }
+            NetEvent::ModuleMessageReceived {
+                peer,
+                module,
+                payload,
+            } => {
+                let peer_name = self.peer_name_for_fp(&peer);
+                self.module_registry
+                    .on_net_message_received(peer_name, peer, module, payload);
+            }
+            NetEvent::ModuleMessageDropped {
+                peer,
+                module,
+                count,
+                reason,
+            } => {
+                let peer_name = self.peer_name_for_fp(&peer);
+                let line = crate::module::ModuleRegistry::format_dropped_notice(
+                    &peer_name, &module, count, reason,
+                );
+                self.logger.log(&line);
+            }
+            NetEvent::ModuleBlobIncoming {
+                transfer_id,
+                peer,
+                module,
+                total_bytes,
+            } => {
+                let peer_name = self.peer_name_for_fp(&peer);
+                self.module_registry.on_net_blob_incoming(
+                    transfer_id,
+                    peer_name,
+                    peer,
+                    module,
+                    total_bytes,
+                    &self.net_node,
+                );
+            }
+            NetEvent::ModuleBlobProgress {
+                transfer_id,
+                peer,
+                module,
+                is_outbound,
+                bytes_transferred,
+                total_bytes,
+            } => {
+                self.module_registry.on_net_blob_progress(
+                    transfer_id,
+                    peer,
+                    module,
+                    is_outbound,
+                    bytes_transferred,
+                    total_bytes,
+                );
+            }
+            NetEvent::ModuleBlobReceived {
+                transfer_id,
+                peer: _,
+                module,
+                data,
+            } => {
+                self.module_registry
+                    .on_net_blob_received(transfer_id, module, data);
+            }
+            NetEvent::ModuleBlobFinished {
+                transfer_id,
+                peer,
+                module,
+                is_outbound,
+                outcome,
+                reason,
+            } => {
+                let peer_name = self.peer_name_for_fp(&peer);
+                self.module_registry.on_net_blob_finished(
+                    transfer_id,
+                    (peer, peer_name),
+                    module,
+                    is_outbound,
+                    outcome,
+                    reason,
+                );
+            }
             NetEvent::SystemResumed => {
                 self.resume_detector.sync(self.clock.as_ref());
                 let now = self.clock.now();
@@ -2155,11 +2306,16 @@ impl ControlLoop {
                     return;
                 }
                 if self.net_node.is_peer_connected(&peer.fingerprint) {
-                    self.request_capture_focus(
+                    self.request_capture_focus_with_hints(
                         FocusTarget::Remote {
                             peer_fp: peer.fingerprint,
                             peer_name: peer.name,
                         },
+                        None,
+                        None,
+                        None,
+                        FocusChangeReason::CliOrIpc,
+                        "requested via local IPC".to_string(),
                         Some((req_id, client)),
                     );
                 } else {
@@ -2573,6 +2729,7 @@ impl ControlLoop {
                     } else {
                         self.push_capture_factors();
                     }
+                    self.deliver_module_configs();
                     Some(path_str)
                 } else {
                     if msg.reset {
@@ -2604,11 +2761,137 @@ impl ControlLoop {
                     )),
                 });
             }
+            client_message::Kind::RegisterModule(msg) => {
+                let peers = self.collect_module_peers();
+                let focus = focus_to_proto(&self.current_focus);
+                match self.module_registry.register(
+                    &client,
+                    msg.name,
+                    msg.protocol_version,
+                    msg.max_blob_bytes,
+                    &self.local_name,
+                    self.local_fingerprint,
+                    focus,
+                    peers,
+                    &self.active_user_config,
+                    &self.active_provenance,
+                ) {
+                    Ok(resp) => {
+                        client.send_response(DaemonResponse {
+                            request_id: req_id,
+                            result: Some(daemon_response::Result::RegisterModule(resp)),
+                        });
+                        self.sync_local_modules_presence();
+                    }
+                    Err(err) => {
+                        client.send_response(module_err_resp(req_id, err));
+                    }
+                }
+            }
+            client_message::Kind::ReportModuleConfigErrors(msg) => {
+                match self.module_registry.report_config_errors(
+                    client.id(),
+                    msg.generation,
+                    msg.errors,
+                ) {
+                    Ok(()) => client.send_response(ok_resp(req_id)),
+                    Err(err) => {
+                        client.send_response(module_err_resp(req_id, err));
+                    }
+                }
+            }
+            client_message::Kind::ReplyModuleConfigValidation(msg) => {
+                match self.module_registry.reply_config_validation(
+                    client.id(),
+                    msg.validation_id,
+                    msg.errors,
+                ) {
+                    Ok(()) => client.send_response(ok_resp(req_id)),
+                    Err(err) => {
+                        client.send_response(module_err_resp(req_id, err));
+                    }
+                }
+            }
+            client_message::Kind::CheckModuleConfigs(msg) => {
+                let now = self.clock.now();
+                self.module_registry
+                    .start_config_check(&client, req_id, msg.sections, now);
+            }
+            client_message::Kind::ModuleSendMessage(msg) => {
+                match self.module_registry.handle_send_message(
+                    client.id(),
+                    &msg.peer_fingerprint,
+                    msg.payload,
+                    &self.net_node,
+                ) {
+                    Ok(()) => client.send_response(ok_resp(req_id)),
+                    Err(err) => {
+                        client.send_response(module_err_resp(req_id, err));
+                    }
+                }
+            }
+            client_message::Kind::ModuleStartBlob(msg) => {
+                match self.module_registry.handle_start_blob(
+                    client.id(),
+                    &msg.peer_fingerprint,
+                    msg.total_bytes,
+                    &self.net_node,
+                ) {
+                    Ok(resp) => {
+                        client.send_response(DaemonResponse {
+                            request_id: req_id,
+                            result: Some(daemon_response::Result::ModuleStartBlob(resp)),
+                        });
+                    }
+                    Err(err) => {
+                        client.send_response(module_err_resp(req_id, err));
+                    }
+                }
+            }
+            client_message::Kind::ModuleSendBlobChunk(msg) => {
+                let trust_peers = self.net_node.trusted_peers();
+                match self.module_registry.handle_send_blob_chunk(
+                    client.id(),
+                    msg.transfer_id,
+                    msg.offset,
+                    &msg.data,
+                    &self.net_node,
+                    |fp| {
+                        trust_peers
+                            .iter()
+                            .find(|p| &p.fingerprint == fp)
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| fp.to_hex())
+                    },
+                ) {
+                    Ok(()) => client.send_response(ok_resp(req_id)),
+                    Err(err) => {
+                        client.send_response(module_err_resp(req_id, err));
+                    }
+                }
+            }
+            client_message::Kind::ModuleCancelBlob(msg) => {
+                let trust_peers = self.net_node.trusted_peers();
+                match self.module_registry.handle_cancel_blob(
+                    client.id(),
+                    msg.transfer_id,
+                    &msg.reason,
+                    &self.net_node,
+                    |fp| {
+                        trust_peers
+                            .iter()
+                            .find(|p| &p.fingerprint == fp)
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| fp.to_hex())
+                    },
+                ) {
+                    Ok(()) => client.send_response(ok_resp(req_id)),
+                    Err(err) => {
+                        client.send_response(module_err_resp(req_id, err));
+                    }
+                }
+            }
         }
-    }
-
-    fn request_capture_focus(&mut self, target: FocusTarget, ack: Option<(u64, ClientHandle)>) {
-        self.request_capture_focus_with_hints(target, None, None, None, ack);
     }
 
     fn request_return_to_local(
@@ -2619,25 +2902,31 @@ impl ControlLoop {
         ack: Option<(u64, ClientHandle)>,
     ) {
         let centered_cursor = matches!(release_hint, Some(ReleaseCursorHint::Center));
+        let change_reason = return_reason_to_change_reason(reason);
         self.request_capture_focus_with_hints(
             FocusTarget::Local,
             None,
             release_hint,
             Some(FocusReturnInfo {
                 reason,
-                detail,
+                detail: detail.clone(),
                 centered_cursor,
             }),
+            change_reason,
+            detail,
             ack,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn request_capture_focus_with_hints(
         &mut self,
         target: FocusTarget,
         entry_hint: Option<(Edge, f64)>,
         release_hint: Option<ReleaseCursorHint>,
         return_info: Option<FocusReturnInfo>,
+        reason: FocusChangeReason,
+        detail: String,
         ack: Option<(u64, ClientHandle)>,
     ) {
         if matches!(target, FocusTarget::Remote { .. }) {
@@ -2649,6 +2938,8 @@ impl ControlLoop {
         guard.desired_seq += 1;
         let seq = guard.desired_seq;
         guard.desired_focus = target;
+        guard.desired_reason = reason;
+        guard.desired_detail = detail;
         guard.entry_hint = entry_hint;
         guard.release_hint = release_hint;
         guard.return_info = return_info.map(|info| (seq, info));
@@ -2745,11 +3036,14 @@ impl ControlLoop {
                     centered_cursor: true,
                 },
             );
-            self.broadcast_event(&IpcEvent {
-                kind: Some(ipc_event::Kind::FocusChanged(FocusChangedEvent {
-                    focus: Some(focus_to_proto(&FocusTarget::Local)),
-                })),
-            });
+            let from = self.peer_endpoint(peer_fp);
+            let to = self.local_endpoint();
+            self.broadcast_focus_changed(
+                from,
+                to,
+                FocusChangeReason::DaemonShutdown,
+                "daemon shutting down".to_string(),
+            );
         }
         self.broadcast_event(&IpcEvent {
             kind: Some(ipc_event::Kind::DaemonStopping(DaemonStoppingEvent {})),
@@ -2776,6 +3070,14 @@ impl ControlLoop {
         self.active_remote_sender = Some(peer);
         self.pending_controlled_inputs.clear();
         let _ = self.emit_tx.send(EmitCmd::SetControlled(true));
+        let from = self.peer_endpoint(peer);
+        let to = self.local_endpoint();
+        self.broadcast_focus_changed(
+            from,
+            to,
+            FocusChangeReason::RemoteEnter,
+            "peer entered control of this PC".to_string(),
+        );
 
         let entry_edge = exit_edge.map(Edge::opposite);
         self.capture_ctrl.controlled.store(true, Ordering::Release);
@@ -2819,6 +3121,7 @@ impl ControlLoop {
     }
 
     fn exit_controlled_mode(&mut self) {
+        let prev_peer_for_event = self.controlled_by;
         if let Some(prev_peer) = self.controlled_by
             && self.controlled_focus_seq > 0
         {
@@ -2849,6 +3152,16 @@ impl ControlLoop {
             self.controlled_seq += 1;
             guard.controlled_seq = self.controlled_seq;
             guard.controlled_entry_edge = None;
+        }
+        if let Some(prev_peer) = prev_peer_for_event {
+            let from = self.local_endpoint();
+            let to = self.peer_endpoint(prev_peer);
+            self.broadcast_focus_changed(
+                from,
+                to,
+                FocusChangeReason::RemoteLeave,
+                "peer left control of this PC".to_string(),
+            );
         }
         self.capture_ctrl.dirty.store(true, Ordering::Release);
     }
@@ -2914,6 +3227,8 @@ impl ControlLoop {
                 Some((edge, position)),
                 None,
                 None,
+                FocusChangeReason::EdgeCrossing,
+                "crossed screen edge".to_string(),
                 None,
             );
         }
@@ -3104,6 +3419,7 @@ impl ControlLoop {
                 self.restart_required = restart_required.clone();
 
                 self.push_capture_config();
+                self.deliver_module_configs();
 
                 if !restart_required.is_empty() {
                     self.logger.log(&format!(
@@ -3388,6 +3704,10 @@ impl ControlLoop {
             restart_required: self.restart_required.clone(),
             base_layers,
             effective_values: self.build_effective_config_entries(),
+            unclaimed_modules: unclaimed_module_names(
+                &self.active_user_config,
+                &self.module_registry,
+            ),
         }
     }
 
@@ -3426,6 +3746,7 @@ impl ControlLoop {
             local_pointer_settings: Some(pointer_env_to_ipc(&self.local_env)),
             duplicate_warnings: self.collect_duplicate_warnings(),
             config: Some(self.build_config_status()),
+            local_modules: self.module_registry.status_infos(),
         }
     }
 
@@ -3512,6 +3833,18 @@ impl ControlLoop {
                     pointer_speed_factor,
                     pointer_speed_source: pointer_speed_source as i32,
                     pointer_speed_source_file,
+                    modules: if connected {
+                        self.net_node
+                            .peer_modules(&p.fingerprint)
+                            .into_iter()
+                            .map(|m| ModuleInfo {
+                                name: m.name,
+                                protocol_version: m.protocol_version,
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
                 }
             })
             .collect();
@@ -4461,7 +4794,112 @@ impl ControlLoop {
     }
 
     fn broadcast_event(&mut self, ev: &IpcEvent) {
-        self.subscribers.retain(|sub| sub.send_event(ev));
+        let mut sent_ids = HashSet::new();
+        self.subscribers.retain(|sub| {
+            sent_ids.insert(sub.id());
+            sub.send_event(ev)
+        });
+        for client in self.module_registry.clients() {
+            if sent_ids.insert(client.id()) {
+                client.send_event(ev);
+            }
+        }
+    }
+
+    fn local_endpoint(&self) -> FocusEndpoint {
+        FocusEndpoint {
+            name: self.local_name.clone(),
+            fingerprint: self.local_fingerprint.to_hex(),
+            is_local: true,
+        }
+    }
+
+    fn peer_endpoint(&self, fp: Fingerprint) -> FocusEndpoint {
+        FocusEndpoint {
+            name: self.peer_name_for_fp(&fp),
+            fingerprint: fp.to_hex(),
+            is_local: false,
+        }
+    }
+
+    fn focus_endpoint_for(&self, target: &FocusTarget) -> FocusEndpoint {
+        match target {
+            FocusTarget::Local => self.local_endpoint(),
+            FocusTarget::Remote { peer_fp, peer_name } => FocusEndpoint {
+                name: peer_name.clone(),
+                fingerprint: peer_fp.to_hex(),
+                is_local: false,
+            },
+        }
+    }
+
+    fn broadcast_focus_changed(
+        &mut self,
+        from: FocusEndpoint,
+        to: FocusEndpoint,
+        reason: FocusChangeReason,
+        detail: String,
+    ) {
+        self.broadcast_event(&IpcEvent {
+            kind: Some(ipc_event::Kind::FocusChanged(FocusChangedEvent {
+                focus: Some(focus_to_proto(&self.current_focus)),
+                from: Some(from),
+                to: Some(to),
+                reason: reason as i32,
+                detail,
+            })),
+        });
+    }
+
+    fn collect_module_peers(&self) -> Vec<ModulePeerInfo> {
+        self.net_node
+            .trusted_peers()
+            .into_iter()
+            .filter(|p| p.fingerprint != self.local_fingerprint)
+            .map(|p| {
+                let connected = self.net_node.is_peer_connected(&p.fingerprint);
+                let modules = if connected {
+                    self.net_node
+                        .peer_modules(&p.fingerprint)
+                        .into_iter()
+                        .map(|m| ModuleInfo {
+                            name: m.name,
+                            protocol_version: m.protocol_version,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                ModulePeerInfo {
+                    name: p.name,
+                    fingerprint: p.fingerprint.to_hex(),
+                    connected,
+                    modules,
+                }
+            })
+            .collect()
+    }
+
+    fn sync_local_modules_presence(&self) {
+        let infos = self.module_registry.net_module_infos();
+        self.net_node.set_local_modules(infos.clone());
+        for (fp, _) in self.net_node.connected_peers() {
+            let _ = self.net_node.send_module_presence(&fp, infos.clone());
+        }
+    }
+
+    fn unregister_module_client(&mut self, client_id: u64) {
+        if let Some(_name) = self
+            .module_registry
+            .unregister_by_client_id(client_id, &self.net_node)
+        {
+            self.sync_local_modules_presence();
+        }
+    }
+
+    fn deliver_module_configs(&mut self) {
+        self.module_registry
+            .deliver_config_updates(&self.active_user_config, &self.active_provenance);
     }
 
     fn check_pending_measure_timeout(&mut self, now: BootTime) {
@@ -4601,6 +5039,8 @@ fn run_capture_thread<C, CF>(
     let mut routes;
     let mut last_seq;
     let mut desired_focus;
+    let mut desired_reason;
+    let mut desired_detail;
     let mut initial_entry_hint: Option<(Edge, f64)> = None;
     let mut pending_return_info: Option<FocusReturnInfo> = None;
     let mut last_controlled = false;
@@ -4611,6 +5051,8 @@ fn run_capture_thread<C, CF>(
         routes = g.routes.clone();
         last_seq = g.desired_seq;
         desired_focus = g.desired_focus.clone();
+        desired_reason = g.desired_reason;
+        desired_detail = g.desired_detail.clone();
         last_controlled_seq = g.controlled_seq;
         last_config_gen = g.config_gen;
     }
@@ -4640,6 +5082,8 @@ fn run_capture_thread<C, CF>(
             if g.desired_seq != last_seq {
                 last_seq = g.desired_seq;
                 desired_focus = g.desired_focus.clone();
+                desired_reason = g.desired_reason;
+                desired_detail = g.desired_detail.clone();
                 initial_entry_hint = g.entry_hint.take();
                 pending_return_info = g
                     .return_info
@@ -4763,12 +5207,16 @@ fn run_capture_thread<C, CF>(
         }
 
         let is_controlled = last_controlled || ctrl.controlled.load(Ordering::Acquire);
-        let mut target_to_grab = if is_controlled {
-            None
+        let (mut target_to_grab, mut grab_reason, mut grab_detail) = if is_controlled {
+            (None, FocusChangeReason::Unspecified, String::new())
         } else {
             match &desired_focus {
-                FocusTarget::Remote { peer_fp, peer_name } => Some((*peer_fp, peer_name.clone())),
-                FocusTarget::Local => None,
+                FocusTarget::Remote { peer_fp, peer_name } => (
+                    Some((*peer_fp, peer_name.clone())),
+                    desired_reason,
+                    desired_detail.clone(),
+                ),
+                FocusTarget::Local => (None, FocusChangeReason::Unspecified, String::new()),
             }
         };
 
@@ -4799,6 +5247,8 @@ fn run_capture_thread<C, CF>(
                     if g.desired_seq != last_seq {
                         last_seq = g.desired_seq;
                         desired_focus = g.desired_focus.clone();
+                        desired_reason = g.desired_reason;
+                        desired_detail = g.desired_detail.clone();
                         if let Some(hint) = g.entry_hint.take() {
                             initial_entry_hint = Some(hint);
                         }
@@ -4831,6 +5281,8 @@ fn run_capture_thread<C, CF>(
                             routes.connected_neighbor_on(&routes.local_name, edge_to_dir(hit.edge))
                         {
                             target_to_grab = Some((peer_fp, peer_name));
+                            grab_reason = FocusChangeReason::EdgeCrossing;
+                            grab_detail = "crossed screen edge".to_string();
                             initial_entry_hint = Some((hit.edge, hit.position));
                             return ControlFlow::Break(());
                         }
@@ -4843,6 +5295,8 @@ fn run_capture_thread<C, CF>(
                                 routes.connected_neighbor_on(&routes.local_name, dir)
                         {
                             target_to_grab = Some((peer_fp, peer_name));
+                            grab_reason = FocusChangeReason::Hotkey;
+                            grab_detail = "focus switch hotkey".to_string();
                             initial_entry_hint = None;
                             return ControlFlow::Break(());
                         }
@@ -4976,6 +5430,7 @@ fn run_capture_thread<C, CF>(
         }
 
         impl GrabLoopState<'_> {
+            #[allow(clippy::too_many_arguments)]
             fn switch_target(
                 &mut self,
                 ctrl: &SharedCaptureCtrl,
@@ -4984,6 +5439,8 @@ fn run_capture_thread<C, CF>(
                 new_fp: Fingerprint,
                 new_name: String,
                 entry_hint: Option<(Edge, f64)>,
+                reason: FocusChangeReason,
+                detail: String,
             ) {
                 release_held_to_target(
                     net_node,
@@ -5018,6 +5475,8 @@ fn run_capture_thread<C, CF>(
                     },
                     seq: *self.focus_gen,
                     return_info: None,
+                    reason,
+                    detail,
                 });
             }
 
@@ -5103,6 +5562,8 @@ fn run_capture_thread<C, CF>(
                             },
                             seq: *st.focus_gen,
                             return_info: None,
+                            reason: grab_reason,
+                            detail: grab_detail.clone(),
                         });
                     }
                     if ctrl.dirty.load(Ordering::Acquire) {
@@ -5152,6 +5613,8 @@ fn run_capture_thread<C, CF>(
                         if seq_changed {
                             *st.last_seq = g.desired_seq;
                             *st.desired_focus = g.desired_focus.clone();
+                            desired_reason = g.desired_reason;
+                            desired_detail = g.desired_detail.clone();
                             next_entry_hint = g.entry_hint.take();
                             release_hint = g.release_hint.take();
                             ret_info = g
@@ -5204,6 +5667,8 @@ fn run_capture_thread<C, CF>(
                                             peer_fp,
                                             peer_name,
                                             next_entry_hint,
+                                            desired_reason,
+                                            desired_detail.clone(),
                                         );
                                     }
                                 }
@@ -5288,7 +5753,14 @@ fn run_capture_thread<C, CF>(
                                         if peer_fp != st.active_fp =>
                                     {
                                         st.switch_target(
-                                            &ctrl, &net_node, &core_tx, peer_fp, peer_name, None,
+                                            &ctrl,
+                                            &net_node,
+                                            &core_tx,
+                                            peer_fp,
+                                            peer_name,
+                                            None,
+                                            FocusChangeReason::Hotkey,
+                                            "focus switch hotkey".to_string(),
                                         );
                                     }
                                     _ => {}
@@ -5395,10 +5867,21 @@ fn run_capture_thread<C, CF>(
 
         if announced_grab {
             focus_gen += 1;
+            let (reason, detail) = final_return_info.as_ref().map_or_else(
+                || (FocusChangeReason::Unspecified, String::new()),
+                |info| {
+                    (
+                        return_reason_to_change_reason(info.reason),
+                        info.detail.clone(),
+                    )
+                },
+            );
             let _ = core_tx.send(CoreMsg::CaptureFocusChanged {
                 focus: FocusTarget::Local,
                 seq: focus_gen,
                 return_info: final_return_info,
+                reason,
+                detail,
             });
         }
         if let Some(err_msg) = grab_fatal_err {
@@ -5730,6 +6213,27 @@ fn run_emit_thread<E, EF>(
         }
     }
     worker_guard.disarm();
+}
+
+const fn return_reason_to_change_reason(reason: FocusReturnReason) -> FocusChangeReason {
+    match reason {
+        FocusReturnReason::Unspecified => FocusChangeReason::Unspecified,
+        FocusReturnReason::EdgeCrossing => FocusChangeReason::EdgeCrossing,
+        FocusReturnReason::EmergencyMouse => FocusChangeReason::EmergencyMouse,
+        FocusReturnReason::EmergencyKeyboard => FocusChangeReason::EmergencyKeyboard,
+        FocusReturnReason::Hotkey => FocusChangeReason::Hotkey,
+        FocusReturnReason::CliOrIpc => FocusChangeReason::CliOrIpc,
+        FocusReturnReason::PeerTimeout => FocusChangeReason::PeerTimeout,
+        FocusReturnReason::TargetHigherIntegrity => FocusChangeReason::TargetHigherIntegrity,
+        FocusReturnReason::TargetEmitFailed => FocusChangeReason::TargetEmitFailed,
+        FocusReturnReason::TargetLocalTakeover => FocusChangeReason::TargetLocalTakeover,
+        FocusReturnReason::TargetShutdown => FocusChangeReason::TargetShutdown,
+        FocusReturnReason::TargetDisconnected => FocusChangeReason::TargetDisconnected,
+        FocusReturnReason::CaptureFailed => FocusChangeReason::CaptureFailed,
+        FocusReturnReason::MaxGrab => FocusChangeReason::MaxGrab,
+        FocusReturnReason::DaemonShutdown => FocusChangeReason::DaemonShutdown,
+        FocusReturnReason::TargetLocked => FocusChangeReason::TargetLocked,
+    }
 }
 
 const fn focus_return_reason_label(reason: FocusReturnReason) -> &'static str {
@@ -6262,6 +6766,8 @@ mod tests {
             state: Mutex::new(CaptureSharedState {
                 desired_focus: FocusTarget::Local,
                 desired_seq: 0,
+                desired_reason: FocusChangeReason::Unspecified,
+                desired_detail: String::new(),
                 entry_hint: None,
                 release_hint: None,
                 return_info: None,
@@ -6343,6 +6849,7 @@ mod tests {
             pending_controlled_place: None,
             pending_controlled_inputs: Vec::new(),
             subscribers: Vec::new(),
+            module_registry: ModuleRegistry::default(),
             notices: Vec::new(),
             pending_reconnects: HashMap::new(),
             jitter_seq: 1,

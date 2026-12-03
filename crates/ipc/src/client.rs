@@ -8,9 +8,13 @@ use std::time::Duration;
 
 use omniput_proto::decode_daemon_message;
 use omniput_proto::ipc_wire::ipc::{
-    AcceptPairingRequest, AcceptPairingResponse, ClientMessage, DaemonResponse, ErrorCode,
-    GetStatusRequest, GoHomeRequest, GoPeerRequest, IpcEvent, LayoutRelation, ListPeersRequest,
-    ListPeersResponse, MeasurePointerRequest, MeasurePointerResponse, RemovePeerRequest,
+    AcceptPairingRequest, AcceptPairingResponse, CheckModuleConfigsRequest,
+    CheckModuleConfigsResponse, ClientMessage, DaemonResponse, ErrorCode, GetStatusRequest,
+    GoHomeRequest, GoPeerRequest, IpcEvent, LayoutRelation, ListPeersRequest, ListPeersResponse,
+    MeasurePointerRequest, MeasurePointerResponse, ModuleCancelBlobRequest, ModuleConfigError,
+    ModuleConfigSection, ModuleSendBlobChunkRequest, ModuleSendMessageRequest,
+    ModuleStartBlobRequest, ModuleStartBlobResponse, RegisterModuleRequest, RegisterModuleResponse,
+    RemovePeerRequest, ReplyModuleConfigValidationRequest, ReportModuleConfigErrorsRequest,
     RespondPairingRequest, SetLayoutRequest, SetLayoutResponse, SetPointerSpeedRequest,
     SetPointerSpeedResponse, StartPairingRequest, StartPairingResponse, StatusResponse,
     client_message, daemon_message, daemon_response,
@@ -79,6 +83,29 @@ fn unwrap_response(resp: DaemonResponse) -> Result<daemon_response::Result, IpcE
                 path: err.path,
                 message: err.message,
             }),
+            Ok(ErrorCode::ModuleInvalidName) => Err(IpcError::ModuleInvalidName(err.message)),
+            Ok(ErrorCode::ModuleAlreadyRegistered) => Err(IpcError::ModuleAlreadyRegistered {
+                name: err.query,
+                message: err.message,
+            }),
+            Ok(ErrorCode::ModuleNotRegistered) => Err(IpcError::ModuleNotRegistered(err.message)),
+            Ok(ErrorCode::ModulePeerOffline) => Err(IpcError::ModulePeerOffline {
+                peer: err.query,
+                message: err.message,
+            }),
+            Ok(ErrorCode::ModulePeerAbsent) => Err(IpcError::ModulePeerAbsent {
+                peer: err.query,
+                module: err.path,
+                message: err.message,
+            }),
+            Ok(ErrorCode::ModuleQueueFull) => Err(IpcError::ModuleQueueFull(err.message)),
+            Ok(ErrorCode::ModulePayloadTooLarge) => {
+                Err(IpcError::ModulePayloadTooLarge(err.message))
+            }
+            Ok(ErrorCode::ModuleTransferNotFound) => {
+                Err(IpcError::ModuleTransferNotFound(err.message))
+            }
+            Ok(ErrorCode::ModuleBusy) => Err(IpcError::ModuleBusy(err.message)),
             _ => Err(IpcError::Remote(err.message)),
         },
         Some(other) => Ok(other),
@@ -234,6 +261,131 @@ mod ops {
             _ => Err(IpcError::UnexpectedResponse),
         }
     }
+
+    pub(super) fn register_module(
+        send: impl FnOnce(client_message::Kind) -> Result<daemon_response::Result, IpcError>,
+        name: impl Into<String>,
+        protocol_version: u32,
+        max_blob_bytes: u64,
+    ) -> Result<RegisterModuleResponse, IpcError> {
+        match send(client_message::Kind::RegisterModule(
+            RegisterModuleRequest {
+                name: name.into(),
+                protocol_version,
+                max_blob_bytes,
+            },
+        ))? {
+            daemon_response::Result::RegisterModule(resp) => Ok(resp),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    pub(super) fn report_module_config_errors(
+        send: impl FnOnce(client_message::Kind) -> Result<daemon_response::Result, IpcError>,
+        generation: u64,
+        errors: Vec<ModuleConfigError>,
+    ) -> Result<(), IpcError> {
+        match send(client_message::Kind::ReportModuleConfigErrors(
+            ReportModuleConfigErrorsRequest { generation, errors },
+        ))? {
+            daemon_response::Result::Ok(_) => Ok(()),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    pub(super) fn reply_module_config_validation(
+        send: impl FnOnce(client_message::Kind) -> Result<daemon_response::Result, IpcError>,
+        validation_id: u64,
+        errors: Vec<ModuleConfigError>,
+    ) -> Result<(), IpcError> {
+        match send(client_message::Kind::ReplyModuleConfigValidation(
+            ReplyModuleConfigValidationRequest {
+                validation_id,
+                errors,
+            },
+        ))? {
+            daemon_response::Result::Ok(_) => Ok(()),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    pub(super) fn check_module_configs(
+        send: impl FnOnce(client_message::Kind) -> Result<daemon_response::Result, IpcError>,
+        sections: Vec<ModuleConfigSection>,
+    ) -> Result<CheckModuleConfigsResponse, IpcError> {
+        match send(client_message::Kind::CheckModuleConfigs(
+            CheckModuleConfigsRequest { sections },
+        ))? {
+            daemon_response::Result::CheckModuleConfigs(resp) => Ok(resp),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    pub(super) fn module_send_message(
+        send: impl FnOnce(client_message::Kind) -> Result<daemon_response::Result, IpcError>,
+        peer_fingerprint: impl Into<String>,
+        payload: Vec<u8>,
+    ) -> Result<(), IpcError> {
+        match send(client_message::Kind::ModuleSendMessage(
+            ModuleSendMessageRequest {
+                peer_fingerprint: peer_fingerprint.into(),
+                payload,
+            },
+        ))? {
+            daemon_response::Result::Ok(_) => Ok(()),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    pub(super) fn module_start_blob(
+        send: impl FnOnce(client_message::Kind) -> Result<daemon_response::Result, IpcError>,
+        peer_fingerprint: impl Into<String>,
+        total_bytes: u64,
+    ) -> Result<ModuleStartBlobResponse, IpcError> {
+        match send(client_message::Kind::ModuleStartBlob(
+            ModuleStartBlobRequest {
+                peer_fingerprint: peer_fingerprint.into(),
+                total_bytes,
+            },
+        ))? {
+            daemon_response::Result::ModuleStartBlob(resp) => Ok(resp),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    pub(super) fn module_send_blob_chunk(
+        send: impl FnOnce(client_message::Kind) -> Result<daemon_response::Result, IpcError>,
+        transfer_id: u64,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<(), IpcError> {
+        match send(client_message::Kind::ModuleSendBlobChunk(
+            ModuleSendBlobChunkRequest {
+                transfer_id,
+                offset,
+                data,
+            },
+        ))? {
+            daemon_response::Result::Ok(_) => Ok(()),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    pub(super) fn module_cancel_blob(
+        send: impl FnOnce(client_message::Kind) -> Result<daemon_response::Result, IpcError>,
+        transfer_id: u64,
+        reason: impl Into<String>,
+    ) -> Result<(), IpcError> {
+        match send(client_message::Kind::ModuleCancelBlob(
+            ModuleCancelBlobRequest {
+                transfer_id,
+                reason: reason.into(),
+            },
+        ))? {
+            daemon_response::Result::Ok(_) => Ok(()),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
 }
 
 /// Synchronous local IPC client used by `apps/cli`, future GUIs, and modules.
@@ -377,6 +529,14 @@ impl IpcClient {
         save: bool,
     ) -> Result<SetPointerSpeedResponse, IpcError> {
         ops::set_pointer_speed(|k| self.request(k), target, factor, save)
+    }
+
+    /// Checks module configuration sections against currently connected modules.
+    pub fn check_module_configs(
+        &mut self,
+        sections: Vec<ModuleConfigSection>,
+    ) -> Result<CheckModuleConfigsResponse, IpcError> {
+        ops::check_module_configs(|k| self.request(k), sections)
     }
 
     /// Subscribes to daemon [`IpcEvent`] notifications, spawning a background
@@ -579,6 +739,71 @@ impl IpcClientWriter {
     ) -> Result<SetPointerSpeedResponse, IpcError> {
         ops::set_pointer_speed(|k| self.request(k), target, factor, save)
     }
+
+    /// Registers this subscribed IPC connection as a named module.
+    pub fn register_module(
+        &self,
+        name: impl Into<String>,
+        protocol_version: u32,
+        max_blob_bytes: u64,
+    ) -> Result<RegisterModuleResponse, IpcError> {
+        ops::register_module(|k| self.request(k), name, protocol_version, max_blob_bytes)
+    }
+
+    /// Reports config validation errors for a delivered module config generation.
+    pub fn report_module_config_errors(
+        &self,
+        generation: u64,
+        errors: Vec<ModuleConfigError>,
+    ) -> Result<(), IpcError> {
+        ops::report_module_config_errors(|k| self.request(k), generation, errors)
+    }
+
+    /// Replies to a dry-run `ModuleValidateConfigEvent` request.
+    pub fn reply_module_config_validation(
+        &self,
+        validation_id: u64,
+        errors: Vec<ModuleConfigError>,
+    ) -> Result<(), IpcError> {
+        ops::reply_module_config_validation(|k| self.request(k), validation_id, errors)
+    }
+
+    /// Sends a small reliable message to the same module on `peer_fingerprint`.
+    pub fn module_send_message(
+        &self,
+        peer_fingerprint: impl Into<String>,
+        payload: Vec<u8>,
+    ) -> Result<(), IpcError> {
+        ops::module_send_message(|k| self.request(k), peer_fingerprint, payload)
+    }
+
+    /// Initiates an outbound blob transfer to the same module on `peer_fingerprint`.
+    pub fn module_start_blob(
+        &self,
+        peer_fingerprint: impl Into<String>,
+        total_bytes: u64,
+    ) -> Result<ModuleStartBlobResponse, IpcError> {
+        ops::module_start_blob(|k| self.request(k), peer_fingerprint, total_bytes)
+    }
+
+    /// Uploads one chunk of an outbound blob transfer to core.
+    pub fn module_send_blob_chunk(
+        &self,
+        transfer_id: u64,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<(), IpcError> {
+        ops::module_send_blob_chunk(|k| self.request(k), transfer_id, offset, data)
+    }
+
+    /// Cancels an inbound or outbound blob transfer.
+    pub fn module_cancel_blob(
+        &self,
+        transfer_id: u64,
+        reason: impl Into<String>,
+    ) -> Result<(), IpcError> {
+        ops::module_cancel_blob(|k| self.request(k), transfer_id, reason)
+    }
 }
 
 /// Event stream half of a subscribed IPC connection.
@@ -720,6 +945,14 @@ impl IpcSubscription {
         save: bool,
     ) -> Result<SetPointerSpeedResponse, IpcError> {
         self.writer.set_pointer_speed(target, factor, save)
+    }
+
+    /// Checks module configuration sections against currently connected modules.
+    pub fn check_module_configs(
+        &self,
+        sections: Vec<ModuleConfigSection>,
+    ) -> Result<CheckModuleConfigsResponse, IpcError> {
+        ops::check_module_configs(|k| self.request(k), sections)
     }
 
     /// Blocks until the next [`IpcEvent`] arrives or the daemon disconnects.
@@ -977,6 +1210,7 @@ mod tests {
                                     peer_name: "desktop".into(),
                                     peer_fingerprint: "ff".into(),
                                 }),
+                                ..Default::default()
                             })),
                         }));
                         sub_client = Some(req.reply);
@@ -990,6 +1224,7 @@ mod tests {
                                         peer_name: String::new(),
                                         peer_fingerprint: String::new(),
                                     }),
+                                    ..Default::default()
                                 })),
                             });
                         }
@@ -1039,5 +1274,33 @@ mod tests {
 
         server.shutdown();
         let _ = handler.join();
+    }
+
+    #[test]
+    fn disconnect_channel_reports_closed_client_id() {
+        let ep = TempEndpoint::new("disc-id");
+        let (req_tx, req_rx) = mpsc::channel::<IncomingRequest>();
+        let (disc_tx, disc_rx) = mpsc::channel::<u64>();
+        let mut server =
+            IpcServer::bind_with_disconnect(ep.endpoint.clone(), req_tx, Some(disc_tx)).unwrap();
+
+        let responder = thread::spawn(move || {
+            let req = req_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let id = req.reply.id();
+            req.reply.send_result(
+                req.message.request_id,
+                daemon_response::Result::Subscribe(SubscribeResponse {}),
+            );
+            id
+        });
+
+        let client = IpcClient::connect(&ep.endpoint).unwrap();
+        let sub = client.subscribe().unwrap();
+        let seen_id = responder.join().unwrap();
+
+        drop(sub);
+        let closed_id = disc_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(closed_id, seen_id);
+        server.shutdown();
     }
 }

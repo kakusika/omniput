@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -29,11 +29,11 @@ use omniput_config::{GroupInfo, TrustMode, TrustScope};
 use omniput_proto::net_wire::net::{
     ControlPacket, Disconnect, DisconnectReason, EdgeReached, EdgeReachedAck, FocusControlAck,
     FocusEnter, FocusLeave, FocusReturn, FocusReturnAck, FocusReturnReason, GroupStateAck,
-    GroupStateSync, HandshakePacket, HandshakePattern, HandshakeReject, NetEdge,
-    NetPointerSettings, PairConflictMember, PairDecision, PairDecisionAck, PairMetadata,
-    PairPrepare, PairPrepareAck, Ping, PointerMeasureResult, PointerMeasureResultAck,
-    PointerMeasureStart, PointerMeasureStartAck, PointerSettingsAck, PointerSettingsUpdate, Pong,
-    RejectReason, control_packet,
+    GroupStateSync, HandshakePacket, HandshakePattern, HandshakeReject, ModulePresenceAck,
+    ModulePresenceUpdate, NetEdge, NetModuleInfo, NetPointerSettings, PairConflictMember,
+    PairDecision, PairDecisionAck, PairMetadata, PairPrepare, PairPrepareAck, Ping,
+    PointerMeasureResult, PointerMeasureResultAck, PointerMeasureStart, PointerMeasureStartAck,
+    PointerSettingsAck, PointerSettingsUpdate, Pong, RejectReason, control_packet,
 };
 use omniput_proto::wire::input::{Ack, HeldStateSnapshot, InputEvent, InputPacket, input_packet};
 use omniput_proto::{
@@ -45,6 +45,7 @@ use snow::{HandshakeState, StatelessTransportState};
 
 use crate::clock::{BootTime, Clock, ResumeDetector, system_clock};
 
+use crate::module::{ModuleDropReason, ModuleNetState, NetBlobOutcome};
 use crate::pairing::{Fingerprint, PairingWindow, derive_pairing_code, fingerprint_from_pubkey};
 use crate::reliable::ReliableReceiver;
 use crate::reliable::ReliableSender;
@@ -60,6 +61,8 @@ use crate::{
 };
 
 const RECV_BUF_BYTES: usize = 65536;
+const UDP_RECV_BUF_BYTES: usize = 2 * 1024 * 1024;
+const UDP_SEND_BUF_BYTES: usize = 512 * 1024;
 const MAX_CACHED_HANDSHAKE_REPLIES: usize = 64;
 const TIMER_POLL_CAP: Duration = Duration::from_millis(50);
 const TRANSIENT_ERROR_REPORT_INTERVAL: Duration = Duration::from_secs(5);
@@ -299,6 +302,57 @@ pub enum NetEvent {
         peer: Fingerprint,
         result: PointerMeasureResult,
     },
+    /// Peer advertised its currently registered live modules.
+    ModulePresenceReceived {
+        peer: Fingerprint,
+        modules: Vec<NetModuleInfo>,
+    },
+    /// Reliable ordered small message delivered to a registered local module.
+    ModuleMessageReceived {
+        peer: Fingerprint,
+        module: String,
+        payload: Vec<u8>,
+    },
+    /// Queued outbound small module messages were dropped because the peer or
+    /// its module disappeared.
+    ModuleMessageDropped {
+        peer: Fingerprint,
+        module: String,
+        count: usize,
+        reason: ModuleDropReason,
+    },
+    /// Incoming blob transfer offered and accepted for a registered local module.
+    ModuleBlobIncoming {
+        transfer_id: u64,
+        peer: Fingerprint,
+        module: String,
+        total_bytes: u64,
+    },
+    /// Progress update for an active inbound or outbound blob transfer.
+    ModuleBlobProgress {
+        transfer_id: u64,
+        peer: Fingerprint,
+        module: String,
+        is_outbound: bool,
+        bytes_transferred: u64,
+        total_bytes: u64,
+    },
+    /// Completed inbound blob payload ready for delivery to the local module.
+    ModuleBlobReceived {
+        transfer_id: u64,
+        peer: Fingerprint,
+        module: String,
+        data: Vec<u8>,
+    },
+    /// Terminal event for an inbound or outbound blob transfer.
+    ModuleBlobFinished {
+        transfer_id: u64,
+        peer: Fingerprint,
+        module: String,
+        is_outbound: bool,
+        outcome: NetBlobOutcome,
+        reason: String,
+    },
     /// The suspend-inclusive clock jumped ahead of the awake clock, indicating
     /// OS resume from suspend; active sessions were torn down.
     SystemResumed,
@@ -344,15 +398,15 @@ impl SendScratch {
     }
 }
 
-struct TxSession {
-    peer_fp: Fingerprint,
-    peer_sid: u32,
-    peer_addr: Mutex<SocketAddr>,
-    cipher: Arc<StatelessTransportState>,
-    tx_counter: AtomicU64,
+pub(crate) struct TxSession {
+    pub(crate) peer_fp: Fingerprint,
+    pub(crate) peer_sid: u32,
+    pub(crate) peer_addr: Mutex<SocketAddr>,
+    pub(crate) cipher: Arc<StatelessTransportState>,
+    pub(crate) tx_counter: AtomicU64,
     active_focus_seq: AtomicU64,
     reliable: Mutex<ReliableSender>,
-    last_tx_ms: AtomicU64,
+    pub(crate) last_tx_ms: AtomicU64,
     last_snapshot_ms: AtomicU64,
     rekey_requested: AtomicBool,
     confirmed_by_peer: AtomicBool,
@@ -371,6 +425,7 @@ struct RxSession {
     last_pointer_settings_seq: u64,
     last_measure_start_id: u64,
     last_measure_result_id: u64,
+    last_module_presence_seq: u64,
 }
 
 struct PendingControlSync {
@@ -438,6 +493,12 @@ struct PendingMeasureResult {
     last_sent: BootTime,
 }
 
+struct PendingModulePresence {
+    seq: u64,
+    modules: Vec<NetModuleInfo>,
+    last_sent: BootTime,
+}
+
 struct PeerSlot {
     addr: SocketAddr,
     tx: Option<Arc<TxSession>>,
@@ -449,6 +510,7 @@ struct PeerSlot {
     pending_pointer_settings: Option<PendingPointerSettings>,
     pending_measure_start: Option<PendingMeasureStart>,
     pending_measure_result: Option<PendingMeasureResult>,
+    pending_module_presence: Option<PendingModulePresence>,
 }
 
 impl PeerSlot {
@@ -462,6 +524,7 @@ impl PeerSlot {
         self.pending_pointer_settings = None;
         self.pending_measure_start = None;
         self.pending_measure_result = None;
+        self.pending_module_presence = None;
     }
 }
 
@@ -573,6 +636,7 @@ struct SessionTable {
     next_edge_seq: u64,
     next_focus_return_seq: u64,
     next_pointer_settings_seq: u64,
+    next_module_presence_seq: u64,
 }
 
 impl SessionTable {
@@ -592,6 +656,7 @@ impl SessionTable {
             next_edge_seq: 1,
             next_focus_return_seq: 1,
             next_pointer_settings_seq: 1,
+            next_module_presence_seq: 1,
         }
     }
 
@@ -637,8 +702,8 @@ impl SessionTable {
     }
 }
 
-struct NodeInner {
-    config: NetConfig,
+pub(crate) struct NodeInner {
+    pub(crate) config: NetConfig,
     socket: UdpSocket,
     local_addr: SocketAddr,
     clock: Arc<dyn Clock>,
@@ -660,6 +725,9 @@ struct NodeInner {
     last_unknown_sid_report: Mutex<Option<BootTime>>,
     pairing_window: Mutex<PairingWindow>,
     sessions: Mutex<SessionTable>,
+    pub(crate) module_state: Mutex<ModuleNetState>,
+    pub(crate) active_input_sends: AtomicUsize,
+    pub(crate) has_pending_reliable_input: AtomicBool,
     event_tx: Mutex<Option<mpsc::Sender<NetEvent>>>,
     shutdown: AtomicBool,
     timer_wake_lock: Mutex<()>,
@@ -667,11 +735,11 @@ struct NodeInner {
 }
 
 impl NodeInner {
-    fn now(&self) -> BootTime {
+    pub(crate) fn now(&self) -> BootTime {
         self.clock.now()
     }
 
-    fn now_ms(&self) -> u64 {
+    pub(crate) fn now_ms(&self) -> u64 {
         self.clock
             .now()
             .saturating_duration_since(self.epoch)
@@ -685,14 +753,14 @@ impl NodeInner {
             .as_nanos() as u64
     }
 
-    fn emit(&self, ev: NetEvent) {
+    pub(crate) fn emit(&self, ev: NetEvent) {
         let guard = self.event_tx.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(tx) = guard.as_ref() {
             let _ = tx.send(ev);
         }
     }
 
-    fn send_bytes(&self, bytes: &[u8], addr: SocketAddr) {
+    pub(crate) fn send_bytes(&self, bytes: &[u8], addr: SocketAddr) {
         if let Err(err) = self.socket.send_to(bytes, addr)
             && classify_udp_send_error(&err) != UdpErrorClass::Fatal
         {
@@ -700,8 +768,16 @@ impl NodeInner {
         }
     }
 
-    fn wake_timer(&self) {
+    pub(crate) fn wake_timer(&self) {
         self.timer_wake_cv.notify_one();
+    }
+}
+
+struct ActiveInputSendGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ActiveInputSendGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -745,6 +821,7 @@ impl NetNode {
         F: FnOnce(&UdpSocket) -> std::io::Result<()>,
     {
         let socket = UdpSocket::bind(config.listen_addr)?;
+        configure_udp_socket_buffers(&socket);
         setup_socket(&socket)?;
         let local_addr = socket.local_addr()?;
         let local_private_key = *trust.local_private_key();
@@ -752,6 +829,7 @@ impl NetNode {
         let local_fingerprint = trust.local_fingerprint();
         let epoch = clock.now();
         let resume_detector = Mutex::new(ResumeDetector::new(clock.as_ref()));
+        let module_rate = config.blob_rate_limit_bytes_per_sec;
 
         let (event_tx, event_rx) = mpsc::channel();
         let inner = Arc::new(NodeInner {
@@ -777,6 +855,9 @@ impl NetNode {
             last_unknown_sid_report: Mutex::new(None),
             pairing_window: Mutex::new(PairingWindow::new()),
             sessions: Mutex::new(SessionTable::new()),
+            module_state: Mutex::new(ModuleNetState::new(module_rate, epoch)),
+            active_input_sends: AtomicUsize::new(0),
+            has_pending_reliable_input: AtomicBool::new(false),
             event_tx: Mutex::new(Some(event_tx)),
             shutdown: AtomicBool::new(false),
             timer_wake_lock: Mutex::new(()),
@@ -911,11 +992,22 @@ impl NetNode {
             trust.set_group(TrustMode::Pairwise, None);
             trust.save_atomic()?;
         }
-        let mut table = self.inner.sessions.lock().unwrap();
-        table.peers.clear();
-        table.sid_to_peer.clear();
-        table.staged_sessions.clear();
-        table.kk_handshakes.clear();
+        {
+            let mut table = self.inner.sessions.lock().unwrap();
+            table.peers.clear();
+            table.sid_to_peer.clear();
+            table.staged_sessions.clear();
+            table.kk_handshakes.clear();
+        }
+        let events = self
+            .inner
+            .module_state
+            .lock()
+            .unwrap()
+            .clear_all("left group");
+        for ev in events {
+            self.inner.emit(ev);
+        }
         Ok(())
     }
 
@@ -1225,6 +1317,109 @@ impl NetNode {
         })
     }
 
+    /// Updates the set of locally registered live modules (used to validate
+    /// incoming module offers).
+    pub fn set_local_modules(&self, modules: Vec<NetModuleInfo>) {
+        let events = self
+            .inner
+            .module_state
+            .lock()
+            .unwrap()
+            .set_local_modules(modules);
+        for ev in events {
+            self.inner.emit(ev);
+        }
+        self.inner.wake_timer();
+    }
+
+    /// Reliably advertises the local PC's currently registered modules to
+    /// `peer_fp` over the Noise control channel.
+    pub fn send_module_presence(
+        &self,
+        peer_fp: &Fingerprint,
+        modules: Vec<NetModuleInfo>,
+    ) -> Result<(), NetError> {
+        self.send_reliable_control_with(peer_fp, |table, slot, now| {
+            let seq = table.next_module_presence_seq;
+            table.next_module_presence_seq += 1;
+            slot.pending_module_presence = Some(PendingModulePresence {
+                seq,
+                modules: modules.clone(),
+                last_sent: now,
+            });
+            control_packet::Kind::ModulePresenceUpdate(ModulePresenceUpdate { seq, modules })
+        })
+    }
+
+    /// Enqueues a reliable, ordered small message to `module` on `peer_fp`.
+    /// Fails immediately if `peer_fp` is offline, `peer_fp` has not advertised
+    /// `module`, or the per-`(peer, module)` outbound queue is full.
+    pub fn send_module_message(
+        &self,
+        peer_fp: &Fingerprint,
+        module: &str,
+        payload: Vec<u8>,
+    ) -> Result<(), NetError> {
+        {
+            let mut st = self.inner.module_state.lock().unwrap();
+            st.enqueue_small_message(peer_fp, module, payload)?;
+        }
+        self.inner.wake_timer();
+        Ok(())
+    }
+
+    /// Starts a chunked, rate-capped, windowed reliable blob transfer to
+    /// `module` on `peer_fp`, returning the assigned `transfer_id`.
+    pub fn start_module_blob(
+        &self,
+        peer_fp: &Fingerprint,
+        module: &str,
+        data: Vec<u8>,
+    ) -> Result<u64, NetError> {
+        let now = self.inner.now();
+        let max_blob = self.inner.config.max_blob_bytes;
+        let id = {
+            let mut st = self.inner.module_state.lock().unwrap();
+            st.start_blob(peer_fp, module, data, max_blob, now)?
+        };
+        self.inner.wake_timer();
+        Ok(id)
+    }
+
+    /// Cancels an active inbound or outbound blob transfer (`transfer_id`).
+    pub fn cancel_module_blob(&self, transfer_id: u64, reason: &str) -> Result<(), NetError> {
+        let now = self.inner.now();
+        let events = {
+            let mut st = self.inner.module_state.lock().unwrap();
+            st.cancel_blob(transfer_id, reason, now)?
+        };
+        for ev in events {
+            self.inner.emit(ev);
+        }
+        self.inner.wake_timer();
+        Ok(())
+    }
+
+    /// Returns `true` if connected peer `peer_fp` currently advertises `module`.
+    #[must_use]
+    pub fn is_peer_module_present(&self, peer_fp: &Fingerprint, module: &str) -> bool {
+        self.inner
+            .module_state
+            .lock()
+            .unwrap()
+            .has_peer_module(peer_fp, module)
+    }
+
+    /// Returns the modules currently advertised by connected peer `peer_fp`.
+    #[must_use]
+    pub fn peer_modules(&self, peer_fp: &Fingerprint) -> Vec<NetModuleInfo> {
+        self.inner
+            .module_state
+            .lock()
+            .unwrap()
+            .peer_modules_for(peer_fp)
+    }
+
     fn send_reliable_control_with(
         &self,
         peer_fp: &Fingerprint,
@@ -1310,6 +1505,15 @@ impl NetNode {
             let mut table = self.inner.sessions.lock().unwrap();
             teardown_all_sessions_locked(&mut table)
         };
+        let events = self
+            .inner
+            .module_state
+            .lock()
+            .unwrap()
+            .clear_all("session reset");
+        for ev in events {
+            self.inner.emit(ev);
+        }
         detector.sync(self.inner.clock.as_ref());
         torn_down
     }
@@ -1356,6 +1560,15 @@ impl NetNode {
             }
             if let Some((wire, addr)) = outbound {
                 self.inner.send_bytes(&wire, addr);
+            }
+            let events = self
+                .inner
+                .module_state
+                .lock()
+                .unwrap()
+                .on_peer_disconnected(fp, "removed from trust store");
+            for ev in events {
+                self.inner.emit(ev);
             }
         }
         Ok(removed)
@@ -1622,6 +1835,9 @@ impl NetNode {
         event: Event,
         scratch: &mut SendScratch,
     ) -> Result<(), NetError> {
+        self.inner.active_input_sends.fetch_add(1, Ordering::AcqRel);
+        let _active_guard = ActiveInputSendGuard(&self.inner.active_input_sends);
+
         let tx = {
             let table = self.inner.sessions.lock().unwrap();
             table
@@ -1641,6 +1857,9 @@ impl NetNode {
                 let mut rel = tx.reliable.lock().unwrap();
                 rel.record_transition_with_focus(event, focus_seq, now)?
             };
+            self.inner
+                .has_pending_reliable_input
+                .store(true, Ordering::Release);
             let rel_msg = to_reliable_event(seq, event)?;
             InputPacket {
                 payload: Some(input_packet::Payload::Reliable(rel_msg)),
@@ -2734,11 +2953,13 @@ fn handle_kk_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
             // Send an immediate encrypted Ping so the responder promotes its
             // staged session without waiting for the first idle keepalive.
             let mut ping_wire = None;
+            let mut connected_tx = None;
             if let Some(tx) = table
                 .peers
                 .get(&kk.peer_fp)
                 .and_then(|slot| slot.tx.as_ref().map(Arc::clone))
             {
+                connected_tx = Some(Arc::clone(&tx));
                 let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
                 if ctr < COUNTER_HARD_LIMIT {
                     let seq = table.next_ping_seq;
@@ -2765,6 +2986,13 @@ fn handle_kk_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
             }
             drop(table);
 
+            if let Some(tx) = connected_tx {
+                inner
+                    .module_state
+                    .lock()
+                    .unwrap()
+                    .on_peer_connected(kk.peer_fp, tx, src_addr);
+            }
             record_working_addr(inner, kk.peer_fp, src_addr);
             if let Some(wire) = ping_wire {
                 inner.send_bytes(&wire, src_addr);
@@ -2825,6 +3053,7 @@ fn install_active_session(
         last_pointer_settings_seq: 0,
         last_measure_start_id: 0,
         last_measure_result_id: 0,
+        last_module_presence_seq: 0,
     };
     table.sid_to_peer.insert(local_sid, peer_fp);
     table.peers.insert(
@@ -2840,6 +3069,7 @@ fn install_active_session(
             pending_pointer_settings: None,
             pending_measure_start: None,
             pending_measure_result: None,
+            pending_module_presence: None,
         },
     );
 }
@@ -2917,7 +3147,7 @@ fn build_disconnect_frame(
     ok.then_some((wire_buf, addr))
 }
 
-fn encode_control_frame_into(
+pub(crate) fn encode_control_frame_into(
     kind: control_packet::Kind,
     remote_sid: u32,
     counter: u64,
@@ -3211,6 +3441,11 @@ struct RoamGuard<'a> {
 impl Drop for RoamGuard<'_> {
     fn drop(&mut self) {
         if let Some((peer_fp, new_addr)) = self.target {
+            self.inner
+                .module_state
+                .lock()
+                .unwrap()
+                .on_peer_addr_changed(peer_fp, new_addr);
             record_working_addr(self.inner, peer_fp, new_addr);
             self.inner.emit(NetEvent::PeerAddrChanged {
                 peer: peer_fp,
@@ -3224,6 +3459,50 @@ impl Drop for RoamGuard<'_> {
 struct SessionPacketEffects {
     send_wire: bool,
     rekey_tx: Option<Arc<TxSession>>,
+    disconnected: Option<(Fingerprint, String)>,
+    presence_updates: Vec<(Fingerprint, Vec<NetModuleInfo>)>,
+    module_packets: Vec<(Fingerprint, control_packet::Kind)>,
+}
+
+fn apply_deferred_module_effects(
+    inner: &NodeInner,
+    effects: SessionPacketEffects,
+    src_addr: SocketAddr,
+    ack_wire_buf: &[u8],
+    out_net_events: &mut Vec<NetEvent>,
+) {
+    if effects.send_wire {
+        inner.send_bytes(ack_wire_buf, src_addr);
+    }
+    if let Some(tx) = effects.rekey_tx {
+        trigger_rekey(inner, &tx);
+    }
+    if let Some((fp, reason)) = effects.disconnected {
+        let mod_evs = inner
+            .module_state
+            .lock()
+            .unwrap()
+            .on_peer_disconnected(&fp, &reason);
+        for ev in mod_evs {
+            out_net_events.push(ev);
+        }
+    }
+    for (fp, mods) in effects.presence_updates {
+        let mod_evs = inner
+            .module_state
+            .lock()
+            .unwrap()
+            .on_peer_presence(fp, mods);
+        for ev in mod_evs {
+            out_net_events.push(ev);
+        }
+    }
+    for ev in out_net_events.drain(..) {
+        inner.emit(ev);
+    }
+    if !effects.module_packets.is_empty() {
+        crate::module::handle_inbound_packets(inner, effects.module_packets);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3244,6 +3523,9 @@ fn dispatch_authenticated_session_packet(
     let mut effects = SessionPacketEffects {
         send_wire: false,
         rekey_tx: None,
+        disconnected: None,
+        presence_updates: Vec::new(),
+        module_packets: Vec::new(),
     };
     let Some(slot) = table.peers.get_mut(&peer_fp) else {
         return effects;
@@ -3349,8 +3631,9 @@ fn dispatch_authenticated_session_packet(
                     out_net_events.push(NetEvent::PeerDisconnected {
                         peer: peer_fp,
                         kind,
-                        reason: disc.reason,
+                        reason: disc.reason.clone(),
                     });
+                    effects.disconnected = Some((peer_fp, disc.reason));
                 }
                 Some(control_packet::Kind::RekeyRequest(_)) => {
                     effects.rekey_tx = tx_opt;
@@ -3659,6 +3942,57 @@ fn dispatch_authenticated_session_packet(
                 {
                     slot.pending_measure_result = None;
                 }
+                Some(control_packet::Kind::ModulePresenceUpdate(upd)) => {
+                    let seq = upd.seq;
+                    let is_fresh = seq > rx.last_module_presence_seq;
+                    if is_fresh {
+                        rx.last_module_presence_seq = seq;
+                    }
+                    if let Some(tx) = tx_opt {
+                        let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                        if ctr < COUNTER_HARD_LIMIT
+                            && encode_control_frame_into(
+                                control_packet::Kind::ModulePresenceAck(ModulePresenceAck { seq }),
+                                tx.peer_sid,
+                                ctr,
+                                &tx.cipher,
+                                ack_plain_buf,
+                                ack_wire_buf,
+                            )
+                        {
+                            effects.send_wire = true;
+                        }
+                    }
+                    if is_fresh {
+                        effects
+                            .presence_updates
+                            .push((peer_fp, upd.modules.clone()));
+                        out_net_events.push(NetEvent::ModulePresenceReceived {
+                            peer: peer_fp,
+                            modules: upd.modules,
+                        });
+                    }
+                }
+                Some(control_packet::Kind::ModulePresenceAck(ack))
+                    if slot
+                        .pending_module_presence
+                        .as_ref()
+                        .is_some_and(|p| p.seq == ack.seq) =>
+                {
+                    slot.pending_module_presence = None;
+                }
+                Some(
+                    kind @ (control_packet::Kind::ModuleMessage(_)
+                    | control_packet::Kind::ModuleMessageAck(_)
+                    | control_packet::Kind::ModuleBlobOffer(_)
+                    | control_packet::Kind::ModuleBlobOfferAck(_)
+                    | control_packet::Kind::ModuleBlobChunk(_)
+                    | control_packet::Kind::ModuleBlobAck(_)
+                    | control_packet::Kind::ModuleBlobCancel(_)
+                    | control_packet::Kind::ModuleBlobCancelAck(_)),
+                ) => {
+                    effects.module_packets.push((peer_fp, kind));
+                }
                 _ => {}
             }
         }
@@ -3747,15 +4081,7 @@ fn handle_transport(
             out_net_events,
         );
         drop(table);
-        if effects.send_wire {
-            inner.send_bytes(ack_wire_buf, src_addr);
-        }
-        if let Some(tx) = effects.rekey_tx {
-            trigger_rekey(inner, &tx);
-        }
-        for ev in out_net_events.drain(..) {
-            inner.emit(ev);
-        }
+        apply_deferred_module_effects(inner, effects, src_addr, ack_wire_buf, out_net_events);
         return;
     }
 
@@ -3787,6 +4113,10 @@ fn handle_transport(
             now,
             true,
         );
+        let connected_tx = table
+            .peers
+            .get(&peer_fp)
+            .and_then(|slot| slot.tx.as_ref().map(Arc::clone));
         out_net_events.push(NetEvent::PeerConnected {
             peer: peer_fp,
             addr: src_addr,
@@ -3806,16 +4136,15 @@ fn handle_transport(
             out_net_events,
         );
         drop(table);
+        if let Some(tx) = connected_tx {
+            inner
+                .module_state
+                .lock()
+                .unwrap()
+                .on_peer_connected(peer_fp, tx, src_addr);
+        }
         record_working_addr(inner, peer_fp, src_addr);
-        if effects.send_wire {
-            inner.send_bytes(ack_wire_buf, src_addr);
-        }
-        if let Some(tx) = effects.rekey_tx {
-            trigger_rekey(inner, &tx);
-        }
-        for ev in out_net_events.drain(..) {
-            inner.emit(ev);
-        }
+        apply_deferred_module_effects(inner, effects, src_addr, ack_wire_buf, out_net_events);
         inner.wake_timer();
         return;
     }
@@ -4120,6 +4449,10 @@ fn handle_transport(
                     table.sid_to_pairing.remove(&completed.local_sid);
                     let promote_events =
                         promote_confirmed_pairing(inner, &mut table, completed, now);
+                    let connected_tx = table
+                        .peers
+                        .get(&peer_fp)
+                        .and_then(|slot| slot.tx.as_ref().map(Arc::clone));
                     let (send_ack, focus_seq) = if let Some(slot) = table.peers.get_mut(&peer_fp)
                         && let Some(rx) = slot.rx.as_mut()
                     {
@@ -4137,6 +4470,13 @@ fn handle_transport(
                         (false, 0)
                     };
                     drop(table);
+                    if let Some(tx) = connected_tx {
+                        inner
+                            .module_state
+                            .lock()
+                            .unwrap()
+                            .on_peer_connected(peer_fp, tx, src_addr);
+                    }
                     if send_ack {
                         inner.send_bytes(ack_wire_buf, src_addr);
                     }
@@ -4206,14 +4546,31 @@ fn handle_transport(
                             *both_accepted_at = Some(now);
                         }
                         let ready = *local_decision == Some(true) && *remote_acked_ours;
-                        let promote_events = if ready {
+                        let (promote_events, connected_info) = if ready {
                             let completed = table.xx_pairings.remove(&pairing_id).unwrap();
                             table.sid_to_pairing.remove(&completed.local_sid);
-                            promote_confirmed_pairing(inner, &mut table, completed, now)
+                            let fp = match &completed.phase {
+                                XxPhase::AwaitingConfirm { peer_fp, .. } => Some(*peer_fp),
+                                _ => None,
+                            };
+                            let evs = promote_confirmed_pairing(inner, &mut table, completed, now);
+                            let conn = fp.and_then(|fp| {
+                                table.peers.get(&fp).and_then(|s| {
+                                    s.tx.as_ref().map(|tx| (fp, Arc::clone(tx), s.addr))
+                                })
+                            });
+                            (evs, conn)
                         } else {
-                            Vec::new()
+                            (Vec::new(), None)
                         };
                         drop(table);
+                        if let Some((fp, tx, addr)) = connected_info {
+                            inner
+                                .module_state
+                                .lock()
+                                .unwrap()
+                                .on_peer_connected(fp, tx, addr);
+                        }
                         if ack_ok {
                             inner.send_bytes(ack_wire_buf, src_addr);
                         }
@@ -4228,14 +4585,31 @@ fn handle_transport(
                         *remote_acked_ours = true;
                         *remote_acked_prepare = true;
                         let ready = *local_decision == Some(true) && *remote_decision == Some(true);
-                        let promote_events = if ready {
+                        let (promote_events, connected_info) = if ready {
                             let completed = table.xx_pairings.remove(&pairing_id).unwrap();
                             table.sid_to_pairing.remove(&completed.local_sid);
-                            promote_confirmed_pairing(inner, &mut table, completed, now)
+                            let fp = match &completed.phase {
+                                XxPhase::AwaitingConfirm { peer_fp, .. } => Some(*peer_fp),
+                                _ => None,
+                            };
+                            let evs = promote_confirmed_pairing(inner, &mut table, completed, now);
+                            let conn = fp.and_then(|fp| {
+                                table.peers.get(&fp).and_then(|s| {
+                                    s.tx.as_ref().map(|tx| (fp, Arc::clone(tx), s.addr))
+                                })
+                            });
+                            (evs, conn)
                         } else {
-                            Vec::new()
+                            (Vec::new(), None)
                         };
                         drop(table);
+                        if let Some((fp, tx, addr)) = connected_info {
+                            inner
+                                .module_state
+                                .lock()
+                                .unwrap()
+                                .on_peer_connected(fp, tx, addr);
+                        }
                         if !promote_events.is_empty() {
                             for ev in promote_events {
                                 inner.emit(ev);
@@ -4344,6 +4718,14 @@ fn timer_loop(inner: &NodeInner) {
             }
         };
         if resumed {
+            let mod_evs = inner
+                .module_state
+                .lock()
+                .unwrap()
+                .clear_all("system resumed");
+            for ev in mod_evs {
+                inner.emit(ev);
+            }
             // Send queued Disconnect(Shutdown) frames before emitting SystemResumed so an
             // immediate reconnect round triggered by the caller never overtakes Disconnect.
             for (bytes, addr) in outbound.drain(..) {
@@ -4352,6 +4734,7 @@ fn timer_loop(inner: &NodeInner) {
             inner.emit(NetEvent::SystemResumed);
         } else {
             let mut table = inner.sessions.lock().unwrap();
+            let mut any_reliable_pending = false;
 
             // 1. Prune expired handshake reply cache and staged responder sessions.
             table.cached_replies.retain(|c| {
@@ -4571,6 +4954,9 @@ fn timer_loop(inner: &NodeInner) {
                 // Reliable key/button retransmits
                 {
                     let mut rel = tx.reliable.lock().unwrap();
+                    if rel.pending_count() > 0 {
+                        any_reliable_pending = true;
+                    }
                     rel.collect_retransmits_with_focus(
                         now,
                         timing.reliable_retransmit_interval,
@@ -4806,6 +5192,31 @@ fn timer_loop(inner: &NodeInner) {
                     }
                 }
 
+                // Retransmit unacknowledged ModulePresenceUpdate control messages.
+                if let Some(pending) = slot.pending_module_presence.as_mut()
+                    && now.saturating_duration_since(pending.last_sent)
+                        >= timing.handshake_retransmit_interval
+                {
+                    let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                    if ctr >= COUNTER_HARD_LIMIT {
+                        rekey_targets.push(Arc::clone(tx));
+                    } else if encode_control_frame_into(
+                        control_packet::Kind::ModulePresenceUpdate(ModulePresenceUpdate {
+                            seq: pending.seq,
+                            modules: pending.modules.clone(),
+                        }),
+                        tx.peer_sid,
+                        ctr,
+                        &tx.cipher,
+                        &mut plain_buf,
+                        &mut wire_buf,
+                    ) {
+                        pending.last_sent = now;
+                        tx.last_tx_ms.store(now_ms, Ordering::Relaxed);
+                        outbound.push((wire_buf.clone(), addr));
+                    }
+                }
+
                 // Confirmation Ping until responder acknowledges the new session,
                 // or regular keepalive Ping when idle.
                 let needs_confirm_ping = !tx.confirmed_by_peer.load(Ordering::Acquire)
@@ -4846,7 +5257,19 @@ fn timer_loop(inner: &NodeInner) {
             }
             drop(table);
 
+            inner
+                .has_pending_reliable_input
+                .store(any_reliable_pending, Ordering::Release);
+
             for (fp, _) in liveness_lost {
+                let mod_evs = inner
+                    .module_state
+                    .lock()
+                    .unwrap()
+                    .on_peer_disconnected(&fp, "liveness lost");
+                for ev in mod_evs {
+                    inner.emit(ev);
+                }
                 inner.emit(NetEvent::PeerLivenessLost { peer: fp });
             }
             for tx in rekey_targets {
@@ -4909,20 +5332,40 @@ fn timer_loop(inner: &NodeInner) {
             inner.send_bytes(&bytes, addr);
         }
 
+        let module_wait = if !resumed {
+            crate::module::drive_module_timer(
+                inner,
+                now,
+                now_ms,
+                inner.config.timing.reliable_retransmit_interval,
+            )
+        } else {
+            None
+        };
+
         flush_dirty_trust(inner, false);
 
-        let step = inner
+        let mut step = inner
             .config
             .timing
             .reliable_retransmit_interval
             .min(TIMER_POLL_CAP)
             .max(Duration::from_millis(2));
+        if let Some(wait) = module_wait {
+            step = step.min(wait.max(Duration::from_millis(1)));
+        }
         let guard = inner.timer_wake_lock.lock().unwrap();
         if !inner.shutdown.load(Ordering::Acquire) {
             let _ = inner.timer_wake_cv.wait_timeout(guard, step);
         }
     }
     panic_guard.disarm();
+}
+
+fn configure_udp_socket_buffers(socket: &UdpSocket) {
+    let sock_ref = socket2::SockRef::from(socket);
+    let _ = sock_ref.set_recv_buffer_size(UDP_RECV_BUF_BYTES);
+    let _ = sock_ref.set_send_buffer_size(UDP_SEND_BUF_BYTES);
 }
 
 fn normalize_edge_ratio(position: f64) -> f64 {

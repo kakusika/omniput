@@ -4242,6 +4242,21 @@ fn p8b_liveness_loss_prevents_regrab_reconnects_after_cutoff_and_never_reconnect
         .unwrap();
     node_b.respond_pairing(id_b, true).unwrap();
     wait_peer_connected_state(&mut client_a, "beta", true, Duration::from_secs(3));
+    let fp_a = daemon_a.local_fingerprint();
+    let b_conn_dl = Instant::now() + Duration::from_secs(3);
+    loop {
+        let rem = b_conn_dl.saturating_duration_since(Instant::now());
+        assert!(
+            !rem.is_zero(),
+            "timed out waiting for node_b PeerConnected before proxy cutoff"
+        );
+        if matches!(
+            rx_b.recv_timeout(rem).unwrap(),
+            NetEvent::PeerConnected { peer, .. } if peer == fp_a
+        ) {
+            break;
+        }
+    }
 
     client_a
         .request(client_message::Kind::SetLayout(SetLayoutRequest {
@@ -5131,4 +5146,140 @@ fn shutdown_does_not_hang_when_capture_thread_stalls() {
     while !ctrl.exited.load(Ordering::Acquire) && Instant::now() < release_deadline {
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[test]
+fn p9a_concurrent_multi_mib_blob_never_delays_or_reorders_input() {
+    use omniput_module_sdk::{
+        BlobOutcome, ModuleClient, ModuleEvent, ModuleOptions, ReconnectPolicy,
+    };
+
+    let dir = TempDir::new("blob-input-prio");
+    let cfg_a = test_daemon_config(&dir, "alice");
+    let cfg_b = test_daemon_config(&dir, "bob");
+    let ep_a = cfg_a.ipc_endpoint.clone();
+    let ep_b = cfg_b.ipc_endpoint.clone();
+
+    let (mut daemon_a, cap_a, _emit_a) = spawn_test_daemon(cfg_a);
+    let (mut daemon_b, cap_b, emit_b) = spawn_test_daemon(cfg_b);
+    let fp_b = daemon_b.local_fingerprint().to_hex();
+
+    pair_daemons_via_ipc(&ep_a, &ep_b, daemon_b.local_addr(), None, true);
+    let mut ipc_a = IpcClient::connect(&ep_a).unwrap();
+    wait_peer_connected_state(&mut ipc_a, "bob", true, Duration::from_secs(5));
+
+    let policy = ReconnectPolicy {
+        base_delay: Duration::from_millis(15),
+        max_delay: Duration::from_millis(60),
+    };
+    let mut mod_a = ModuleClient::connect(
+        ModuleOptions::new("echo", 1)
+            .with_endpoint(ep_a.clone())
+            .with_reconnect_policy(policy.clone()),
+    )
+    .unwrap();
+    let mut mod_b = ModuleClient::connect(
+        ModuleOptions::new("echo", 1)
+            .with_endpoint(ep_b.clone())
+            .with_reconnect_policy(policy),
+    )
+    .unwrap();
+
+    // Wait until both daemons have exchanged module presence for `"echo"`.
+    let pres_dl = Instant::now() + Duration::from_secs(5);
+    while mod_a.peers_with_module().is_empty() || mod_b.peers_with_module().is_empty() {
+        assert!(
+            Instant::now() < pres_dl,
+            "timed out waiting for module presence"
+        );
+        let _ = mod_a.recv_event_timeout(Duration::from_millis(15));
+        let _ = mod_b.recv_event_timeout(Duration::from_millis(15));
+    }
+
+    // Grab focus onto `bob`.
+    ipc_a
+        .request(client_message::Kind::GoPeer(GoPeerRequest {
+            target: "bob".into(),
+        }))
+        .unwrap();
+    cap_a.wait_grabbed(true, Duration::from_secs(3));
+    cap_b.wait_controlled(true, Duration::from_secs(3));
+
+    // Launch a 2 MiB blob transfer while simultaneously streaming 40 tagged mouse
+    // deltas through the capture->UDP->emit pipeline.
+    let blob_len = 2 * 1024 * 1024;
+    let payload: Vec<u8> = (0usize..blob_len)
+        .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+        .collect();
+    let tid = mod_a.send_blob(&fp_b, &payload).unwrap();
+
+    let count = 40i32;
+    let t_input_start = Instant::now();
+    for i in 1..=count {
+        cap_a.push_raw(Event::PointerMotion { dx: i, dy: 0 });
+        thread::sleep(Duration::from_millis(2));
+    }
+    for i in 1..=count {
+        emit_b.wait_for_event(
+            |e| matches!(e, Event::PointerMotion { dx, dy: 0 } if *dx == i),
+            Duration::from_secs(5),
+        );
+    }
+    let input_elapsed = t_input_start.elapsed();
+    assert!(
+        input_elapsed < Duration::from_secs(3),
+        "input stream delayed by concurrent blob transfer: {input_elapsed:?}"
+    );
+
+    let ordered: Vec<i32> = emit_b
+        .emitted
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            Event::PointerMotion { dx, dy: 0 } => Some(*dx),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ordered, (1..=count).collect::<Vec<_>>());
+
+    // Confirm the 2 MiB blob also finishes intact on both ends.
+    let mut sender_done = false;
+    let mut receiver_data: Option<Vec<u8>> = None;
+    let mut receiver_done = false;
+    let blob_dl = Instant::now() + Duration::from_secs(10);
+    while !(sender_done && receiver_data.is_some() && receiver_done) {
+        assert!(
+            Instant::now() < blob_dl,
+            "timed out finishing 2 MiB blob (sender_done={sender_done}, rx_data={}, rx_done={receiver_done})",
+            receiver_data.is_some()
+        );
+        if let Ok(ev) = mod_a.recv_event_timeout(Duration::from_millis(15))
+            && let ModuleEvent::BlobFinished {
+                transfer_id,
+                outcome,
+                ..
+            } = ev
+            && transfer_id == tid
+        {
+            assert_eq!(outcome, BlobOutcome::Completed);
+            sender_done = true;
+        }
+        if let Ok(ev) = mod_b.recv_event_timeout(Duration::from_millis(15)) {
+            match ev {
+                ModuleEvent::BlobReceived { data, .. } => receiver_data = Some(data),
+                ModuleEvent::BlobFinished { outcome, .. } => {
+                    assert_eq!(outcome, BlobOutcome::Completed);
+                    receiver_done = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(receiver_data.unwrap(), payload);
+
+    mod_a.shutdown();
+    mod_b.shutdown();
+    daemon_a.shutdown();
+    daemon_b.shutdown();
 }

@@ -15,13 +15,14 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use omniput_config::{
-    default_user_config_path, format_pointer_speed_snippet, load_layered_user_config,
-    parse_user_config, validate_pointer_speed_factor,
+    ValueOrigin, default_user_config_path, format_pointer_speed_snippet, load_layered_user_config,
+    parse_user_config, render_module_section_value, validate_pointer_speed_factor,
 };
-use omniput_ipc::{IpcClient, IpcEndpoint, default_ipc_endpoint};
+use omniput_ipc::{IpcClient, IpcEndpoint, IpcError, default_ipc_endpoint};
 use omniput_proto::ipc_wire::ipc::{
     AccelVerdict, ConfigLoadState, ConfigValueSource, DuplicateNameWarning, FocusKind, LayoutAxis,
-    LayoutRelation, PointerSettingsInfo, ScreenOutputInfo, ipc_event,
+    LayoutRelation, ModuleConfigLayer, ModuleConfigSection, PointerSettingsInfo, ScreenOutputInfo,
+    ipc_event,
 };
 
 mod service;
@@ -462,9 +463,42 @@ fn run_status(endpoint: &IpcEndpoint, out: &mut dyn Write) -> Result<(), String>
         if !cfg.restart_required.is_empty() {
             let _ = writeln!(out, "Restart req: {}", cfg.restart_required.join(", "));
         }
+        for unclaimed in &cfg.unclaimed_modules {
+            let _ = writeln!(
+                out,
+                "Config warn: no module named `{unclaimed}` is connected"
+            );
+        }
     }
     if let Some(ps) = &st.local_pointer_settings {
         write_pointer_settings_lines("Pointer    :", "  ", ps, out);
+    }
+    if !st.local_modules.is_empty() {
+        let _ = writeln!(out, "Modules ({}):", st.local_modules.len());
+        for m in &st.local_modules {
+            let _ = writeln!(out, "  - {} (v{})", m.name, m.protocol_version);
+            for err in &m.config_errors {
+                match (err.file_path.is_empty(), err.key_path.is_empty()) {
+                    (true, true) => {
+                        let _ = writeln!(out, "    config err: {}", err.message);
+                    }
+                    (false, true) => {
+                        let _ =
+                            writeln!(out, "    config err ({}): {}", err.file_path, err.message);
+                    }
+                    (true, false) => {
+                        let _ = writeln!(out, "    config err ({}): {}", err.key_path, err.message);
+                    }
+                    (false, false) => {
+                        let _ = writeln!(
+                            out,
+                            "    config err ({}: {}): {}",
+                            err.file_path, err.key_path, err.message
+                        );
+                    }
+                }
+            }
+        }
     }
 
     let _ = writeln!(out, "Peers ({}):", st.peers.len());
@@ -499,6 +533,14 @@ fn run_status(endpoint: &IpcEndpoint, out: &mut dyn Write) -> Result<(), String>
             && let Some(ps) = &p.pointer_settings
         {
             write_pointer_settings_lines("    pointer:", "      ", ps, out);
+        }
+        if p.connected && !p.modules.is_empty() {
+            let mod_list: Vec<String> = p
+                .modules
+                .iter()
+                .map(|m| format!("{} (v{})", m.name, m.protocol_version))
+                .collect();
+            let _ = writeln!(out, "    modules: {}", mod_list.join(", "));
         }
     }
 
@@ -1028,14 +1070,33 @@ fn run_pointer_measure(
     Ok(())
 }
 
-fn check_single_file(path: &Path, out: &mut dyn Write, err_out: &mut dyn Write) -> bool {
+fn check_single_file(
+    path: &Path,
+    out: &mut dyn Write,
+    err_out: &mut dyn Write,
+) -> (bool, Vec<ModuleConfigSection>) {
     let src = match fs::read_to_string(path) {
         Ok(s) => s,
         Err(io_err) => {
             let _ = writeln!(err_out, "{}: {io_err}", path.display());
-            return false;
+            return (false, Vec::new());
         }
     };
+
+    // Disambiguate rule files before parsing as user config: a rule definition
+    // (e.g. `caps: (when: ..., do: ...)`) has a top-level identifier valid as
+    // a module name too.
+    if let Ok(ruleset) = omniput_config::check_str(Some(path), &src)
+        && !ruleset.rules.is_empty()
+    {
+        let _ = writeln!(
+            out,
+            "{}: ok ({} rule(s))",
+            path.display(),
+            ruleset.rules.len()
+        );
+        return (true, Vec::new());
+    }
 
     if let Ok(cfg) = parse_user_config(Some(path), &src) {
         let _ = writeln!(
@@ -1050,10 +1111,27 @@ fn check_single_file(path: &Path, out: &mut dyn Write, err_out: &mut dyn Write) 
                 all_ok = false;
             }
         }
-        return all_ok;
+        let sections = cfg
+            .modules
+            .iter()
+            .map(|(name, val)| {
+                let ctmt = render_module_section_value(name, val);
+                ModuleConfigSection {
+                    module_name: name.clone(),
+                    present: true,
+                    merged_ctmt: ctmt.clone(),
+                    layers: vec![ModuleConfigLayer {
+                        source: ConfigValueSource::Config as i32,
+                        file_path: path.display().to_string(),
+                        ctmt,
+                    }],
+                }
+            })
+            .collect();
+        return (all_ok, sections);
     }
 
-    check_rule_file(path, out, err_out)
+    (check_rule_file(path, out, err_out), Vec::new())
 }
 
 fn check_rule_file(path: &Path, out: &mut dyn Write, err_out: &mut dyn Write) -> bool {
@@ -1080,10 +1158,107 @@ fn check_rule_file(path: &Path, out: &mut dyn Write, err_out: &mut dyn Write) ->
     }
 }
 
+fn validate_module_sections_with_daemon(
+    sections: Vec<ModuleConfigSection>,
+    endpoint: Option<&IpcEndpoint>,
+    out: &mut dyn Write,
+    err_out: &mut dyn Write,
+) -> bool {
+    if sections.is_empty() {
+        return true;
+    }
+    let Some(ep) = endpoint else {
+        return true;
+    };
+    let mut client = match IpcClient::connect(ep) {
+        Ok(c) => c,
+        Err(IpcError::Io(_)) | Err(IpcError::Disconnected) => {
+            for s in &sections {
+                let _ = writeln!(
+                    out,
+                    "warning: daemon is not running; skipped module validation for `{}` (no module named `{}` is connected)",
+                    s.module_name, s.module_name
+                );
+            }
+            return true;
+        }
+        Err(err) => {
+            let _ = writeln!(err_out, "error validating module configs: {err}");
+            return false;
+        }
+    };
+
+    let resp = match client.check_module_configs(sections) {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = writeln!(err_out, "error validating module configs: {err}");
+            return false;
+        }
+    };
+
+    for unclaimed in &resp.unclaimed_sections {
+        let _ = writeln!(
+            out,
+            "warning: module section `{unclaimed}`: no module named `{unclaimed}` is connected"
+        );
+    }
+
+    let mut all_ok = true;
+    for report in &resp.reports {
+        if report.errors.is_empty() {
+            let _ = writeln!(out, "module `{}`: ok", report.module_name);
+        } else {
+            all_ok = false;
+            for err in &report.errors {
+                match (err.file_path.is_empty(), err.key_path.is_empty()) {
+                    (true, true) => {
+                        let _ =
+                            writeln!(err_out, "module `{}`: {}", report.module_name, err.message);
+                    }
+                    (false, true) => {
+                        let _ = writeln!(
+                            err_out,
+                            "{}: module `{}`: {}",
+                            err.file_path, report.module_name, err.message
+                        );
+                    }
+                    (true, false) => {
+                        let _ = writeln!(
+                            err_out,
+                            "module `{}` ({}): {}",
+                            report.module_name, err.key_path, err.message
+                        );
+                    }
+                    (false, false) => {
+                        let _ = writeln!(
+                            err_out,
+                            "{}: {} ({}): {}",
+                            err.file_path, report.module_name, err.key_path, err.message
+                        );
+                    }
+                }
+            }
+        }
+    }
+    all_ok
+}
+
+#[allow(dead_code)]
 fn check_files(
     base_configs: &[PathBuf],
     top_config: Option<&Path>,
     files: &[PathBuf],
+    out: &mut dyn Write,
+    err_out: &mut dyn Write,
+) -> bool {
+    check_files_with_endpoint(base_configs, top_config, files, None, out, err_out)
+}
+
+fn check_files_with_endpoint(
+    base_configs: &[PathBuf],
+    top_config: Option<&Path>,
+    files: &[PathBuf],
+    endpoint: Option<&IpcEndpoint>,
     out: &mut dyn Write,
     err_out: &mut dyn Write,
 ) -> bool {
@@ -1131,6 +1306,53 @@ fn check_files(
                         all_ok = false;
                     }
                 }
+                let sections: Vec<ModuleConfigSection> = merged
+                    .config
+                    .modules
+                    .iter()
+                    .map(|(name, val)| {
+                        let layers = merged
+                            .provenance
+                            .modules
+                            .get(name)
+                            .map(|ls| {
+                                ls.iter()
+                                    .map(|l| {
+                                        let (source, file_path) = match &l.origin {
+                                            ValueOrigin::Default => {
+                                                (ConfigValueSource::Default, String::new())
+                                            }
+                                            ValueOrigin::Base(p) => {
+                                                (ConfigValueSource::Base, p.display().to_string())
+                                            }
+                                            ValueOrigin::Top(Some(p)) => {
+                                                (ConfigValueSource::Config, p.display().to_string())
+                                            }
+                                            ValueOrigin::Top(None) => (
+                                                ConfigValueSource::Config,
+                                                resolved_top.display().to_string(),
+                                            ),
+                                        };
+                                        ModuleConfigLayer {
+                                            source: source as i32,
+                                            file_path,
+                                            ctmt: render_module_section_value(name, &l.value),
+                                        }
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        ModuleConfigSection {
+                            module_name: name.clone(),
+                            present: true,
+                            merged_ctmt: render_module_section_value(name, val),
+                            layers,
+                        }
+                    })
+                    .collect();
+                if !validate_module_sections_with_daemon(sections, endpoint, out, err_out) {
+                    all_ok = false;
+                }
                 return all_ok;
             }
             Err(err) => {
@@ -1141,10 +1363,16 @@ fn check_files(
     }
 
     let mut all_ok = true;
+    let mut sections = Vec::new();
     for path in files {
-        if !check_single_file(path, out, err_out) {
+        let (ok, mut file_secs) = check_single_file(path, out, err_out);
+        if !ok {
             all_ok = false;
         }
+        sections.append(&mut file_secs);
+    }
+    if !validate_module_sections_with_daemon(sections, endpoint, out, err_out) {
+        all_ok = false;
     }
     all_ok
 }
@@ -1270,7 +1498,15 @@ fn dispatch_cli(cli: Cli, out: &mut dyn Write, err_out: &mut dyn Write) -> ExitC
                     files,
                 },
         } => {
-            return if check_files(&base_config, config.as_deref(), &files, out, err_out) {
+            let ep = resolve_ipc_endpoint(cli.ipc.clone()).ok();
+            return if check_files_with_endpoint(
+                &base_config,
+                config.as_deref(),
+                &files,
+                ep.as_ref(),
+                out,
+                err_out,
+            ) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
@@ -2019,6 +2255,7 @@ mod tests {
                                     pointer_speed_factor: 1.4,
                                     pointer_speed_source: ConfigValueSource::Config as i32,
                                     pointer_speed_source_file: "/tmp/config.ctmt".into(),
+                                    modules: Vec::new(),
                                 }],
                                 config: Some(omniput_proto::ipc_wire::ipc::ConfigStatusInfo {
                                     file_path: "/tmp/config.ctmt".into(),
@@ -2036,6 +2273,7 @@ mod tests {
                                             source_files: Vec::new(),
                                         },
                                     ],
+                                    unclaimed_modules: Vec::new(),
                                 }),
                                 ..Default::default()
                             }),
@@ -2292,6 +2530,7 @@ mod tests {
                                         source_file: "/nix/store/000-omniput-base.ctmt".into(),
                                         source_files: Vec::new(),
                                     }],
+                                    unclaimed_modules: Vec::new(),
                                 }),
                                 ..Default::default()
                             }),
@@ -2639,5 +2878,151 @@ mod tests {
             &OMNIPUT_BINARY_MARKER[18..18 + ver_len],
             env!("CARGO_PKG_VERSION").as_bytes()
         );
+    }
+
+    #[test]
+    fn status_displays_local_modules_errors_unclaimed_warnings_and_peer_modules() {
+        use omniput_ipc::IpcServer;
+        use omniput_proto::ipc_wire::ipc::{
+            CheckModuleConfigsResponse, FocusState, ModuleConfigError, ModuleInfo,
+            ModuleStatusInfo, ModuleValidationReport, PeerStatus, StatusResponse, client_message,
+            daemon_response,
+        };
+        let dir = std::env::temp_dir().join(format!("omniput-cli-mod-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ep = IpcEndpoint::from_path(dir.join("mod-status.sock"));
+        let (req_tx, req_rx) = mpsc::channel();
+        let mut srv = IpcServer::bind(ep.clone(), req_tx).unwrap();
+
+        let h = std::thread::spawn(move || {
+            while let Ok(req) = req_rx.recv() {
+                let id = req.message.request_id;
+                match req.message.kind {
+                    Some(client_message::Kind::GetStatus(_)) => {
+                        req.reply.send_result(
+                            id,
+                            daemon_response::Result::Status(StatusResponse {
+                                local_name: "alice".into(),
+                                local_fingerprint: "11".repeat(16),
+                                listen_addr: "127.0.0.1:24950".into(),
+                                focus: Some(FocusState {
+                                    kind: FocusKind::Local as i32,
+                                    ..Default::default()
+                                }),
+                                local_modules: vec![ModuleStatusInfo {
+                                    name: "clipboard".into(),
+                                    protocol_version: 2,
+                                    config_errors: vec![ModuleConfigError {
+                                        file_path: "/tmp/config.ctmt".into(),
+                                        key_path: "max_bytes".into(),
+                                        message: "must be positive".into(),
+                                    }],
+                                }],
+                                peers: vec![PeerStatus {
+                                    name: "bob".into(),
+                                    fingerprint: "22".repeat(16),
+                                    trusted: true,
+                                    connected: true,
+                                    last_addr: "127.0.0.1:24951".into(),
+                                    modules: vec![ModuleInfo {
+                                        name: "clipboard".into(),
+                                        protocol_version: 2,
+                                    }],
+                                    ..Default::default()
+                                }],
+                                config: Some(omniput_proto::ipc_wire::ipc::ConfigStatusInfo {
+                                    file_path: "/tmp/config.ctmt".into(),
+                                    file_exists: true,
+                                    state: ConfigLoadState::Loaded as i32,
+                                    unclaimed_modules: vec!["clipbord".into()],
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }),
+                        );
+                    }
+                    Some(client_message::Kind::CheckModuleConfigs(_)) => {
+                        req.reply.send_result(
+                            id,
+                            daemon_response::Result::CheckModuleConfigs(
+                                CheckModuleConfigsResponse {
+                                    reports: vec![ModuleValidationReport {
+                                        module_name: "clipboard".into(),
+                                        errors: vec![ModuleConfigError {
+                                            file_path: "/tmp/config.ctmt".into(),
+                                            key_path: "max_bytes".into(),
+                                            message: "must be positive".into(),
+                                        }],
+                                    }],
+                                    unclaimed_sections: vec!["clipbord".into()],
+                                },
+                            ),
+                        );
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let mut out = Vec::new();
+        run_status(&ep, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("no module named `clipbord` is connected"),
+            "{text}"
+        );
+        assert!(text.contains("clipboard (v2)"), "{text}");
+        assert!(text.contains("max_bytes"), "{text}");
+        assert!(text.contains("must be positive"), "{text}");
+        assert!(text.contains("modules: clipboard (v2)"), "{text}");
+
+        // Also test `config check` with unclaimed + module error + rule file disambiguation.
+        let rule_file = dir.join("rules.ctmt");
+        fs::write(
+            &rule_file,
+            "caps:\n  (when: (app: \"*\"), do: (remap: (CapsLock, Esc)))\n",
+        )
+        .unwrap();
+        let cfg_file = dir.join("config.ctmt");
+        fs::write(
+            &cfg_file,
+            "clipboard: (max_bytes: -1)\nclipbord: (enabled: true)\n",
+        )
+        .unwrap();
+
+        let mut out_rule = Vec::new();
+        let mut err_rule = Vec::new();
+        assert!(check_files_with_endpoint(
+            &[],
+            None,
+            &[rule_file],
+            Some(&ep),
+            &mut out_rule,
+            &mut err_rule,
+        ));
+        assert!(String::from_utf8(out_rule).unwrap().contains("1 rule(s)"));
+
+        let mut out_chk = Vec::new();
+        let mut err_chk = Vec::new();
+        assert!(!check_files_with_endpoint(
+            &[],
+            Some(&cfg_file),
+            &[],
+            Some(&ep),
+            &mut out_chk,
+            &mut err_chk,
+        ));
+        let chk_out = String::from_utf8(out_chk).unwrap();
+        let chk_err = String::from_utf8(err_chk).unwrap();
+        assert!(
+            chk_out.contains("no module named `clipbord` is connected"),
+            "{chk_out}"
+        );
+        assert!(chk_err.contains("must be positive"), "{chk_err}");
+
+        srv.shutdown();
+        let _ = h.join();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

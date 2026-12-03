@@ -1,0 +1,16 @@
+[package]
+name              = "omniput-module-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cotomet.workspace        = true
+omniput-config.workspace = true
+omniput-ipc.workspace    = true
+omniput-proto.workspace  = true
+serde.workspace          = true
+thiserror.workspace      = true

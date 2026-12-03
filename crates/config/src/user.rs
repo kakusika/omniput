@@ -10,11 +10,29 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use cotomet::Value;
 use directories::ProjectDirs;
-use omniput_proto::KeyCode;
+use omniput_proto::{KeyCode, validate_module_name};
 use serde::{Deserialize, Serialize};
 
-use crate::{Chord, ConfigError, KeyName, atomic_write_file, from_cotomet_str};
+use crate::{Chord, ConfigError, KeyName, atomic_write_file};
+
+/// Top-level keys reserved for core user configuration (`config.ctmt`).
+pub const CORE_CONFIG_KEYS: &[&str] = &[
+    "device_name",
+    "listen_addr",
+    "hotkeys",
+    "emergency",
+    "pointer",
+    "rule_files",
+];
+
+/// Returns `true` if `key` is a built-in core configuration field rather than
+/// a module section name.
+#[must_use]
+pub fn is_core_config_key(key: &str) -> bool {
+    CORE_CONFIG_KEYS.contains(&key)
+}
 
 const USER_CONFIG_FILE_NAME: &str = "config.ctmt";
 
@@ -259,28 +277,53 @@ fn is_default_emergency(e: &EmergencyConfig) -> bool {
 }
 
 /// User-authored omniput configuration (`config.ctmt`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct UserConfig {
     /// Display name for this PC (defaults to the OS hostname if omitted).
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub device_name: Option<String>,
     /// UDP listen address (`ip:port`, defaults to `0.0.0.0:24950`).
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub listen_addr: Option<String>,
     /// Focus-switching hotkeys.
-    #[serde(skip_serializing_if = "is_default_hotkeys")]
     pub hotkeys: HotkeyConfig,
     /// Keyboard emergency escape (`Esc` x3 by default).
-    #[serde(skip_serializing_if = "is_default_emergency")]
     pub emergency: EmergencyConfig,
     /// Per-target pointer preferences (such as speed multipliers).
-    #[serde(skip_serializing_if = "PointerConfig::is_empty")]
     pub pointer: PointerConfig,
     /// Paths to remap rule `.ctmt` files (relative paths resolve against the
     /// directory containing `config.ctmt`).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rule_files: Vec<PathBuf>,
+    /// Opaque top-level sections owned by external modules, keyed by module name.
+    pub modules: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct CoreUserFields {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listen_addr: Option<String>,
+    #[serde(skip_serializing_if = "is_default_hotkeys")]
+    hotkeys: HotkeyConfig,
+    #[serde(skip_serializing_if = "is_default_emergency")]
+    emergency: EmergencyConfig,
+    #[serde(skip_serializing_if = "PointerConfig::is_empty")]
+    pointer: PointerConfig,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    rule_files: Vec<PathBuf>,
+}
+
+impl From<&UserConfig> for CoreUserFields {
+    fn from(cfg: &UserConfig) -> Self {
+        Self {
+            device_name: cfg.device_name.clone(),
+            listen_addr: cfg.listen_addr.clone(),
+            hotkeys: cfg.hotkeys.clone(),
+            emergency: cfg.emergency.clone(),
+            pointer: cfg.pointer.clone(),
+            rule_files: cfg.rule_files.clone(),
+        }
+    }
 }
 
 impl UserConfig {
@@ -413,8 +456,15 @@ pub struct EmergencyProvenance {
     pub window_ms: ValueOrigin,
 }
 
+/// One layer's contribution to a module configuration section (lowest to highest).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModuleSectionLayer {
+    pub origin: ValueOrigin,
+    pub value: Value,
+}
+
 /// Provenance for every effective field in a merged [`UserConfig`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct UserConfigProvenance {
     pub device_name: ValueOrigin,
     pub listen_addr: ValueOrigin,
@@ -424,6 +474,8 @@ pub struct UserConfigProvenance {
     pub pointer_speed: BTreeMap<String, ValueOrigin>,
     /// Ordered, deduplicated layer origins that contributed entries to `rule_files`.
     pub rule_files_layers: Vec<ValueOrigin>,
+    /// Contributing layers (lowest priority first) for each module section.
+    pub modules: BTreeMap<String, Vec<ModuleSectionLayer>>,
 }
 
 impl UserConfigProvenance {
@@ -547,21 +599,46 @@ fn is_none_or_empty_pointer(v: &Option<PartialPointerConfig>) -> bool {
 /// Every field distinguishes "not set" (`None`) from "explicitly set to the
 /// default value" (`Some(default)`), enabling accurate layer merging and
 /// non-destructive top-layer `--save` updates.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PartialUserConfig {
+    pub device_name: Option<String>,
+    pub listen_addr: Option<String>,
+    pub hotkeys: Option<PartialHotkeyConfig>,
+    pub emergency: Option<PartialEmergencyConfig>,
+    pub pointer: Option<PartialPointerConfig>,
+    pub rule_files: Option<Vec<PathBuf>>,
+    /// Opaque top-level sections owned by external modules, keyed by module name.
+    pub modules: BTreeMap<String, Value>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct PartialUserConfig {
+struct PartialCoreUserFields {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub device_name: Option<String>,
+    device_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub listen_addr: Option<String>,
+    listen_addr: Option<String>,
     #[serde(skip_serializing_if = "is_none_or_empty_hotkeys")]
-    pub hotkeys: Option<PartialHotkeyConfig>,
+    hotkeys: Option<PartialHotkeyConfig>,
     #[serde(skip_serializing_if = "is_none_or_empty_emergency")]
-    pub emergency: Option<PartialEmergencyConfig>,
+    emergency: Option<PartialEmergencyConfig>,
     #[serde(skip_serializing_if = "is_none_or_empty_pointer")]
-    pub pointer: Option<PartialPointerConfig>,
+    pointer: Option<PartialPointerConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub rule_files: Option<Vec<PathBuf>>,
+    rule_files: Option<Vec<PathBuf>>,
+}
+
+impl From<&PartialUserConfig> for PartialCoreUserFields {
+    fn from(cfg: &PartialUserConfig) -> Self {
+        Self {
+            device_name: cfg.device_name.clone(),
+            listen_addr: cfg.listen_addr.clone(),
+            hotkeys: cfg.hotkeys.clone(),
+            emergency: cfg.emergency.clone(),
+            pointer: cfg.pointer.clone(),
+            rule_files: cfg.rule_files.clone(),
+        }
+    }
 }
 
 impl PartialUserConfig {
@@ -658,13 +735,197 @@ pub struct ConfigLayerInput<'a> {
     pub path: Option<&'a Path>,
 }
 
+fn map_cotomet_serde_error(file: Option<&Path>, err: cotomet::SerdeError) -> ConfigError {
+    match err {
+        cotomet::SerdeError::Syntax(syn) => ConfigError::Syntax {
+            file: file.map(Path::to_path_buf),
+            line: syn.line,
+            column: syn.column,
+            offset: syn.offset,
+            message: syn.message,
+        },
+        cotomet::SerdeError::Data { message, path } => {
+            let full_display = cotomet::SerdeError::Data {
+                message: message.clone(),
+                path: path.clone(),
+            }
+            .to_string();
+            let key_path = if path.is_empty() {
+                None
+            } else {
+                full_display
+                    .strip_suffix(&format!(": {message}"))
+                    .map(str::to_string)
+            };
+            ConfigError::Data {
+                file: file.map(Path::to_path_buf),
+                key_path,
+                message,
+            }
+        }
+    }
+}
+
+fn parse_top_level_with_modules<T: serde::de::DeserializeOwned>(
+    file: Option<&Path>,
+    src: &str,
+) -> Result<(T, BTreeMap<String, Value>), ConfigError> {
+    let parsed = cotomet::parse_file(src).map_err(|err| ConfigError::Syntax {
+        file: file.map(Path::to_path_buf),
+        line: err.line,
+        column: err.column,
+        offset: err.offset,
+        message: err.message,
+    })?;
+
+    let Value::Tuple(mut root) = parsed.body else {
+        return Err(ConfigError::Data {
+            file: file.map(Path::to_path_buf),
+            key_path: None,
+            message: "top-level config must be a map of `key: value` entries".to_string(),
+        });
+    };
+
+    let mut module_keys = Vec::new();
+    for entry in root.entries() {
+        let Some(name) = entry.name() else {
+            return Err(ConfigError::Data {
+                file: file.map(Path::to_path_buf),
+                key_path: None,
+                message: "top-level config must contain only named `key: value` entries"
+                    .to_string(),
+            });
+        };
+        if !is_core_config_key(name) {
+            if let Err(err) = validate_module_name(name) {
+                return Err(ConfigError::Data {
+                    file: file.map(Path::to_path_buf),
+                    key_path: Some(name.to_string()),
+                    message: format!("unknown top-level key ({err})"),
+                });
+            }
+            module_keys.push(name.to_string());
+        }
+    }
+
+    let mut modules = BTreeMap::new();
+    for name in module_keys {
+        if let Some(val) = root.remove(&name) {
+            modules.insert(name, val);
+        }
+    }
+
+    let core: T = cotomet::from_value(Value::Tuple(root))
+        .map_err(|err| map_cotomet_serde_error(file, err))?;
+    Ok((core, modules))
+}
+
+fn render_top_level_with_modules<T: Serialize>(
+    core: &T,
+    modules: &BTreeMap<String, Value>,
+) -> Result<String, ConfigError> {
+    let core_val = cotomet::to_value(core).map_err(|err| ConfigError::Data {
+        file: None,
+        key_path: None,
+        message: err.to_string(),
+    })?;
+    let mut tuple = match core_val {
+        Value::Tuple(t) => t,
+        other => {
+            return Err(ConfigError::Data {
+                file: None,
+                key_path: None,
+                message: format!("expected tuple from serialized config, got {other:?}"),
+            });
+        }
+    };
+    for (name, val) in modules {
+        tuple.set(name, val.clone());
+    }
+    let mut rendered = cotomet::print_value(&Value::Tuple(tuple));
+    if !rendered.is_empty() && !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+    Ok(rendered)
+}
+
+/// Renders a single module config section value as a standalone `.ctmt` snippet
+/// (`<module_name>: <value>`).
+#[must_use]
+pub fn render_module_section_value(module_name: &str, value: &Value) -> String {
+    let Value::Tuple(mut tuple) = Value::Tuple(Default::default()) else {
+        unreachable!();
+    };
+    tuple.set(module_name, value.clone());
+    cotomet::print_value(&Value::Tuple(tuple))
+}
+
+/// Parses a `.ctmt` snippet produced by [`render_module_section_value`] back
+/// into the module's opaque [`cotomet::Value`].
+pub fn parse_module_section_value(module_name: &str, ctmt: &str) -> Result<Value, ConfigError> {
+    let parsed = cotomet::parse_file(ctmt).map_err(|err| ConfigError::Syntax {
+        file: None,
+        line: err.line,
+        column: err.column,
+        offset: err.offset,
+        message: err.message,
+    })?;
+    let Value::Tuple(tuple) = parsed.body else {
+        return Err(ConfigError::Data {
+            file: None,
+            key_path: Some(module_name.to_string()),
+            message: "expected top-level tuple in module config snippet".to_string(),
+        });
+    };
+    tuple
+        .get(module_name)
+        .cloned()
+        .ok_or_else(|| ConfigError::Data {
+            file: None,
+            key_path: Some(module_name.to_string()),
+            message: format!("missing module section `{module_name}`"),
+        })
+}
+
+/// Merges two opaque cotomet values according to omniput layer rules:
+/// - Records (tuples whose entries are all named) merge recursively per key.
+/// - Scalars, lists (tuples with unnamed entries), and calls: the higher layer
+///   (`upper`) wins.
+#[must_use]
+pub fn merge_cotomet_values(lower: Value, upper: Value) -> Value {
+    match (lower, upper) {
+        (Value::Tuple(mut lt), Value::Tuple(ut)) if lt.has_no_unnamed() && ut.has_no_unnamed() => {
+            for (k, uv) in ut.into_named() {
+                if let Some(slot) = lt.get_mut(&k) {
+                    let prev = std::mem::replace(slot, Value::Tuple(Default::default()));
+                    *slot = merge_cotomet_values(prev, uv);
+                } else {
+                    lt.set(&k, uv);
+                }
+            }
+            Value::Tuple(lt)
+        }
+        (_, upper) => upper,
+    }
+}
+
 /// Parses a single config layer into a [`PartialUserConfig`] without applying
 /// defaults across omitted fields.
 pub fn parse_partial_user_config(
     file: Option<&Path>,
     src: &str,
 ) -> Result<PartialUserConfig, ConfigError> {
-    let mut partial: PartialUserConfig = from_cotomet_str(file, src)?;
+    let (core, modules): (PartialCoreUserFields, BTreeMap<String, Value>) =
+        parse_top_level_with_modules(file, src)?;
+    let mut partial = PartialUserConfig {
+        device_name: core.device_name,
+        listen_addr: core.listen_addr,
+        hotkeys: core.hotkeys,
+        emergency: core.emergency,
+        pointer: core.pointer,
+        rule_files: core.rule_files,
+        modules,
+    };
     partial.normalize_empty_sections();
     Ok(partial)
 }
@@ -678,15 +939,8 @@ pub fn render_partial_user_config(cfg: &PartialUserConfig) -> Result<String, Con
     let out = if normalized == PartialUserConfig::default() {
         String::new()
     } else {
-        let mut rendered = cotomet::to_string(&normalized).map_err(|err| ConfigError::Data {
-            file: None,
-            key_path: None,
-            message: err.to_string(),
-        })?;
-        if !rendered.is_empty() && !rendered.ends_with('\n') {
-            rendered.push('\n');
-        }
-        rendered
+        let core = PartialCoreUserFields::from(&normalized);
+        render_top_level_with_modules(&core, &normalized.modules)?
     };
 
     let reparsed = parse_partial_user_config(None, &out)?;
@@ -757,6 +1011,9 @@ pub fn merge_user_config_layers(
     let mut rule_files: Vec<PathBuf> = Vec::new();
     let mut seen_rule_files: HashSet<PathBuf> = HashSet::new();
     let mut rule_files_layers: Vec<ValueOrigin> = Vec::new();
+
+    let mut modules: BTreeMap<String, Value> = BTreeMap::new();
+    let mut module_layers: BTreeMap<String, Vec<ModuleSectionLayer>> = BTreeMap::new();
 
     for layer in layers {
         let origin = ValueOrigin::from_layer(layer.kind, layer.path);
@@ -850,7 +1107,27 @@ pub fn merge_user_config_layers(
                 }
             }
             if contributed {
-                rule_files_layers.push(origin);
+                rule_files_layers.push(origin.clone());
+            }
+        }
+        for (mod_name, mod_val) in &p.modules {
+            module_layers
+                .entry(mod_name.clone())
+                .or_default()
+                .push(ModuleSectionLayer {
+                    origin: origin.clone(),
+                    value: mod_val.clone(),
+                });
+            match modules.remove(mod_name) {
+                Some(prev) => {
+                    modules.insert(
+                        mod_name.clone(),
+                        merge_cotomet_values(prev, mod_val.clone()),
+                    );
+                }
+                None => {
+                    modules.insert(mod_name.clone(), mod_val.clone());
+                }
             }
         }
     }
@@ -872,6 +1149,7 @@ pub fn merge_user_config_layers(
         },
         pointer: PointerConfig { speed: speed_map },
         rule_files,
+        modules,
     };
 
     let provenance = UserConfigProvenance {
@@ -891,6 +1169,7 @@ pub fn merge_user_config_layers(
         },
         pointer_speed: speed_origins,
         rule_files_layers,
+        modules: module_layers,
     };
 
     validate_merged_user_config(&config, &provenance)?;
@@ -932,15 +1211,8 @@ pub fn render_user_config(cfg: &UserConfig) -> Result<String, ConfigError> {
     let out = if *cfg == UserConfig::default() {
         String::new()
     } else {
-        let mut rendered = cotomet::to_string(cfg).map_err(|err| ConfigError::Data {
-            file: None,
-            key_path: None,
-            message: err.to_string(),
-        })?;
-        if !rendered.is_empty() && !rendered.ends_with('\n') {
-            rendered.push('\n');
-        }
-        rendered
+        let core = CoreUserFields::from(cfg);
+        render_top_level_with_modules(&core, &cfg.modules)?
     };
 
     let reparsed = parse_user_config(None, &out)?;
@@ -956,7 +1228,17 @@ pub fn render_user_config(cfg: &UserConfig) -> Result<String, ConfigError> {
 
 /// Parses and validates a user-authored `config.ctmt` document.
 pub fn parse_user_config(file: Option<&Path>, src: &str) -> Result<UserConfig, ConfigError> {
-    let cfg: UserConfig = from_cotomet_str(file, src)?;
+    let (core, modules): (CoreUserFields, BTreeMap<String, Value>) =
+        parse_top_level_with_modules(file, src)?;
+    let cfg = UserConfig {
+        device_name: core.device_name,
+        listen_addr: core.listen_addr,
+        hotkeys: core.hotkeys,
+        emergency: core.emergency,
+        pointer: core.pointer,
+        rule_files: core.rule_files,
+        modules,
+    };
     validate_user_config(file, &cfg)?;
     Ok(cfg)
 }
@@ -1289,6 +1571,7 @@ pointer: (
             },
             pointer: PointerConfig { speed },
             rule_files: vec![PathBuf::from("rules/base.ctmt")],
+            modules: BTreeMap::new(),
         };
 
         let rendered = render_user_config(&populated).unwrap();
@@ -1727,5 +2010,110 @@ pointer: (
         let empty_partial = parse_partial_user_config(None, hm_empty)
             .expect("comment-only home-manager output must parse");
         assert_eq!(empty_partial, PartialUserConfig::default());
+    }
+
+    #[test]
+    fn module_sections_merge_across_layers_and_survive_save_roundtrip() {
+        let base_path = PathBuf::from("/nix/store/base.ctmt");
+        let top_path = PathBuf::from("/home/u/.config/omniput/config.ctmt");
+
+        let base = parse_partial_user_config(
+            Some(&base_path),
+            r#"
+clipboard: (
+  enabled: true
+  max_size_mb: 32
+  formats: ("text/plain", "image/png")
+  nested: (
+    keep: "base"
+    override_me: 1
+  )
+)
+echo-mod: "from-base"
+"#,
+        )
+        .unwrap();
+
+        let mut top = parse_partial_user_config(
+            Some(&top_path),
+            r#"
+clipboard: (
+  max_size_mb: 16
+  formats: ("text/plain")
+  nested: (
+    override_me: 2
+    added: true
+  )
+)
+echo-mod: 42
+"#,
+        )
+        .unwrap();
+
+        // Simulate `--save` updating `pointer.speed` on `top` without clobbering module sections.
+        top.set_pointer_speed("windows", 1.4).unwrap();
+        let rendered_top = render_partial_user_config(&top).unwrap();
+        let reparsed_top = parse_partial_user_config(Some(&top_path), &rendered_top).unwrap();
+        assert_eq!(reparsed_top, top);
+        assert!(reparsed_top.modules.contains_key("clipboard"));
+        assert!(reparsed_top.modules.contains_key("echo-mod"));
+
+        let merged = merge_user_config_layers(&[
+            ConfigLayerInput {
+                partial: base,
+                kind: LayerKind::Base,
+                path: Some(&base_path),
+            },
+            ConfigLayerInput {
+                partial: reparsed_top,
+                kind: LayerKind::Top,
+                path: Some(&top_path),
+            },
+        ])
+        .unwrap();
+
+        let clip_val = merged.config.modules.get("clipboard").unwrap();
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct ClipNested {
+            keep: String,
+            override_me: i64,
+            added: bool,
+        }
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct ClipCfg {
+            enabled: bool,
+            max_size_mb: i64,
+            formats: Vec<String>,
+            nested: ClipNested,
+        }
+        let clip_cfg: ClipCfg = cotomet::from_value(clip_val.clone()).unwrap();
+        assert_eq!(
+            clip_cfg,
+            ClipCfg {
+                enabled: true,
+                max_size_mb: 16,
+                formats: vec!["text/plain".to_string()],
+                nested: ClipNested {
+                    keep: "base".to_string(),
+                    override_me: 2,
+                    added: true,
+                },
+            }
+        );
+        let echo_num: i64 =
+            cotomet::from_value(merged.config.modules.get("echo-mod").unwrap().clone()).unwrap();
+        assert_eq!(echo_num, 42);
+        assert_eq!(merged.provenance.modules.get("clipboard").unwrap().len(), 2);
+
+        // Snippet round-trip for both records and scalars.
+        for (name, val) in &merged.config.modules {
+            let ctmt = render_module_section_value(name, val);
+            let reparsed = parse_module_section_value(name, &ctmt).unwrap();
+            assert_eq!(&reparsed, val);
+        }
+
+        // Invalid module names (underscore, uppercase) are rejected at top level.
+        assert!(parse_user_config(None, "InvalidName: (a: 1)\n").is_err());
+        assert!(parse_user_config(None, "bad_mod: (a: 1)\n").is_err());
     }
 }

@@ -76,6 +76,16 @@ message ControlPacket {
     PairPrepareAck pair_prepare_ack = 21;
     FocusReturn focus_return = 22;
     FocusReturnAck focus_return_ack = 23;
+    ModulePresenceUpdate module_presence_update = 24;
+    ModulePresenceAck module_presence_ack = 25;
+    ModuleMessage module_message = 26;
+    ModuleMessageAck module_message_ack = 27;
+    ModuleBlobOffer module_blob_offer = 28;
+    ModuleBlobOfferAck module_blob_offer_ack = 29;
+    ModuleBlobChunk module_blob_chunk = 30;
+    ModuleBlobAck module_blob_ack = 31;
+    ModuleBlobCancel module_blob_cancel = 32;
+    ModuleBlobCancelAck module_blob_cancel_ack = 33;
   }
 }
 
@@ -353,4 +363,90 @@ message PointerMeasureResult {
 // Acknowledges receipt of `PointerMeasureResult`.
 message PointerMeasureResultAck {
   uint64 session_id = 1;
+}
+
+// Live registered module advertised by a peer (not persisted).
+message NetModuleInfo {
+  string name = 1;
+  uint32 protocol_version = 2;
+}
+
+// Reliably advertises the local PC's currently registered modules.
+message ModulePresenceUpdate {
+  uint64 seq = 1;
+  repeated NetModuleInfo modules = 2;
+}
+
+// Acknowledges receipt of `ModulePresenceUpdate`.
+message ModulePresenceAck {
+  uint64 seq = 1;
+}
+
+// Reliable, ordered per-(peer, module) small message.
+message ModuleMessage {
+  string module = 1;
+  uint64 seq = 2;
+  bytes payload = 3;
+}
+
+// Acknowledges receipt of a `ModuleMessage`.
+message ModuleMessageAck {
+  string module = 1;
+  uint64 seq = 2;
+}
+
+// Reason a blob transfer was rejected or cancelled.
+enum ModuleBlobCancelReason {
+  MODULE_BLOB_CANCEL_REASON_UNSPECIFIED = 0;
+  MODULE_BLOB_CANCEL_REASON_BY_SENDER = 1;
+  MODULE_BLOB_CANCEL_REASON_BY_RECEIVER = 2;
+  MODULE_BLOB_CANCEL_REASON_TOO_LARGE = 3;
+  MODULE_BLOB_CANCEL_REASON_MODULE_ABSENT = 4;
+  MODULE_BLOB_CANCEL_REASON_BUSY = 5;
+  MODULE_BLOB_CANCEL_REASON_PROTOCOL_ERROR = 6;
+}
+
+// Initiates a chunked reliable blob transfer for `module`.
+message ModuleBlobOffer {
+  uint64 transfer_id = 1;
+  string module = 2;
+  uint64 total_bytes = 3;
+  uint32 chunk_size = 4;
+  uint32 chunk_count = 5;
+}
+
+// Accepts or rejects an incoming `ModuleBlobOffer`.
+message ModuleBlobOfferAck {
+  uint64 transfer_id = 1;
+  bool accepted = 2;
+  ModuleBlobCancelReason reason = 3;
+  string detail = 4;
+}
+
+// Single MTU-sized chunk of an active blob transfer.
+message ModuleBlobChunk {
+  uint64 transfer_id = 1;
+  uint32 chunk_index = 2;
+  bytes data = 3;
+}
+
+// Cumulative + selective acknowledgement for blob chunks.
+// `cum_ack` is the first unreceived chunk index; bit `i` of `sack_mask`
+// acknowledges chunk `cum_ack + i`.
+message ModuleBlobAck {
+  uint64 transfer_id = 1;
+  uint32 cum_ack = 2;
+  uint64 sack_mask = 3;
+}
+
+// Cancels an active blob transfer from either side.
+message ModuleBlobCancel {
+  uint64 transfer_id = 1;
+  ModuleBlobCancelReason reason = 2;
+  string detail = 3;
+}
+
+// Acknowledges receipt of `ModuleBlobCancel`.
+message ModuleBlobCancelAck {
+  uint64 transfer_id = 1;
 }

@@ -27,7 +27,8 @@ Early workspace: shared protocol (`omniput.input.v1`, `omniput.net.v1`, `omniput
 - (`crates/backend-wayland`) Wayland / wlroots (Hyprland) synchronous capture and virtual-input emit backend.
 - (`crates/backend-windows`) Windows low-level hook / Raw Input capture and `SendInput` emit backend.
 - (`crates/ipc`) Local IPC (`omniput.ipc.v1`) framing, server, and client over user-restricted Unix domain sockets and current-user-DACL Windows named pipes.
-- (`crates/core`) Core daemon library wiring capture/emit threads, pre-stage Guard (mouse left+right 2 s hold and configurable rapid key presses, default `Esc` x3 within 600 ms), focus/layout state machine, group trust and state sync, and hosting the local IPC server (`omniput-ipc`).
+- (`crates/module-sdk`) Client SDK for external OS-managed modules: capped-backoff startup wait and auto-reconnect across core restarts, unique per-name registration, declarative config section delivery and validation error reporting, peer/module presence tracking, focus-change events (`from`, `to`, `reason`), small ordered messages, and chunked SACK-windowed blobs with strict input priority.
+- (`crates/core`) Core daemon library wiring capture/emit threads, pre-stage Guard (mouse left+right 2 s hold and configurable rapid key presses, default `Esc` x3 within 600 ms), focus/layout state machine, group trust and state sync, named module channels/presence relay, and hosting the local IPC server (`omniput-ipc`).
 - (`apps/cli`) CLI binary `omniput` (`service`, `update`, `status`, `peers`, `pair`, `go`, `home`, `layout`, `remove`, `pointer measure`, `pointer speed`, `config check`).
 - (`apps/daemon`) Core daemon binary `omniput-daemon` (launched directly or via `omniput service`, taking `--name`, `--ipc`, `--base-config`, `--config`, `--state`, `--trust-store`, `--listen`, `--no-mdns`, `--max-grab`).
 - (`tmtroot`) Documentation sources exported to Markdown via `just docs`.
@@ -77,8 +78,18 @@ Import `inputs.omniput.nixosModules.default` in your NixOS configuration (instal
 ``   enable = true;
 ``   name = "hyprland";
 ``   settings.pointer.speed.windows = 1.4;
+``   # Optional generic configuration sections forwarded to external modules:
+``   settings.modules.clipboard.max_bytes = 33554432;
 `` };
 ```
+
+==[ External Modules & Config Sections ]
+
+External modules (audio, clipboard, custom automations) run as separate OS processes that connect to `omniput-daemon` over local IPC and register by module name (1-32 chars matching `[a-z0-9-]`) and protocol version:
+
+- **One registration per name**: Only one live instance of a module name may register with a core daemon at a time. Core advertises currently connected modules to peers over Noise control channels without persisting presence.
+- **Module config sections**: Top-level sections in `--base-config` layers or `config.ctmt` whose key matches a valid module name (e.g. `clipboard: (...)`) are preserved by core as opaque cotomet values and delivered (with per-layer sources) to the matching registered module, including across hot reload and `--save` writes. Sections claimed by no connected module surface as warnings (`no module named "X" is connected`) rather than fatal errors.
+- **Named module channels**: Small messages (`<= 4 KiB`, reliable and ordered per peer and module) and large blobs (chunked to `1024 B`, SACK-windowed, rate-capped at `8 MiB/s` default, `<= 64 MiB` core maximum, cancelable from either side) share the existing Noise/UDP session under strict input priority — input packets are never delayed by module traffic, and payloads are never logged.
 
 ==[ Layered Configuration & Merge Rules ]
 
@@ -91,18 +102,18 @@ User configuration is layered from lowest to highest priority:
 Each layer is parsed into a partial representation (distinguishing "unset" from "explicitly set to the default"), merged, and then validated once:
 
 - **Scalar fields** (`device_name`, `listen_addr`, each chord in `hotkeys.*`, and each field in `emergency.*`): the highest layer that sets the field wins. For example, setting `emergency.key` in `config.ctmt` overrides only `emergency.key` while keeping `emergency.count` and `emergency.window_ms` from base layers or defaults.
-- **Keyed maps** (`pointer.speed`): merged per target PC key (case-insensitive match; the higher layer's value and key casing win for that PC while other PCs from base layers remain intact).
+- **Keyed maps & module sections** (`pointer.speed` and module top-level records like `clipboard: (...)`): records merge recursively per key (higher layer wins per key; other keys from base layers stay intact), while scalars, lists, and calls take the highest layer's value.
 - **`rule_files`**: concatenated in layer order (base layers first in flag order, then the top layer), resolving relative paths against each layer's own directory and deduplicating while keeping the first occurrence.
-- **`--save` / `reset --save`**: updates only the top `config.ctmt` (after validating the resulting merged config against all base layers). Removing an entry with `reset --save` drops it from `config.ctmt`, causing the effective value to fall back to the highest base layer that sets it or the built-in default.
+- **`--save` / `reset --save`**: updates only the top `config.ctmt` (after validating the resulting merged config against all base layers), preserving any module sections intact. Removing an entry with `reset --save` drops it from `config.ctmt`, causing the effective value to fall back to the highest base layer that sets it or the built-in default.
 
 ==[ CLI & Safety Options ]
 
-- `omniput-daemon` starts the core daemon (`--base-config <path>` repeatable for read-only base layers, `config.ctmt` as the writable top layer written by the core only when explicitly requested via `--save`, and core-managed `state.ctmt` and `trust.ctmt`). Changes to any base layer or `config.ctmt` (including atomic-rename saves and files created after start) are hot-reloaded off the input path: `pointer.speed`, `hotkeys`, and `emergency` apply atomically, restart-required settings (`device_name`, `listen_addr`, `rule_files`) are reported instead of half-applied, and an invalid layer keeps the previous effective configuration while reporting which file (and line/column if available) failed.
-- `omniput status` shows online peers, layout, focus state, layered config status (base layers, top file, error/restart status), where every effective setting and peer pointer speed multiplier comes from (`default`, `base: <file>`, `config`, `runtime`), and each online PC's live read-only OS pointer settings and screen outputs (Hyprland `input:sensitivity`, `input:accel_profile`, per-device mouse settings; Windows pointer speed `1..=20` and "Enhance pointer precision").
+- `omniput-daemon` starts the core daemon (`--base-config <path>` repeatable for read-only base layers, `config.ctmt` as the writable top layer written by the core only when explicitly requested via `--save`, and core-managed `state.ctmt` and `trust.ctmt`). Changes to any base layer or `config.ctmt` (including atomic-rename saves and files created after start) are hot-reloaded off the input path: `pointer.speed`, `hotkeys`, `emergency`, and module sections apply atomically, restart-required settings (`device_name`, `listen_addr`, `rule_files`) are reported instead of half-applied, and an invalid layer keeps the previous effective configuration while reporting which file (and line/column if available) failed.
+- `omniput status` shows online peers (and each peer's currently running modules), locally registered modules (including any config validation errors they reported), unclaimed config-section warnings, layout, focus state, layered config status (base layers, top file, error/restart status), where every effective setting and peer pointer speed multiplier comes from (`default`, `base: <file>`, `config`, `runtime`), and each online PC's live read-only OS pointer settings and screen outputs (Hyprland `input:sensitivity`, `input:accel_profile`, per-device mouse settings; Windows pointer speed `1..=20` and "Enhance pointer precision").
 - Commands that select a PC (`go`, `layout`, `remove`, `pointer measure`, `pointer speed`) accept either its unique device name or its fingerprint (full 32-char hex or a unique prefix of at least 8 hex characters).
 - `omniput pointer measure <pc> [--seconds N]` measures cursor pixels-per-count across input speed buckets (`<0.5`, `0.5-2.0`, `2.0-5.0`, `>=5.0` counts/ms) while driving `<pc>` from this PC over a measuring window (default `10` seconds), excluding edge-clamped moves and reporting whether OS acceleration is applied along with `<pc>`'s screen outputs.
 - `omniput pointer speed <pc> <factor|reset> [--save]` applies a runtime in-memory pointer speed multiplier (`0 < factor <= 20.0`) while driving `<pc>` from this PC (with sub-count remainders carried per axis and reset on focus target changes; wheel is unaffected) and prints a ready-to-paste `config.ctmt` snippet (`reset` drops the runtime override immediately). Passing `--save` validates the merged configuration and atomically writes `pointer.speed.<pc>` into the top `config.ctmt` only (creating it if missing, or removing the entry and any empty `pointer`/`speed` sections on `reset --save`, falling back to any base layer or the default).
-- `omniput config check [--base-config <path> ...] [--config <path>] [FILE...]` validates `.ctmt` configuration and rule files offline without applying them.
+- `omniput config check [--base-config <path> ...] [--config <path>] [FILE...]` validates `.ctmt` configuration and rule files offline, and when the daemon is running asks registered modules to validate their configuration sections (reporting module validation errors as failures and unclaimed sections as warnings).
 
 ```ctmt
 `` pointer: (

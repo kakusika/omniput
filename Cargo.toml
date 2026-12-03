@@ -9,6 +9,7 @@ members = [
   "crates/backend-wayland",
   "crates/backend-windows",
   "crates/ipc",
+  "crates/module-sdk",
   "crates/core",
   "apps/cli",
   "apps/daemon",
@@ -27,6 +28,7 @@ omniput-backend      = { path = "crates/backend" }
 omniput-config       = { path = "crates/config" }
 omniput-core         = { path = "crates/core" }
 omniput-ipc          = { path = "crates/ipc" }
+omniput-module-sdk   = { path = "crates/module-sdk" }
 omniput-net          = { path = "crates/net" }
 omniput-proto        = { path = "crates/proto" }
 omniput-remap-engine = { path = "crates/remap-engine" }

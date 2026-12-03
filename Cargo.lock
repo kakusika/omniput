@@ -854,10 +854,12 @@ dependencies = [
  "omniput-backend-windows",
  "omniput-config",
  "omniput-ipc",
+ "omniput-module-sdk",
  "omniput-net",
  "omniput-proto",
  "omniput-remap-engine",
  "rustix",
+ "serde",
  "thiserror",
 ]
 
@@ -886,6 +888,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "omniput-module-sdk"
+version = "0.1.0"
+dependencies = [
+ "cotomet",
+ "omniput-config",
+ "omniput-ipc",
+ "omniput-proto",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "omniput-net"
 version = "0.1.0"
 dependencies = [
@@ -898,6 +912,7 @@ dependencies = [
  "omniput-proto",
  "rustix",
  "snow",
+ "socket2",
  "thiserror",
 ]
 

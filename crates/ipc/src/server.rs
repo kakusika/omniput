@@ -34,6 +34,7 @@ pub struct IncomingRequest {
 /// subscription events.
 #[derive(Clone)]
 pub struct ClientHandle {
+    client_id: u64,
     writer: Arc<Mutex<ClientWriterQueue>>,
 }
 
@@ -42,6 +43,12 @@ struct ClientWriterQueue {
 }
 
 impl ClientHandle {
+    /// Returns the server-assigned unique connection identifier for this client.
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.client_id
+    }
+
     /// Sends a [`DaemonResponse`] to this client.
     pub fn send_response(&self, resp: DaemonResponse) {
         self.send(DaemonMessage {
@@ -122,6 +129,16 @@ impl IpcServer {
         endpoint: IpcEndpoint,
         req_tx: mpsc::Sender<IncomingRequest>,
     ) -> Result<Self, IpcError> {
+        Self::bind_with_disconnect(endpoint, req_tx, None)
+    }
+
+    /// Binds a local IPC listener at `endpoint`, forwarding decoded requests to
+    /// `req_tx` and disconnected `client_id` values to `disconnect_tx`.
+    pub fn bind_with_disconnect(
+        endpoint: IpcEndpoint,
+        req_tx: mpsc::Sender<IncomingRequest>,
+        disconnect_tx: Option<mpsc::Sender<u64>>,
+    ) -> Result<Self, IpcError> {
         let listener = PlatformListener::bind(&endpoint)?;
         let listener_shutdown = listener.shutdown_handle();
         let stop = Arc::new(AtomicBool::new(false));
@@ -148,6 +165,7 @@ impl IpcServer {
 
                             let (out_tx, out_rx) = mpsc::channel::<DaemonMessage>();
                             let handle = ClientHandle {
+                                client_id,
                                 writer: Arc::new(Mutex::new(ClientWriterQueue {
                                     tx: Some(out_tx),
                                 })),
@@ -166,6 +184,7 @@ impl IpcServer {
                                 });
 
                             let req_tx_c = req_tx.clone();
+                            let disconnect_tx_c = disconnect_tx.clone();
                             let handle_c = handle.clone();
                             let stop_c = Arc::clone(&stop_bg);
                             let closers_c = Arc::clone(&closers_bg);
@@ -192,6 +211,9 @@ impl IpcServer {
                                     }
                                     handle_c.close();
                                     closers_c.lock().unwrap().remove(&client_id);
+                                    if let Some(tx) = disconnect_tx_c {
+                                        let _ = tx.send(client_id);
+                                    }
                                     if let Ok(wh) = writer_handle {
                                         let _ = wh.join();
                                     }

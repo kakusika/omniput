@@ -16,6 +16,7 @@ mdns-sd = { version = "0.22", default-features = false }
 omniput-config.workspace = true
 omniput-proto.workspace = true
 snow = "0.10"
+socket2 = "0.6"
 thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

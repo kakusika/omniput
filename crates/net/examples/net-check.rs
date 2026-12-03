@@ -326,6 +326,13 @@ fn run_responder(
                 | NetEvent::PointerSettingsReceived { .. }
                 | NetEvent::PointerMeasureStartReceived { .. }
                 | NetEvent::PointerMeasureResultReceived { .. }
+                | NetEvent::ModulePresenceReceived { .. }
+                | NetEvent::ModuleMessageReceived { .. }
+                | NetEvent::ModuleMessageDropped { .. }
+                | NetEvent::ModuleBlobIncoming { .. }
+                | NetEvent::ModuleBlobProgress { .. }
+                | NetEvent::ModuleBlobReceived { .. }
+                | NetEvent::ModuleBlobFinished { .. }
                 | NetEvent::SystemResumed,
             ) => {}
             Ok(NetEvent::FatalError { worker, detail }) => {

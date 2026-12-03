@@ -293,5 +293,33 @@ mod tests {
         encode_control_into(&fret_ack, &mut buf).unwrap();
         decode_control_into(&buf, &mut decoded).unwrap();
         assert_eq!(decoded, fret_ack);
+
+        let mod_presence = net::ControlPacket {
+            kind: Some(net::control_packet::Kind::ModulePresenceUpdate(
+                net::ModulePresenceUpdate {
+                    seq: 4,
+                    modules: vec![net::NetModuleInfo {
+                        name: "clipboard".into(),
+                        protocol_version: 1,
+                    }],
+                },
+            )),
+        };
+        encode_control_into(&mod_presence, &mut buf).unwrap();
+        decode_control_into(&buf, &mut decoded).unwrap();
+        assert_eq!(decoded, mod_presence);
+
+        let blob_chunk = net::ControlPacket {
+            kind: Some(net::control_packet::Kind::ModuleBlobChunk(
+                net::ModuleBlobChunk {
+                    transfer_id: 99,
+                    chunk_index: 3,
+                    data: vec![0x5A; 16],
+                },
+            )),
+        };
+        encode_control_into(&blob_chunk, &mut buf).unwrap();
+        decode_control_into(&buf, &mut decoded).unwrap();
+        assert_eq!(decoded, blob_chunk);
     }
 }

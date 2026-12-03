@@ -70,6 +70,7 @@
 pub mod addrs;
 pub mod clock;
 pub mod discovery;
+pub mod module;
 pub mod node;
 pub mod pairing;
 pub mod reliable;
@@ -189,6 +190,11 @@ pub struct NetConfig {
     pub timing: TimingConfig,
     /// Counter threshold triggering automatic KK re-handshake.
     pub rekey_counter_limit: u64,
+    /// Sending-rate cap in bytes/sec for module blob transfers (`8 MiB/s` default;
+    /// `0` disables pacing).
+    pub blob_rate_limit_bytes_per_sec: u64,
+    /// Core-wide maximum blob size in bytes (`64 MiB` default).
+    pub max_blob_bytes: usize,
 }
 
 impl NetConfig {
@@ -200,6 +206,8 @@ impl NetConfig {
             device_name: device_name.into(),
             timing: TimingConfig::default(),
             rekey_counter_limit: DEFAULT_COUNTER_REKEY_THRESHOLD,
+            blob_rate_limit_bytes_per_sec: module::DEFAULT_BLOB_RATE_BYTES_PER_SEC,
+            max_blob_bytes: omniput_proto::MAX_BLOB_BYTES,
         }
     }
 
@@ -212,6 +220,8 @@ impl NetConfig {
             device_name: device_name.into(),
             timing: TimingConfig::default(),
             rekey_counter_limit: DEFAULT_COUNTER_REKEY_THRESHOLD,
+            blob_rate_limit_bytes_per_sec: module::DEFAULT_BLOB_RATE_BYTES_PER_SEC,
+            max_blob_bytes: omniput_proto::MAX_BLOB_BYTES,
         }
     }
 }
@@ -245,6 +255,18 @@ pub enum NetError {
     ReliableQueueFull,
     #[error("trust store error: {0}")]
     Trust(String),
+    #[error("invalid module name: {0}")]
+    ModuleInvalidName(String),
+    #[error("module `{module}` is not registered on peer `{peer}`")]
+    ModulePeerAbsent { peer: String, module: String },
+    #[error("outbound message queue full for module `{module}` on peer `{peer}`")]
+    ModuleQueueFull { peer: String, module: String },
+    #[error("module payload size {size} bytes exceeds maximum {max} bytes")]
+    ModulePayloadTooLarge { size: usize, max: usize },
+    #[error("module transfer busy: {0}")]
+    ModuleBusy(String),
+    #[error("unknown module blob transfer `{0}`")]
+    ModuleTransferNotFound(u64),
     #[error("network node has shut down")]
     Shutdown,
 }
@@ -265,12 +287,18 @@ pub use discovery::{
     DiscoveredPeer, DiscoveryError, MdnsDiscovery, PROTOCOL_VERSION_STR, SERVICE_TYPE,
     ServiceAdvertisement, parse_discovered_peer, validate_device_name,
 };
+pub use module::{
+    BLOB_BURST_BYTES, BLOB_RETRANSMIT_INTERVAL, BLOB_STALL_TIMEOUT, BLOB_WINDOW_CHUNKS,
+    DEFAULT_BLOB_RATE_BYTES_PER_SEC, MAX_CONCURRENT_BLOBS_PER_PEER, MAX_MODULE_MSG_QUEUE,
+    MAX_TOTAL_BLOB_BUFFER_BYTES, ModuleDropReason, NetBlobOutcome,
+};
 pub use node::{
     DEFAULT_TRUST_PERSIST_INTERVAL, DisconnectKind, MAX_PROBE_CANDIDATES, NetEvent, NetNode,
     PairingFailure, PairingId, PairingReplacement, SendScratch, UdpErrorClass,
     classify_udp_recv_error, classify_udp_send_error,
 };
 pub use omniput_config::{GroupInfo, TrustMode, TrustScope};
+pub use omniput_proto::net_wire::net::NetModuleInfo;
 pub use omniput_proto::net_wire::net::{FocusReturnReason as NetFocusReturnReason, NetEdge};
 pub use pairing::{Fingerprint, derive_group_id, derive_pairing_code, fingerprint_from_pubkey};
 pub use reliable::{EvdevBitset, ReliableReceiver, ReliableSender};
