@@ -45,29 +45,31 @@
 //!     `wl_pointer::axis_value120` over `axis_discrete` over continuous `axis`
 //!     within each `wl_pointer::frame`, inverting the vertical axis sign to
 //!     match [`omniput_proto::Event::Scroll`] (`+vertical` = up/away).
-//!   - *Re-trigger avoidance and bidirectional cursor placement:*
+//!   - *Event-driven ordering barrier and bidirectional cursor placement:*
 //!     [`WaylandCaptureSession`] implements [`omniput_backend::GrabRelease`] and
-//!     [`omniput_backend::CaptureSession::set_release_cursor_hint`]. On drop it
-//!     places the unlock position either 8px inward along the return edge
-//!     ([`omniput_backend::ReleaseCursorHint::Edge`]) or at the center of the
-//!     output under the grab surface ([`omniput_backend::ReleaseCursorHint::Center`],
-//!     used on emergency or automatic returns) via
-//!     `zwp_locked_pointer_v1::set_cursor_position_hint` before destroying all
-//!     grab objects, restores strip input regions, and arms [`RetriggerGuard`]
-//!     gated by a post-release `wl_display::sync` callback plus a cooldown
-//!     (`250 ms` default). If the compositor still leaves the cursor on the 1px
-//!     strip during that window, re-entry is latched until `wl_pointer::leave`
-//!     fires on that strip; if the cursor moved away, the guard expires
-//!     automatically after the cooldown. Nothing persists in compositor state if
-//!     the process is force-killed: closing the Wayland socket destroys all layer
-//!     surfaces, pointer locks, and shortcut inhibitors.
+//!     [`omniput_backend::CaptureSession::set_release_cursor_hint`]. On every
+//!     release path (normal edge return, emergency/automatic center return,
+//!     surface close, or fallback when surface dimensions are unknown), it sends
+//!     `zwp_locked_pointer_v1::set_cursor_position_hint` (either `8 px` inward
+//!     along the return edge via [`omniput_backend::ReleaseCursorHint::Edge`]
+//!     clamped off perpendicular strips, or at the output center via
+//!     [`omniput_backend::ReleaseCursorHint::Center`]) before destroying all
+//!     grab objects, restores strip input regions, and arms
+//!     [`wayland_util::PostReleaseBarrier`] gated strictly by the post-release
+//!     `wl_display::sync` callback (no time cooldown and no latch-until-leave).
+//!     Because requests on one Wayland connection execute in FIFO order and
+//!     Hyprland applies the position hint immediately while locked, the cursor
+//!     is already off every 1px strip when the strips are restored; strip enters
+//!     are ignored only until `wl_callback::done` arrives, after which the first
+//!     enter on any strip triggers immediately. Nothing persists in compositor
+//!     state if the process is force-killed: closing the Wayland socket destroys
+//!     all layer surfaces, pointer locks, and shortcut inhibitors.
 //!   - *Controlled mode edge watching:* When
 //!     [`omniput_backend::EdgeMonitor::set_controlled_mode`] enters
 //!     `Controlled { entry_edge }`, all outer-edge 1px strips stay active (not
 //!     suppressed) so `wl_pointer::enter` detects when the virtual-pointer-driven
-//!     cursor reaches an outer return/hand-off edge, while arming
-//!     [`RetriggerGuard`] on `entry_edge` (and on the last hit strip upon
-//!     returning to `Local`) to prevent flapping.
+//!     cursor reaches an outer return/hand-off edge, with no cooldown or
+//!     latch-until-leave.
 //!
 //! - **Emit (`WaylandEmitBackend`):**
 //!   - Keeps one long-lived `zwlr_virtual_pointer_v1` (created via
@@ -80,10 +82,11 @@
 //!     `motion_absolute(time, x, y, x_extent, y_extent)` as `(x / x_extent, y / y_extent)`
 //!     across the **combined global bounding box** `[min_x, max_x) × [min_y, max_y)`
 //!     of all active outputs, [`math::virtual_pointer_edge_coords`] resolves the
-//!     target pixel along the specific outer edge segment of the multi-output
-//!     desktop and maps it into global bounding-box coordinates scaled by `256`
-//!     so placement stays inside the target output rather than landing in dead
-//!     bounding-box gaps.
+//!     target pixel inward (`8 px`) off the outer edge segment of the
+//!     multi-output desktop (clamped away from perpendicular 1px strips) and maps
+//!     it into global bounding-box coordinates scaled by `256` so placement stays
+//!     inside the target output and never lands on a strip or dead bounding-box
+//!     gap.
 //!   - Mirrors the seat's `wl_keyboard::keymap` (with an `"us"` fallback if the
 //!     seat has no physical keyboard yet) and ignores identical keymap updates to
 //!     prevent compositor broadcast loops. Uses `xkbcommon` (`XkbTracker`) with

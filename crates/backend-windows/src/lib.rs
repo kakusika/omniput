@@ -34,11 +34,13 @@
 //!   `WH_MOUSE_LL` swallows physical `WM_MOUSEMOVE` events so the OS cursor
 //!   remains parked over that 1×1 window while relative motion comes from Raw
 //!   Input, and `WM_SETCURSOR` calls `SetCursor(NULL)`. Dropping `GrabGuard`
-//!   (or any error / unwind) hides the 1×1 window, places the cursor inward
-//!   or at the monitor center via `SetCursorPos`, and arms a post-release
-//!   re-trigger guard mirroring `omniput-backend-wayland`. If the daemon is
-//!   force-killed, Windows automatically removes all hooks, Raw Input sinks,
-//!   and windows, leaving the cursor completely free.
+//!   (or any error / unwind) hides the 1×1 window, synchronously moves the
+//!   cursor inward (`8 px` off every outer edge) or to the monitor center via
+//!   `SetCursorPos`, and resets [`geometry::EdgeTracker`] with the exact placed
+//!   coordinate so any synthetic hook move at that position is ignored once
+//!   while subsequent edge hits trigger immediately with no cooldown or latch.
+//!   If the daemon is force-killed, Windows automatically removes all hooks, Raw
+//!   Input sinks, and windows, leaving the cursor completely free.
 //!
 //! - **Local takeover & foreground integrity monitoring:**
 //!   While remotely controlled (`Controlled`), `WH_KEYBOARD_LL` and
@@ -74,7 +76,8 @@
 //!   `VK_PAUSE` without `KEYEVENTF_SCANCODE` for `KeyCode::PAUSE`, relative
 //!   `MOUSEEVENTF_MOVE`, buttons, and `MOUSEEVENTF_WHEEL`/`HWHEEL` in 120 units
 //!   (matching `omniput_proto::SCROLL_DETENT` signs), and `SetCursorPos` in
-//!   physical virtual-screen coordinates for [`omniput_backend::EmitBackend::place_cursor`]
+//!   physical virtual-screen coordinates (placed `8 px` inward off every outer
+//!   edge) for [`omniput_backend::EmitBackend::place_cursor`]
 //!   (which does not synthesize `WH_MOUSE_LL` moves). Tracks held keys/buttons
 //!   in stack [`state::EvdevBitset`]s and returns
 //!   [`WindowsError::SendInputBlocked`] on UIPI / secure desktop rejection so

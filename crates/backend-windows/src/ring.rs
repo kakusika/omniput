@@ -17,6 +17,7 @@ const TAG_KEY: u64 = 5;
 const TAG_DISPLAY_CHANGED: u64 = 6;
 const TAG_HOOK_LOST: u64 = 7;
 const TAG_LOCAL_TAKEOVER: u64 = 8;
+const TAG_RELEASE_FENCE: u64 = 9;
 
 /// Raw input event produced on the dedicated Windows hook/Raw-Input thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +43,8 @@ pub enum RawHookEvent {
     HookLost,
     /// Physical local input occurred while this PC was remotely controlled.
     LocalTakeover,
+    /// Fence pushed on the hook thread at grab release before `SetCursorPos`.
+    ReleaseFence,
 }
 
 impl RawHookEvent {
@@ -73,6 +76,7 @@ impl RawHookEvent {
             Self::DisplayChanged => (TAG_DISPLAY_CHANGED, 0),
             Self::HookLost => (TAG_HOOK_LOST, 0),
             Self::LocalTakeover => (TAG_LOCAL_TAKEOVER, 0),
+            Self::ReleaseFence => (TAG_RELEASE_FENCE, 0),
         }
     }
 
@@ -121,6 +125,7 @@ impl RawHookEvent {
             TAG_DISPLAY_CHANGED => Some(Self::DisplayChanged),
             TAG_HOOK_LOST => Some(Self::HookLost),
             TAG_LOCAL_TAKEOVER => Some(Self::LocalTakeover),
+            TAG_RELEASE_FENCE => Some(Self::ReleaseFence),
             _ => None,
         }
     }
@@ -261,6 +266,8 @@ mod tests {
             },
             RawHookEvent::DisplayChanged,
             RawHookEvent::HookLost,
+            RawHookEvent::LocalTakeover,
+            RawHookEvent::ReleaseFence,
         ];
 
         for ev in samples {

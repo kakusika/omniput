@@ -25,8 +25,9 @@
 //!   edge monitoring during an active grab. While remotely controlled,
 //!   [`EdgeMonitor::set_controlled_mode`] switches the monitor to watch outer
 //!   return/hand-off edges (including injected motion on Windows and virtual
-//!   pointer motion on Wayland) while arming entry/exit hysteresis against
-//!   flapping.
+//!   pointer motion on Wayland), while [`EmitBackend::place_cursor`] places
+//!   the cursor off the entry edge/strip so no time-based cooldown or
+//!   latch-until-leave is needed.
 //! - **Guaranteed grab release on drop:** [`CaptureBackend::grab`] returns a
 //!   [`GrabGuard`] wrapping a [`CaptureSession`] that implements
 //!   [`GrabRelease`]. Dropping [`GrabGuard`] unconditionally releases the
@@ -99,9 +100,10 @@ pub enum ControlledState {
     /// Local user controls this PC; ignore injected motion and monitor only
     /// configured outbound neighbor edges.
     Local,
-    /// A remote controller is driving this PC. `entry_edge` is the local edge
-    /// on which the cursor is about to be placed (when entering across a screen
-    /// edge) so hysteresis suppresses immediate bounce-back on that edge.
+    /// A remote controller is driving this PC. `entry_edge` identifies the
+    /// local edge across which control entered (when entering via a screen
+    /// edge); [`EmitBackend::place_cursor`] places the cursor inward off that
+    /// edge so return-edge monitoring requires no cooldown or latch.
     Controlled { entry_edge: Option<Edge> },
 }
 

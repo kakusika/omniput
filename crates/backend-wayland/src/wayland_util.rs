@@ -1,5 +1,5 @@
 //! Shared synchronous Wayland `EventQueue` polling, `wl_shm` buffer
-//! creation, and post-release edge re-trigger avoidance state machine.
+//! creation, and post-release `wl_display::sync` ordering barrier.
 
 use std::io::Write;
 use std::os::unix::io::AsFd;
@@ -364,105 +364,55 @@ impl OutputEntry {
     }
 }
 
-/// Scope of a [`RetriggerGuard`] suppression rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GuardTarget {
-    /// Suppress any strip.
-    Any,
-    /// Suppress any strip along `Edge`.
-    Edge(Edge),
-    /// Suppress only the specific `(output_id, edge)` strip.
-    Strip(StripKey),
-}
-
-impl GuardTarget {
-    fn matches(self, strip: StripKey) -> bool {
-        match self {
-            Self::Any => true,
-            Self::Edge(edge) => strip.edge == edge,
-            Self::Strip(key) => key == strip,
-        }
-    }
-}
-
-/// Prevents immediately re-triggering an edge strip after grab release or
-/// controlled-mode entry/exit.
+/// Post-release Wayland ordering barrier backed by `wl_display::sync`.
 ///
-/// Even when we nudge the cursor inward via `zwp_locked_pointer_v1::set_cursor_position_hint`,
-/// compositors are allowed to ignore the hint or leave the pointer resting on the
-/// 1-pixel edge strip when the grab surface unmaps (or when placing the virtual
-/// pointer on an edge on entry).
-///
-/// The guard works in two phases:
-/// 1. **Grace window:** active from arming until both any post-release
-///    `wl_display::sync` completes AND `cooldown` elapses. Any `wl_pointer::enter`
-///    matching `target` during this window is suppressed and latches
-///    `latched_until_leave = true`.
-/// 2. **Leave-latch:** if the cursor rests on the strip, entries remain
-///    suppressed until `wl_pointer::leave` fires on that strip (confirming
-///    the cursor moved away from the edge). If no re-entry happened during the
-///    grace window (because the cursor moved away), the guard expires
-///    automatically so future edge hits work without requiring a spurious leave.
-#[derive(Debug, Clone, Copy)]
-pub struct RetriggerGuard {
-    target: GuardTarget,
-    sync_done: bool,
-    deadline: Instant,
-    latched_until_leave: bool,
+/// On grab release, omniput sends on one Wayland connection in FIFO order:
+/// `set_cursor_position_hint -> destroy lock -> destroy grab surface -> restore strips -> wl_display::sync(seq)`.
+/// Strip enters arriving before the matching `wl_callback::done(seq)` belong to
+/// the pre-barrier state and are ignored; once `wl_callback::done(seq)` arrives,
+/// the compositor has processed the hint and restored the strips with the cursor
+/// already off every strip, so the first `wl_pointer::enter` on any strip
+/// triggers immediately with no time threshold or latch-until-leave.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PostReleaseBarrier {
+    pending_seq: Option<u64>,
 }
 
-impl RetriggerGuard {
-    /// Arms the guard immediately on grab release or controlled transition.
+impl PostReleaseBarrier {
+    /// Creates an inactive barrier.
     #[must_use]
-    pub fn arm(
-        target: GuardTarget,
-        now: Instant,
-        cooldown: Duration,
-        has_sync: bool,
-        latched_until_leave: bool,
-    ) -> Self {
-        Self {
-            target,
-            sync_done: !has_sync,
-            deadline: now + cooldown,
-            latched_until_leave,
-        }
+    pub const fn new() -> Self {
+        Self { pending_seq: None }
     }
 
-    /// Marks the post-release `wl_display::sync` callback as completed.
-    pub fn mark_sync_done(&mut self) {
-        self.sync_done = true;
+    /// Arms the barrier for post-release `wl_display::sync` sequence `seq`.
+    pub fn arm(&mut self, seq: u64) {
+        self.pending_seq = Some(seq);
     }
 
-    /// Returns `true` if entering `strip` at `now` should be suppressed,
-    /// returning `false` when the guard has expired or does not match `strip`.
-    pub fn should_suppress_enter(&mut self, strip: StripKey, now: Instant) -> bool {
-        if !self.target.matches(strip) {
-            return false;
-        }
-        if self.latched_until_leave {
-            return true;
-        }
-        if !self.sync_done || now < self.deadline {
-            self.latched_until_leave = true;
-            return true;
-        }
-        false
+    /// Clears any active barrier (e.g. when a new grab suppresses all strips).
+    pub fn clear(&mut self) {
+        self.pending_seq = None;
     }
 
-    /// Notifies the guard that `wl_pointer::leave` occurred on `strip`.
-    pub fn on_leave(&mut self, strip: StripKey) -> bool {
-        if self.target.matches(strip) && self.latched_until_leave {
-            self.latched_until_leave = false;
-            return true;
-        }
-        false
-    }
-
-    /// Returns `true` if the guard is no longer needed and can be cleared.
+    /// Returns `true` if strip enters should be ignored while waiting for the
+    /// post-release `wl_display::sync` callback.
     #[must_use]
-    pub fn is_expired(&self, now: Instant) -> bool {
-        self.sync_done && !self.latched_until_leave && now >= self.deadline
+    pub const fn is_active(&self) -> bool {
+        self.pending_seq.is_some()
+    }
+
+    /// Records completion of `wl_display::sync` sequence `seq`.
+    ///
+    /// Returns `true` if `seq` matched the active barrier and lifted it;
+    /// stale callbacks from earlier releases are ignored.
+    pub fn on_sync_done(&mut self, seq: u64) -> bool {
+        if self.pending_seq == Some(seq) {
+            self.pending_seq = None;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -471,59 +421,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retrigger_guard_latches_immediate_reenter_until_leave() {
-        let t0 = Instant::now();
-        let strip = StripKey {
-            output_id: 1,
-            edge: Edge::Right,
-        };
-        let mut guard = RetriggerGuard::arm(
-            GuardTarget::Strip(strip),
-            t0,
-            Duration::from_millis(250),
-            true,
-            false,
-        );
+    fn post_release_barrier_ignores_only_until_matching_sync_done() {
+        let mut barrier = PostReleaseBarrier::new();
+        assert!(!barrier.is_active());
 
-        // Immediate enter before sync & cooldown is suppressed and latches.
-        assert!(guard.should_suppress_enter(strip, t0 + Duration::from_millis(5)));
-        guard.mark_sync_done();
+        barrier.arm(1);
+        assert!(barrier.is_active());
 
-        // Still suppressed even after cooldown because cursor never left the strip.
-        assert!(guard.should_suppress_enter(strip, t0 + Duration::from_secs(5)));
-        assert!(!guard.is_expired(t0 + Duration::from_secs(5)));
+        // Stale sync sequence does not lift the barrier.
+        assert!(!barrier.on_sync_done(0));
+        assert!(barrier.is_active());
 
-        // Leaving the strip clears the latch; subsequent intentional entry triggers.
-        assert!(guard.on_leave(strip));
-        assert!(guard.is_expired(t0 + Duration::from_secs(5)));
-        assert!(!guard.should_suppress_enter(strip, t0 + Duration::from_secs(5)));
-    }
+        // Matching sync callback lifts the barrier immediately.
+        assert!(barrier.on_sync_done(1));
+        assert!(!barrier.is_active());
 
-    #[test]
-    fn retrigger_guard_expires_automatically_when_cursor_nudged_away() {
-        let t0 = Instant::now();
-        let strip = StripKey {
-            output_id: 1,
-            edge: Edge::Right,
-        };
-        let mut guard = RetriggerGuard::arm(
-            GuardTarget::Edge(Edge::Right),
-            t0,
-            Duration::from_millis(250),
-            true,
-            false,
-        );
-        guard.mark_sync_done();
-        assert!(!guard.is_expired(t0 + Duration::from_millis(100)));
-        assert!(guard.is_expired(t0 + Duration::from_millis(250)));
-        assert!(!guard.should_suppress_enter(strip, t0 + Duration::from_millis(250)));
-
-        // Non-matching edge is never suppressed.
-        let other = StripKey {
-            output_id: 1,
-            edge: Edge::Top,
-        };
-        assert!(!guard.should_suppress_enter(other, t0 + Duration::from_millis(5)));
+        // Subsequent arm/clear cycles track only the latest sequence.
+        barrier.arm(2);
+        barrier.arm(3);
+        assert!(!barrier.on_sync_done(2));
+        assert!(barrier.is_active());
+        assert!(barrier.on_sync_done(3));
+        assert!(!barrier.is_active());
     }
 
     #[test]

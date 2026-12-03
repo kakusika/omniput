@@ -48,7 +48,6 @@ use crate::sys::{
 /// notification hook degrades.
 pub type CaptureWarnLogger = Arc<dyn Fn(&str) + Send + Sync>;
 
-const DEFAULT_RETRIGGER_COOLDOWN: Duration = Duration::from_millis(250);
 const DEFAULT_UNLOCK_NUDGE_PX: i32 = 8;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 const COMMAND_TIMEOUT_MS: u64 = 2_000;
@@ -72,8 +71,6 @@ fn join_thread_bounded(handle: JoinHandle<()>, timeout: Duration) {
 /// Configuration for [`WindowsCaptureBackend`].
 #[derive(Debug, Clone, Copy)]
 pub struct WindowsCaptureConfig {
-    /// Minimum post-release cooldown before the same outer edge can re-trigger.
-    pub retrigger_cooldown: Duration,
     /// Distance in physical pixels nudged inward on grab release (`SetCursorPos`).
     pub unlock_nudge_px: i32,
     /// When `true`, observe (never suppress, never log) local key transitions
@@ -84,7 +81,6 @@ pub struct WindowsCaptureConfig {
 impl Default for WindowsCaptureConfig {
     fn default() -> Self {
         Self {
-            retrigger_cooldown: DEFAULT_RETRIGGER_COOLDOWN,
             unlock_nudge_px: DEFAULT_UNLOCK_NUDGE_PX,
             observe_ungrabbed_keys: false,
         }
@@ -122,6 +118,7 @@ struct SharedCaptureState {
     cmd_y: AtomicI32,
     cmd_has_nudge: AtomicBool,
     cmd_ok: AtomicBool,
+    release_fence_pushed: AtomicBool,
     abs_span_w: AtomicI32,
     abs_span_h: AtomicI32,
 
@@ -444,6 +441,8 @@ impl CaptureEventSink for SharedCaptureState {
     fn take_release_request(&self) -> Option<(i32, i32)> {
         self.hook_state.end_grab();
         self.abs_tracker.reset();
+        let fence_ok = self.ring.push(RawHookEvent::ReleaseFence).is_ok();
+        self.release_fence_pushed.store(fence_ok, Ordering::Release);
         if self.cmd_has_nudge.load(Ordering::Acquire) {
             Some((
                 self.cmd_x.load(Ordering::Acquire),
@@ -622,6 +621,7 @@ impl WindowsCaptureBackend {
             cmd_y: AtomicI32::new(0),
             cmd_has_nudge: AtomicBool::new(false),
             cmd_ok: AtomicBool::new(false),
+            release_fence_pushed: AtomicBool::new(false),
             abs_span_w: AtomicI32::new(1920),
             abs_span_h: AtomicI32::new(1080),
             abs_tracker: ThreadUnsafeCellGuard::new(),
@@ -772,7 +772,7 @@ impl WindowsCaptureBackend {
             fg_thread_handle,
             fg_thread,
             monitors,
-            edge_tracker: EdgeTracker::new(config.retrigger_cooldown),
+            edge_tracker: EdgeTracker::new(),
             park_origin: (0, 0),
             release_hint: None,
             held_captured_keys: EvdevBitset::new(),
@@ -818,7 +818,6 @@ impl WindowsCaptureBackend {
 
     fn release_grab_internal(&mut self) {
         self.shared.set_session_grabbed(false);
-        let now = Instant::now();
         let last_hit = self.edge_tracker.take_last_hit();
         let mut release_hint = self.release_hint.take();
         if release_hint.is_none()
@@ -828,38 +827,28 @@ impl WindowsCaptureBackend {
             release_hint = Some(ReleaseCursorHint::Center);
         }
 
-        let (nudge, guard_monitor, guard_edge) = match release_hint {
-            Some(ReleaseCursorHint::Center) => {
-                let res = monitor_center_for_point(
-                    &self.monitors,
-                    self.park_origin.0,
-                    self.park_origin.1,
-                );
-                match res {
-                    Some((_, pt)) => (Some(pt), None, None),
-                    None => (None, None, None),
-                }
-            }
+        let center_fallback = || {
+            monitor_center_for_point(&self.monitors, self.park_origin.0, self.park_origin.1)
+                .map(|(_, pt)| pt)
+        };
+
+        let nudge = match release_hint {
+            Some(ReleaseCursorHint::Center) => center_fallback(),
             Some(ReleaseCursorHint::Edge { edge, position }) => {
                 let preferred = last_hit.map(|h| h.output_id);
-                let res = inward_nudge_for_edge(
+                inward_nudge_for_edge(
                     &self.monitors,
                     edge,
                     position,
                     preferred,
                     self.config.unlock_nudge_px,
-                );
-                match res {
-                    Some((mon_id, pt)) => (Some(pt), Some(mon_id), Some(edge)),
-                    None => (None, None, Some(edge)),
-                }
+                )
+                .map(|(_, pt)| pt)
+                .or_else(center_fallback)
             }
-            None => {
-                let pt = last_hit.and_then(|h| {
-                    inward_nudge_point(&self.monitors, h, self.config.unlock_nudge_px)
-                });
-                (pt, last_hit.map(|h| h.output_id), last_hit.map(|h| h.edge))
-            }
+            None => last_hit
+                .and_then(|h| inward_nudge_point(&self.monitors, h, self.config.unlock_nudge_px))
+                .or_else(center_fallback),
         };
 
         match nudge {
@@ -886,13 +875,26 @@ impl WindowsCaptureBackend {
         self.held_captured_keys.clear();
         self.held_ungrabbed_keys.clear();
         self.release_hint = None;
-        self.shared.ring.clear();
-        if let Some(edge) = guard_edge {
-            self.edge_tracker
-                .arm_retrigger_guard_for_edge(guard_monitor, edge, now);
+
+        if self
+            .shared
+            .release_fence_pushed
+            .swap(false, Ordering::AcqRel)
+        {
+            while let Some(raw) = self.shared.ring.pop() {
+                match raw {
+                    RawHookEvent::ReleaseFence => break,
+                    RawHookEvent::DisplayChanged => {
+                        let _ = self.refresh_monitors();
+                    }
+                    _ => {}
+                }
+            }
         } else {
-            self.edge_tracker.arm_retrigger_guard(None, now);
+            self.shared.ring.clear();
         }
+
+        self.edge_tracker.reset_for_release(nudge);
     }
     fn dispatch_ring_idle(
         &mut self,
@@ -980,12 +982,8 @@ impl WindowsCaptureBackend {
                     }
                     RawHookEvent::MouseMove { x, y } => {
                         if !desktop_unavailable
-                            && let Some(hit) = self.edge_tracker.on_pointer_move(
-                                &self.monitors,
-                                x,
-                                y,
-                                Instant::now(),
-                            )
+                            && let Some(hit) =
+                                self.edge_tracker.on_pointer_move(&self.monitors, x, y)
                             && on_event(IdleEvent::EdgeHit(hit)).is_break()
                         {
                             return Ok(ControlFlow::Break(()));
@@ -1076,10 +1074,9 @@ impl EdgeMonitor for WindowsCaptureBackend {
     }
 
     fn set_controlled_mode(&mut self, state: ControlledState) -> Result<(), Self::Error> {
-        let now = Instant::now();
         self.clear_held_state();
         match state {
-            ControlledState::Controlled { entry_edge } => {
+            ControlledState::Controlled { entry_edge: _ } => {
                 self.shared
                     .local_takeover_reported
                     .store(false, Ordering::Release);
@@ -1091,7 +1088,7 @@ impl EdgeMonitor for WindowsCaptureBackend {
                     .store(0, Ordering::Release);
                 self.shared.controlled.store(true, Ordering::Release);
                 self.shared.set_session_controlled(true);
-                self.edge_tracker.enter_controlled(entry_edge, now);
+                self.edge_tracker.enter_controlled();
                 if let Some(fg_handle) = self.fg_thread_handle
                     && !self.shared.fg_thread_exited.load(Ordering::Acquire)
                     && fg_handle.post_command(WM_APP_FG_CHECK).is_ok()
@@ -1122,7 +1119,7 @@ impl EdgeMonitor for WindowsCaptureBackend {
                 self.shared
                     .session_cannot_inject_reason
                     .store(0, Ordering::Release);
-                self.edge_tracker.exit_controlled(now);
+                self.edge_tracker.exit_controlled();
             }
         }
         Ok(())
@@ -1348,7 +1345,9 @@ impl CaptureSession for WindowsCaptureSession<'_> {
                             }
                         }
                     }
-                    RawHookEvent::MouseMove { .. } | RawHookEvent::LocalTakeover => {}
+                    RawHookEvent::MouseMove { .. }
+                    | RawHookEvent::LocalTakeover
+                    | RawHookEvent::ReleaseFence => {}
                 }
             }
 
