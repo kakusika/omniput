@@ -115,13 +115,18 @@ pub fn start_platform_daemon(config: DaemonConfig) -> Result<CoreDaemon, CoreErr
             WindowsCaptureBackend, WindowsCaptureConfig, WindowsEmitBackend,
             WindowsPointerEnvironmentReader,
         };
+        let warn_logger = config.logger.clone();
         CoreDaemon::start(
             config,
-            || {
-                WindowsCaptureBackend::connect(WindowsCaptureConfig {
-                    observe_ungrabbed_keys: true,
-                    ..WindowsCaptureConfig::default()
-                })
+            move || {
+                let logger = warn_logger.clone();
+                WindowsCaptureBackend::connect_with_logger(
+                    WindowsCaptureConfig {
+                        observe_ungrabbed_keys: true,
+                        ..WindowsCaptureConfig::default()
+                    },
+                    Some(std::sync::Arc::new(move |msg: &str| logger.log(msg))),
+                )
             },
             WindowsEmitBackend::connect,
             WindowsPointerEnvironmentReader::connect,

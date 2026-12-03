@@ -7,9 +7,25 @@ use std::net::{IpAddr, SocketAddr};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+const DAEMON_SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn join_thread_bounded(handle: JoinHandle<()>, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let mut step = Duration::from_micros(50);
+    while !handle.is_finished() {
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        thread::sleep((deadline - now).min(step));
+        step = (step * 2).min(Duration::from_millis(5));
+    }
+    let _ = handle.join();
+}
 
 use omniput_backend::{
     BackendError, CannotInjectReason, CaptureBackend, ControlledState, Edge, EdgeMonitor,
@@ -104,6 +120,14 @@ pub fn compute_reconnect_delay(attempt: u32, jitter_unit: f64) -> Duration {
     Duration::from_millis(jittered_ms.clamp(1, max_ms))
 }
 
+/// Focus-return detail for a failed `send_input`, naming the transport error.
+fn send_failure_detail(err: Option<&str>) -> String {
+    match err {
+        Some(err) => format!("failed to send input to peer: {err}"),
+        None => "failed to send input to peer".to_string(),
+    }
+}
+
 fn sample_jitter_unit(seq: u64) -> f64 {
     let h = RandomState::new().hash_one(seq);
     (h & 0xFFFF_FFFF) as f64 / f64::from(u32::MAX)
@@ -167,7 +191,10 @@ pub enum FocusTarget {
 
 /// Thread-safe diagnostic logger used by [`CoreDaemon`] off the input hot path.
 #[derive(Clone)]
-pub struct DaemonLogger(Arc<dyn Fn(&str) + Send + Sync>);
+pub struct DaemonLogger {
+    log: Arc<dyn Fn(&str) + Send + Sync>,
+    flush: Arc<dyn Fn() + Send + Sync>,
+}
 
 impl DaemonLogger {
     /// Creates a logger backed by a custom thread-safe sink.
@@ -175,18 +202,44 @@ impl DaemonLogger {
     where
         F: Fn(&str) + Send + Sync + 'static,
     {
-        Self(Arc::new(f))
+        Self {
+            log: Arc::new(f),
+            flush: Arc::new(|| {}),
+        }
+    }
+
+    /// Creates a logger backed by custom line-emit and flush callbacks.
+    pub fn with_flush<F, G>(log: F, flush: G) -> Self
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+        G: Fn() + Send + Sync + 'static,
+    {
+        Self {
+            log: Arc::new(log),
+            flush: Arc::new(flush),
+        }
     }
 
     /// Creates a logger that writes each line to `stderr`.
     #[must_use]
     pub fn stderr() -> Self {
-        Self::new(|msg| eprintln!("{msg}"))
+        Self::with_flush(
+            |msg| eprintln!("{msg}"),
+            || {
+                use std::io::Write as _;
+                let _ = std::io::stderr().flush();
+            },
+        )
     }
 
     /// Emits a single diagnostic line.
     pub fn log(&self, msg: &str) {
-        (self.0)(msg);
+        (self.log)(msg);
+    }
+
+    /// Flushes buffered log output to durable storage if supported.
+    pub fn flush(&self) {
+        (self.flush)();
     }
 }
 
@@ -488,13 +541,14 @@ impl FatalState {
     fn trigger(&self, worker: &str, detail: &str) {
         let msg = format!("{worker} failed: {detail}");
         {
-            let mut err_slot = self.error.lock().unwrap();
+            let mut err_slot = self.error.lock().unwrap_or_else(PoisonError::into_inner);
             if err_slot.is_none() {
                 *err_slot = Some(msg.clone());
             }
         }
         if !self.triggered.swap(true, Ordering::AcqRel) {
             self.logger.log(&format!("omniput-core: fatal: {msg}"));
+            self.logger.flush();
             self.capture_ctrl.shutdown.store(true, Ordering::Release);
             self.env_shutdown.store(true, Ordering::Release);
             if let Ok(g) = self.env_waker.lock()
@@ -1189,7 +1243,11 @@ impl CoreDaemon {
     /// Returns the fatal error message if any worker thread failed or panicked.
     #[must_use]
     pub fn fatal_error(&self) -> Option<String> {
-        self.fatal.error.lock().unwrap().clone()
+        self.fatal
+            .error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Returns `true` if a fatal worker error or panic triggered daemon shutdown.
@@ -1251,16 +1309,16 @@ impl CoreDaemon {
             net_watcher.shutdown();
         }
         if let Some(h) = self.capture_thread.take() {
-            let _ = h.join();
+            join_thread_bounded(h, DAEMON_SHUTDOWN_JOIN_TIMEOUT);
         }
         if let Some(h) = self.control_thread.take() {
-            let _ = h.join();
+            join_thread_bounded(h, DAEMON_SHUTDOWN_JOIN_TIMEOUT);
         }
         if let Some(h) = self.emit_thread.take() {
-            let _ = h.join();
+            join_thread_bounded(h, DAEMON_SHUTDOWN_JOIN_TIMEOUT);
         }
         if let Some(h) = self.env_thread.take() {
-            let _ = h.join();
+            join_thread_bounded(h, DAEMON_SHUTDOWN_JOIN_TIMEOUT);
         }
         if let Some(mut srv) = self.ipc_server.take() {
             srv.shutdown();
@@ -1268,17 +1326,16 @@ impl CoreDaemon {
         if let Some(mdns) = self.mdns.take() {
             mdns.shutdown();
         }
-        // Gracefully notify all connected peers, stop NetNode threads, and drop
-        // the Arc so `event_tx` closes and wakes `omniput-bridge-net`.
-        if let Some(mut node_arc) = self.net_node.take() {
-            if let Some(node) = Arc::get_mut(&mut node_arc) {
-                node.shutdown();
-            }
+        // Always shut down NetNode (even if an exiting worker thread still holds
+        // an Arc clone) so `event_tx` closes and wakes `omniput-bridge-net`.
+        if let Some(node_arc) = self.net_node.take() {
+            node_arc.shutdown_shared();
             drop(node_arc);
         }
         for h in self.bridge_threads.drain(..) {
-            let _ = h.join();
+            join_thread_bounded(h, DAEMON_SHUTDOWN_JOIN_TIMEOUT);
         }
+        self.fatal.logger.flush();
     }
 }
 
@@ -1671,6 +1728,15 @@ impl ControlLoop {
             NetEvent::TransientSocketError { op, detail } => {
                 self.logger.log(&format!(
                     "omniput-core: transient socket error ({op}): {detail}"
+                ));
+            }
+            NetEvent::UnknownSessionPacketsDropped {
+                count,
+                last_session_id,
+                last_src_addr,
+            } => {
+                self.logger.log(&format!(
+                    "omniput-core: dropped {count} transport packet(s) for unknown session id (last dst_sid={last_session_id:#010x} from {last_src_addr})"
                 ));
             }
             NetEvent::PeerLivenessLost { peer } => {
@@ -4891,6 +4957,8 @@ fn run_capture_thread<C, CF>(
             active_name: String,
             announced_grab: bool,
             send_failed: bool,
+            /// Why the last `send_input` failed, kept for the focus-return detail.
+            send_error: Option<String>,
             local_return: Option<FocusReturnInfo>,
             focus_gen: &'a mut u64,
             last_seq: &'a mut u64,
@@ -4956,11 +5024,9 @@ fn run_capture_thread<C, CF>(
             fn forward_stage_output(&mut self, net_node: &NetNode) -> bool {
                 for &ev in self.stage_cx.as_slice() {
                     track_sent_held(ev, self.sent_keys, self.sent_buttons);
-                    if net_node
-                        .send_input(&self.active_fp, ev, self.scratch)
-                        .is_err()
-                    {
+                    if let Err(err) = net_node.send_input(&self.active_fp, ev, self.scratch) {
                         self.send_failed = true;
+                        self.send_error = Some(err.to_string());
                         return false;
                     }
                 }
@@ -4985,6 +5051,7 @@ fn run_capture_thread<C, CF>(
             active_name: initial_name,
             announced_grab: false,
             send_failed: false,
+            send_error: None,
             local_return: None,
             focus_gen: &mut focus_gen,
             last_seq: &mut last_seq,
@@ -5162,7 +5229,7 @@ fn run_capture_thread<C, CF>(
                         if !st.forward_stage_output(&net_node) {
                             st.local_return = Some(FocusReturnInfo {
                                 reason: FocusReturnReason::CaptureFailed,
-                                detail: "failed to send input to peer".to_string(),
+                                detail: send_failure_detail(st.send_error.as_deref()),
                                 centered_cursor: true,
                             });
                             return GrabControl::ReleaseCenter;
@@ -5230,11 +5297,12 @@ fn run_capture_thread<C, CF>(
                             HotkeyOutcome::Consumed(None) => {}
                             HotkeyOutcome::Pass => {
                                 track_sent_held(ev, st.sent_keys, st.sent_buttons);
-                                if net_node.send_input(&st.active_fp, ev, st.scratch).is_err() {
+                                if let Err(err) = net_node.send_input(&st.active_fp, ev, st.scratch)
+                                {
                                     st.send_failed = true;
                                     st.local_return = Some(FocusReturnInfo {
                                         reason: FocusReturnReason::CaptureFailed,
-                                        detail: "failed to send input to peer".to_string(),
+                                        detail: send_failure_detail(Some(&err.to_string())),
                                         centered_cursor: true,
                                     });
                                     return GrabControl::ReleaseCenter;

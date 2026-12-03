@@ -1,9 +1,13 @@
 //! Allocation-free held key/button bitset, atomic Win32 VK bitset, and
 //! absolute-to-relative mouse delta fallback tracker.
 
+use std::any::Any;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use omniput_backend::CannotInjectReason;
+
+use crate::error::WindowsError;
 
 /// Fixed-capacity lock-free bitset covering Win32 virtual-key codes `0..256`.
 ///
@@ -217,14 +221,40 @@ pub enum IntegrityReadError {
 /// While [`Self::SecureDesktop`] or [`Self::SessionLocked`] is active, remote
 /// input injection and local grabs are out of scope and must never be treated as
 /// allowed even when `GetForegroundWindow` returns `NULL` / unreadable.
+/// [`Self::Unknown`] records that the desktop query itself failed (e.g.
+/// `OpenInputDesktop` access denied) without treating the normal user desktop
+/// as locked or secure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputDesktopState {
     /// Normal interactive user desktop (`"Default"`), session unlocked and connected.
     UserDesktop,
-    /// Secure desktop (UAC prompt, Winlogon, Ctrl+Alt+Del) or input desktop unreadable.
+    /// Secure desktop (UAC prompt, Winlogon, screen-saver) explicitly identified by name.
     SecureDesktop,
     /// Workstation session locked (`WTS_SESSION_LOCK`) or console/remote disconnected.
     SessionLocked,
+    /// Desktop query (`OpenInputDesktop` / `GetUserObjectInformationW`) failed;
+    /// state is unreadable rather than known-secure or locked.
+    Unknown,
+}
+
+/// Pure classification of an input-desktop query result.
+#[must_use]
+pub fn classify_desktop_query(
+    session_locked: bool,
+    open_ok: bool,
+    desktop_name: Option<&str>,
+) -> InputDesktopState {
+    if session_locked {
+        return InputDesktopState::SessionLocked;
+    }
+    if !open_ok {
+        return InputDesktopState::Unknown;
+    }
+    match desktop_name {
+        Some(name) if name.eq_ignore_ascii_case("Default") => InputDesktopState::UserDesktop,
+        Some(_) => InputDesktopState::SecureDesktop,
+        None => InputDesktopState::Unknown,
+    }
 }
 
 /// Decision whether `SendInput` from `daemon` can reach the foreground window.
@@ -274,6 +304,7 @@ pub struct SessionTransitionActions {
 pub struct SessionDesktopState {
     pub session_locked: bool,
     pub secure_desktop: bool,
+    pub desktop_unknown: bool,
     pub grabbed: bool,
     pub controlled: bool,
     pub ending_session: bool,
@@ -286,6 +317,7 @@ impl SessionDesktopState {
         Self {
             session_locked: false,
             secure_desktop: false,
+            desktop_unknown: false,
             grabbed: false,
             controlled: false,
             ending_session: false,
@@ -299,16 +331,23 @@ impl SessionDesktopState {
             InputDesktopState::SessionLocked
         } else if self.secure_desktop {
             InputDesktopState::SecureDesktop
+        } else if self.desktop_unknown {
+            InputDesktopState::Unknown
         } else {
             InputDesktopState::UserDesktop
         }
     }
 
     /// Returns `true` when input capture and injection are permitted on the normal
-    /// user desktop.
+    /// user desktop (including [`InputDesktopState::Unknown`], where a desktop
+    /// query failed without evidence of lock or secure desktop).
     #[must_use]
     pub const fn is_desktop_available(&self) -> bool {
-        !self.ending_session && matches!(self.desktop_state(), InputDesktopState::UserDesktop)
+        !self.ending_session
+            && matches!(
+                self.desktop_state(),
+                InputDesktopState::UserDesktop | InputDesktopState::Unknown
+            )
     }
 
     /// Applies a session or desktop event and returns the required actions.
@@ -325,9 +364,15 @@ impl SessionDesktopState {
             }
             SessionDesktopEvent::DesktopSwitched(InputDesktopState::UserDesktop) => {
                 self.secure_desktop = false;
+                self.desktop_unknown = false;
+            }
+            SessionDesktopEvent::DesktopSwitched(InputDesktopState::Unknown) => {
+                self.secure_desktop = false;
+                self.desktop_unknown = true;
             }
             SessionDesktopEvent::DesktopSwitched(InputDesktopState::SecureDesktop) => {
                 self.secure_desktop = true;
+                self.desktop_unknown = false;
             }
             SessionDesktopEvent::DesktopSwitched(InputDesktopState::SessionLocked) => {
                 self.session_locked = true;
@@ -358,9 +403,9 @@ impl SessionDesktopState {
                 self.controlled = false;
                 actions.notify_cannot_inject = Some(match self.desktop_state() {
                     InputDesktopState::SessionLocked => CannotInjectReason::TargetLocked,
-                    InputDesktopState::SecureDesktop | InputDesktopState::UserDesktop => {
-                        CannotInjectReason::HigherIntegrityForeground
-                    }
+                    InputDesktopState::SecureDesktop
+                    | InputDesktopState::UserDesktop
+                    | InputDesktopState::Unknown => CannotInjectReason::HigherIntegrityForeground,
                 });
             }
         } else if !was_available && is_available {
@@ -436,7 +481,10 @@ impl HookLossState {
         if !hdevice_nonzero {
             return false;
         }
-        let count = self.raw_mouse_since_hook.fetch_add(1, Ordering::Relaxed) + 1;
+        let count = self
+            .raw_mouse_since_hook
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
         let last_ms = self.last_mouse_hook_ms.load(Ordering::Relaxed);
         if count >= HOOK_LOSS_RAW_MOUSE_THRESHOLD
             && now_ms.saturating_sub(last_ms) >= HOOK_LOSS_SILENCE_MS
@@ -460,7 +508,10 @@ impl HookLossState {
         if !hdevice_nonzero {
             return false;
         }
-        let count = self.raw_kbd_since_hook.fetch_add(1, Ordering::Relaxed) + 1;
+        let count = self
+            .raw_kbd_since_hook
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
         let last_ms = self.last_kbd_hook_ms.load(Ordering::Relaxed);
         if count >= HOOK_LOSS_RAW_KBD_THRESHOLD
             && now_ms.saturating_sub(last_ms) >= HOOK_LOSS_SILENCE_MS
@@ -563,7 +614,10 @@ pub const fn evaluate_foreground_integrity(
     desktop: InputDesktopState,
     foreground: Result<u32, IntegrityReadError>,
 ) -> ForegroundIntegrityVerdict {
-    if !matches!(desktop, InputDesktopState::UserDesktop) {
+    if matches!(
+        desktop,
+        InputDesktopState::SecureDesktop | InputDesktopState::SessionLocked
+    ) {
         return ForegroundIntegrityVerdict::BlockedSecureOrLockedDesktop(desktop);
     }
     match foreground {
@@ -586,6 +640,196 @@ pub const fn evaluate_foreground_integrity(
             }
         }
         Err(IntegrityReadError::Unavailable) => ForegroundIntegrityVerdict::Allowed,
+    }
+}
+
+/// Cloneable record of why the dedicated capture message-loop thread exited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadExitReason {
+    /// Clean exit after shutdown was explicitly requested (`WM_APP_QUIT`).
+    ShutdownRequested,
+    /// A Win32 API call inside the message loop returned an OS error.
+    MessageLoopWin32 {
+        api: &'static str,
+        raw_os_error: Option<i32>,
+        message: String,
+    },
+    /// Low-level hook reinstallation failed after bounded retries.
+    HookReinstall {
+        attempts: u32,
+        raw_os_error: Option<i32>,
+        message: String,
+    },
+    /// Message loop exited without an explicit shutdown request (e.g. unexpected `WM_QUIT`).
+    UnexpectedExit(String),
+    /// The message-loop thread panicked.
+    Panicked {
+        thread: &'static str,
+        detail: String,
+    },
+}
+
+impl ThreadExitReason {
+    /// Converts a [`WindowsError`] returned by the message-loop into a
+    /// [`ThreadExitReason`].
+    #[must_use]
+    pub fn from_windows_error(err: &WindowsError) -> Self {
+        match err {
+            WindowsError::Win32 { api, source }
+            | WindowsError::MessageLoopFailed { api, source } => Self::MessageLoopWin32 {
+                api,
+                raw_os_error: source.raw_os_error(),
+                message: source.to_string(),
+            },
+            WindowsError::HookReinstallFailed { attempts, source } => Self::HookReinstall {
+                attempts: *attempts,
+                raw_os_error: source.raw_os_error(),
+                message: source.to_string(),
+            },
+            WindowsError::UnexpectedMessageLoopExit { reason } => {
+                Self::UnexpectedExit(reason.clone())
+            }
+            WindowsError::ThreadPanicked { thread, detail } => Self::Panicked {
+                thread,
+                detail: detail.clone(),
+            },
+            other => Self::UnexpectedExit(other.to_string()),
+        }
+    }
+
+    fn to_windows_error(&self) -> WindowsError {
+        match self {
+            Self::ShutdownRequested => WindowsError::UnexpectedMessageLoopExit {
+                reason: "message loop exited after shutdown request".to_string(),
+            },
+            Self::MessageLoopWin32 {
+                api,
+                raw_os_error,
+                message,
+            } => WindowsError::MessageLoopFailed {
+                api,
+                source: io_err_from_parts(*raw_os_error, message),
+            },
+            Self::HookReinstall {
+                attempts,
+                raw_os_error,
+                message,
+            } => WindowsError::HookReinstallFailed {
+                attempts: *attempts,
+                source: io_err_from_parts(*raw_os_error, message),
+            },
+            Self::UnexpectedExit(reason) => WindowsError::UnexpectedMessageLoopExit {
+                reason: reason.clone(),
+            },
+            Self::Panicked { thread, detail } => WindowsError::ThreadPanicked {
+                thread,
+                detail: detail.clone(),
+            },
+        }
+    }
+}
+
+fn io_err_from_parts(raw_os_error: Option<i32>, message: &str) -> std::io::Error {
+    match raw_os_error {
+        Some(code) => {
+            let os_err = std::io::Error::from_raw_os_error(code);
+            if os_err.to_string() == message {
+                os_err
+            } else {
+                std::io::Error::other(message.to_string())
+            }
+        }
+        None => std::io::Error::other(message.to_string()),
+    }
+}
+
+/// Extracts a human-readable message from a panic payload caught by `catch_unwind`.
+#[must_use]
+pub fn format_panic_payload(payload: &(dyn Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
+/// Thread-safe health and exit-reason tracker for the Windows capture message-loop thread.
+#[derive(Debug, Default)]
+pub struct CaptureThreadHealth {
+    exited: AtomicBool,
+    shutdown_requested: AtomicBool,
+    reason: Mutex<Option<ThreadExitReason>>,
+}
+
+impl CaptureThreadHealth {
+    /// Creates an active, healthy thread state.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            exited: AtomicBool::new(false),
+            shutdown_requested: AtomicBool::new(false),
+            reason: Mutex::new(None),
+        }
+    }
+
+    /// Marks that an intentional backend shutdown was requested.
+    pub fn mark_shutdown_requested(&self) {
+        self.shutdown_requested.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` if intentional shutdown was requested.
+    #[must_use]
+    pub fn is_shutdown_requested(&self) -> bool {
+        self.shutdown_requested.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` once the message-loop thread has exited.
+    #[must_use]
+    pub fn is_exited(&self) -> bool {
+        self.exited.load(Ordering::Acquire)
+    }
+
+    /// Records the first exit reason and marks the thread as exited.
+    pub fn record_exit(&self, reason: ThreadExitReason) {
+        let mut guard = self
+            .reason
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(reason);
+        }
+        drop(guard);
+        self.exited.store(true, Ordering::Release);
+    }
+
+    /// Records the completion `Result` of the capture message loop.
+    pub fn record_loop_result(&self, res: Result<(), WindowsError>) {
+        let reason = match res {
+            Ok(()) if self.is_shutdown_requested() => ThreadExitReason::ShutdownRequested,
+            Ok(()) => ThreadExitReason::UnexpectedExit(
+                "message loop returned Ok(()) without shutdown request".to_string(),
+            ),
+            Err(err) => ThreadExitReason::from_windows_error(&err),
+        };
+        self.record_exit(reason);
+    }
+
+    /// Checks whether the capture thread is still healthy, returning the exact
+    /// [`WindowsError`] if it exited unexpectedly.
+    pub fn check_health(&self) -> Result<(), WindowsError> {
+        if !self.exited.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let guard = self
+            .reason
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_ref() {
+            Some(reason) => Err(reason.to_windows_error()),
+            None => Err(WindowsError::ThreadExited),
+        }
     }
 }
 
@@ -915,5 +1159,160 @@ mod tests {
 
         tracker.on_success();
         assert_eq!(tracker.on_failure(), Some(HOOK_REINSTALL_BACKOFF_MS[0]));
+    }
+
+    #[test]
+    fn unreadable_desktop_query_is_unknown_never_secure_or_unavailable() {
+        assert_eq!(
+            classify_desktop_query(false, false, None),
+            InputDesktopState::Unknown
+        );
+        assert_eq!(
+            classify_desktop_query(false, true, None),
+            InputDesktopState::Unknown
+        );
+        assert_eq!(
+            classify_desktop_query(false, true, Some("Default")),
+            InputDesktopState::UserDesktop
+        );
+        assert_eq!(
+            classify_desktop_query(false, true, Some("default")),
+            InputDesktopState::UserDesktop
+        );
+        assert_eq!(
+            classify_desktop_query(false, true, Some("Winlogon")),
+            InputDesktopState::SecureDesktop
+        );
+        assert_eq!(
+            classify_desktop_query(true, true, Some("Default")),
+            InputDesktopState::SessionLocked
+        );
+
+        let mut st = SessionDesktopState::new();
+        st.controlled = true;
+        let act = st.on_event(SessionDesktopEvent::DesktopSwitched(
+            InputDesktopState::Unknown,
+        ));
+        assert_eq!(st.desktop_state(), InputDesktopState::Unknown);
+        assert!(st.is_desktop_available());
+        assert!(st.controlled);
+        assert_eq!(act, SessionTransitionActions::default());
+
+        // Switching back to UserDesktop after Unknown does not trigger spurious hook reinstall.
+        let act = st.on_event(SessionDesktopEvent::DesktopSwitched(
+            InputDesktopState::UserDesktop,
+        ));
+        assert_eq!(st.desktop_state(), InputDesktopState::UserDesktop);
+        assert!(st.is_desktop_available());
+        assert_eq!(act, SessionTransitionActions::default());
+
+        // Foreground integrity still evaluates normally when desktop state is Unknown.
+        let high = ProcessPrivilege {
+            integrity_rid: SECURITY_MANDATORY_HIGH_RID,
+            ui_access: false,
+        };
+        assert_eq!(
+            evaluate_foreground_integrity(
+                high,
+                InputDesktopState::Unknown,
+                Ok(SECURITY_MANDATORY_MEDIUM_RID)
+            ),
+            ForegroundIntegrityVerdict::Allowed
+        );
+        assert_eq!(
+            evaluate_foreground_integrity(
+                high,
+                InputDesktopState::Unknown,
+                Err(IntegrityReadError::AccessDenied)
+            ),
+            ForegroundIntegrityVerdict::BlockedHigherIntegrity {
+                daemon_rid: SECURITY_MANDATORY_HIGH_RID,
+                foreground_rid: None,
+            }
+        );
+    }
+
+    #[test]
+    fn capture_thread_health_propagates_precise_exit_reasons_and_first_reason_wins() {
+        let h_win32 = CaptureThreadHealth::new();
+        assert!(h_win32.check_health().is_ok());
+        h_win32.record_loop_result(Err(WindowsError::MessageLoopFailed {
+            api: "GetMessageW",
+            source: std::io::Error::from_raw_os_error(5),
+        }));
+        assert!(h_win32.is_exited());
+        let err = h_win32.check_health().unwrap_err();
+        match err {
+            WindowsError::MessageLoopFailed { api, source } => {
+                assert_eq!(api, "GetMessageW");
+                assert_eq!(source.raw_os_error(), Some(5));
+            }
+            other => panic!("expected MessageLoopFailed, got {other:?}"),
+        }
+
+        // Subsequent record_exit calls do not overwrite the initial cause.
+        h_win32.record_exit(ThreadExitReason::UnexpectedExit("later".to_string()));
+        assert!(matches!(
+            h_win32.check_health().unwrap_err(),
+            WindowsError::MessageLoopFailed {
+                api: "GetMessageW",
+                ..
+            }
+        ));
+
+        // Returning Ok(()) without shutdown requested surfaces UnexpectedMessageLoopExit.
+        let h_unreq = CaptureThreadHealth::new();
+        h_unreq.record_loop_result(Ok(()));
+        let err = h_unreq.check_health().unwrap_err();
+        assert!(matches!(
+            err,
+            WindowsError::UnexpectedMessageLoopExit { .. }
+        ));
+
+        // Returning Ok(()) after mark_shutdown_requested records ShutdownRequested.
+        let h_shut = CaptureThreadHealth::new();
+        h_shut.mark_shutdown_requested();
+        h_shut.record_loop_result(Ok(()));
+        assert!(h_shut.is_exited());
+        assert!(
+            h_shut
+                .check_health()
+                .unwrap_err()
+                .to_string()
+                .contains("shutdown request")
+        );
+
+        // Hook reinstall failure preserves attempts and OS error.
+        let h_reinstall = CaptureThreadHealth::new();
+        h_reinstall.record_loop_result(Err(WindowsError::HookReinstallFailed {
+            attempts: 7,
+            source: std::io::Error::from_raw_os_error(1428),
+        }));
+        match h_reinstall.check_health().unwrap_err() {
+            WindowsError::HookReinstallFailed { attempts, source } => {
+                assert_eq!(attempts, 7);
+                assert_eq!(source.raw_os_error(), Some(1428));
+            }
+            other => panic!("expected HookReinstallFailed, got {other:?}"),
+        }
+
+        // Panic payload formatting and propagation.
+        let str_payload: Box<dyn Any + Send> = Box::new("index out of bounds");
+        assert_eq!(format_panic_payload(&*str_payload), "index out of bounds");
+        let string_payload: Box<dyn Any + Send> = Box::new(String::from("owned panic"));
+        assert_eq!(format_panic_payload(&*string_payload), "owned panic");
+
+        let h_panic = CaptureThreadHealth::new();
+        h_panic.record_exit(ThreadExitReason::Panicked {
+            thread: "omniput-win-capture",
+            detail: format_panic_payload(&*str_payload),
+        });
+        match h_panic.check_health().unwrap_err() {
+            WindowsError::ThreadPanicked { thread, detail } => {
+                assert_eq!(thread, "omniput-win-capture");
+                assert_eq!(detail, "index out of bounds");
+            }
+            other => panic!("expected ThreadPanicked, got {other:?}"),
+        }
     }
 }

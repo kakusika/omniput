@@ -46,9 +46,13 @@
 //!   permissions on Unix, and supports both direct (`TrustScope::Direct`) and
 //!   group-introduced (`TrustScope::Group`) peers in `TrustMode::Group`.
 //! - **Group control sync & KK tie-breaking:** `PairMetadata` carries optional
-//!   group identity during Noise XX, simultaneous Noise KK handshakes resolve
-//!   deterministically by comparing static-key fingerprints, and
-//!   [`NetNode::send_group_sync`] reliably delivers `GroupStateSync` snapshots
+//!   group identity during Noise XX, multi-candidate KK probes share one
+//!   handshake `session_id` and ephemeral key per round, simultaneous Noise KK
+//!   handshakes resolve deterministically by comparing static-key fingerprints
+//!   regardless of source address, responder KK sessions stay staged until
+//!   confirmed by the initiator's first authenticated transport packet (so stale
+//!   `M1`/`M2` or old-session `Disconnect` packets never disrupt an active
+//!   session), and [`NetNode::send_group_sync`] reliably delivers `GroupStateSync` snapshots
 //!   over the authenticated Noise control channel with `GroupStateAck`
 //!   retransmission on the background timer thread.
 //! - **Bidirectional edge-crossing & target return control:**

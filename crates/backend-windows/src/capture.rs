@@ -15,8 +15,9 @@
 
 use std::cell::Cell;
 use std::ops::ControlFlow;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -34,8 +35,8 @@ use crate::geometry::{
 use crate::ring::{HookEventRing, RawHookEvent};
 use crate::scancode::ll_hook_to_evdev;
 use crate::state::{
-    AbsoluteMotionTracker, EvdevBitset, HookLossState, InputDesktopState, SessionDesktopEvent,
-    SessionDesktopState,
+    AbsoluteMotionTracker, CaptureThreadHealth, EvdevBitset, HookLossState, InputDesktopState,
+    SessionDesktopEvent, SessionDesktopState, ThreadExitReason, format_panic_payload,
 };
 use crate::sys::{
     self, CaptureEventSink, ForegroundEventSink, ForegroundThreadHandle, WM_APP_FG_CHECK,
@@ -43,10 +44,30 @@ use crate::sys::{
     WindowHandle,
 };
 
+/// Optional callback invoked off the hot path when an optional Windows
+/// notification hook degrades.
+pub type CaptureWarnLogger = Arc<dyn Fn(&str) + Send + Sync>;
+
 const DEFAULT_RETRIGGER_COOLDOWN: Duration = Duration::from_millis(250);
 const DEFAULT_UNLOCK_NUDGE_PX: i32 = 8;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+const COMMAND_TIMEOUT_MS: u64 = 2_000;
 const FG_CHECK_TIMEOUT: Duration = Duration::from_millis(50);
+const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn join_thread_bounded(handle: JoinHandle<()>, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let mut step = Duration::from_micros(50);
+    while !handle.is_finished() {
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        std::thread::sleep((deadline - now).min(step));
+        step = (step * 2).min(Duration::from_millis(5));
+    }
+    let _ = handle.join();
+}
 
 /// Configuration for [`WindowsCaptureBackend`].
 #[derive(Debug, Clone, Copy)]
@@ -80,7 +101,7 @@ struct SharedCaptureState {
     hook_state: HookLossState,
     controlled: AtomicBool,
     observe_ungrabbed_keys: AtomicBool,
-    thread_exited: AtomicBool,
+    thread_health: CaptureThreadHealth,
     fg_thread_exited: AtomicBool,
     local_takeover_reported: AtomicBool,
     higher_il_detected: AtomicBool,
@@ -95,7 +116,7 @@ struct SharedCaptureState {
     reinstall_tracker_reset: AtomicBool,
     end_session_pending: AtomicBool,
     window_handle: OnceLock<WindowHandle>,
-    fatal_reinstall_error: Mutex<Option<(u32, String)>>,
+    warn_logger: Option<CaptureWarnLogger>,
 
     cmd_x: AtomicI32,
     cmd_y: AtomicI32,
@@ -145,19 +166,14 @@ impl SharedCaptureState {
         }
     }
 
+    fn emit_warning(&self, msg: &str) {
+        if let Some(logger) = &self.warn_logger {
+            logger(msg);
+        }
+    }
+
     fn check_thread_health(&self) -> Result<(), WindowsError> {
-        if let Ok(guard) = self.fatal_reinstall_error.lock()
-            && let Some((attempts, ref msg)) = *guard
-        {
-            return Err(WindowsError::HookReinstallFailed {
-                attempts,
-                source: std::io::Error::other(msg.clone()),
-            });
-        }
-        if self.thread_exited.load(Ordering::Acquire) {
-            return Err(WindowsError::ThreadExited);
-        }
-        Ok(())
+        self.thread_health.check_health()
     }
 
     fn sync_session_atomics(&self, st: &SessionDesktopState) {
@@ -169,7 +185,10 @@ impl SharedCaptureState {
 
     fn apply_session_event(&self, ev: SessionDesktopEvent) {
         let actions = {
-            let mut st = self.session_state.lock().unwrap();
+            let mut st = self
+                .session_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let actions = st.on_event(ev);
             self.sync_session_atomics(&st);
             actions
@@ -207,13 +226,19 @@ impl SharedCaptureState {
     }
 
     fn set_session_grabbed(&self, grabbed: bool) {
-        let mut st = self.session_state.lock().unwrap();
+        let mut st = self
+            .session_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         st.grabbed = grabbed;
         self.sync_session_atomics(&st);
     }
 
     fn set_session_controlled(&self, controlled: bool) {
-        let mut st = self.session_state.lock().unwrap();
+        let mut st = self
+            .session_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         st.controlled = controlled;
         self.sync_session_atomics(&st);
     }
@@ -239,6 +264,10 @@ impl ForegroundEventSink for SharedCaptureState {
 
     fn ack_foreground_check(&self) {
         self.fg_ack_event.signal();
+    }
+
+    fn warn(&self, msg: &str) {
+        self.emit_warning(msg);
     }
 }
 
@@ -478,12 +507,18 @@ impl CaptureEventSink for SharedCaptureState {
     }
 
     fn set_fatal_reinstall_error(&self, attempts: u32, err: std::io::Error) {
-        if let Ok(mut guard) = self.fatal_reinstall_error.lock() {
-            *guard = Some((attempts, err.to_string()));
-        }
-        self.thread_exited.store(true, Ordering::Release);
+        self.thread_health
+            .record_exit(ThreadExitReason::HookReinstall {
+                attempts,
+                raw_os_error: err.raw_os_error(),
+                message: err.to_string(),
+            });
         self.wake_event.signal();
         self.ack_event.signal();
+    }
+
+    fn warn(&self, msg: &str) {
+        self.emit_warning(msg);
     }
 }
 
@@ -498,7 +533,7 @@ pub struct WindowsCaptureBackend {
     shared: Arc<SharedCaptureState>,
     window: WindowHandle,
     thread: Option<JoinHandle<()>>,
-    fg_thread_handle: ForegroundThreadHandle,
+    fg_thread_handle: Option<ForegroundThreadHandle>,
     fg_thread: Option<JoinHandle<()>>,
     monitors: Vec<MonitorRect>,
     edge_tracker: EdgeTracker,
@@ -509,11 +544,53 @@ pub struct WindowsCaptureBackend {
     _not_send: std::marker::PhantomData<Cell<()>>,
 }
 
+struct StartupSignalGuard<T> {
+    res_slot: Arc<Mutex<Option<Result<T, WindowsError>>>>,
+    ev: Arc<WinEvent>,
+    signaled: bool,
+}
+
+impl<T> StartupSignalGuard<T> {
+    fn signal_with(&mut self, res: Result<T, WindowsError>) {
+        if !self.signaled {
+            self.signaled = true;
+            if let Ok(mut guard) = self.res_slot.lock() {
+                *guard = Some(res);
+            }
+            self.ev.signal();
+        }
+    }
+}
+
+impl<T> Drop for StartupSignalGuard<T> {
+    fn drop(&mut self) {
+        if !self.signaled {
+            if let Ok(mut guard) = self.res_slot.lock()
+                && guard.is_none()
+            {
+                *guard = Some(Err(WindowsError::UnexpectedMessageLoopExit {
+                    reason: "thread exited before signaling startup readiness".to_owned(),
+                }));
+            }
+            self.ev.signal();
+        }
+    }
+}
+
 impl WindowsCaptureBackend {
     /// Spawns the dedicated Win32 hook/Raw-Input thread and the non-hot-path
     /// foreground-integrity monitor thread, registers hooks and Raw Input sinks,
     /// and enumerates current monitors.
     pub fn connect(config: WindowsCaptureConfig) -> Result<Self, WindowsError> {
+        Self::connect_with_logger(config, None)
+    }
+
+    /// Same as [`Self::connect`], with an optional diagnostic warning callback
+    /// used when optional notifications (session/desktop/power hooks) degrade.
+    pub fn connect_with_logger(
+        config: WindowsCaptureConfig,
+        warn_logger: Option<CaptureWarnLogger>,
+    ) -> Result<Self, WindowsError> {
         sys::enable_per_monitor_dpi();
 
         let shared = Arc::new(SharedCaptureState {
@@ -525,7 +602,7 @@ impl WindowsCaptureBackend {
             hook_state: HookLossState::new(0),
             controlled: AtomicBool::new(false),
             observe_ungrabbed_keys: AtomicBool::new(config.observe_ungrabbed_keys),
-            thread_exited: AtomicBool::new(false),
+            thread_health: CaptureThreadHealth::new(),
             fg_thread_exited: AtomicBool::new(false),
             local_takeover_reported: AtomicBool::new(false),
             higher_il_detected: AtomicBool::new(false),
@@ -540,7 +617,7 @@ impl WindowsCaptureBackend {
             reinstall_tracker_reset: AtomicBool::new(false),
             end_session_pending: AtomicBool::new(false),
             window_handle: OnceLock::new(),
-            fatal_reinstall_error: Mutex::new(None),
+            warn_logger,
             cmd_x: AtomicI32::new(0),
             cmd_y: AtomicI32::new(0),
             cmd_has_nudge: AtomicBool::new(false),
@@ -565,14 +642,38 @@ impl WindowsCaptureBackend {
         let handle = std::thread::Builder::new()
             .name("omniput-win-capture".to_owned())
             .spawn(move || {
+                let mut startup_guard = StartupSignalGuard {
+                    res_slot: Arc::clone(&thread_startup_res),
+                    ev: Arc::clone(&thread_startup_ev),
+                    signaled: false,
+                };
                 let sink: Arc<dyn CaptureEventSink> = Arc::clone(&thread_shared) as _;
-                let _ = sys::run_capture_message_loop(sink, |res| {
-                    if let Ok(mut guard) = thread_startup_res.lock() {
-                        *guard = Some(res);
+                let run_res = catch_unwind(AssertUnwindSafe(|| {
+                    sys::run_capture_message_loop(sink, |res| {
+                        startup_guard.signal_with(res);
+                    })
+                }));
+                match run_res {
+                    Ok(loop_res) => {
+                        thread_shared.thread_health.record_loop_result(loop_res);
                     }
-                    thread_startup_ev.signal();
-                });
-                thread_shared.thread_exited.store(true, Ordering::Release);
+                    Err(payload) => {
+                        let detail = format_panic_payload(payload.as_ref());
+                        thread_shared.emit_warning(&format!(
+                            "omniput-backend-windows: capture thread `omniput-win-capture` panicked: {detail}"
+                        ));
+                        startup_guard.signal_with(Err(WindowsError::ThreadPanicked {
+                            thread: "omniput-win-capture",
+                            detail: detail.clone(),
+                        }));
+                        thread_shared.thread_health.record_exit(
+                            ThreadExitReason::Panicked {
+                                thread: "omniput-win-capture",
+                                detail,
+                            },
+                        );
+                    }
+                }
                 thread_shared.wake_event.signal();
                 thread_shared.ack_event.signal();
             })?;
@@ -581,12 +682,15 @@ impl WindowsCaptureBackend {
         let window = match startup_res.lock().ok().and_then(|mut g| g.take()) {
             Some(Ok(hwnd)) => hwnd,
             Some(Err(err)) => {
-                let _ = handle.join();
+                join_thread_bounded(handle, SHUTDOWN_JOIN_TIMEOUT);
                 return Err(err);
             }
             None => {
-                let _ = handle.join();
-                return Err(WindowsError::ThreadExited);
+                join_thread_bounded(handle, SHUTDOWN_JOIN_TIMEOUT);
+                shared.check_thread_health()?;
+                return Err(WindowsError::UnexpectedMessageLoopExit {
+                    reason: "capture startup completed without window handle".to_owned(),
+                });
             }
         };
         let _ = shared.window_handle.set(window);
@@ -597,41 +701,66 @@ impl WindowsCaptureBackend {
         let fg_ev = Arc::clone(&fg_startup_event);
         let fg_res = Arc::clone(&fg_startup_res);
 
-        let fg_handle = match std::thread::Builder::new()
+        let (fg_thread_handle, fg_thread) = match std::thread::Builder::new()
             .name("omniput-win-fg".to_owned())
             .spawn(move || {
+                let mut startup_guard = StartupSignalGuard {
+                    res_slot: Arc::clone(&fg_res),
+                    ev: Arc::clone(&fg_ev),
+                    signaled: false,
+                };
                 let sink: Arc<dyn ForegroundEventSink> = Arc::clone(&fg_shared) as _;
-                let _ = sys::run_foreground_monitor_loop(sink, |res| {
-                    if let Ok(mut guard) = fg_res.lock() {
-                        *guard = Some(res);
+                let run_res = catch_unwind(AssertUnwindSafe(|| {
+                    sys::run_foreground_monitor_loop(sink, |res| {
+                        startup_guard.signal_with(res);
+                    })
+                }));
+                match run_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        fg_shared.emit_warning(&format!(
+                            "omniput-backend-windows: warning: foreground monitor thread exited ({err}); foreground/desktop notifications degraded"
+                        ));
                     }
-                    fg_ev.signal();
-                });
+                    Err(payload) => {
+                        let detail = format_panic_payload(payload.as_ref());
+                        fg_shared.emit_warning(&format!(
+                            "omniput-backend-windows: warning: foreground monitor thread panicked ({detail}); foreground/desktop notifications degraded"
+                        ));
+                        startup_guard.signal_with(Err(WindowsError::ThreadPanicked {
+                            thread: "omniput-win-fg",
+                            detail,
+                        }));
+                    }
+                }
                 fg_shared.fg_thread_exited.store(true, Ordering::Release);
                 fg_shared.fg_ack_event.signal();
             }) {
-            Ok(h) => h,
+            Ok(fg_handle) => {
+                let _ = fg_startup_event.wait(Some(COMMAND_TIMEOUT));
+                match fg_startup_res.lock().ok().and_then(|mut g| g.take()) {
+                    Some(Ok(h)) => (Some(h), Some(fg_handle)),
+                    Some(Err(err)) => {
+                        shared.emit_warning(&format!(
+                            "omniput-backend-windows: warning: foreground monitor startup failed ({err}); foreground/desktop notifications degraded"
+                        ));
+                        join_thread_bounded(fg_handle, FG_CHECK_TIMEOUT);
+                        (None, None)
+                    }
+                    None => {
+                        shared.emit_warning(
+                            "omniput-backend-windows: warning: foreground monitor startup timed out; foreground/desktop notifications degraded",
+                        );
+                        (None, Some(fg_handle))
+                    }
+                }
+            }
             Err(err) => {
-                let _ = window.post_command(WM_APP_QUIT);
-                let _ = handle.join();
-                return Err(err.into());
-            }
-        };
-
-        let _ = fg_startup_event.wait(None);
-        let fg_thread_handle = match fg_startup_res.lock().ok().and_then(|mut g| g.take()) {
-            Some(Ok(h)) => h,
-            Some(Err(err)) => {
-                let _ = fg_handle.join();
-                let _ = window.post_command(WM_APP_QUIT);
-                let _ = handle.join();
-                return Err(err);
-            }
-            None => {
-                let _ = fg_handle.join();
-                let _ = window.post_command(WM_APP_QUIT);
-                let _ = handle.join();
-                return Err(WindowsError::ThreadExited);
+                shared.emit_warning(&format!(
+                    "omniput-backend-windows: warning: failed to spawn foreground monitor thread ({err}); foreground/desktop notifications degraded"
+                ));
+                shared.fg_thread_exited.store(true, Ordering::Release);
+                (None, None)
             }
         };
 
@@ -641,7 +770,7 @@ impl WindowsCaptureBackend {
             window,
             thread: Some(handle),
             fg_thread_handle,
-            fg_thread: Some(fg_handle),
+            fg_thread,
             monitors,
             edge_tracker: EdgeTracker::new(config.retrigger_cooldown),
             park_origin: (0, 0),
@@ -744,7 +873,7 @@ impl WindowsCaptureBackend {
             }
         }
 
-        if !self.shared.thread_exited.load(Ordering::Acquire)
+        if !self.shared.thread_health.is_exited()
             && self.window.post_command(WM_APP_RELEASE).is_ok()
         {
             let _ = self.shared.ack_event.wait(Some(COMMAND_TIMEOUT));
@@ -917,20 +1046,23 @@ impl WindowsCaptureBackend {
 impl Drop for WindowsCaptureBackend {
     fn drop(&mut self) {
         let _ = WM_APP_REINSTALL_HOOKS;
+        self.shared.thread_health.mark_shutdown_requested();
         if self.shared.hook_state.grabbed.load(Ordering::Acquire) {
             self.release_grab_internal();
         }
-        if !self.shared.fg_thread_exited.load(Ordering::Acquire) {
-            let _ = self.fg_thread_handle.post_command(WM_APP_FG_QUIT);
+        if let Some(fg_handle) = self.fg_thread_handle
+            && !self.shared.fg_thread_exited.load(Ordering::Acquire)
+        {
+            let _ = fg_handle.post_command(WM_APP_FG_QUIT);
         }
         if let Some(handle) = self.fg_thread.take() {
-            let _ = handle.join();
+            join_thread_bounded(handle, SHUTDOWN_JOIN_TIMEOUT);
         }
-        if !self.shared.thread_exited.load(Ordering::Acquire) {
+        if !self.shared.thread_health.is_exited() {
             let _ = self.window.post_command(WM_APP_QUIT);
         }
         if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+            join_thread_bounded(handle, SHUTDOWN_JOIN_TIMEOUT);
         }
     }
 }
@@ -960,8 +1092,9 @@ impl EdgeMonitor for WindowsCaptureBackend {
                 self.shared.controlled.store(true, Ordering::Release);
                 self.shared.set_session_controlled(true);
                 self.edge_tracker.enter_controlled(entry_edge, now);
-                if !self.shared.fg_thread_exited.load(Ordering::Acquire)
-                    && self.fg_thread_handle.post_command(WM_APP_FG_CHECK).is_ok()
+                if let Some(fg_handle) = self.fg_thread_handle
+                    && !self.shared.fg_thread_exited.load(Ordering::Acquire)
+                    && fg_handle.post_command(WM_APP_FG_CHECK).is_ok()
                 {
                     let _ = self.shared.fg_ack_event.wait(Some(FG_CHECK_TIMEOUT));
                 }
@@ -1062,7 +1195,11 @@ impl CaptureBackend for WindowsCaptureBackend {
             backend.window.post_command(WM_APP_GRAB)?;
             let acked = backend.shared.ack_event.wait(Some(COMMAND_TIMEOUT))?;
             if !acked {
-                return Err(WindowsError::ThreadExited);
+                backend.shared.check_thread_health()?;
+                return Err(WindowsError::CommandTimeout {
+                    command: "WM_APP_GRAB",
+                    timeout_ms: COMMAND_TIMEOUT_MS,
+                });
             }
             if !backend.shared.cmd_ok.load(Ordering::Acquire) {
                 return Err(WindowsError::Win32 {

@@ -5,9 +5,25 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const NET_SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn join_thread_bounded(handle: JoinHandle<()>, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let mut step = Duration::from_micros(50);
+    while !handle.is_finished() {
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        thread::sleep((deadline - now).min(step));
+        step = (step * 2).min(Duration::from_millis(5));
+    }
+    let _ = handle.join();
+}
 
 use omniput_config::{GroupInfo, TrustMode, TrustScope};
 use omniput_proto::net_wire::net::{
@@ -57,6 +73,10 @@ pub const DEFAULT_TRUST_PERSIST_INTERVAL: Duration = Duration::from_secs(5);
 /// Maximum number of candidate addresses probed concurrently in one KK
 /// reconnect round.
 pub const MAX_PROBE_CANDIDATES: usize = 8;
+
+/// Maximum number of unconfirmed responder KK sessions retained concurrently
+/// per peer before evicting the oldest staged entry.
+const MAX_STAGED_SESSIONS_PER_PEER: usize = 8;
 
 /// Classification for UDP `recv_from` / `send_to` I/O errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,6 +304,14 @@ pub enum NetEvent {
     SystemResumed,
     /// Rate-limited transient UDP socket I/O error observed off the fatal path.
     TransientSocketError { op: &'static str, detail: String },
+    /// Rate-limited summary of incoming transport datagrams dropped because
+    /// their destination `session_id` did not match any active, staged, or
+    /// pending pairing session.
+    UnknownSessionPacketsDropped {
+        count: u64,
+        last_session_id: u32,
+        last_src_addr: SocketAddr,
+    },
     /// A `NetNode` worker thread (`omniput-net-recv` or `omniput-net-timer`)
     /// terminated unexpectedly due to a fatal I/O error or panic.
     FatalError {
@@ -327,6 +355,8 @@ struct TxSession {
     last_tx_ms: AtomicU64,
     last_snapshot_ms: AtomicU64,
     rekey_requested: AtomicBool,
+    confirmed_by_peer: AtomicBool,
+    last_confirm_ping_ms: AtomicU64,
 }
 
 struct RxSession {
@@ -437,12 +467,24 @@ impl PeerSlot {
 
 struct PendingKk {
     peer_fp: Fingerprint,
-    peer_addr: SocketAddr,
+    peer_addrs: Vec<SocketAddr>,
     local_sid: u32,
     hs: HandshakeState,
     last_wire_bytes: Vec<u8>,
     last_sent: BootTime,
     started_at: BootTime,
+}
+
+/// Completed responder KK session waiting for the peer's first authenticated
+/// transport packet (`Ping` / `Input` / `Control`) before promoting into
+/// `PeerSlot` so stale or multi-path M1s never disrupt an active session.
+struct StagedSession {
+    peer_fp: Fingerprint,
+    local_sid: u32,
+    peer_sid: u32,
+    cipher: Arc<StatelessTransportState>,
+    replay: ReplayWindow,
+    created_at: BootTime,
 }
 
 enum XxPhase {
@@ -519,6 +561,7 @@ struct CachedReply {
 struct SessionTable {
     peers: HashMap<Fingerprint, PeerSlot>,
     sid_to_peer: HashMap<u32, Fingerprint>,
+    staged_sessions: HashMap<u32, StagedSession>,
     kk_handshakes: HashMap<u32, PendingKk>,
     xx_pairings: HashMap<PairingId, PendingXx>,
     sid_to_pairing: HashMap<u32, PairingId>,
@@ -537,6 +580,7 @@ impl SessionTable {
         Self {
             peers: HashMap::new(),
             sid_to_peer: HashMap::new(),
+            staged_sessions: HashMap::new(),
             kk_handshakes: HashMap::new(),
             xx_pairings: HashMap::new(),
             sid_to_pairing: HashMap::new(),
@@ -555,6 +599,7 @@ impl SessionTable {
         for _ in 0..32 {
             let sid = random_non_zero_u32()?;
             if !self.sid_to_peer.contains_key(&sid)
+                && !self.staged_sessions.contains_key(&sid)
                 && !self.kk_handshakes.contains_key(&sid)
                 && !self.sid_to_pairing.contains_key(&sid)
             {
@@ -609,9 +654,13 @@ struct NodeInner {
     tx_transient_drops: AtomicU64,
     last_tx_drop_report: Mutex<Option<BootTime>>,
     last_recv_err_report: Mutex<Option<BootTime>>,
+    unknown_sid_drops_total: AtomicU64,
+    unknown_sid_drops_pending: AtomicU64,
+    last_unknown_sid_drop: Mutex<Option<(u32, SocketAddr)>>,
+    last_unknown_sid_report: Mutex<Option<BootTime>>,
     pairing_window: Mutex<PairingWindow>,
     sessions: Mutex<SessionTable>,
-    event_tx: mpsc::Sender<NetEvent>,
+    event_tx: Mutex<Option<mpsc::Sender<NetEvent>>>,
     shutdown: AtomicBool,
     timer_wake_lock: Mutex<()>,
     timer_wake_cv: Condvar,
@@ -637,7 +686,10 @@ impl NodeInner {
     }
 
     fn emit(&self, ev: NetEvent) {
-        let _ = self.event_tx.send(ev);
+        let guard = self.event_tx.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.send(ev);
+        }
     }
 
     fn send_bytes(&self, bytes: &[u8], addr: SocketAddr) {
@@ -656,8 +708,8 @@ impl NodeInner {
 /// Encrypted UDP network node sharing one socket across all peers.
 pub struct NetNode {
     inner: Arc<NodeInner>,
-    recv_thread: Option<JoinHandle<()>>,
-    timer_thread: Option<JoinHandle<()>>,
+    recv_thread: Mutex<Option<JoinHandle<()>>>,
+    timer_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl NetNode {
@@ -719,9 +771,13 @@ impl NetNode {
             tx_transient_drops: AtomicU64::new(0),
             last_tx_drop_report: Mutex::new(None),
             last_recv_err_report: Mutex::new(None),
+            unknown_sid_drops_total: AtomicU64::new(0),
+            unknown_sid_drops_pending: AtomicU64::new(0),
+            last_unknown_sid_drop: Mutex::new(None),
+            last_unknown_sid_report: Mutex::new(None),
             pairing_window: Mutex::new(PairingWindow::new()),
             sessions: Mutex::new(SessionTable::new()),
-            event_tx,
+            event_tx: Mutex::new(Some(event_tx)),
             shutdown: AtomicBool::new(false),
             timer_wake_lock: Mutex::new(()),
             timer_wake_cv: Condvar::new(),
@@ -742,8 +798,8 @@ impl NetNode {
         Ok((
             Self {
                 inner,
-                recv_thread: Some(recv_thread),
-                timer_thread: Some(timer_thread),
+                recv_thread: Mutex::new(Some(recv_thread)),
+                timer_thread: Mutex::new(Some(timer_thread)),
             },
             event_rx,
         ))
@@ -770,6 +826,14 @@ impl NetNode {
     #[must_use]
     pub fn local_fingerprint(&self) -> Fingerprint {
         self.inner.local_fingerprint
+    }
+
+    /// Total number of incoming transport datagrams dropped because their
+    /// destination `session_id` did not match any active, staged, or pending
+    /// pairing session.
+    #[must_use]
+    pub fn unknown_session_drops(&self) -> u64 {
+        self.inner.unknown_sid_drops_total.load(Ordering::Relaxed)
     }
 
     /// Opens the Noise XX pairing acceptance window for `duration`
@@ -850,6 +914,7 @@ impl NetNode {
         let mut table = self.inner.sessions.lock().unwrap();
         table.peers.clear();
         table.sid_to_peer.clear();
+        table.staged_sessions.clear();
         table.kk_handshakes.clear();
         Ok(())
     }
@@ -1274,6 +1339,7 @@ impl NetNode {
             {
                 let mut table = self.inner.sessions.lock().unwrap();
                 table.kk_handshakes.retain(|_, k| k.peer_fp != *fp);
+                table.staged_sessions.retain(|_, s| s.peer_fp != *fp);
                 if let Some(slot) = table.peers.remove(fp) {
                     if let Some(tx) = slot.tx.as_ref() {
                         outbound = build_disconnect_frame(
@@ -1451,11 +1517,13 @@ impl NetNode {
         self.connect_peer_candidates(peer_fp, &[addr])
     }
 
-    /// Initiates Noise KK handshakes concurrently to every ranked candidate
+    /// Initiates a Noise KK handshake concurrently to every ranked candidate
     /// address (up to [`MAX_PROBE_CANDIDATES`]) for `peer_fp`.
     ///
-    /// Whichever candidate responds first establishes the active session and
-    /// cancels the sibling probes.
+    /// All candidate addresses in a reconnect round share a single handshake
+    /// `session_id` and Noise ephemeral key so the responder's reply cache
+    /// prevents duplicate session creation across interfaces, and probing
+    /// stops across all candidates as soon as one response completes.
     pub fn connect_peer_candidates(
         &self,
         peer_fp: &Fingerprint,
@@ -1481,19 +1549,65 @@ impl NetNode {
                 .map(|p| p.public_key)
                 .ok_or_else(|| NetError::UnknownPeer(peer_fp.to_hex()))?
         };
-        let mut wires = Vec::with_capacity(unique_addrs.len());
-        {
+        let (wire, send_addrs) = {
             let mut table = self.inner.sessions.lock().unwrap();
-            // Clear any prior probe round for `peer_fp` before launching the new round.
-            table
+            let now = self.inner.now();
+            if let Some(existing) = table
                 .kk_handshakes
-                .retain(|_, pending| pending.peer_fp != *peer_fp);
-            for &addr in &unique_addrs {
-                let wire = start_kk_probe_locked(&self.inner, &mut table, *peer_fp, peer_pk, addr)?;
-                wires.push((wire, addr));
+                .values_mut()
+                .find(|pending| pending.peer_fp == *peer_fp)
+            {
+                if now.saturating_duration_since(existing.started_at)
+                    < self.inner.config.timing.handshake_total_timeout
+                {
+                    let mut added_new = false;
+                    let mut merged = Vec::with_capacity(MAX_PROBE_CANDIDATES);
+                    for &addr in &unique_addrs {
+                        if !existing.peer_addrs.contains(&addr) {
+                            added_new = true;
+                        }
+                        if merged.len() < MAX_PROBE_CANDIDATES {
+                            merged.push(addr);
+                        }
+                    }
+                    for &addr in &existing.peer_addrs {
+                        if merged.len() >= MAX_PROBE_CANDIDATES {
+                            break;
+                        }
+                        if !merged.contains(&addr) {
+                            merged.push(addr);
+                        }
+                    }
+                    existing.peer_addrs = merged;
+                    existing.last_sent = now;
+                    if added_new {
+                        existing.started_at = now;
+                    }
+                    (existing.last_wire_bytes.clone(), unique_addrs)
+                } else {
+                    let sid = existing.local_sid;
+                    table.kk_handshakes.remove(&sid);
+                    let wire = start_kk_probe_locked(
+                        &self.inner,
+                        &mut table,
+                        *peer_fp,
+                        peer_pk,
+                        unique_addrs.clone(),
+                    )?;
+                    (wire, unique_addrs)
+                }
+            } else {
+                let wire = start_kk_probe_locked(
+                    &self.inner,
+                    &mut table,
+                    *peer_fp,
+                    peer_pk,
+                    unique_addrs.clone(),
+                )?;
+                (wire, unique_addrs)
             }
-        }
-        for (wire, addr) in wires {
+        };
+        for addr in send_addrs {
             self.inner.send_bytes(&wire, addr);
         }
         self.inner.wake_timer();
@@ -1578,6 +1692,13 @@ impl NetNode {
     /// trust updates, then stops the receive and timer threads and releases the
     /// UDP socket.
     pub fn shutdown(&mut self) {
+        self.shutdown_shared();
+    }
+
+    /// Shared-reference variant of [`Self::shutdown`], allowing a coordinator
+    /// holding `Arc<NetNode>` to shut down networking cleanly even if another
+    /// exiting worker thread temporarily retains an `Arc<NetNode>` clone.
+    pub fn shutdown_shared(&self) {
         if !self.inner.shutdown.load(Ordering::Acquire) {
             self.send_disconnect_all(DisconnectReason::Shutdown, "daemon shutdown");
         }
@@ -1592,7 +1713,11 @@ impl NetNode {
 
     fn send_disconnect_all(&self, code: DisconnectReason, reason: &str) {
         let frames: Vec<(Vec<u8>, SocketAddr)> = {
-            let table = self.inner.sessions.lock().unwrap();
+            let table = self
+                .inner
+                .sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             table
                 .peers
                 .values()
@@ -1607,8 +1732,12 @@ impl NetNode {
         }
     }
 
-    fn stop_threads(&mut self) {
-        if self.inner.shutdown.swap(true, Ordering::AcqRel) {
+    fn stop_threads(&self) {
+        let already = self.inner.shutdown.swap(true, Ordering::AcqRel);
+        if let Ok(mut guard) = self.inner.event_tx.lock() {
+            *guard = None;
+        }
+        if already {
             return;
         }
         self.inner.wake_timer();
@@ -1624,11 +1753,21 @@ impl NetNode {
         };
         let _ = self.inner.socket.send_to(&[0u8], wake_addr);
 
-        if let Some(h) = self.recv_thread.take() {
-            let _ = h.join();
+        if let Some(h) = self
+            .recv_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            join_thread_bounded(h, NET_SHUTDOWN_JOIN_TIMEOUT);
         }
-        if let Some(h) = self.timer_thread.take() {
-            let _ = h.join();
+        if let Some(h) = self
+            .timer_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            join_thread_bounded(h, NET_SHUTDOWN_JOIN_TIMEOUT);
         }
     }
 }
@@ -1650,7 +1789,7 @@ fn start_kk_locked(
     table
         .kk_handshakes
         .retain(|_, pending| pending.peer_fp != peer_fp);
-    start_kk_probe_locked(inner, table, peer_fp, peer_pk, addr)
+    start_kk_probe_locked(inner, table, peer_fp, peer_pk, vec![addr])
 }
 
 fn start_kk_probe_locked(
@@ -1658,7 +1797,7 @@ fn start_kk_probe_locked(
     table: &mut SessionTable,
     peer_fp: Fingerprint,
     peer_pk: [u8; 32],
-    addr: SocketAddr,
+    peer_addrs: Vec<SocketAddr>,
 ) -> Result<Vec<u8>, NetError> {
     let params: snow::params::NoiseParams = NOISE_KK_PATTERN.parse()?;
     let mut hs = snow::Builder::new(params)
@@ -1690,7 +1829,7 @@ fn start_kk_probe_locked(
         local_sid,
         PendingKk {
             peer_fp,
-            peer_addr: addr,
+            peer_addrs,
             local_sid,
             hs,
             last_wire_bytes: wire_buf.clone(),
@@ -1764,6 +1903,7 @@ impl Drop for WorkerPanicGuard<'_> {
 fn teardown_all_sessions_locked(table: &mut SessionTable) -> Vec<Fingerprint> {
     let mut torn_down = Vec::new();
     table.kk_handshakes.clear();
+    table.staged_sessions.clear();
     table.sid_to_peer.clear();
     for (&fp, slot) in &mut table.peers {
         if slot.tx.is_some() || slot.rx.is_some() {
@@ -1783,6 +1923,7 @@ fn recv_loop(inner: &NodeInner) {
     let mut input_pkt = InputPacket::default();
     let mut ctrl_pkt = ControlPacket::default();
     let mut out_events = Vec::with_capacity(32);
+    let mut out_net_events = Vec::with_capacity(32);
 
     while !inner.shutdown.load(Ordering::Acquire) {
         let (len, src_addr) = match inner.socket.recv_from(&mut recv_buf) {
@@ -1862,6 +2003,7 @@ fn recv_loop(inner: &NodeInner) {
                     &mut input_pkt,
                     &mut ctrl_pkt,
                     &mut out_events,
+                    &mut out_net_events,
                 );
             }
         }
@@ -1889,9 +2031,35 @@ fn handle_handshake_reject(inner: &NodeInner, rej: HandshakeReject, src_addr: So
         });
         return;
     }
-    if let Some(kk) = table.kk_handshakes.remove(&rej.target_session_id) {
+    let mut emit_disconnect = None;
+    if let Some(kk) = table.kk_handshakes.get_mut(&rej.target_session_id) {
+        if kk.peer_addrs.len() > 1 {
+            // An unauthenticated reject from one candidate address must not
+            // abort sibling probes in the same round.
+            if let Some(pos) = kk.peer_addrs.iter().position(|&a| a == src_addr) {
+                kk.peer_addrs.swap_remove(pos);
+            }
+            return;
+        }
+        if kk.peer_addrs.len() == 1 && kk.peer_addrs[0] != src_addr {
+            return;
+        }
+        let kk = table.kk_handshakes.remove(&rej.target_session_id).unwrap();
         let peer_fp = kk.peer_fp;
-        drop(table);
+        let any_remaining = table
+            .kk_handshakes
+            .values()
+            .any(|other| other.peer_fp == peer_fp);
+        let connected = table
+            .peers
+            .get(&peer_fp)
+            .is_some_and(|slot| slot.tx.is_some());
+        if !any_remaining && !connected {
+            emit_disconnect = Some(peer_fp);
+        }
+    }
+    drop(table);
+    if let Some(peer_fp) = emit_disconnect {
         inner.emit(NetEvent::PeerDisconnected {
             peer: peer_fp,
             kind: DisconnectKind::Error,
@@ -2348,7 +2516,8 @@ fn handle_kk_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
     match pkt.step {
         // KK M1 (Initiator -> Responder): `-> e, es, ss`
         1 => {
-            // Check duplicate M1 reply cache first.
+            // Check duplicate M1 reply cache first (covers both retransmits
+            // and multi-candidate copies sharing the same `sender_session_id`).
             {
                 let table = inner.sessions.lock().unwrap();
                 if let Some(cached) =
@@ -2386,25 +2555,9 @@ fn handle_kk_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
                 return;
             };
 
-            // Resolve simultaneous KK initiation deterministically: if we already
-            // have an in-flight probe targeting the same `src_addr`, the peer
-            // with the smaller fingerprint wins as initiator; otherwise drop
-            // stale/other-address probes and accept the peer's live M1 as
-            // responder so dead local candidates never block an incoming peer.
-            {
-                let mut table = inner.sessions.lock().unwrap();
-                let same_addr_probe = table
-                    .kk_handshakes
-                    .values()
-                    .any(|k| k.peer_fp == peer.fingerprint && k.peer_addr == src_addr);
-                if same_addr_probe && inner.local_fingerprint < peer.fingerprint {
-                    return;
-                }
-                table
-                    .kk_handshakes
-                    .retain(|_, k| k.peer_fp != peer.fingerprint);
-            }
-
+            // Verify Noise KK M1 (`-> e, es, ss`) before altering any handshake
+            // state so unauthenticated packets cannot spoof `src_addr` or cancel
+            // in-flight probes.
             let Ok(params) = NOISE_KK_PATTERN.parse::<snow::params::NoiseParams>() else {
                 return;
             };
@@ -2437,6 +2590,47 @@ fn handle_kk_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
             };
 
             let mut table = inner.sessions.lock().unwrap();
+            if let Some(cached) = table.find_cached_reply(pkt.sender_session_id, &pkt.noise_payload)
+            {
+                let copy = cached.to_vec();
+                drop(table);
+                inner.send_bytes(&copy, src_addr);
+                return;
+            }
+
+            // Resolve simultaneous KK initiation deterministically regardless
+            // of which address each packet came from: the peer with the
+            // smaller fingerprint wins as canonical initiator. Because `M1` is
+            // already authenticated above, if we win as initiator we also
+            // ensure `src_addr` is added to our probe targets and send our
+            // winning `M1` back over that proven path (so dead local candidates
+            // never stall a live incoming peer).
+            if let Some(kk) = table
+                .kk_handshakes
+                .values_mut()
+                .find(|k| k.peer_fp == peer.fingerprint)
+            {
+                if inner.local_fingerprint < peer.fingerprint {
+                    let send_m1_to_src = if !kk.peer_addrs.contains(&src_addr) {
+                        if kk.peer_addrs.len() >= MAX_PROBE_CANDIDATES {
+                            kk.peer_addrs.pop();
+                        }
+                        kk.peer_addrs.push(src_addr);
+                        Some(kk.last_wire_bytes.clone())
+                    } else {
+                        None
+                    };
+                    drop(table);
+                    if let Some(wire) = send_m1_to_src {
+                        inner.send_bytes(&wire, src_addr);
+                    }
+                    return;
+                }
+                table
+                    .kk_handshakes
+                    .retain(|_, k| k.peer_fp != peer.fingerprint);
+            }
+
             let Ok(local_sid) = table.alloc_sid() else {
                 return;
             };
@@ -2460,26 +2654,42 @@ fn handle_kk_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
             }
 
             table.cache_reply(pkt.sender_session_id, &pkt.noise_payload, &wire_buf, now);
-            install_active_session(
-                inner,
-                &mut table,
-                peer.fingerprint,
-                src_addr,
+
+            // Stage the responder session without disturbing any active session
+            // until the initiator confirms by sending an authenticated
+            // transport packet on `local_sid`.
+            while table
+                .staged_sessions
+                .values()
+                .filter(|s| s.peer_fp == peer.fingerprint)
+                .count()
+                >= MAX_STAGED_SESSIONS_PER_PEER
+            {
+                let Some(oldest_sid) = table
+                    .staged_sessions
+                    .iter()
+                    .filter(|(_, s)| s.peer_fp == peer.fingerprint)
+                    .min_by_key(|(_, s)| s.created_at)
+                    .map(|(&sid, _)| sid)
+                else {
+                    break;
+                };
+                table.staged_sessions.remove(&oldest_sid);
+            }
+            table.staged_sessions.insert(
                 local_sid,
-                pkt.sender_session_id,
-                Arc::new(stateless),
-                ReplayWindow::new(),
-                0,
-                now,
+                StagedSession {
+                    peer_fp: peer.fingerprint,
+                    local_sid,
+                    peer_sid: pkt.sender_session_id,
+                    cipher: Arc::new(stateless),
+                    replay: ReplayWindow::new(),
+                    created_at: now,
+                },
             );
             drop(table);
 
-            record_working_addr(inner, peer.fingerprint, src_addr);
             inner.send_bytes(&wire_buf, src_addr);
-            inner.emit(NetEvent::PeerConnected {
-                peer: peer.fingerprint,
-                addr: src_addr,
-            });
             inner.wake_timer();
         }
         // KK M2 (Responder -> Initiator): `<- e, ee, se`
@@ -2502,8 +2712,10 @@ fn handle_kk_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
                 return;
             };
 
-            // Cancel any sibling candidate probes launched in the same round.
+            // Stop all sibling probes and clear obsolete staged responder
+            // sessions for this peer now that our initiator handshake succeeded.
             table.kk_handshakes.retain(|_, k| k.peer_fp != kk.peer_fp);
+            table.staged_sessions.retain(|_, s| s.peer_fp != kk.peer_fp);
 
             install_active_session(
                 inner,
@@ -2516,10 +2728,47 @@ fn handle_kk_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
                 ReplayWindow::new(),
                 0,
                 now,
+                false,
             );
+
+            // Send an immediate encrypted Ping so the responder promotes its
+            // staged session without waiting for the first idle keepalive.
+            let mut ping_wire = None;
+            if let Some(tx) = table
+                .peers
+                .get(&kk.peer_fp)
+                .and_then(|slot| slot.tx.as_ref().map(Arc::clone))
+            {
+                let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                if ctr < COUNTER_HARD_LIMIT {
+                    let seq = table.next_ping_seq;
+                    table.next_ping_seq += 1;
+                    let mut pbuf = Vec::with_capacity(32);
+                    let mut wbuf = Vec::with_capacity(64);
+                    if encode_control_frame_into(
+                        control_packet::Kind::Ping(Ping {
+                            seq,
+                            timestamp_nanos: inner.now_nanos(),
+                        }),
+                        tx.peer_sid,
+                        ctr,
+                        &tx.cipher,
+                        &mut pbuf,
+                        &mut wbuf,
+                    ) {
+                        let now_ms = inner.now_ms();
+                        tx.last_tx_ms.store(now_ms, Ordering::Relaxed);
+                        tx.last_confirm_ping_ms.store(now_ms, Ordering::Relaxed);
+                        ping_wire = Some(wbuf);
+                    }
+                }
+            }
             drop(table);
 
             record_working_addr(inner, kk.peer_fp, src_addr);
+            if let Some(wire) = ping_wire {
+                inner.send_bytes(&wire, src_addr);
+            }
             inner.emit(NetEvent::PeerConnected {
                 peer: kk.peer_fp,
                 addr: src_addr,
@@ -2542,6 +2791,7 @@ fn install_active_session(
     replay: ReplayWindow,
     tx_counter: u64,
     now: BootTime,
+    confirmed_by_peer: bool,
 ) {
     if let Some(old) = table.peers.get(&peer_fp)
         && let Some(old_rx) = &old.rx
@@ -2560,6 +2810,8 @@ fn install_active_session(
         last_tx_ms: AtomicU64::new(now_ms),
         last_snapshot_ms: AtomicU64::new(now_ms),
         rekey_requested: AtomicBool::new(false),
+        confirmed_by_peer: AtomicBool::new(confirmed_by_peer),
+        last_confirm_ping_ms: AtomicU64::new(now_ms),
     });
     let rx = RxSession {
         local_sid,
@@ -2844,12 +3096,16 @@ fn promote_confirmed_pairing(
         table
             .kk_handshakes
             .retain(|_, k| k.peer_fp != old.fingerprint);
+        table
+            .staged_sessions
+            .retain(|_, s| s.peer_fp != old.fingerprint);
         if let Some(slot) = table.peers.remove(&old.fingerprint)
             && let Some(rx) = slot.rx
         {
             table.sid_to_peer.remove(&rx.local_sid);
         }
     }
+    table.staged_sessions.retain(|_, s| s.peer_fp != peer_fp);
 
     install_active_session(
         inner,
@@ -2862,6 +3118,7 @@ fn promote_confirmed_pairing(
         *replay,
         tx_counter,
         now,
+        true,
     );
 
     vec![
@@ -2964,6 +3221,453 @@ impl Drop for RoamGuard<'_> {
     }
 }
 
+struct SessionPacketEffects {
+    send_wire: bool,
+    rekey_tx: Option<Arc<TxSession>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_authenticated_session_packet(
+    inner: &NodeInner,
+    table: &mut SessionTable,
+    roam_guard: &mut RoamGuard<'_>,
+    peer_fp: Fingerprint,
+    kind: PacketKind,
+    plain_buf: &[u8],
+    ack_plain_buf: &mut Vec<u8>,
+    ack_wire_buf: &mut Vec<u8>,
+    input_pkt: &mut InputPacket,
+    ctrl_pkt: &mut ControlPacket,
+    out_events: &mut Vec<Event>,
+    out_net_events: &mut Vec<NetEvent>,
+) -> SessionPacketEffects {
+    let mut effects = SessionPacketEffects {
+        send_wire: false,
+        rekey_tx: None,
+    };
+    let Some(slot) = table.peers.get_mut(&peer_fp) else {
+        return effects;
+    };
+    let Some(rx) = slot.rx.as_mut() else {
+        return effects;
+    };
+    let tx_opt = slot.tx.clone();
+
+    match kind {
+        PacketKind::Input => {
+            let (send_ack, focus_seq) = handle_decrypted_input(
+                rx,
+                tx_opt.as_ref(),
+                plain_buf,
+                ack_plain_buf,
+                ack_wire_buf,
+                input_pkt,
+                out_events,
+            );
+            effects.send_wire = send_ack;
+            for ev in out_events.drain(..) {
+                out_net_events.push(NetEvent::InputReceived {
+                    peer: peer_fp,
+                    focus_seq,
+                    event: ev,
+                });
+            }
+        }
+        PacketKind::Control => {
+            if decode_control_into(plain_buf, ctrl_pkt).is_err() {
+                return effects;
+            }
+            match ctrl_pkt.kind.take() {
+                Some(control_packet::Kind::Ping(ping)) => {
+                    if let Some(tx) = tx_opt {
+                        let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                        if ctr < COUNTER_HARD_LIMIT
+                            && encode_control_frame_into(
+                                control_packet::Kind::Pong(Pong {
+                                    seq: ping.seq,
+                                    echo_timestamp_nanos: ping.timestamp_nanos,
+                                }),
+                                tx.peer_sid,
+                                ctr,
+                                &tx.cipher,
+                                ack_plain_buf,
+                                ack_wire_buf,
+                            )
+                        {
+                            effects.send_wire = true;
+                        }
+                    }
+                }
+                Some(control_packet::Kind::Pong(pong)) => {
+                    let now_nanos = inner.now_nanos();
+                    let rtt =
+                        Duration::from_nanos(now_nanos.saturating_sub(pong.echo_timestamp_nanos));
+                    out_net_events.push(NetEvent::PongReceived { peer: peer_fp, rtt });
+                }
+                Some(control_packet::Kind::PairDecision(dec)) => {
+                    // Peer may still be waiting for PairDecisionAck after we promoted.
+                    if dec.accepted
+                        && let Some(tx) = tx_opt
+                    {
+                        let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                        if ctr < COUNTER_HARD_LIMIT
+                            && encode_control_frame_into(
+                                control_packet::Kind::PairDecisionAck(PairDecisionAck {
+                                    accepted: true,
+                                }),
+                                tx.peer_sid,
+                                ctr,
+                                &tx.cipher,
+                                ack_plain_buf,
+                                ack_wire_buf,
+                            )
+                        {
+                            effects.send_wire = true;
+                        }
+                    }
+                }
+                Some(control_packet::Kind::Disconnect(disc)) => {
+                    roam_guard.target = None;
+                    let kind = match DisconnectReason::try_from(disc.code) {
+                        Ok(DisconnectReason::Shutdown) => DisconnectKind::Shutdown,
+                        Ok(DisconnectReason::Removed) => DisconnectKind::Removed,
+                        _ => DisconnectKind::Explicit,
+                    };
+                    if kind == DisconnectKind::Removed {
+                        if let Some(slot) = table.peers.remove(&peer_fp)
+                            && let Some(rx) = slot.rx
+                        {
+                            table.sid_to_peer.remove(&rx.local_sid);
+                        }
+                    } else if let Some(slot) = table.peers.get_mut(&peer_fp) {
+                        let sid = slot.rx.as_ref().map(|rx| rx.local_sid);
+                        slot.clear_session();
+                        if let Some(sid) = sid {
+                            table.sid_to_peer.remove(&sid);
+                        }
+                    }
+                    out_net_events.push(NetEvent::PeerDisconnected {
+                        peer: peer_fp,
+                        kind,
+                        reason: disc.reason,
+                    });
+                }
+                Some(control_packet::Kind::RekeyRequest(_)) => {
+                    effects.rekey_tx = tx_opt;
+                }
+                Some(control_packet::Kind::StateSync(sync)) => {
+                    let sync_seq = sync.sync_seq;
+                    if let Some(tx) = tx_opt {
+                        let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                        if ctr < COUNTER_HARD_LIMIT
+                            && encode_control_frame_into(
+                                control_packet::Kind::StateSyncAck(GroupStateAck { sync_seq }),
+                                tx.peer_sid,
+                                ctr,
+                                &tx.cipher,
+                                ack_plain_buf,
+                                ack_wire_buf,
+                            )
+                        {
+                            effects.send_wire = true;
+                        }
+                    }
+                    out_net_events.push(NetEvent::GroupStateSyncReceived {
+                        peer: peer_fp,
+                        sync,
+                    });
+                }
+                Some(control_packet::Kind::StateSyncAck(ack))
+                    if slot
+                        .pending_sync
+                        .as_ref()
+                        .is_some_and(|p| p.sync_seq == ack.sync_seq) =>
+                {
+                    slot.pending_sync = None;
+                }
+                Some(control_packet::Kind::FocusEnter(enter)) => {
+                    let seq = enter.seq;
+                    let is_fresh = seq > rx.last_focus_seq;
+                    if is_fresh {
+                        rx.last_focus_seq = seq;
+                        slot.pending_focus_return = None;
+                    }
+                    if let Some(tx) = tx_opt {
+                        let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                        if ctr < COUNTER_HARD_LIMIT
+                            && encode_control_frame_into(
+                                control_packet::Kind::FocusControlAck(FocusControlAck { seq }),
+                                tx.peer_sid,
+                                ctr,
+                                &tx.cipher,
+                                ack_plain_buf,
+                                ack_wire_buf,
+                            )
+                        {
+                            effects.send_wire = true;
+                        }
+                    }
+                    if is_fresh {
+                        let exit_edge = match NetEdge::try_from(enter.exit_edge) {
+                            Ok(
+                                e @ (NetEdge::Left
+                                | NetEdge::Right
+                                | NetEdge::Top
+                                | NetEdge::Bottom),
+                            ) => Some(e),
+                            _ => None,
+                        };
+                        out_net_events.push(NetEvent::FocusEnterReceived {
+                            peer: peer_fp,
+                            seq,
+                            exit_edge,
+                            position: normalize_edge_ratio(enter.position),
+                        });
+                    }
+                }
+                Some(control_packet::Kind::FocusLeave(leave)) => {
+                    let seq = leave.seq;
+                    let is_fresh = seq > rx.last_focus_seq;
+                    if is_fresh {
+                        rx.last_focus_seq = seq;
+                        slot.pending_edge_reached = None;
+                    }
+                    if let Some(tx) = tx_opt {
+                        let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                        if ctr < COUNTER_HARD_LIMIT
+                            && encode_control_frame_into(
+                                control_packet::Kind::FocusControlAck(FocusControlAck { seq }),
+                                tx.peer_sid,
+                                ctr,
+                                &tx.cipher,
+                                ack_plain_buf,
+                                ack_wire_buf,
+                            )
+                        {
+                            effects.send_wire = true;
+                        }
+                    }
+                    if is_fresh {
+                        out_net_events.push(NetEvent::FocusLeaveReceived { peer: peer_fp, seq });
+                    }
+                }
+                Some(control_packet::Kind::FocusControlAck(ack))
+                    if slot
+                        .pending_focus
+                        .as_ref()
+                        .is_some_and(|p| p.seq == ack.seq) =>
+                {
+                    slot.pending_focus = None;
+                }
+                Some(control_packet::Kind::EdgeReached(reached)) => {
+                    let seq = reached.seq;
+                    let is_fresh = seq > rx.last_edge_seq;
+                    if is_fresh {
+                        rx.last_edge_seq = seq;
+                    }
+                    if let Some(tx) = tx_opt {
+                        let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                        if ctr < COUNTER_HARD_LIMIT
+                            && encode_control_frame_into(
+                                control_packet::Kind::EdgeReachedAck(EdgeReachedAck { seq }),
+                                tx.peer_sid,
+                                ctr,
+                                &tx.cipher,
+                                ack_plain_buf,
+                                ack_wire_buf,
+                            )
+                        {
+                            effects.send_wire = true;
+                        }
+                    }
+                    if is_fresh
+                        && let Ok(
+                            edge
+                            @ (NetEdge::Left | NetEdge::Right | NetEdge::Top | NetEdge::Bottom),
+                        ) = NetEdge::try_from(reached.edge)
+                    {
+                        out_net_events.push(NetEvent::EdgeReachedReceived {
+                            peer: peer_fp,
+                            edge,
+                            position: normalize_edge_ratio(reached.position),
+                        });
+                    }
+                }
+                Some(control_packet::Kind::EdgeReachedAck(ack))
+                    if slot
+                        .pending_edge_reached
+                        .as_ref()
+                        .is_some_and(|p| p.seq == ack.seq) =>
+                {
+                    slot.pending_edge_reached = None;
+                }
+                Some(control_packet::Kind::FocusReturn(ret)) => {
+                    let seq = ret.seq;
+                    let is_fresh = seq > rx.last_focus_return_seq;
+                    if is_fresh {
+                        rx.last_focus_return_seq = seq;
+                    }
+                    if let Some(tx) = tx_opt {
+                        let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                        if ctr < COUNTER_HARD_LIMIT
+                            && encode_control_frame_into(
+                                control_packet::Kind::FocusReturnAck(FocusReturnAck { seq }),
+                                tx.peer_sid,
+                                ctr,
+                                &tx.cipher,
+                                ack_plain_buf,
+                                ack_wire_buf,
+                            )
+                        {
+                            effects.send_wire = true;
+                        }
+                    }
+                    if is_fresh
+                        && let Ok(
+                            reason @ (FocusReturnReason::HigherIntegrityForeground
+                            | FocusReturnReason::EmitFailed
+                            | FocusReturnReason::LocalTakeover
+                            | FocusReturnReason::TargetLocked),
+                        ) = FocusReturnReason::try_from(ret.reason)
+                    {
+                        out_net_events.push(NetEvent::FocusReturnReceived {
+                            peer: peer_fp,
+                            reason,
+                        });
+                    }
+                }
+                Some(control_packet::Kind::FocusReturnAck(ack))
+                    if slot
+                        .pending_focus_return
+                        .as_ref()
+                        .is_some_and(|p| p.seq == ack.seq) =>
+                {
+                    slot.pending_focus_return = None;
+                }
+                Some(control_packet::Kind::PointerSettingsUpdate(upd)) => {
+                    let seq = upd.seq;
+                    let is_fresh = seq > rx.last_pointer_settings_seq;
+                    if is_fresh {
+                        rx.last_pointer_settings_seq = seq;
+                    }
+                    if let Some(tx) = tx_opt {
+                        let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                        if ctr < COUNTER_HARD_LIMIT
+                            && encode_control_frame_into(
+                                control_packet::Kind::PointerSettingsAck(PointerSettingsAck {
+                                    seq,
+                                }),
+                                tx.peer_sid,
+                                ctr,
+                                &tx.cipher,
+                                ack_plain_buf,
+                                ack_wire_buf,
+                            )
+                        {
+                            effects.send_wire = true;
+                        }
+                    }
+                    if is_fresh && let Some(settings) = upd.settings {
+                        out_net_events.push(NetEvent::PointerSettingsReceived {
+                            peer: peer_fp,
+                            settings,
+                        });
+                    }
+                }
+                Some(control_packet::Kind::PointerSettingsAck(ack))
+                    if slot
+                        .pending_pointer_settings
+                        .as_ref()
+                        .is_some_and(|p| p.seq == ack.seq) =>
+                {
+                    slot.pending_pointer_settings = None;
+                }
+                Some(control_packet::Kind::PointerMeasureStart(start)) => {
+                    let session_id = start.session_id;
+                    let is_fresh = session_id > rx.last_measure_start_id;
+                    if is_fresh {
+                        rx.last_measure_start_id = session_id;
+                    }
+                    if let Some(tx) = tx_opt {
+                        let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                        if ctr < COUNTER_HARD_LIMIT
+                            && encode_control_frame_into(
+                                control_packet::Kind::PointerMeasureStartAck(
+                                    PointerMeasureStartAck { session_id },
+                                ),
+                                tx.peer_sid,
+                                ctr,
+                                &tx.cipher,
+                                ack_plain_buf,
+                                ack_wire_buf,
+                            )
+                        {
+                            effects.send_wire = true;
+                        }
+                    }
+                    if is_fresh {
+                        out_net_events.push(NetEvent::PointerMeasureStartReceived {
+                            peer: peer_fp,
+                            session_id,
+                            duration_ms: start.duration_ms,
+                        });
+                    }
+                }
+                Some(control_packet::Kind::PointerMeasureStartAck(ack))
+                    if slot
+                        .pending_measure_start
+                        .as_ref()
+                        .is_some_and(|p| p.session_id == ack.session_id) =>
+                {
+                    slot.pending_measure_start = None;
+                }
+                Some(control_packet::Kind::PointerMeasureResult(result)) => {
+                    let session_id = result.session_id;
+                    let is_fresh = session_id > rx.last_measure_result_id;
+                    if is_fresh {
+                        rx.last_measure_result_id = session_id;
+                    }
+                    if let Some(tx) = tx_opt {
+                        let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
+                        if ctr < COUNTER_HARD_LIMIT
+                            && encode_control_frame_into(
+                                control_packet::Kind::PointerMeasureResultAck(
+                                    PointerMeasureResultAck { session_id },
+                                ),
+                                tx.peer_sid,
+                                ctr,
+                                &tx.cipher,
+                                ack_plain_buf,
+                                ack_wire_buf,
+                            )
+                        {
+                            effects.send_wire = true;
+                        }
+                    }
+                    if is_fresh {
+                        out_net_events.push(NetEvent::PointerMeasureResultReceived {
+                            peer: peer_fp,
+                            result,
+                        });
+                    }
+                }
+                Some(control_packet::Kind::PointerMeasureResultAck(ack))
+                    if slot
+                        .pending_measure_result
+                        .as_ref()
+                        .is_some_and(|p| p.session_id == ack.session_id) =>
+                {
+                    slot.pending_measure_result = None;
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+
+    effects
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_transport(
     inner: &NodeInner,
@@ -2975,6 +3679,7 @@ fn handle_transport(
     input_pkt: &mut InputPacket,
     ctrl_pkt: &mut ControlPacket,
     out_events: &mut Vec<Event>,
+    out_net_events: &mut Vec<NetEvent>,
 ) {
     let now = inner.now();
     // Declared before `table` so Drop runs strictly after releasing `sessions`.
@@ -2983,6 +3688,7 @@ fn handle_transport(
         target: None,
     };
     let mut table = inner.sessions.lock().unwrap();
+    out_net_events.clear();
 
     // Case 1: Active peer session
     if let Some(&peer_fp) = table.sid_to_peer.get(&hdr.dst_session_id) {
@@ -2992,6 +3698,9 @@ fn handle_transport(
         let Some(rx) = slot.rx.as_mut() else {
             return;
         };
+        if rx.local_sid != hdr.dst_session_id {
+            return;
+        }
 
         // Check replay window BEFORE AEAD decryption.
         match rx.replay.check(hdr.counter) {
@@ -3018,479 +3727,100 @@ fn handle_transport(
             roam_guard.target = Some((peer_fp, src_addr));
         }
 
-        let tx_opt = slot.tx.clone();
-        if let Some(tx) = &tx_opt {
+        if let Some(tx) = slot.tx.as_ref() {
             *tx.peer_addr.lock().unwrap() = src_addr;
+            tx.confirmed_by_peer.store(true, Ordering::Release);
         }
 
-        match hdr.kind {
-            PacketKind::Input => {
-                let (send_ack, focus_seq) = handle_decrypted_input(
-                    rx,
-                    tx_opt.as_ref(),
-                    plain_buf,
-                    ack_plain_buf,
-                    ack_wire_buf,
-                    input_pkt,
-                    out_events,
-                );
-                drop(table);
-                if send_ack {
-                    inner.send_bytes(ack_wire_buf, src_addr);
-                }
-                for ev in out_events.drain(..) {
-                    inner.emit(NetEvent::InputReceived {
-                        peer: peer_fp,
-                        focus_seq,
-                        event: ev,
-                    });
-                }
-            }
-            PacketKind::Control => {
-                if decode_control_into(plain_buf, ctrl_pkt).is_err() {
-                    return;
-                }
-                match ctrl_pkt.kind.take() {
-                    Some(control_packet::Kind::Ping(ping)) => {
-                        if let Some(tx) = tx_opt {
-                            let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
-                            if ctr < COUNTER_HARD_LIMIT
-                                && encode_control_frame_into(
-                                    control_packet::Kind::Pong(Pong {
-                                        seq: ping.seq,
-                                        echo_timestamp_nanos: ping.timestamp_nanos,
-                                    }),
-                                    tx.peer_sid,
-                                    ctr,
-                                    &tx.cipher,
-                                    ack_plain_buf,
-                                    ack_wire_buf,
-                                )
-                            {
-                                drop(table);
-                                inner.send_bytes(ack_wire_buf, src_addr);
-                            }
-                        }
-                    }
-                    Some(control_packet::Kind::Pong(pong)) => {
-                        let now_nanos = inner.now_nanos();
-                        let rtt = Duration::from_nanos(
-                            now_nanos.saturating_sub(pong.echo_timestamp_nanos),
-                        );
-                        drop(table);
-                        inner.emit(NetEvent::PongReceived { peer: peer_fp, rtt });
-                    }
-                    Some(control_packet::Kind::PairDecision(dec)) => {
-                        // Peer may still be waiting for PairDecisionAck after we promoted.
-                        if dec.accepted
-                            && let Some(tx) = tx_opt
-                        {
-                            let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
-                            if ctr < COUNTER_HARD_LIMIT
-                                && encode_control_frame_into(
-                                    control_packet::Kind::PairDecisionAck(PairDecisionAck {
-                                        accepted: true,
-                                    }),
-                                    tx.peer_sid,
-                                    ctr,
-                                    &tx.cipher,
-                                    ack_plain_buf,
-                                    ack_wire_buf,
-                                )
-                            {
-                                drop(table);
-                                inner.send_bytes(ack_wire_buf, src_addr);
-                            }
-                        }
-                    }
-                    Some(control_packet::Kind::Disconnect(disc)) => {
-                        roam_guard.target = None;
-                        let kind = match DisconnectReason::try_from(disc.code) {
-                            Ok(DisconnectReason::Shutdown) => DisconnectKind::Shutdown,
-                            Ok(DisconnectReason::Removed) => DisconnectKind::Removed,
-                            _ => DisconnectKind::Explicit,
-                        };
-                        if kind == DisconnectKind::Removed {
-                            if let Some(slot) = table.peers.remove(&peer_fp)
-                                && let Some(rx) = slot.rx
-                            {
-                                table.sid_to_peer.remove(&rx.local_sid);
-                            }
-                        } else if let Some(slot) = table.peers.get_mut(&peer_fp) {
-                            let sid = slot.rx.as_ref().map(|rx| rx.local_sid);
-                            slot.clear_session();
-                            if let Some(sid) = sid {
-                                table.sid_to_peer.remove(&sid);
-                            }
-                        }
-                        drop(table);
-                        inner.emit(NetEvent::PeerDisconnected {
-                            peer: peer_fp,
-                            kind,
-                            reason: disc.reason,
-                        });
-                    }
-                    Some(control_packet::Kind::RekeyRequest(_)) => {
-                        if let Some(tx) = tx_opt {
-                            drop(table);
-                            trigger_rekey(inner, &tx);
-                        }
-                    }
-                    Some(control_packet::Kind::StateSync(sync)) => {
-                        let sync_seq = sync.sync_seq;
-                        let mut ack_sent = false;
-                        if let Some(tx) = tx_opt {
-                            let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
-                            if ctr < COUNTER_HARD_LIMIT
-                                && encode_control_frame_into(
-                                    control_packet::Kind::StateSyncAck(GroupStateAck { sync_seq }),
-                                    tx.peer_sid,
-                                    ctr,
-                                    &tx.cipher,
-                                    ack_plain_buf,
-                                    ack_wire_buf,
-                                )
-                            {
-                                ack_sent = true;
-                            }
-                        }
-                        drop(table);
-                        if ack_sent {
-                            inner.send_bytes(ack_wire_buf, src_addr);
-                        }
-                        inner.emit(NetEvent::GroupStateSyncReceived {
-                            peer: peer_fp,
-                            sync,
-                        });
-                    }
-                    Some(control_packet::Kind::StateSyncAck(ack))
-                        if slot
-                            .pending_sync
-                            .as_ref()
-                            .is_some_and(|p| p.sync_seq == ack.sync_seq) =>
-                    {
-                        slot.pending_sync = None;
-                    }
-                    Some(control_packet::Kind::FocusEnter(enter)) => {
-                        let seq = enter.seq;
-                        let is_fresh = seq > rx.last_focus_seq;
-                        if is_fresh {
-                            rx.last_focus_seq = seq;
-                            slot.pending_focus_return = None;
-                        }
-                        let mut ack_sent = false;
-                        if let Some(tx) = tx_opt {
-                            let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
-                            if ctr < COUNTER_HARD_LIMIT
-                                && encode_control_frame_into(
-                                    control_packet::Kind::FocusControlAck(FocusControlAck { seq }),
-                                    tx.peer_sid,
-                                    ctr,
-                                    &tx.cipher,
-                                    ack_plain_buf,
-                                    ack_wire_buf,
-                                )
-                            {
-                                ack_sent = true;
-                            }
-                        }
-                        drop(table);
-                        if ack_sent {
-                            inner.send_bytes(ack_wire_buf, src_addr);
-                        }
-                        if is_fresh {
-                            let exit_edge = match NetEdge::try_from(enter.exit_edge) {
-                                Ok(
-                                    e @ (NetEdge::Left
-                                    | NetEdge::Right
-                                    | NetEdge::Top
-                                    | NetEdge::Bottom),
-                                ) => Some(e),
-                                _ => None,
-                            };
-                            inner.emit(NetEvent::FocusEnterReceived {
-                                peer: peer_fp,
-                                seq,
-                                exit_edge,
-                                position: normalize_edge_ratio(enter.position),
-                            });
-                        }
-                    }
-                    Some(control_packet::Kind::FocusLeave(leave)) => {
-                        let seq = leave.seq;
-                        let is_fresh = seq > rx.last_focus_seq;
-                        if is_fresh {
-                            rx.last_focus_seq = seq;
-                            slot.pending_edge_reached = None;
-                        }
-                        let mut ack_sent = false;
-                        if let Some(tx) = tx_opt {
-                            let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
-                            if ctr < COUNTER_HARD_LIMIT
-                                && encode_control_frame_into(
-                                    control_packet::Kind::FocusControlAck(FocusControlAck { seq }),
-                                    tx.peer_sid,
-                                    ctr,
-                                    &tx.cipher,
-                                    ack_plain_buf,
-                                    ack_wire_buf,
-                                )
-                            {
-                                ack_sent = true;
-                            }
-                        }
-                        drop(table);
-                        if ack_sent {
-                            inner.send_bytes(ack_wire_buf, src_addr);
-                        }
-                        if is_fresh {
-                            inner.emit(NetEvent::FocusLeaveReceived { peer: peer_fp, seq });
-                        }
-                    }
-                    Some(control_packet::Kind::FocusControlAck(ack))
-                        if slot
-                            .pending_focus
-                            .as_ref()
-                            .is_some_and(|p| p.seq == ack.seq) =>
-                    {
-                        slot.pending_focus = None;
-                    }
-                    Some(control_packet::Kind::EdgeReached(reached)) => {
-                        let seq = reached.seq;
-                        let is_fresh = seq > rx.last_edge_seq;
-                        if is_fresh {
-                            rx.last_edge_seq = seq;
-                        }
-                        let mut ack_sent = false;
-                        if let Some(tx) = tx_opt {
-                            let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
-                            if ctr < COUNTER_HARD_LIMIT
-                                && encode_control_frame_into(
-                                    control_packet::Kind::EdgeReachedAck(EdgeReachedAck { seq }),
-                                    tx.peer_sid,
-                                    ctr,
-                                    &tx.cipher,
-                                    ack_plain_buf,
-                                    ack_wire_buf,
-                                )
-                            {
-                                ack_sent = true;
-                            }
-                        }
-                        drop(table);
-                        if ack_sent {
-                            inner.send_bytes(ack_wire_buf, src_addr);
-                        }
-                        if is_fresh
-                            && let Ok(
-                                edge @ (NetEdge::Left
-                                | NetEdge::Right
-                                | NetEdge::Top
-                                | NetEdge::Bottom),
-                            ) = NetEdge::try_from(reached.edge)
-                        {
-                            inner.emit(NetEvent::EdgeReachedReceived {
-                                peer: peer_fp,
-                                edge,
-                                position: normalize_edge_ratio(reached.position),
-                            });
-                        }
-                    }
-                    Some(control_packet::Kind::EdgeReachedAck(ack))
-                        if slot
-                            .pending_edge_reached
-                            .as_ref()
-                            .is_some_and(|p| p.seq == ack.seq) =>
-                    {
-                        slot.pending_edge_reached = None;
-                    }
-                    Some(control_packet::Kind::FocusReturn(ret)) => {
-                        let seq = ret.seq;
-                        let is_fresh = seq > rx.last_focus_return_seq;
-                        if is_fresh {
-                            rx.last_focus_return_seq = seq;
-                        }
-                        let mut ack_sent = false;
-                        if let Some(tx) = tx_opt {
-                            let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
-                            if ctr < COUNTER_HARD_LIMIT
-                                && encode_control_frame_into(
-                                    control_packet::Kind::FocusReturnAck(FocusReturnAck { seq }),
-                                    tx.peer_sid,
-                                    ctr,
-                                    &tx.cipher,
-                                    ack_plain_buf,
-                                    ack_wire_buf,
-                                )
-                            {
-                                ack_sent = true;
-                            }
-                        }
-                        drop(table);
-                        if ack_sent {
-                            inner.send_bytes(ack_wire_buf, src_addr);
-                        }
-                        if is_fresh
-                            && let Ok(
-                                reason @ (FocusReturnReason::HigherIntegrityForeground
-                                | FocusReturnReason::EmitFailed
-                                | FocusReturnReason::LocalTakeover
-                                | FocusReturnReason::TargetLocked),
-                            ) = FocusReturnReason::try_from(ret.reason)
-                        {
-                            inner.emit(NetEvent::FocusReturnReceived {
-                                peer: peer_fp,
-                                reason,
-                            });
-                        }
-                    }
-                    Some(control_packet::Kind::FocusReturnAck(ack))
-                        if slot
-                            .pending_focus_return
-                            .as_ref()
-                            .is_some_and(|p| p.seq == ack.seq) =>
-                    {
-                        slot.pending_focus_return = None;
-                    }
-                    Some(control_packet::Kind::PointerSettingsUpdate(upd)) => {
-                        let seq = upd.seq;
-                        let is_fresh = seq > rx.last_pointer_settings_seq;
-                        if is_fresh {
-                            rx.last_pointer_settings_seq = seq;
-                        }
-                        let mut ack_sent = false;
-                        if let Some(tx) = tx_opt {
-                            let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
-                            if ctr < COUNTER_HARD_LIMIT
-                                && encode_control_frame_into(
-                                    control_packet::Kind::PointerSettingsAck(PointerSettingsAck {
-                                        seq,
-                                    }),
-                                    tx.peer_sid,
-                                    ctr,
-                                    &tx.cipher,
-                                    ack_plain_buf,
-                                    ack_wire_buf,
-                                )
-                            {
-                                ack_sent = true;
-                            }
-                        }
-                        drop(table);
-                        if ack_sent {
-                            inner.send_bytes(ack_wire_buf, src_addr);
-                        }
-                        if is_fresh && let Some(settings) = upd.settings {
-                            inner.emit(NetEvent::PointerSettingsReceived {
-                                peer: peer_fp,
-                                settings,
-                            });
-                        }
-                    }
-                    Some(control_packet::Kind::PointerSettingsAck(ack))
-                        if slot
-                            .pending_pointer_settings
-                            .as_ref()
-                            .is_some_and(|p| p.seq == ack.seq) =>
-                    {
-                        slot.pending_pointer_settings = None;
-                    }
-                    Some(control_packet::Kind::PointerMeasureStart(start)) => {
-                        let session_id = start.session_id;
-                        let is_fresh = session_id > rx.last_measure_start_id;
-                        if is_fresh {
-                            rx.last_measure_start_id = session_id;
-                        }
-                        let mut ack_sent = false;
-                        if let Some(tx) = tx_opt {
-                            let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
-                            if ctr < COUNTER_HARD_LIMIT
-                                && encode_control_frame_into(
-                                    control_packet::Kind::PointerMeasureStartAck(
-                                        PointerMeasureStartAck { session_id },
-                                    ),
-                                    tx.peer_sid,
-                                    ctr,
-                                    &tx.cipher,
-                                    ack_plain_buf,
-                                    ack_wire_buf,
-                                )
-                            {
-                                ack_sent = true;
-                            }
-                        }
-                        drop(table);
-                        if ack_sent {
-                            inner.send_bytes(ack_wire_buf, src_addr);
-                        }
-                        if is_fresh {
-                            inner.emit(NetEvent::PointerMeasureStartReceived {
-                                peer: peer_fp,
-                                session_id,
-                                duration_ms: start.duration_ms,
-                            });
-                        }
-                    }
-                    Some(control_packet::Kind::PointerMeasureStartAck(ack))
-                        if slot
-                            .pending_measure_start
-                            .as_ref()
-                            .is_some_and(|p| p.session_id == ack.session_id) =>
-                    {
-                        slot.pending_measure_start = None;
-                    }
-                    Some(control_packet::Kind::PointerMeasureResult(result)) => {
-                        let session_id = result.session_id;
-                        let is_fresh = session_id > rx.last_measure_result_id;
-                        if is_fresh {
-                            rx.last_measure_result_id = session_id;
-                        }
-                        let mut ack_sent = false;
-                        if let Some(tx) = tx_opt {
-                            let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
-                            if ctr < COUNTER_HARD_LIMIT
-                                && encode_control_frame_into(
-                                    control_packet::Kind::PointerMeasureResultAck(
-                                        PointerMeasureResultAck { session_id },
-                                    ),
-                                    tx.peer_sid,
-                                    ctr,
-                                    &tx.cipher,
-                                    ack_plain_buf,
-                                    ack_wire_buf,
-                                )
-                            {
-                                ack_sent = true;
-                            }
-                        }
-                        drop(table);
-                        if ack_sent {
-                            inner.send_bytes(ack_wire_buf, src_addr);
-                        }
-                        if is_fresh {
-                            inner.emit(NetEvent::PointerMeasureResultReceived {
-                                peer: peer_fp,
-                                result,
-                            });
-                        }
-                    }
-                    Some(control_packet::Kind::PointerMeasureResultAck(ack))
-                        if slot
-                            .pending_measure_result
-                            .as_ref()
-                            .is_some_and(|p| p.session_id == ack.session_id) =>
-                    {
-                        slot.pending_measure_result = None;
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
+        let effects = dispatch_authenticated_session_packet(
+            inner,
+            &mut table,
+            &mut roam_guard,
+            peer_fp,
+            hdr.kind,
+            plain_buf,
+            ack_plain_buf,
+            ack_wire_buf,
+            input_pkt,
+            ctrl_pkt,
+            out_events,
+            out_net_events,
+        );
+        drop(table);
+        if effects.send_wire {
+            inner.send_bytes(ack_wire_buf, src_addr);
+        }
+        if let Some(tx) = effects.rekey_tx {
+            trigger_rekey(inner, &tx);
+        }
+        for ev in out_net_events.drain(..) {
+            inner.emit(ev);
         }
         return;
     }
 
-    // Case 2: Pending XX pairing awaiting confirmation or lingering rejection.
+    // Case 2: Staged responder KK session awaiting initiator's first
+    // authenticated transport packet.
+    if let Some(staged) = table.staged_sessions.get_mut(&hdr.dst_session_id) {
+        if staged.replay.check(hdr.counter).is_err() {
+            return;
+        }
+        if decrypt_transport_into(&hdr, &staged.cipher, plain_buf).is_err() {
+            return;
+        }
+        let mut staged = table.staged_sessions.remove(&hdr.dst_session_id).unwrap();
+        staged.replay.accept(hdr.counter);
+        let peer_fp = staged.peer_fp;
+        table.staged_sessions.retain(|_, s| s.peer_fp != peer_fp);
+        table.kk_handshakes.retain(|_, k| k.peer_fp != peer_fp);
+
+        install_active_session(
+            inner,
+            &mut table,
+            peer_fp,
+            src_addr,
+            staged.local_sid,
+            staged.peer_sid,
+            staged.cipher,
+            staged.replay,
+            0,
+            now,
+            true,
+        );
+        out_net_events.push(NetEvent::PeerConnected {
+            peer: peer_fp,
+            addr: src_addr,
+        });
+        let effects = dispatch_authenticated_session_packet(
+            inner,
+            &mut table,
+            &mut roam_guard,
+            peer_fp,
+            hdr.kind,
+            plain_buf,
+            ack_plain_buf,
+            ack_wire_buf,
+            input_pkt,
+            ctrl_pkt,
+            out_events,
+            out_net_events,
+        );
+        drop(table);
+        record_working_addr(inner, peer_fp, src_addr);
+        if effects.send_wire {
+            inner.send_bytes(ack_wire_buf, src_addr);
+        }
+        if let Some(tx) = effects.rekey_tx {
+            trigger_rekey(inner, &tx);
+        }
+        for ev in out_net_events.drain(..) {
+            inner.emit(ev);
+        }
+        inner.wake_timer();
+        return;
+    }
+
+    // Case 3: Pending XX pairing awaiting confirmation or lingering rejection.
     if let Some(&pairing_id) = table.sid_to_pairing.get(&hdr.dst_session_id)
         && let Some(pending) = table.xx_pairings.get_mut(&pairing_id)
     {
@@ -3956,6 +4286,24 @@ fn handle_transport(
                 }
             }
         }
+        return;
+    }
+
+    // Case 4: Unknown session ID (late packet from a superseded/torn-down
+    // session, split-brain mismatch, or stray datagram).
+    drop(table);
+    inner
+        .unknown_sid_drops_total
+        .fetch_add(1, Ordering::Relaxed);
+    let prev = inner
+        .unknown_sid_drops_pending
+        .fetch_add(1, Ordering::AcqRel);
+    *inner
+        .last_unknown_sid_drop
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some((hdr.dst_session_id, src_addr));
+    if prev == 0 {
+        inner.wake_timer();
     }
 }
 
@@ -4005,12 +4353,15 @@ fn timer_loop(inner: &NodeInner) {
         } else {
             let mut table = inner.sessions.lock().unwrap();
 
-            // 1. Prune expired handshake reply cache.
+            // 1. Prune expired handshake reply cache and staged responder sessions.
             table.cached_replies.retain(|c| {
                 now.saturating_duration_since(c.recorded_at) < timing.handshake_total_timeout
             });
+            table.staged_sessions.retain(|_, s| {
+                now.saturating_duration_since(s.created_at) < timing.handshake_total_timeout
+            });
 
-            // 2. Drive pending KK handshakes (retransmit or timeout).
+            // 2. Drive pending KK handshakes (retransmit to all candidates or timeout).
             let mut expired_kk = Vec::new();
             for (&sid, kk) in &mut table.kk_handshakes {
                 if now.saturating_duration_since(kk.started_at) >= timing.handshake_total_timeout {
@@ -4019,7 +4370,9 @@ fn timer_loop(inner: &NodeInner) {
                     >= timing.handshake_retransmit_interval
                 {
                     kk.last_sent = now;
-                    outbound.push((kk.last_wire_bytes.clone(), kk.peer_addr));
+                    for &addr in &kk.peer_addrs {
+                        outbound.push((kk.last_wire_bytes.clone(), addr));
+                    }
                 }
             }
             for sid in expired_kk {
@@ -4453,10 +4806,15 @@ fn timer_loop(inner: &NodeInner) {
                     }
                 }
 
-                // Keepalive Ping when idle
+                // Confirmation Ping until responder acknowledges the new session,
+                // or regular keepalive Ping when idle.
+                let needs_confirm_ping = !tx.confirmed_by_peer.load(Ordering::Acquire)
+                    && now_ms.saturating_sub(tx.last_confirm_ping_ms.load(Ordering::Relaxed))
+                        >= timing.handshake_retransmit_interval.as_millis() as u64;
                 let last_tx_ms = tx.last_tx_ms.load(Ordering::Relaxed);
-                if now_ms.saturating_sub(last_tx_ms) >= timing.keepalive_interval.as_millis() as u64
-                {
+                let needs_keepalive_ping = now_ms.saturating_sub(last_tx_ms)
+                    >= timing.keepalive_interval.as_millis() as u64;
+                if needs_confirm_ping || needs_keepalive_ping {
                     let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
                     if ctr < COUNTER_HARD_LIMIT {
                         let seq = ping_base + pings_sent;
@@ -4473,6 +4831,9 @@ fn timer_loop(inner: &NodeInner) {
                             &mut wire_buf,
                         ) {
                             tx.last_tx_ms.store(now_ms, Ordering::Relaxed);
+                            if needs_confirm_ping {
+                                tx.last_confirm_ping_ms.store(now_ms, Ordering::Relaxed);
+                            }
                             outbound.push((wire_buf.clone(), addr));
                         }
                     }
@@ -4509,6 +4870,35 @@ fn timer_loop(inner: &NodeInner) {
                         inner.emit(NetEvent::TransientSocketError {
                             op: "send_to",
                             detail: format!("{count} transient datagram send failure(s)"),
+                        });
+                    }
+                }
+            }
+            let unknown_drops = inner.unknown_sid_drops_pending.load(Ordering::Relaxed);
+            if unknown_drops > 0 {
+                let should_report = {
+                    let mut last = inner.last_unknown_sid_report.lock().unwrap();
+                    let due = last.is_none_or(|prev| {
+                        now.saturating_duration_since(prev) >= TRANSIENT_ERROR_REPORT_INTERVAL
+                    });
+                    if due {
+                        *last = Some(now);
+                    }
+                    due
+                };
+                if should_report {
+                    let count = inner.unknown_sid_drops_pending.swap(0, Ordering::AcqRel);
+                    let last_sample = *inner
+                        .last_unknown_sid_drop
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if count > 0
+                        && let Some((last_session_id, last_src_addr)) = last_sample
+                    {
+                        inner.emit(NetEvent::UnknownSessionPacketsDropped {
+                            count,
+                            last_session_id,
+                            last_src_addr,
                         });
                     }
                 }
@@ -6695,5 +7085,753 @@ mod tests {
         let _ = fwd2.join();
         node_a2.shutdown();
         node_b.shutdown();
+    }
+
+    struct DualPathRelay {
+        a_addrs: [SocketAddr; 2],
+        b_addrs: [SocketAddr; 2],
+        stop: Arc<AtomicBool>,
+        handles: Vec<JoinHandle<()>>,
+    }
+
+    impl DualPathRelay {
+        fn start(addr_a: SocketAddr, addr_b: SocketAddr, path2_delay: Duration) -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut a_addrs = Vec::with_capacity(2);
+            let mut b_addrs = Vec::with_capacity(2);
+            let mut handles = Vec::with_capacity(4);
+
+            for path_idx in 0..2 {
+                let ep_a = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let ep_b = UdpSocket::bind("127.0.0.1:0").unwrap();
+                ep_a.set_read_timeout(Some(Duration::from_millis(10)))
+                    .unwrap();
+                ep_b.set_read_timeout(Some(Duration::from_millis(10)))
+                    .unwrap();
+                a_addrs.push(ep_a.local_addr().unwrap());
+                b_addrs.push(ep_b.local_addr().unwrap());
+
+                let delay = if path_idx == 1 {
+                    path2_delay
+                } else {
+                    Duration::ZERO
+                };
+
+                let tx_from_a_side = ep_a.try_clone().unwrap();
+                let tx_from_b_side = ep_b.try_clone().unwrap();
+                let stop_ab = Arc::clone(&stop);
+                handles.push(thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    while !stop_ab.load(Ordering::Acquire) {
+                        if let Ok((n, src)) = ep_b.recv_from(&mut buf)
+                            && src == addr_a
+                        {
+                            if !delay.is_zero() {
+                                thread::sleep(delay);
+                            }
+                            let _ = tx_from_a_side.send_to(&buf[..n], addr_b);
+                        }
+                    }
+                }));
+
+                let stop_ba = Arc::clone(&stop);
+                handles.push(thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    while !stop_ba.load(Ordering::Acquire) {
+                        if let Ok((n, src)) = ep_a.recv_from(&mut buf)
+                            && src == addr_b
+                        {
+                            if !delay.is_zero() {
+                                thread::sleep(delay);
+                            }
+                            let _ = tx_from_b_side.send_to(&buf[..n], addr_a);
+                        }
+                    }
+                }));
+            }
+
+            Self {
+                a_addrs: [a_addrs[0], a_addrs[1]],
+                b_addrs: [b_addrs[0], b_addrs[1]],
+                stop,
+                handles,
+            }
+        }
+
+        fn stop(mut self) {
+            self.stop.store(true, Ordering::Release);
+            for h in self.handles.drain(..) {
+                let _ = h.join();
+            }
+        }
+    }
+
+    #[test]
+    fn dual_address_simultaneous_kk_reconnect_does_not_flap_when_idle() {
+        let dir = TempDir::new("dual-addr-flap");
+        let path_a = dir.0.join("a.ctmt");
+        let path_b = dir.0.join("b.ctmt");
+
+        let trust_a = TrustStore::load_or_create(path_a.clone(), "node-a").unwrap();
+        let trust_b = TrustStore::load_or_create(path_b.clone(), "node-b").unwrap();
+        let (mut node_a, rx_a) = NetNode::bind(fast_config("node-a"), trust_a).unwrap();
+        let (mut node_b, rx_b) = NetNode::bind(fast_config("node-b"), trust_b).unwrap();
+
+        let b_addr = node_b.local_addr();
+        pair_two_nodes(&node_a, &rx_a, &node_b, &rx_b, b_addr);
+
+        let fp_a = node_a.local_fingerprint();
+        let fp_b = node_b.local_fingerprint();
+        node_a.shutdown();
+        node_b.shutdown();
+
+        let clock_a = Arc::new(ManualClock::new());
+        let clock_b = Arc::new(ManualClock::new());
+        let (mut node_a2, rx_a2) = NetNode::bind_with_clock(
+            fast_config("node-a"),
+            TrustStore::load(path_a).unwrap(),
+            clock_a.clone(),
+        )
+        .unwrap();
+        let (mut node_b2, rx_b2) = NetNode::bind_with_clock(
+            fast_config("node-b"),
+            TrustStore::load(path_b).unwrap(),
+            clock_b.clone(),
+        )
+        .unwrap();
+
+        let relay = DualPathRelay::start(
+            node_a2.local_addr(),
+            node_b2.local_addr(),
+            Duration::from_millis(8),
+        );
+
+        node_a2
+            .connect_peer_candidates(&fp_b, &relay.b_addrs)
+            .unwrap();
+        node_b2
+            .connect_peer_candidates(&fp_a, &relay.a_addrs)
+            .unwrap();
+
+        wait_for_event(
+            &rx_a2,
+            Duration::from_secs(2),
+            |e| matches!(e, NetEvent::PeerConnected { peer, .. } if *peer == fp_b),
+        );
+        wait_for_event(
+            &rx_b2,
+            Duration::from_secs(2),
+            |e| matches!(e, NetEvent::PeerConnected { peer, .. } if *peer == fp_a),
+        );
+
+        // Stay completely idle across 10x liveness_timeout (3.5s at 50ms steps):
+        // both sides must keep exchanging keepalive Ping/Pong without flapping.
+        for step in 0..70 {
+            clock_a.advance(Duration::from_millis(50));
+            clock_b.advance(Duration::from_millis(50));
+            node_a2.wake_timer();
+            node_b2.wake_timer();
+            thread::sleep(Duration::from_millis(12));
+
+            while let Ok(ev) = rx_a2.try_recv() {
+                assert!(
+                    !matches!(
+                        ev,
+                        NetEvent::PeerLivenessLost { .. } | NetEvent::PeerDisconnected { .. }
+                    ),
+                    "node_a2 flapped at idle step {step}: {ev:?}"
+                );
+            }
+            while let Ok(ev) = rx_b2.try_recv() {
+                assert!(
+                    !matches!(
+                        ev,
+                        NetEvent::PeerLivenessLost { .. } | NetEvent::PeerDisconnected { .. }
+                    ),
+                    "node_b2 flapped at idle step {step}: {ev:?}"
+                );
+            }
+        }
+
+        // Input must still flow in both directions after the long idle period.
+        let mut scratch = SendScratch::new();
+        node_a2
+            .send_input(&fp_b, Event::PointerMotion { dx: 11, dy: -5 }, &mut scratch)
+            .unwrap();
+        wait_for_event(&rx_b2, Duration::from_secs(2), |e| {
+            matches!(
+                e,
+                NetEvent::InputReceived {
+                    event: Event::PointerMotion { dx: 11, dy: -5 },
+                    ..
+                }
+            )
+        });
+
+        node_b2
+            .send_input(&fp_a, Event::PointerMotion { dx: -3, dy: 9 }, &mut scratch)
+            .unwrap();
+        wait_for_event(&rx_a2, Duration::from_secs(2), |e| {
+            matches!(
+                e,
+                NetEvent::InputReceived {
+                    event: Event::PointerMotion { dx: -3, dy: 9 },
+                    ..
+                }
+            )
+        });
+
+        assert_eq!(node_a2.unknown_session_drops(), 0);
+        assert_eq!(node_b2.unknown_session_drops(), 0);
+
+        relay.stop();
+        node_a2.shutdown();
+        node_b2.shutdown();
+    }
+
+    #[test]
+    fn multi_candidate_probing_stops_other_candidates_upon_completion() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = TempDir::new("stop-probes");
+        let path_a = dir.0.join("a.ctmt");
+        let path_b = dir.0.join("b.ctmt");
+
+        let (mut node_a, rx_a) = NetNode::bind(
+            fast_config("node-a"),
+            TrustStore::load_or_create(path_a.clone(), "node-a").unwrap(),
+        )
+        .unwrap();
+        let (mut node_b, rx_b) = NetNode::bind(
+            fast_config("node-b"),
+            TrustStore::load_or_create(path_b, "node-b").unwrap(),
+        )
+        .unwrap();
+        let addr_b = node_b.local_addr();
+        pair_two_nodes(&node_a, &rx_a, &node_b, &rx_b, addr_b);
+        let fp_b = node_b.local_fingerprint();
+        node_a.shutdown();
+        while rx_b.try_recv().is_ok() {}
+
+        let clock_a = Arc::new(ManualClock::new());
+        let (mut node_a2, rx_a2) = NetNode::bind_with_clock(
+            fast_config("node-a"),
+            TrustStore::load(path_a).unwrap(),
+            clock_a.clone(),
+        )
+        .unwrap();
+
+        // Blackhole socket acting as a dead second candidate so we can count M1 probes sent to it.
+        let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sink.set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let sink_count = Arc::new(AtomicUsize::new(0));
+        let stop_c = Arc::clone(&stop);
+        let count_c = Arc::clone(&sink_count);
+        let sink_thread = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while !stop_c.load(Ordering::Acquire) {
+                if sink.recv_from(&mut buf).is_ok() {
+                    count_c.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        });
+
+        node_a2
+            .connect_peer_candidates(&fp_b, &[sink_addr, addr_b])
+            .unwrap();
+        wait_for_event(
+            &rx_a2,
+            Duration::from_secs(2),
+            |e| matches!(e, NetEvent::PeerConnected { peer, addr } if *peer == fp_b && *addr == addr_b),
+        );
+        wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::PeerConnected { .. })
+        });
+
+        thread::sleep(Duration::from_millis(30));
+        let count_after_connect = sink_count.load(Ordering::Acquire);
+        assert_eq!(count_after_connect, 1, "expected initial M1 to sink_addr");
+
+        // Advance past several handshake_retransmit_interval ticks: no more probes may go to sink_addr.
+        for _ in 0..5 {
+            clock_a.advance(Duration::from_millis(30));
+            node_a2.wake_timer();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            sink_count.load(Ordering::Acquire),
+            count_after_connect,
+            "probing continued to dead candidate after handshake completed"
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = sink_thread.join();
+        node_a2.shutdown();
+        node_b.shutdown();
+    }
+
+    #[test]
+    fn simultaneous_kk_initiation_with_one_sided_dead_candidate_converges() {
+        let dir = TempDir::new("simul-dead-cand");
+        let path_a = dir.0.join("a.ctmt");
+        let path_b = dir.0.join("b.ctmt");
+
+        let (mut node_a, rx_a) = NetNode::bind(
+            fast_config("node-a"),
+            TrustStore::load_or_create(path_a.clone(), "node-a").unwrap(),
+        )
+        .unwrap();
+        let (mut node_b, rx_b) = NetNode::bind(
+            fast_config("node-b"),
+            TrustStore::load_or_create(path_b.clone(), "node-b").unwrap(),
+        )
+        .unwrap();
+        let b_addr = node_b.local_addr();
+        pair_two_nodes(&node_a, &rx_a, &node_b, &rx_b, b_addr);
+        let fp_a = node_a.local_fingerprint();
+        let fp_b = node_b.local_fingerprint();
+        node_a.shutdown();
+        node_b.shutdown();
+
+        let (mut node_a2, rx_a2) =
+            NetNode::bind(fast_config("node-a"), TrustStore::load(path_a).unwrap()).unwrap();
+        let (mut node_b2, rx_b2) =
+            NetNode::bind(fast_config("node-b"), TrustStore::load(path_b).unwrap()).unwrap();
+
+        let dead_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_sock.local_addr().unwrap();
+        drop(dead_sock);
+
+        // Regardless of which fingerprint is smaller, one side has only a dead candidate
+        // while the other initiates to its live address -> both must converge cleanly.
+        let addr_a2 = node_a2.local_addr();
+        node_a2
+            .connect_peer_candidates(&fp_b, &[dead_addr])
+            .unwrap();
+        node_b2.connect_peer_candidates(&fp_a, &[addr_a2]).unwrap();
+
+        wait_for_event(
+            &rx_a2,
+            Duration::from_secs(2),
+            |e| matches!(e, NetEvent::PeerConnected { peer, .. } if *peer == fp_b),
+        );
+        wait_for_event(
+            &rx_b2,
+            Duration::from_secs(2),
+            |e| matches!(e, NetEvent::PeerConnected { peer, .. } if *peer == fp_a),
+        );
+
+        let mut scratch = SendScratch::new();
+        node_a2
+            .send_input(&fp_b, Event::PointerMotion { dx: 4, dy: -2 }, &mut scratch)
+            .unwrap();
+        wait_for_event(&rx_b2, Duration::from_secs(2), |e| {
+            matches!(
+                e,
+                NetEvent::InputReceived {
+                    event: Event::PointerMotion { dx: 4, dy: -2 },
+                    ..
+                }
+            )
+        });
+
+        node_a2.shutdown();
+        node_b2.shutdown();
+    }
+
+    #[test]
+    fn late_m1_and_late_m2_after_completion_do_not_disrupt_active_session() {
+        let dir = TempDir::new("late-hs-pkts");
+        let path_a = dir.0.join("a.ctmt");
+        let path_b = dir.0.join("b.ctmt");
+
+        let (mut node_a, rx_a) = NetNode::bind(
+            fast_config("node-a"),
+            TrustStore::load_or_create(path_a.clone(), "node-a").unwrap(),
+        )
+        .unwrap();
+        let (mut node_b, rx_b) = NetNode::bind(
+            fast_config("node-b"),
+            TrustStore::load_or_create(path_b.clone(), "node-b").unwrap(),
+        )
+        .unwrap();
+        let b_addr = node_b.local_addr();
+        pair_two_nodes(&node_a, &rx_a, &node_b, &rx_b, b_addr);
+        let fp_a = node_a.local_fingerprint();
+        let fp_b = node_b.local_fingerprint();
+        node_a.shutdown();
+        node_b.shutdown();
+
+        let clock_a = Arc::new(ManualClock::new());
+        let clock_b = Arc::new(ManualClock::new());
+        let (mut node_a2, rx_a2) = NetNode::bind_with_clock(
+            fast_config("node-a"),
+            TrustStore::load(path_a).unwrap(),
+            clock_a.clone(),
+        )
+        .unwrap();
+        let (mut node_b2, rx_b2) = NetNode::bind_with_clock(
+            fast_config("node-b"),
+            TrustStore::load(path_b).unwrap(),
+            clock_b.clone(),
+        )
+        .unwrap();
+
+        let addr_a2 = node_a2.local_addr();
+        let addr_b2 = node_b2.local_addr();
+
+        // Capture a real KK M1 (from A) and KK M2 (from B) on a proxy, then replay
+        // them late after a fresh active session is already established.
+        let proxy = UdpSocket::bind("127.0.0.1:0").unwrap();
+        proxy
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        let captured_m1: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let captured_m2: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let cap_m1 = Arc::clone(&captured_m1);
+        let cap_m2 = Arc::clone(&captured_m2);
+        let stop_c = Arc::clone(&stop);
+        let proxy_thread = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while !stop_c.load(Ordering::Acquire) {
+                if let Ok((n, src)) = proxy.recv_from(&mut buf) {
+                    let pkt = &buf[..n];
+                    if let Ok(DecodedDatagram::Handshake(body)) = parse_datagram(pkt)
+                        && let Ok(hs) = decode_handshake(body)
+                        && hs.pattern == HandshakePattern::Kk as i32
+                    {
+                        if hs.step == 1 {
+                            let mut guard = cap_m1.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(pkt.to_vec());
+                            }
+                        } else if hs.step == 2 {
+                            let mut guard = cap_m2.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(pkt.to_vec());
+                            }
+                        }
+                    }
+                    let dst = if src == addr_a2 { addr_b2 } else { addr_a2 };
+                    let _ = proxy.send_to(pkt, dst);
+                }
+            }
+        });
+
+        node_a2.connect_peer(&fp_b, proxy_addr).unwrap();
+        wait_for_event(
+            &rx_a2,
+            Duration::from_secs(2),
+            |e| matches!(e, NetEvent::PeerConnected { peer, .. } if *peer == fp_b),
+        );
+        wait_for_event(
+            &rx_b2,
+            Duration::from_secs(2),
+            |e| matches!(e, NetEvent::PeerConnected { peer, .. } if *peer == fp_a),
+        );
+
+        let m1_bytes = captured_m1.lock().unwrap().clone().expect("captured M1");
+        let m2_bytes = captured_m2.lock().unwrap().clone().expect("captured M2");
+
+        // Craft a genuine, uncached late M1 from B's static key with a fresh
+        // sender_session_id (as produced by simultaneous initiation arriving
+        // late over a slower interface after S1 already completed).
+        let stale_m1_from_b = {
+            let params: snow::params::NoiseParams = NOISE_KK_PATTERN.parse().unwrap();
+            let mut hs = snow::Builder::new(params)
+                .local_private_key(&node_b2.inner.local_private_key)
+                .unwrap()
+                .remote_public_key(&node_a2.local_public_key())
+                .unwrap()
+                .prologue(NOISE_PROLOGUE)
+                .unwrap()
+                .build_initiator()
+                .unwrap();
+            let mut nbuf = [0u8; 256];
+            let n = hs.write_message(&[], &mut nbuf).unwrap();
+            let pkt = HandshakePacket {
+                protocol_version: PROTOCOL_VERSION,
+                pattern: HandshakePattern::Kk as i32,
+                step: 1,
+                sender_session_id: 0xDEAD_1234,
+                target_session_id: 0,
+                sender_static_key: node_b2.local_public_key().to_vec(),
+                noise_payload: nbuf[..n].to_vec(),
+            };
+            let mut pbuf = Vec::new();
+            encode_handshake_into(&pkt, &mut pbuf).unwrap();
+            let mut wbuf = Vec::new();
+            encode_unencrypted_frame_into(PacketKind::Handshake, &pbuf, &mut wbuf).unwrap();
+            wbuf
+        };
+
+        // Inject the late M2 to A, the cached M1 to B, and the uncached stale
+        // M1 to A (sent from B's address so any M2 reply goes back to B, where
+        // B must drop it cleanly).
+        let inject_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        inject_sock.send_to(&m2_bytes, addr_a2).unwrap();
+        inject_sock.send_to(&m1_bytes, addr_b2).unwrap();
+        node_b2.inner.send_bytes(&stale_m1_from_b, addr_a2);
+
+        // Advance idle clock across 5x liveness_timeout; neither late packet may
+        // replace/clear the active session or cause liveness loss.
+        for _ in 0..40 {
+            clock_a.advance(Duration::from_millis(50));
+            clock_b.advance(Duration::from_millis(50));
+            node_a2.wake_timer();
+            node_b2.wake_timer();
+            thread::sleep(Duration::from_millis(8));
+            while let Ok(ev) = rx_a2.try_recv() {
+                assert!(
+                    !matches!(
+                        ev,
+                        NetEvent::PeerLivenessLost { .. } | NetEvent::PeerDisconnected { .. }
+                    ),
+                    "node_a2 disrupted by late M2: {ev:?}"
+                );
+            }
+            while let Ok(ev) = rx_b2.try_recv() {
+                assert!(
+                    !matches!(
+                        ev,
+                        NetEvent::PeerLivenessLost { .. } | NetEvent::PeerDisconnected { .. }
+                    ),
+                    "node_b2 disrupted by late M1: {ev:?}"
+                );
+            }
+        }
+
+        assert!(node_a2.is_peer_connected(&fp_b));
+        assert!(node_b2.is_peer_connected(&fp_a));
+        let mut scratch = SendScratch::new();
+        node_a2
+            .send_input(&fp_b, Event::PointerMotion { dx: 7, dy: 3 }, &mut scratch)
+            .unwrap();
+        wait_for_event(&rx_b2, Duration::from_secs(2), |e| {
+            matches!(
+                e,
+                NetEvent::InputReceived {
+                    event: Event::PointerMotion { dx: 7, dy: 3 },
+                    ..
+                }
+            )
+        });
+
+        stop.store(true, Ordering::Release);
+        let _ = proxy_thread.join();
+        node_a2.shutdown();
+        node_b2.shutdown();
+    }
+
+    #[test]
+    fn old_session_disconnect_does_not_clear_new_session() {
+        let dir = TempDir::new("old-disc");
+        let path_a = dir.0.join("a.ctmt");
+        let path_b = dir.0.join("b.ctmt");
+
+        let (mut node_a, rx_a) = NetNode::bind(
+            fast_config("node-a"),
+            TrustStore::load_or_create(path_a, "node-a").unwrap(),
+        )
+        .unwrap();
+        let (mut node_b, rx_b) = NetNode::bind(
+            fast_config("node-b"),
+            TrustStore::load_or_create(path_b, "node-b").unwrap(),
+        )
+        .unwrap();
+
+        let addr_a = node_a.local_addr();
+        let addr_b = node_b.local_addr();
+
+        // Proxy that can hold back Control packets from A->B so we can delay
+        // S1's Disconnect(Shutdown) until after S2 is already established.
+        let proxy = UdpSocket::bind("127.0.0.1:0").unwrap();
+        proxy
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        let hold_ab_control = Arc::new(AtomicBool::new(false));
+        let held_ab_controls: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let hold_c = Arc::clone(&hold_ab_control);
+        let held_c = Arc::clone(&held_ab_controls);
+        let stop_c = Arc::clone(&stop);
+        let proxy_tx = proxy.try_clone().unwrap();
+        let proxy_thread = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while !stop_c.load(Ordering::Acquire) {
+                if let Ok((n, src)) = proxy.recv_from(&mut buf) {
+                    let pkt = &buf[..n];
+                    if src == addr_a
+                        && hold_c.load(Ordering::Acquire)
+                        && matches!(
+                            parse_datagram(pkt),
+                            Ok(DecodedDatagram::Transport(hdr)) if hdr.kind == PacketKind::Control
+                        )
+                    {
+                        held_c.lock().unwrap().push(pkt.to_vec());
+                        continue;
+                    }
+                    let dst = if src == addr_a { addr_b } else { addr_a };
+                    let _ = proxy.send_to(pkt, dst);
+                }
+            }
+        });
+
+        pair_two_nodes(&node_a, &rx_a, &node_b, &rx_b, proxy_addr);
+        let fp_a = node_a.local_fingerprint();
+        let fp_b = node_b.local_fingerprint();
+        while rx_a.try_recv().is_ok() {}
+        while rx_b.try_recv().is_ok() {}
+
+        // Hold S1's Disconnect(Shutdown) while A suspends and immediately opens S2.
+        hold_ab_control.store(true, Ordering::Release);
+        let torn = node_a.suspend_disconnect_all();
+        assert_eq!(torn, vec![fp_b]);
+        let held_deadline = Instant::now() + Duration::from_secs(1);
+        while held_ab_controls.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < held_deadline,
+                "timed out waiting for proxy to capture Disconnect(Shutdown)"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        hold_ab_control.store(false, Ordering::Release);
+        node_a.connect_peer(&fp_b, proxy_addr).unwrap();
+        wait_for_event(
+            &rx_a,
+            Duration::from_secs(2),
+            |e| matches!(e, NetEvent::PeerConnected { peer, .. } if *peer == fp_b),
+        );
+        wait_for_event(
+            &rx_b,
+            Duration::from_secs(2),
+            |e| matches!(e, NetEvent::PeerConnected { peer, .. } if *peer == fp_a),
+        );
+
+        // Now deliver the delayed Disconnect(Shutdown) from S1 to B.
+        let delayed = held_ab_controls.lock().unwrap().clone();
+        for pkt in delayed {
+            let _ = proxy_tx.send_to(&pkt, addr_b);
+        }
+        thread::sleep(Duration::from_millis(50));
+
+        while let Ok(ev) = rx_b.try_recv() {
+            assert!(
+                !matches!(ev, NetEvent::PeerDisconnected { .. }),
+                "old-session Disconnect tore down S2: {ev:?}"
+            );
+        }
+        assert!(node_b.is_peer_connected(&fp_a));
+        assert!(node_b.unknown_session_drops() >= 1);
+
+        let mut scratch = SendScratch::new();
+        node_a
+            .send_input(&fp_b, Event::PointerMotion { dx: 15, dy: -8 }, &mut scratch)
+            .unwrap();
+        wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+            matches!(
+                e,
+                NetEvent::InputReceived {
+                    event: Event::PointerMotion { dx: 15, dy: -8 },
+                    ..
+                }
+            )
+        });
+
+        stop.store(true, Ordering::Release);
+        let _ = proxy_thread.join();
+        node_a.shutdown();
+        node_b.shutdown();
+    }
+
+    #[test]
+    fn unknown_session_transport_packets_are_counted_and_rate_limited() {
+        let dir = TempDir::new("unknown-sid-log");
+        let trust = TrustStore::load_or_create(dir.0.join("a.ctmt"), "node-a").unwrap();
+        let clock = Arc::new(ManualClock::new());
+        let (mut node, rx) =
+            NetNode::bind_with_clock(fast_config("node-a"), trust, clock.clone()).unwrap();
+
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut pkt = vec![0u8; crate::wire::TRANSPORT_HEADER_LEN + crate::wire::NOISE_TAG_LEN];
+        pkt[0] = crate::wire::WIRE_VERSION;
+        pkt[1] = PacketKind::Input as u8;
+        pkt[2..6].copy_from_slice(&0xDEAD_BEEFu32.to_be_bytes());
+        pkt[6..14].copy_from_slice(&1u64.to_be_bytes());
+
+        // First burst: should emit one summary event immediately on the first window.
+        for _ in 0..5 {
+            sender.send_to(&pkt, node.local_addr()).unwrap();
+        }
+        let first_ev = wait_for_event(&rx, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::UnknownSessionPacketsDropped { .. })
+        });
+        let first_count = match first_ev {
+            NetEvent::UnknownSessionPacketsDropped {
+                count,
+                last_session_id,
+                ..
+            } => {
+                assert_eq!(last_session_id, 0xDEAD_BEEF);
+                count
+            }
+            _ => unreachable!(),
+        };
+
+        // Wait briefly for all 5 packets to be counted, then send 4 more within the
+        // rate-limit window: no second event may fire before TRANSIENT_ERROR_REPORT_INTERVAL.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while node.unknown_session_drops() < 5 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(node.unknown_session_drops(), 5);
+
+        pkt[2..6].copy_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+        for _ in 0..4 {
+            sender.send_to(&pkt, node.local_addr()).unwrap();
+        }
+        let deadline2 = Instant::now() + Duration::from_secs(1);
+        while node.unknown_session_drops() < 9 && Instant::now() < deadline2 {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(node.unknown_session_drops(), 9);
+
+        clock.advance(Duration::from_millis(200));
+        node.wake_timer();
+        thread::sleep(Duration::from_millis(30));
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                !matches!(ev, NetEvent::UnknownSessionPacketsDropped { .. }),
+                "second window burst must stay rate-limited before 5s: {ev:?}"
+            );
+        }
+
+        // Advance past TRANSIENT_ERROR_REPORT_INTERVAL (5s) -> emits remaining drops up to 9 total.
+        clock.advance(TRANSIENT_ERROR_REPORT_INTERVAL);
+        node.wake_timer();
+        let second_ev = wait_for_event(&rx, Duration::from_secs(2), |e| {
+            matches!(e, NetEvent::UnknownSessionPacketsDropped { .. })
+        });
+        match second_ev {
+            NetEvent::UnknownSessionPacketsDropped {
+                count,
+                last_session_id,
+                ..
+            } => {
+                assert_eq!(first_count + count, 9);
+                assert_eq!(last_session_id, 0xCAFE_BABE);
+            }
+            _ => unreachable!(),
+        }
+
+        node.shutdown();
     }
 }

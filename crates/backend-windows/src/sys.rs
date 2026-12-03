@@ -105,7 +105,7 @@ use crate::geometry::MonitorRect;
 use crate::scancode::{WinMouseButton, xbutton_to_evdev};
 use crate::state::{
     ForegroundIntegrityVerdict, HookReinstallTracker, InputDesktopState, IntegrityReadError,
-    ProcessPrivilege, evaluate_foreground_integrity,
+    ProcessPrivilege, classify_desktop_query, evaluate_foreground_integrity,
 };
 
 const HC_ACTION_I32: i32 = 0;
@@ -255,6 +255,9 @@ pub trait CaptureEventSink: Send + Sync {
     fn take_reinstall_tracker_reset(&self) -> bool;
     /// Records a fatal hook-reinstall failure once retries are exhausted.
     fn set_fatal_reinstall_error(&self, attempts: u32, err: std::io::Error);
+    /// Emits a non-fatal diagnostic warning (for example when an optional
+    /// notification hook degrades).
+    fn warn(&self, msg: &str);
 }
 
 thread_local! {
@@ -263,6 +266,8 @@ thread_local! {
     static CUR_KBD_HOOK: Cell<HHOOK> = const { Cell::new(null_mut()) };
     static CUR_MOUSE_HOOK: Cell<HHOOK> = const { Cell::new(null_mut()) };
     static WTS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+    static CAPTURE_SHUTDOWN_REQUESTED: Cell<bool> = const { Cell::new(false) };
+    static CAPTURE_UNEXPECTED_DESTROY: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Disables `SIO_UDP_CONNRESET` on a bound Windows UDP socket so ICMP Port
@@ -535,9 +540,17 @@ pub fn run_capture_message_loop(
     sink: Arc<dyn CaptureEventSink>,
     on_ready: impl FnOnce(Result<WindowHandle, WindowsError>),
 ) -> Result<(), WindowsError> {
+    CAPTURE_SHUTDOWN_REQUESTED.set(false);
+    CAPTURE_UNEXPECTED_DESTROY.set(false);
     enable_per_monitor_dpi();
 
-    let hinstance = current_hinstance()?;
+    let hinstance = match current_hinstance() {
+        Ok(h) => h,
+        Err(err) => {
+            on_ready(Err(err));
+            return Ok(());
+        }
+    };
     let tid = current_thread_id();
     let class_name_wide: Vec<u16> = format!("omniput_win_capture_{tid}\0")
         .encode_utf16()
@@ -637,6 +650,11 @@ pub fn run_capture_message_loop(
     // in `cleanup_thread_resources` before `DestroyWindow`.
     if unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) } != 0 {
         WTS_REGISTERED.set(true);
+    } else {
+        let err = std::io::Error::last_os_error();
+        sink.warn(&format!(
+            "omniput-backend-windows: warning: WTSRegisterSessionNotification failed ({err}); session lock/unlock notifications degraded"
+        ));
     }
 
     on_ready(Ok(WindowHandle(hwnd as usize)));
@@ -655,10 +673,27 @@ pub fn run_capture_message_loop(
         // SAFETY: `msg` is a valid stack `MSG`; `0, 0` receives all thread/window messages.
         let ret = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
         if ret == 0 {
-            break Ok(());
+            if CAPTURE_SHUTDOWN_REQUESTED.get() {
+                break Ok(());
+            }
+            let reason = if CAPTURE_UNEXPECTED_DESTROY.get() {
+                format!(
+                    "capture window destroyed unexpectedly without WM_APP_QUIT (WM_QUIT wParam={})",
+                    msg.wParam
+                )
+            } else {
+                format!(
+                    "unexpected WM_QUIT received without shutdown request (wParam={})",
+                    msg.wParam
+                )
+            };
+            break Err(WindowsError::UnexpectedMessageLoopExit { reason });
         }
         if ret == -1 {
-            break Err(win32_err("GetMessageW"));
+            break Err(WindowsError::MessageLoopFailed {
+                api: "GetMessageW",
+                source: std::io::Error::last_os_error(),
+            });
         }
         // SAFETY: `msg` was just populated by `GetMessageW`.
         unsafe {
@@ -689,33 +724,37 @@ pub fn run_capture_message_loop(
                     sink.on_hooks_reinstalled();
                 }
                 Err(err) => {
-                    let io_err = match err {
-                        WindowsError::Win32 { source, .. } => source,
-                        other => std::io::Error::other(other.to_string()),
-                    };
+                    let detail = err.to_string();
                     match reinstall_tracker.on_failure() {
                         Some(delay_ms) => {
                             // SAFETY: Schedules bounded backoff retry timer on our owned capture window.
                             let timer_ok =
                                 unsafe { SetTimer(hwnd, REINSTALL_TIMER_ID, delay_ms, None) };
                             if timer_ok == 0 {
+                                let timer_err = std::io::Error::last_os_error();
                                 let attempts = reinstall_tracker.attempts();
-                                let copy_err =
-                                    std::io::Error::new(io_err.kind(), io_err.to_string());
-                                sink.set_fatal_reinstall_error(attempts, copy_err);
+                                let combined = format!(
+                                    "SetTimer(REINSTALL_TIMER_ID, {delay_ms}ms) failed ({timer_err}) after {detail}"
+                                );
+                                sink.set_fatal_reinstall_error(
+                                    attempts,
+                                    std::io::Error::other(combined.clone()),
+                                );
                                 break Err(WindowsError::HookReinstallFailed {
                                     attempts,
-                                    source: io_err,
+                                    source: std::io::Error::other(combined),
                                 });
                             }
                         }
                         None => {
                             let attempts = reinstall_tracker.attempts();
-                            let copy_err = std::io::Error::new(io_err.kind(), io_err.to_string());
-                            sink.set_fatal_reinstall_error(attempts, copy_err);
+                            sink.set_fatal_reinstall_error(
+                                attempts,
+                                std::io::Error::other(detail.clone()),
+                            );
                             break Err(WindowsError::HookReinstallFailed {
                                 attempts,
-                                source: io_err,
+                                source: std::io::Error::other(detail),
                             });
                         }
                     }
@@ -1145,7 +1184,8 @@ unsafe extern "system" fn capture_wnd_proc(
             });
             return 0;
         }
-        WM_APP_QUIT | WM_CLOSE => {
+        WM_APP_QUIT => {
+            CAPTURE_SHUTDOWN_REQUESTED.set(true);
             release_confinement(hwnd, None);
             CUR_HWND.set(null_mut());
             // SAFETY: Destroying our owned window triggers `WM_DESTROY` and exits the loop.
@@ -1154,10 +1194,36 @@ unsafe extern "system" fn capture_wnd_proc(
             }
             return 0;
         }
+        WM_CLOSE => {
+            if CAPTURE_SHUTDOWN_REQUESTED.get() {
+                release_confinement(hwnd, None);
+                CUR_HWND.set(null_mut());
+                // SAFETY: Shutdown was requested; destroy our owned window cleanly.
+                unsafe {
+                    DestroyWindow(hwnd);
+                }
+            } else {
+                SINK.with_borrow(|slot| {
+                    if let Some(sink) = slot.as_ref() {
+                        sink.warn(
+                            "omniput-backend-windows: warning: ignoring unexpected WM_CLOSE on capture window",
+                        );
+                    }
+                });
+            }
+            return 0;
+        }
         WM_DESTROY => {
+            if !CAPTURE_SHUTDOWN_REQUESTED.get() {
+                CAPTURE_UNEXPECTED_DESTROY.set(true);
+            }
             // SAFETY: Ends the capture thread's message loop cleanly.
             unsafe {
-                PostQuitMessage(0);
+                PostQuitMessage(if CAPTURE_SHUTDOWN_REQUESTED.get() {
+                    0
+                } else {
+                    1
+                });
             }
             return 0;
         }
@@ -1553,10 +1619,6 @@ unsafe extern "system" fn env_wnd_proc(
             return 0;
         }
         WM_CLOSE => {
-            // SAFETY: Destroys the reader's own hidden window on close.
-            unsafe {
-                DestroyWindow(hwnd);
-            }
             return 0;
         }
         WM_DESTROY => {
@@ -1600,6 +1662,9 @@ pub trait ForegroundEventSink: Send + Sync {
     fn on_desktop_state_changed(&self, state: InputDesktopState);
     /// Signals completion of an explicit `WM_APP_FG_CHECK` request.
     fn ack_foreground_check(&self);
+    /// Emits a non-fatal diagnostic warning (for example when an optional
+    /// notification hook or desktop query degrades).
+    fn warn(&self, msg: &str);
 }
 
 /// Safe `Copy + Send + Sync` handle for posting `WM_APP_FG_*` messages to
@@ -1623,9 +1688,11 @@ impl ForegroundThreadHandle {
     }
 }
 
+type FgContext = (Arc<dyn ForegroundEventSink>, Option<ProcessPrivilege>);
+
 thread_local! {
-    static FG_CTX: RefCell<Option<(Arc<dyn ForegroundEventSink>, ProcessPrivilege)>> =
-        const { RefCell::new(None) };
+    static FG_CTX: RefCell<Option<FgContext>> = const { RefCell::new(None) };
+    static LAST_DESKTOP_QUERY_FAILED: Cell<bool> = const { Cell::new(false) };
 }
 
 struct OwnedDesktop(HDESK);
@@ -1642,18 +1709,21 @@ impl Drop for OwnedDesktop {
     }
 }
 
-/// Queries the active input desktop off the hot path via `OpenInputDesktop` and
-/// `GetUserObjectInformationW(UOI_NAME)` so secure desktops (`Winlogon`, UAC)
-/// and locked sessions are never mistaken for an allowed user desktop.
-pub fn query_input_desktop_state(session_locked: bool) -> InputDesktopState {
+fn query_input_desktop_state_checked(
+    session_locked: bool,
+) -> (InputDesktopState, Option<(&'static str, std::io::Error)>) {
     if session_locked {
-        return InputDesktopState::SessionLocked;
+        return (InputDesktopState::SessionLocked, None);
     }
     // SAFETY: Queries read-only metadata on the current input desktop; returned handle
     // is closed immediately by `OwnedDesktop`.
     let hdesk = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
     if hdesk.is_null() {
-        return InputDesktopState::SecureDesktop;
+        let err = std::io::Error::last_os_error();
+        return (
+            classify_desktop_query(false, false, None),
+            Some(("OpenInputDesktop", err)),
+        );
     }
     let _desk_guard = OwnedDesktop(hdesk);
 
@@ -1670,18 +1740,29 @@ pub fn query_input_desktop_state(session_locked: bool) -> InputDesktopState {
         )
     };
     if ok == 0 {
-        return InputDesktopState::SecureDesktop;
+        let err = std::io::Error::last_os_error();
+        return (
+            classify_desktop_query(false, true, None),
+            Some(("GetUserObjectInformationW(UOI_NAME)", err)),
+        );
     }
     let nul_pos = name_buf
         .iter()
         .position(|&c| c == 0)
         .unwrap_or(name_buf.len());
     let name = String::from_utf16_lossy(&name_buf[..nul_pos]);
-    if name.eq_ignore_ascii_case("Default") {
-        InputDesktopState::UserDesktop
-    } else {
-        InputDesktopState::SecureDesktop
-    }
+    (classify_desktop_query(false, true, Some(&name)), None)
+}
+
+/// Queries the active input desktop off the hot path via `OpenInputDesktop` and
+/// `GetUserObjectInformationW(UOI_NAME)`.
+///
+/// Secure desktops (`Winlogon`, UAC) and locked sessions are reported explicitly;
+/// if `OpenInputDesktop` or `GetUserObjectInformationW` fails, returns
+/// [`InputDesktopState::Unknown`] instead of misclassifying the normal desktop
+/// as secure or locked.
+pub fn query_input_desktop_state(session_locked: bool) -> InputDesktopState {
+    query_input_desktop_state_checked(session_locked).0
 }
 
 fn read_token_integrity_rid(token: HANDLE) -> Result<u32, IntegrityReadError> {
@@ -1824,13 +1905,43 @@ fn read_foreground_integrity() -> Result<u32, IntegrityReadError> {
     read_token_integrity_rid(tok)
 }
 
-fn check_foreground_and_notify(sink: &dyn ForegroundEventSink, daemon_priv: ProcessPrivilege) {
-    let desktop = query_input_desktop_state(sink.is_session_locked());
+fn query_desktop_and_warn(sink: &dyn ForegroundEventSink) -> InputDesktopState {
+    let (desktop, err_opt) = query_input_desktop_state_checked(sink.is_session_locked());
+    match err_opt {
+        Some((api, err)) => {
+            if !LAST_DESKTOP_QUERY_FAILED.replace(true) {
+                sink.warn(&format!(
+                    "omniput-backend-windows: warning: `{api}` failed ({err}); treating desktop state as unknown instead of secure"
+                ));
+            }
+        }
+        None => {
+            LAST_DESKTOP_QUERY_FAILED.set(false);
+        }
+    }
+    desktop
+}
+
+fn check_foreground_and_notify(
+    sink: &dyn ForegroundEventSink,
+    daemon_priv: Option<ProcessPrivilege>,
+) {
+    let desktop = query_desktop_and_warn(sink);
     sink.on_desktop_state_changed(desktop);
     if !sink.is_controlled() {
         return;
     }
-    match evaluate_foreground_integrity(daemon_priv, desktop, read_foreground_integrity()) {
+    if matches!(
+        desktop,
+        InputDesktopState::SecureDesktop | InputDesktopState::SessionLocked
+    ) {
+        sink.on_desktop_state_changed(desktop);
+        return;
+    }
+    let Some(priv_) = daemon_priv else {
+        return;
+    };
+    match evaluate_foreground_integrity(priv_, desktop, read_foreground_integrity()) {
         ForegroundIntegrityVerdict::BlockedHigherIntegrity { .. } => {
             sink.on_higher_integrity_foreground();
         }
@@ -1864,15 +1975,22 @@ unsafe extern "system" fn fg_win_event_proc(
 /// `EVENT_SYSTEM_FOREGROUND` and `EVENT_SYSTEM_DESKTOPSWITCH` WinEvent hooks,
 /// checking desktop availability and foreground token integrity whenever control
 /// is granted, focus changes, or the input desktop switches.
+///
+/// Failures in optional notifications (`SetWinEventHook`, process privilege
+/// query, or desktop query) log a warning and degrade gracefully instead of
+/// failing capture.
 pub fn run_foreground_monitor_loop(
     sink: Arc<dyn ForegroundEventSink>,
     on_ready: impl FnOnce(Result<ForegroundThreadHandle, WindowsError>),
 ) -> Result<(), WindowsError> {
+    LAST_DESKTOP_QUERY_FAILED.set(false);
     let daemon_priv = match read_current_process_privilege() {
-        Ok(p) => p,
+        Ok(p) => Some(p),
         Err(err) => {
-            on_ready(Err(err));
-            return Ok(());
+            sink.warn(&format!(
+                "omniput-backend-windows: warning: foreground privilege check disabled ({err}); continuing without UIPI pre-check"
+            ));
+            None
         }
     };
 
@@ -1897,25 +2015,28 @@ pub fn run_foreground_monitor_loop(
 
     // SAFETY: `WINEVENT_OUTOFCONTEXT` delivers `EVENT_SYSTEM_FOREGROUND` on this
     // dedicated thread's message loop with no DLL injection.
-    let fg_hook = unsafe {
-        SetWinEventHook(
-            EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_FOREGROUND,
-            null_mut(),
-            Some(fg_win_event_proc),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT,
-        )
+    let fg_hook = if daemon_priv.is_some() {
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                null_mut(),
+                Some(fg_win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        if hook.is_null() {
+            let err = std::io::Error::last_os_error();
+            sink.warn(&format!(
+                "omniput-backend-windows: warning: SetWinEventHook(EVENT_SYSTEM_FOREGROUND) failed ({err}); foreground focus monitoring degraded"
+            ));
+        }
+        hook
+    } else {
+        null_mut()
     };
-    if fg_hook.is_null() {
-        FG_CTX.with_borrow_mut(|slot| {
-            *slot = None;
-        });
-        let err = win32_err("SetWinEventHook(EVENT_SYSTEM_FOREGROUND)");
-        on_ready(Err(err));
-        return Ok(());
-    }
 
     // SAFETY: `WINEVENT_OUTOFCONTEXT` delivers `EVENT_SYSTEM_DESKTOPSWITCH` on
     // this dedicated thread's message loop with no DLL injection.
@@ -1931,20 +2052,14 @@ pub fn run_foreground_monitor_loop(
         )
     };
     if desktop_hook.is_null() {
-        // SAFETY: `fg_hook` was returned by `SetWinEventHook` on this thread.
-        unsafe {
-            UnhookWinEvent(fg_hook);
-        }
-        FG_CTX.with_borrow_mut(|slot| {
-            *slot = None;
-        });
-        let err = win32_err("SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH)");
-        on_ready(Err(err));
-        return Ok(());
+        let err = std::io::Error::last_os_error();
+        sink.warn(&format!(
+            "omniput-backend-windows: warning: SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH) failed ({err}); desktop-switch notifications degraded"
+        ));
     }
 
     // Perform an initial desktop state query at startup.
-    let initial_desktop = query_input_desktop_state(sink.is_session_locked());
+    let initial_desktop = query_desktop_and_warn(sink.as_ref());
     sink.on_desktop_state_changed(initial_desktop);
 
     let tid = current_thread_id();
@@ -1957,7 +2072,11 @@ pub fn run_foreground_monitor_loop(
             break Ok(());
         }
         if ret == -1 {
-            break Err(win32_err("GetMessageW(fg)"));
+            let err = std::io::Error::last_os_error();
+            sink.warn(&format!(
+                "omniput-backend-windows: warning: GetMessageW(fg) failed ({err}); foreground monitor thread exiting in degraded mode"
+            ));
+            break Ok(());
         }
         if msg.message == WM_APP_FG_QUIT {
             break Ok(());
@@ -1974,10 +2093,14 @@ pub fn run_foreground_monitor_loop(
         }
     };
 
-    // SAFETY: Both hooks were returned by `SetWinEventHook` on this same thread.
+    // SAFETY: Non-null hooks were returned by `SetWinEventHook` on this same thread.
     unsafe {
-        UnhookWinEvent(desktop_hook);
-        UnhookWinEvent(fg_hook);
+        if !desktop_hook.is_null() {
+            UnhookWinEvent(desktop_hook);
+        }
+        if !fg_hook.is_null() {
+            UnhookWinEvent(fg_hook);
+        }
     }
     FG_CTX.with_borrow_mut(|slot| {
         *slot = None;

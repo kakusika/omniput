@@ -142,6 +142,17 @@ impl RotatingFileLogger {
         guard.write_line(&line)
     }
 
+    pub(crate) fn flush(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(file) = guard.file.as_mut() {
+            let _ = file.flush();
+            let _ = file.sync_data();
+        }
+    }
+
     #[cfg(test)]
     fn active_log_path(&self) -> PathBuf {
         self.state
@@ -195,20 +206,37 @@ pub(crate) fn init_platform_logger() -> (DaemonLogger, Option<PathBuf>) {
                     DEFAULT_MAX_LOG_BYTES,
                     DEFAULT_MAX_ROTATED_FILES,
                 ));
-                let logger = DaemonLogger::new(move |msg| {
-                    let _ = file_logger.log_line(msg);
-                    if stderr_attached {
-                        let _ = writeln!(io::stderr(), "{msg}");
-                    }
-                });
+                let log_ref = std::sync::Arc::clone(&file_logger);
+                let flush_ref = file_logger;
+                let logger = DaemonLogger::with_flush(
+                    move |msg| {
+                        let _ = log_ref.log_line(msg);
+                        if stderr_attached {
+                            let _ = writeln!(io::stderr(), "{msg}");
+                        }
+                    },
+                    move || {
+                        flush_ref.flush();
+                        if stderr_attached {
+                            let _ = io::stderr().flush();
+                        }
+                    },
+                );
                 (logger, Some(dir))
             }
             None => {
-                let logger = DaemonLogger::new(move |msg| {
-                    if stderr_attached {
-                        let _ = writeln!(io::stderr(), "{msg}");
-                    }
-                });
+                let logger = DaemonLogger::with_flush(
+                    move |msg| {
+                        if stderr_attached {
+                            let _ = writeln!(io::stderr(), "{msg}");
+                        }
+                    },
+                    move || {
+                        if stderr_attached {
+                            let _ = io::stderr().flush();
+                        }
+                    },
+                );
                 (logger, None)
             }
         }
@@ -280,5 +308,18 @@ mod tests {
     #[test]
     fn timestamp_formats_unix_epoch_cleanly() {
         assert_eq!(format_utc_timestamp(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn rotating_logger_flush_persists_logged_lines() {
+        let dir = temp_log_dir("flush");
+        let logger = RotatingFileLogger::new(dir.clone(), 1024, 1);
+        logger.flush();
+        logger.log_line("fatal test line").unwrap();
+        logger.flush();
+
+        let text = fs::read_to_string(logger.active_log_path()).unwrap();
+        assert!(text.contains("fatal test line"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

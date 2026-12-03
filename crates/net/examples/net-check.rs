@@ -316,6 +316,7 @@ fn run_responder(
             Ok(
                 NetEvent::PeerAddrChanged { .. }
                 | NetEvent::TransientSocketError { .. }
+                | NetEvent::UnknownSessionPacketsDropped { .. }
                 | NetEvent::PongReceived { .. }
                 | NetEvent::GroupStateSyncReceived { .. }
                 | NetEvent::FocusEnterReceived { .. }

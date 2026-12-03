@@ -192,6 +192,7 @@ fn run_daemon(
         let fatal_logger = logger.clone();
         cfg.on_fatal = Some(Arc::new(move |msg| {
             fatal_logger.log(&format!("omniput-daemon fatal worker failure: {msg}"));
+            fatal_logger.flush();
             waker.wake();
         }));
         cfg.on_shutdown = Some(Arc::new(move || {
@@ -228,12 +229,20 @@ fn run_daemon(
         let shut_logger = logger.clone();
         waiter.wait_with_shutdown(move || {
             shut_logger.log("omniput-daemon shutting down");
-            if let Some(mut d) = daemon_slot.lock().unwrap().take() {
+            shut_logger.flush();
+            if let Some(mut d) = daemon_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
                 d.shutdown();
                 if let Some(err) = d.fatal_error() {
-                    *err_slot.lock().unwrap() = Some(err);
+                    *err_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(err);
                 }
             }
+            shut_logger.flush();
         });
     }
     #[cfg(not(any(unix, target_os = "windows")))]
@@ -241,23 +250,65 @@ fn run_daemon(
         let (_tx, rx) = std::sync::mpsc::channel::<()>();
         let _ = rx.recv();
         logger.log("omniput-daemon shutting down");
-        if let Some(mut d) = shutdown_daemon.lock().unwrap().take() {
+        logger.flush();
+        if let Some(mut d) = shutdown_daemon
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
             d.shutdown();
             if let Some(err) = d.fatal_error() {
-                *fatal_err.lock().unwrap() = Some(err);
+                *fatal_err
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(err);
             }
         }
+        logger.flush();
     }
 
-    if let Some(err) = fatal_err.lock().unwrap().take() {
+    if let Some(err) = fatal_err
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
         return Err(err);
     }
     Ok(())
 }
 
+fn format_panic_info(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let current = std::thread::current();
+    let thread_name = current.name().unwrap_or("<unnamed>");
+    let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+        *s
+    } else if let Some(s) = info.payload().downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "<non-string panic payload>"
+    };
+    match info.location() {
+        Some(loc) => format!(
+            "omniput-daemon: panic in thread `{thread_name}` at {}:{}: {payload}",
+            loc.file(),
+            loc.line()
+        ),
+        None => format!("omniput-daemon: panic in thread `{thread_name}`: {payload}"),
+    }
+}
+
+fn install_panic_logger(logger: DaemonLogger) {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        logger.log(&format_panic_info(info));
+        logger.flush();
+        prev(info);
+    }));
+}
+
 fn main() -> ExitCode {
     std::hint::black_box(&OMNIPUT_BINARY_MARKER);
     let (logger, log_dir) = logging::init_platform_logger();
+    install_panic_logger(logger.clone());
 
     let cli = match DaemonCli::try_parse() {
         Ok(c) => c,
@@ -272,14 +323,19 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             logger.log(&format!("error: {err}"));
+            logger.flush();
             return ExitCode::FAILURE;
         }
     };
 
     match run_daemon(cli, logger.clone(), log_dir) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            logger.flush();
+            ExitCode::SUCCESS
+        }
         Err(msg) => {
             logger.log(&format!("error: {msg}"));
+            logger.flush();
             ExitCode::FAILURE
         }
     }

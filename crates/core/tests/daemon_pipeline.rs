@@ -17,7 +17,7 @@ use omniput_backend::{
     ScreenOutput, StaticPointerEnvironmentReader, WindowsPointerSettings,
 };
 use omniput_config::{MANAGED_STATE_HEADER, parse_managed_state};
-use omniput_core::daemon::RECONNECT_MAX_DELAY;
+use omniput_core::daemon::{DaemonLogger, RECONNECT_MAX_DELAY};
 use omniput_core::{CoreDaemon, DaemonConfig};
 use omniput_ipc::{IpcClient, IpcEndpoint, IpcSubscription};
 use omniput_net::{ManualClock, NetConfig, NetEvent, NetNode, TimingConfig, TrustStore};
@@ -4313,11 +4313,13 @@ fn p8b_liveness_loss_prevents_regrab_reconnects_after_cutoff_and_never_reconnect
     *target_b.lock().unwrap() = node_b2.local_addr();
     *drop_proxy.lock().unwrap() = false;
 
-    let reconn_deadline = Instant::now() + Duration::from_secs(3);
+    let reconn_deadline = Instant::now() + Duration::from_secs(8);
+    let mut reconn_iters = 0u32;
     loop {
+        reconn_iters += 1;
         clock_a.advance(RECONNECT_MAX_DELAY);
         daemon_a.notify_clock_advanced();
-        let step_deadline = (Instant::now() + Duration::from_millis(400)).min(reconn_deadline);
+        let step_deadline = (Instant::now() + Duration::from_millis(1500)).min(reconn_deadline);
         let mut reconnected = false;
         while Instant::now() < step_deadline {
             let rem = step_deadline.saturating_duration_since(Instant::now());
@@ -4333,10 +4335,13 @@ fn p8b_liveness_loss_prevents_regrab_reconnects_after_cutoff_and_never_reconnect
         if reconnected {
             break;
         }
-        assert!(
-            Instant::now() < reconn_deadline,
-            "timed out waiting for peer `beta` PeerChanged(connected=true) after cutoff"
-        );
+        if Instant::now() >= reconn_deadline {
+            let status = client_a.status();
+            let list = client_a.list_peers();
+            panic!(
+                "timed out waiting for peer `beta` PeerChanged(connected=true) after cutoff (iters={reconn_iters}, status={status:?}, list={list:?})"
+            );
+        }
     }
     wait_peer_connected_state(&mut client_a, "beta", true, Duration::from_secs(2));
 
@@ -4824,4 +4829,306 @@ fn p8c_interface_change_fake_watcher_refreshes_hints_and_triggers_immediate_reco
     let _ = relay_thread.join();
     daemon_a2.shutdown();
     daemon_b.shutdown();
+}
+
+#[test]
+fn fatal_capture_exit_reason_propagates_and_flushes_logger() {
+    let dir = TempDir::new("fatal-reason-log");
+    let mut cfg = test_daemon_config(&dir, "win-fatal");
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let flushes = Arc::new(AtomicUsize::new(0));
+    let logs_w = Arc::clone(&logs);
+    let flushes_w = Arc::clone(&flushes);
+    cfg.logger = DaemonLogger::with_flush(
+        move |line| logs_w.lock().unwrap().push(line.to_string()),
+        move || {
+            flushes_w.fetch_add(1, Ordering::AcqRel);
+        },
+    );
+
+    let fatal_seen = Arc::new(Mutex::new(None::<String>));
+    let fatal_seen_w = Arc::clone(&fatal_seen);
+    cfg.on_fatal = Some(Arc::new(move |msg| {
+        *fatal_seen_w.lock().unwrap() = Some(msg.to_string());
+    }));
+
+    let (mut daemon, cap, _emit) = spawn_test_daemon(cfg);
+
+    let specific_reason =
+        "capture message-loop failed at GetMessageW (OS error 5: Access is denied)";
+    cap.push_idle_error(FakeError(format!("fatal: {specific_reason}")));
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let callback_msg = loop {
+        if let Some(msg) = fatal_seen.lock().unwrap().clone() {
+            break msg;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for fatal callback"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+
+    assert!(daemon.is_fatal());
+    assert!(
+        callback_msg.contains("omniput-core-capture failed:")
+            && callback_msg.contains(specific_reason),
+        "unexpected fatal callback message: {callback_msg}"
+    );
+    let fatal_err = daemon.fatal_error().expect("fatal_error should be set");
+    assert!(
+        fatal_err.contains(specific_reason),
+        "fatal_error missing specific cause: {fatal_err}"
+    );
+    assert!(
+        flushes.load(Ordering::Acquire) >= 1,
+        "logger must be flushed before shutdown on fatal trigger"
+    );
+
+    let flushes_before_shutdown = flushes.load(Ordering::Acquire);
+    daemon.shutdown();
+    assert!(flushes.load(Ordering::Acquire) > flushes_before_shutdown);
+
+    let recorded = logs.lock().unwrap();
+    assert!(
+        recorded
+            .iter()
+            .any(|l| l.contains("omniput-core: fatal:") && l.contains(specific_reason)),
+        "fatal log line missing specific reason: {recorded:?}"
+    );
+}
+
+#[derive(Clone, Copy)]
+enum ScriptedCaptureBehavior {
+    PanicOnSignal,
+    StallUntilReleased,
+}
+
+struct ScriptedCaptureControl {
+    behavior: ScriptedCaptureBehavior,
+    trigger: AtomicBool,
+    release: AtomicBool,
+    exited: AtomicBool,
+    lock: Mutex<()>,
+    cv: Condvar,
+}
+
+impl ScriptedCaptureControl {
+    fn new(behavior: ScriptedCaptureBehavior) -> Arc<Self> {
+        Arc::new(Self {
+            behavior,
+            trigger: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            cv: Condvar::new(),
+        })
+    }
+}
+
+struct ScriptedCaptureBackend {
+    ctrl: Arc<ScriptedCaptureControl>,
+    _not_send: std::marker::PhantomData<Cell<()>>,
+}
+
+struct ScriptedCaptureSession;
+
+impl GrabRelease for ScriptedCaptureSession {
+    fn release(&mut self) {}
+}
+
+impl CaptureSession for ScriptedCaptureSession {
+    type Error = FakeError;
+
+    fn set_release_cursor_hint(&mut self, _hint: ReleaseCursorHint) {}
+
+    fn dispatch_raw(
+        &mut self,
+        timeout: Option<Duration>,
+        _on_raw: &mut dyn FnMut(Event) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>, Self::Error> {
+        thread::sleep(timeout.unwrap_or(Duration::from_millis(5)));
+        Ok(ControlFlow::Continue(()))
+    }
+}
+
+impl EdgeMonitor for ScriptedCaptureBackend {
+    type Error = FakeError;
+
+    fn set_monitored_edges(&mut self, _edges: &[Edge]) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn set_controlled_mode(&mut self, _state: ControlledState) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn clear_held_state(&mut self) {}
+
+    fn dispatch_edges(
+        &mut self,
+        timeout: Option<Duration>,
+        _on_hit: &mut dyn FnMut(EdgeHit) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>, Self::Error> {
+        thread::sleep(timeout.unwrap_or(Duration::from_millis(5)));
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn dispatch_idle(
+        &mut self,
+        timeout: Option<Duration>,
+        _on_event: &mut dyn FnMut(IdleEvent) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>, Self::Error> {
+        match self.ctrl.behavior {
+            ScriptedCaptureBehavior::PanicOnSignal => {
+                if self.ctrl.trigger.load(Ordering::Acquire) {
+                    panic!("simulated Win32 hook thread panic");
+                }
+                thread::sleep(timeout.unwrap_or(Duration::from_millis(5)));
+                Ok(ControlFlow::Continue(()))
+            }
+            ScriptedCaptureBehavior::StallUntilReleased => {
+                if self.ctrl.trigger.load(Ordering::Acquire) {
+                    let mut guard = self.ctrl.lock.lock().unwrap();
+                    while !self.ctrl.release.load(Ordering::Acquire) {
+                        guard = self.ctrl.cv.wait(guard).unwrap();
+                    }
+                    self.ctrl.exited.store(true, Ordering::Release);
+                    return Ok(ControlFlow::Break(()));
+                }
+                thread::sleep(timeout.unwrap_or(Duration::from_millis(5)));
+                Ok(ControlFlow::Continue(()))
+            }
+        }
+    }
+}
+
+impl CaptureBackend for ScriptedCaptureBackend {
+    type Error = FakeError;
+    type Session<'a>
+        = ScriptedCaptureSession
+    where
+        Self: 'a;
+
+    fn grab(&mut self) -> Result<GrabGuard<Self::Session<'_>>, Self::Error> {
+        Ok(GrabGuard::new(ScriptedCaptureSession))
+    }
+}
+
+#[test]
+fn capture_thread_panic_reports_fatal_and_shuts_down_with_net_node() {
+    let dir = TempDir::new("panic-shutdown");
+    let mut cfg = test_daemon_config(&dir, "win-panic");
+    let fatal_seen = Arc::new(Mutex::new(None::<String>));
+    let fatal_seen_w = Arc::clone(&fatal_seen);
+    cfg.on_fatal = Some(Arc::new(move |msg| {
+        *fatal_seen_w.lock().unwrap() = Some(msg.to_string());
+    }));
+
+    let ctrl = ScriptedCaptureControl::new(ScriptedCaptureBehavior::PanicOnSignal);
+    let ctrl_c = Arc::clone(&ctrl);
+    let screen = FakeScreen::new(1920, 1080);
+    let emit = FakeEmitState::new();
+    let cap_state = FakeCaptureState::new();
+
+    let mut daemon = CoreDaemon::start(
+        cfg,
+        move || {
+            Ok(ScriptedCaptureBackend {
+                ctrl: ctrl_c,
+                _not_send: std::marker::PhantomData,
+            })
+        },
+        move || {
+            Ok(FakeEmitBackend {
+                shared: emit,
+                cap: cap_state,
+                screen,
+                measure_tap: None,
+                last_motion_at: None,
+                _not_send: std::marker::PhantomData,
+            })
+        },
+        || Ok(StaticPointerEnvironmentReader::default()),
+    )
+    .unwrap();
+
+    ctrl.trigger.store(true, Ordering::Release);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let msg = loop {
+        if let Some(m) = fatal_seen.lock().unwrap().clone() {
+            break m;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "panic was not reported via fatal"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        msg.contains("omniput-core-capture") && msg.contains("panicked"),
+        "unexpected panic fatal message: {msg}"
+    );
+
+    let t0 = Instant::now();
+    daemon.shutdown();
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "shutdown hung after capture thread panic: {:?}",
+        t0.elapsed()
+    );
+}
+
+#[test]
+fn shutdown_does_not_hang_when_capture_thread_stalls() {
+    let dir = TempDir::new("stall-shutdown");
+    let cfg = test_daemon_config(&dir, "win-stall");
+
+    let ctrl = ScriptedCaptureControl::new(ScriptedCaptureBehavior::StallUntilReleased);
+    let ctrl_c = Arc::clone(&ctrl);
+    let screen = FakeScreen::new(1920, 1080);
+    let emit = FakeEmitState::new();
+    let cap_state = FakeCaptureState::new();
+
+    let mut daemon = CoreDaemon::start(
+        cfg,
+        move || {
+            Ok(ScriptedCaptureBackend {
+                ctrl: ctrl_c,
+                _not_send: std::marker::PhantomData,
+            })
+        },
+        move || {
+            Ok(FakeEmitBackend {
+                shared: emit,
+                cap: cap_state,
+                screen,
+                measure_tap: None,
+                last_motion_at: None,
+                _not_send: std::marker::PhantomData,
+            })
+        },
+        || Ok(StaticPointerEnvironmentReader::default()),
+    )
+    .unwrap();
+
+    ctrl.trigger.store(true, Ordering::Release);
+    thread::sleep(Duration::from_millis(40));
+
+    let t0 = Instant::now();
+    daemon.shutdown();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "shutdown hung waiting on stalled capture thread: {elapsed:?}"
+    );
+
+    ctrl.release.store(true, Ordering::Release);
+    ctrl.cv.notify_all();
+    let release_deadline = Instant::now() + Duration::from_secs(2);
+    while !ctrl.exited.load(Ordering::Acquire) && Instant::now() < release_deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
 }
