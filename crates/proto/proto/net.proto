@@ -221,6 +221,7 @@ enum FocusReturnReason {
   FOCUS_RETURN_REASON_HIGHER_INTEGRITY_FOREGROUND = 1;
   FOCUS_RETURN_REASON_EMIT_FAILED = 2;
   FOCUS_RETURN_REASON_LOCAL_TAKEOVER = 3;
+  FOCUS_RETURN_REASON_TARGET_LOCKED = 4;
 }
 
 // Sent by the controlled PC when it cannot inject input or a physical local

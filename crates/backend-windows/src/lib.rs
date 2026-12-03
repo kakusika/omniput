@@ -124,6 +124,9 @@ pub use emit::WindowsEmitBackend;
 pub use env::{WindowsEnvWaker, WindowsPointerEnvironmentReader};
 pub use error::WindowsError;
 #[cfg(target_os = "windows")]
-pub use sys::{interrupt_time, tick_count_ms, unbiased_interrupt_time};
+pub use sys::{
+    WindowsNetWatcher, WindowsNetWatcherWaker, disable_udp_connreset, interrupt_time,
+    query_input_desktop_state, tick_count_ms, unbiased_interrupt_time,
+};
 #[cfg(target_os = "windows")]
 pub use watcher::{WindowsConfigWatcher, WindowsConfigWatcherWaker};

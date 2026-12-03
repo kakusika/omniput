@@ -264,6 +264,7 @@ mod tests {
         .unwrap();
         let pkt = input::InputPacket {
             payload: Some(input::input_packet::Payload::Reliable(reliable)),
+            focus_seq: 0,
         };
         encode_packet_into(&pkt, &mut buf).unwrap();
         decode_packet_into(&buf, &mut decoded).unwrap();
@@ -286,6 +287,7 @@ mod tests {
         // Ack
         let ack_pkt = input::InputPacket {
             payload: Some(input::input_packet::Payload::Ack(input::Ack { seq: 42 })),
+            focus_seq: 0,
         };
         encode_packet_into(&ack_pkt, &mut buf).unwrap();
         assert_eq!(decode_packet(&buf).unwrap(), ack_pkt);
@@ -302,6 +304,7 @@ mod tests {
                     held_buttons: vec![u32::from(ButtonCode::LEFT.raw())],
                 },
             )),
+            focus_seq: 0,
         };
         encode_packet_into(&snap_pkt, &mut buf).unwrap();
         assert_eq!(decode_packet(&buf).unwrap(), snap_pkt);

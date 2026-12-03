@@ -184,7 +184,8 @@ impl EdgeMonitor for FakeCaptureBackend {
             | IdleEvent::LocalTakeover
             | IdleEvent::CannotInject(_)
             | IdleEvent::PowerSuspend
-            | IdleEvent::PowerResume => ControlFlow::Continue(()),
+            | IdleEvent::PowerResume
+            | IdleEvent::EndSession => ControlFlow::Continue(()),
         })
     }
 
@@ -324,7 +325,9 @@ fn test_daemon_config(dir: &TempDir, name: &str) -> DaemonConfig {
         grab_dispatch_step: Duration::from_millis(15),
         logger: Default::default(),
         clock: omniput_core::daemon::default_platform_clock(),
+        network_watcher: Default::default(),
         on_fatal: None,
+        on_shutdown: None,
     }
 }
 

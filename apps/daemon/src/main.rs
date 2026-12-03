@@ -188,16 +188,20 @@ fn run_daemon(
     #[cfg(any(unix, target_os = "windows"))]
     {
         let waker: sys::ShutdownWaker = waiter.waker();
+        let shut_waker = waker.clone();
         let fatal_logger = logger.clone();
         cfg.on_fatal = Some(Arc::new(move |msg| {
             fatal_logger.log(&format!("omniput-daemon fatal worker failure: {msg}"));
             waker.wake();
         }));
+        cfg.on_shutdown = Some(Arc::new(move || {
+            shut_waker.wake();
+        }));
     }
 
     let name = cfg.device_name.clone();
     let max_grab = cfg.max_grab;
-    let mut daemon = start_platform_daemon(cfg).map_err(|e| e.to_string())?;
+    let daemon = start_platform_daemon(cfg).map_err(|e| e.to_string())?;
 
     logger.log(&format!("omniput-daemon `{name}` started"));
     logger.log(&format!("  UDP listen : {}", daemon.local_addr()));
@@ -213,20 +217,39 @@ fn run_daemon(
         ));
     }
 
-    // Block with zero CPU until terminated, signaled, or woken by a fatal worker error.
+    let fatal_err = Arc::new(std::sync::Mutex::new(None));
+    let shutdown_daemon = Arc::new(std::sync::Mutex::new(Some(daemon)));
+
+    // Block with zero CPU until terminated, signaled, WM_ENDSESSION, or woken by a fatal worker error.
     #[cfg(any(unix, target_os = "windows"))]
     {
-        waiter.wait();
+        let daemon_slot = Arc::clone(&shutdown_daemon);
+        let err_slot = Arc::clone(&fatal_err);
+        let shut_logger = logger.clone();
+        waiter.wait_with_shutdown(move || {
+            shut_logger.log("omniput-daemon shutting down");
+            if let Some(mut d) = daemon_slot.lock().unwrap().take() {
+                d.shutdown();
+                if let Some(err) = d.fatal_error() {
+                    *err_slot.lock().unwrap() = Some(err);
+                }
+            }
+        });
     }
     #[cfg(not(any(unix, target_os = "windows")))]
     {
         let (_tx, rx) = std::sync::mpsc::channel::<()>();
         let _ = rx.recv();
+        logger.log("omniput-daemon shutting down");
+        if let Some(mut d) = shutdown_daemon.lock().unwrap().take() {
+            d.shutdown();
+            if let Some(err) = d.fatal_error() {
+                *fatal_err.lock().unwrap() = Some(err);
+            }
+        }
     }
 
-    logger.log("omniput-daemon shutting down");
-    daemon.shutdown();
-    if let Some(err) = daemon.fatal_error() {
+    if let Some(err) = fatal_err.lock().unwrap().take() {
         return Err(err);
     }
     Ok(())

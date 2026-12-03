@@ -280,6 +280,7 @@ impl FakeCaptureState {
         self.controlled.load(Ordering::Acquire)
     }
 
+    #[track_caller]
     fn wait_grabbed(&self, expected: bool, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         while self.is_grabbed() != expected {
@@ -291,6 +292,7 @@ impl FakeCaptureState {
         }
     }
 
+    #[track_caller]
     fn wait_controlled(&self, expected: bool, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         while self.is_controlled() != expected {
@@ -302,6 +304,7 @@ impl FakeCaptureState {
         }
     }
 
+    #[track_caller]
     fn wait_monitored_edge(&self, edge: Edge, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         loop {
@@ -387,8 +390,19 @@ impl CaptureSession for FakeCaptureSession {
         on_raw: &mut dyn FnMut(Event) -> ControlFlow<()>,
     ) -> Result<ControlFlow<()>, Self::Error> {
         let deadline = timeout.map(|d| Instant::now() + d);
-        let mut q = self.shared.raw_queue.lock().unwrap();
         loop {
+            if self
+                .shared
+                .idle_queue
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, IdleEvent::EndSession))
+            {
+                self.release_hint = Some(ReleaseCursorHint::Center);
+                return Ok(ControlFlow::Break(()));
+            }
+            let mut q = self.shared.raw_queue.lock().unwrap();
             if let Some(err) = self.shared.raw_errors.lock().unwrap().pop_front() {
                 return Err(err);
             }
@@ -403,14 +417,17 @@ impl CaptureSession for FakeCaptureSession {
                 return Err(err);
             }
             match deadline {
-                None => q = self.shared.wake.wait(q).unwrap(),
+                None => {
+                    let guard = self.shared.wake.wait(q).unwrap();
+                    drop(guard);
+                }
                 Some(dl) => {
                     let rem = dl.saturating_duration_since(Instant::now());
                     if rem.is_zero() {
                         return Ok(ControlFlow::Continue(()));
                     }
                     let (guard, _) = self.shared.wake.wait_timeout(q, rem).unwrap();
-                    q = guard;
+                    drop(guard);
                 }
             }
         }
@@ -490,7 +507,8 @@ impl EdgeMonitor for FakeCaptureBackend {
             | IdleEvent::LocalTakeover
             | IdleEvent::CannotInject(_)
             | IdleEvent::PowerSuspend
-            | IdleEvent::PowerResume => ControlFlow::Continue(()),
+            | IdleEvent::PowerResume
+            | IdleEvent::EndSession => ControlFlow::Continue(()),
         })
     }
 
@@ -866,7 +884,9 @@ fn test_daemon_config(dir: &TempDir, name: &str) -> DaemonConfig {
         grab_dispatch_step: Duration::from_millis(15),
         logger: Default::default(),
         clock: omniput_core::daemon::default_platform_clock(),
+        network_watcher: omniput_core::net_watch::NetworkWatcherSource::Disabled,
         on_fatal: None,
+        on_shutdown: None,
     }
 }
 
@@ -3950,6 +3970,7 @@ fn wait_fatal_watcher(slot: &(Mutex<Option<String>>, Condvar), timeout: Duration
     guard.clone().unwrap()
 }
 
+#[track_caller]
 fn wait_peer_connected_state(
     client: &mut IpcClient,
     peer_name: &str,
@@ -4152,7 +4173,7 @@ fn p8b_liveness_loss_prevents_regrab_reconnects_after_cutoff_and_never_reconnect
     let proxy_addr = proxy_sock.local_addr().unwrap();
     let addr_a = daemon_a.local_addr();
     let target_b = Arc::new(Mutex::new(node_b.local_addr()));
-    let drop_proxy = Arc::new(AtomicBool::new(false));
+    let drop_proxy = Arc::new(Mutex::new(false));
     let stop_proxy = Arc::new(AtomicBool::new(false));
 
     let target_b_c = Arc::clone(&target_b);
@@ -4163,7 +4184,8 @@ fn p8b_liveness_loss_prevents_regrab_reconnects_after_cutoff_and_never_reconnect
         while !stop_c.load(Ordering::Acquire) {
             match proxy_sock.recv_from(&mut buf) {
                 Ok((n, src)) => {
-                    if drop_c.load(Ordering::Acquire) {
+                    let drop_guard = drop_c.lock().unwrap();
+                    if *drop_guard {
                         continue;
                     }
                     let cur_b = *target_b_c.lock().unwrap();
@@ -4231,11 +4253,39 @@ fn p8b_liveness_loss_prevents_regrab_reconnects_after_cutoff_and_never_reconnect
     cap_a.wait_monitored_edge(Edge::Right, Duration::from_secs(2));
 
     // Blackhole packets before shutting down node_b so daemon_a hits PeerLivenessLost.
-    drop_proxy.store(true, Ordering::Release);
+    *drop_proxy.lock().unwrap() = true;
     node_b.shutdown();
-    clock_a.advance(Duration::from_millis(400));
-    daemon_a.notify_clock_advanced();
-    wait_peer_connected_state(&mut client_a, "beta", false, Duration::from_secs(3));
+
+    // Advance clock_a and wait for the `liveness lost` IPC event. If a pre-cutoff
+    // kernel-buffered packet was read right after the first clock advance, one extra
+    // advance with zero senders alive guarantees liveness_timeout elapses.
+    let liveness_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        clock_a.advance(Duration::from_millis(400));
+        daemon_a.notify_clock_advanced();
+        let step_deadline = (Instant::now() + Duration::from_millis(200)).min(liveness_deadline);
+        let mut got_liveness_lost = false;
+        while Instant::now() < step_deadline {
+            let rem = step_deadline.saturating_duration_since(Instant::now());
+            if let Some(ev) = sub_a.recv_event_timeout(rem).unwrap()
+                && let Some(ipc_event::Kind::PeerChanged(pc)) = ev.kind
+                && pc.peer_name == "beta"
+                && !pc.connected
+                && pc.reason == "liveness lost"
+            {
+                got_liveness_lost = true;
+                break;
+            }
+        }
+        if got_liveness_lost {
+            break;
+        }
+        assert!(
+            Instant::now() < liveness_deadline,
+            "timed out waiting for peer `beta` PeerChanged(connected=false, liveness lost)"
+        );
+    }
+    wait_peer_connected_state(&mut client_a, "beta", false, Duration::from_secs(2));
 
     // Must refuse to grab onto the dead peer (both via IPC `go` and via edge hit).
     assert!(client_a.go_peer("beta").is_err());
@@ -4261,21 +4311,32 @@ fn p8b_liveness_loss_prevents_regrab_reconnects_after_cutoff_and_never_reconnect
     let (mut node_b2, _rx_b2) =
         NetNode::bind_with_clock(net_cfg_b2, trust_b2, clock_b.clone()).unwrap();
     *target_b.lock().unwrap() = node_b2.local_addr();
-    drop_proxy.store(false, Ordering::Release);
+    *drop_proxy.lock().unwrap() = false;
 
-    for _ in 0..5 {
+    let reconn_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
         clock_a.advance(RECONNECT_MAX_DELAY);
         daemon_a.notify_clock_advanced();
-        thread::sleep(Duration::from_millis(25));
-        if client_a
-            .status()
-            .unwrap()
-            .peers
-            .iter()
-            .any(|p| p.name == "beta" && p.connected)
-        {
+        let step_deadline = (Instant::now() + Duration::from_millis(400)).min(reconn_deadline);
+        let mut reconnected = false;
+        while Instant::now() < step_deadline {
+            let rem = step_deadline.saturating_duration_since(Instant::now());
+            if let Some(ev) = sub_a.recv_event_timeout(rem).unwrap()
+                && let Some(ipc_event::Kind::PeerChanged(pc)) = ev.kind
+                && pc.peer_name == "beta"
+                && pc.connected
+            {
+                reconnected = true;
+                break;
+            }
+        }
+        if reconnected {
             break;
         }
+        assert!(
+            Instant::now() < reconn_deadline,
+            "timed out waiting for peer `beta` PeerChanged(connected=true) after cutoff"
+        );
     }
     wait_peer_connected_state(&mut client_a, "beta", true, Duration::from_secs(2));
 
@@ -4286,7 +4347,7 @@ fn p8b_liveness_loss_prevents_regrab_reconnects_after_cutoff_and_never_reconnect
         }))
         .unwrap();
     assert!(client_a.status().unwrap().peers.is_empty());
-    drop_proxy.store(true, Ordering::Release);
+    *drop_proxy.lock().unwrap() = true;
     node_b2.shutdown();
 
     let trust_b3 = TrustStore::load_or_create(trust_b_path, "beta").unwrap();
@@ -4294,7 +4355,7 @@ fn p8b_liveness_loss_prevents_regrab_reconnects_after_cutoff_and_never_reconnect
     net_cfg_b3.timing = fast_timing();
     let (mut node_b3, rx_b3) = NetNode::bind_with_clock(net_cfg_b3, trust_b3, clock_b).unwrap();
     *target_b.lock().unwrap() = node_b3.local_addr();
-    drop_proxy.store(false, Ordering::Release);
+    *drop_proxy.lock().unwrap() = false;
 
     for _ in 0..4 {
         clock_a.advance(RECONNECT_MAX_DELAY);
@@ -4443,5 +4504,324 @@ fn p8b_hotkey_detector_resets_on_grab_entry() {
     cap_a.wait_grabbed(false, Duration::from_secs(2));
 
     daemon_a.shutdown();
+    daemon_b.shutdown();
+}
+
+#[test]
+fn p8c_controlled_input_gating_drops_after_target_locked_and_takeover_and_leave() {
+    let dir = TempDir::new("p8c-gate");
+    let cfg_a = test_daemon_config(&dir, "p8c-alpha");
+    let cfg_b = test_daemon_config(&dir, "p8c-beta");
+
+    let ipc_a = cfg_a.ipc_endpoint.clone();
+    let ipc_b = cfg_b.ipc_endpoint.clone();
+
+    let (mut daemon_a, cap_a, _emit_a) = spawn_test_daemon(cfg_a);
+    let (mut daemon_b, cap_b, emit_b) = spawn_test_daemon(cfg_b);
+
+    pair_daemons_via_ipc(&ipc_a, &ipc_b, daemon_b.local_addr(), None, true);
+
+    let mut c_a = IpcClient::connect(&ipc_a).unwrap();
+    c_a.set_layout("p8c-alpha", LayoutRelation::LeftOf, "p8c-beta")
+        .unwrap();
+
+    let sub_a = IpcClient::connect(&ipc_a).unwrap().subscribe().unwrap();
+
+    // 1. Grab B, confirm input works while controlled, then simulate TargetLocked.
+    c_a.go_peer("p8c-beta").unwrap();
+    cap_a.wait_grabbed(true, Duration::from_secs(2));
+    cap_b.wait_controlled(true, Duration::from_secs(2));
+
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::A,
+        state: KeyState::Press,
+    });
+    emit_b.wait_for_event(
+        |e| {
+            matches!(
+                e,
+                Event::Key {
+                    code: KeyCode::A,
+                    state: KeyState::Press
+                }
+            )
+        },
+        Duration::from_secs(2),
+    );
+
+    let releases_before = emit_b.release_all_count.load(Ordering::Acquire);
+    cap_b.push_idle(IdleEvent::CannotInject(CannotInjectReason::TargetLocked));
+    let _ret = wait_ipc_event(&sub_a, Duration::from_secs(2), |ev| match ev {
+        ipc_event::Kind::FocusReturned(fr) => {
+            fr.reason == FocusReturnReason::TargetLocked as i32 && fr.centered_cursor
+        }
+        _ => false,
+    });
+    cap_a.wait_grabbed(false, Duration::from_secs(2));
+    cap_b.wait_controlled(false, Duration::from_secs(2));
+    emit_b.wait_release_all_at_least(releases_before + 1, Duration::from_secs(2));
+
+    let count_after_lock = emit_b.emitted.lock().unwrap().len();
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::Z,
+        state: KeyState::Press,
+    });
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        emit_b.emitted.lock().unwrap().len(),
+        count_after_lock,
+        "input must not be emitted while B is locked/uncontrolled"
+    );
+
+    // 2. Re-enter control, verify LocalTakeover also stops emission on B.
+    c_a.go_peer("p8c-beta").unwrap();
+    cap_a.wait_grabbed(true, Duration::from_secs(2));
+    cap_b.wait_controlled(true, Duration::from_secs(2));
+    let releases_before_takeover = emit_b.release_all_count.load(Ordering::Acquire);
+    cap_b.push_idle(IdleEvent::LocalTakeover);
+    wait_ipc_event(&sub_a, Duration::from_secs(2), |ev| match ev {
+        ipc_event::Kind::FocusReturned(fr) => {
+            fr.reason == FocusReturnReason::TargetLocalTakeover as i32 && fr.centered_cursor
+        }
+        _ => false,
+    });
+    cap_a.wait_grabbed(false, Duration::from_secs(2));
+    cap_b.wait_controlled(false, Duration::from_secs(2));
+    emit_b.wait_release_all_at_least(releases_before_takeover + 1, Duration::from_secs(2));
+
+    let count_after_takeover = emit_b.emitted.lock().unwrap().len();
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(emit_b.emitted.lock().unwrap().len(), count_after_takeover);
+
+    // 3. Re-enter control, trigger FocusLeave via Home, verify input drops cleanly.
+    c_a.go_peer("p8c-beta").unwrap();
+    cap_a.wait_grabbed(true, Duration::from_secs(2));
+    cap_b.wait_controlled(true, Duration::from_secs(2));
+    c_a.go_home().unwrap();
+    cap_a.wait_grabbed(false, Duration::from_secs(2));
+    cap_b.wait_controlled(false, Duration::from_secs(2));
+
+    let count_after_home = emit_b.emitted.lock().unwrap().len();
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::X,
+        state: KeyState::Press,
+    });
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        emit_b.emitted.lock().unwrap().len(),
+        count_after_home,
+        "raw key after returning home must not leak to peer"
+    );
+
+    daemon_a.shutdown();
+    daemon_b.shutdown();
+}
+
+#[test]
+fn p8c_end_session_releases_grab_notifies_peer_and_cleans_ipc() {
+    let dir = TempDir::new("p8c-endsession");
+    let mut cfg_a = test_daemon_config(&dir, "endsess-alpha");
+    let cfg_b = test_daemon_config(&dir, "endsess-beta");
+
+    let shutdown_fired = Arc::new(AtomicBool::new(false));
+    let shutdown_fired_cb = Arc::clone(&shutdown_fired);
+    cfg_a.on_shutdown = Some(Arc::new(move || {
+        shutdown_fired_cb.store(true, Ordering::Release);
+    }));
+
+    let ipc_a = cfg_a.ipc_endpoint.clone();
+    let ipc_b = cfg_b.ipc_endpoint.clone();
+
+    let (mut daemon_a, cap_a, _emit_a) = spawn_test_daemon(cfg_a);
+    let (mut daemon_b, cap_b, emit_b) = spawn_test_daemon(cfg_b);
+
+    pair_daemons_via_ipc(&ipc_a, &ipc_b, daemon_b.local_addr(), None, true);
+
+    let mut c_a = IpcClient::connect(&ipc_a).unwrap();
+    c_a.set_layout("endsess-alpha", LayoutRelation::LeftOf, "endsess-beta")
+        .unwrap();
+    c_a.go_peer("endsess-beta").unwrap();
+    cap_a.wait_grabbed(true, Duration::from_secs(2));
+    cap_b.wait_controlled(true, Duration::from_secs(2));
+
+    let releases_before = emit_b.release_all_count.load(Ordering::Acquire);
+    cap_a.push_idle(IdleEvent::EndSession);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !shutdown_fired.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < deadline,
+            "on_shutdown was not triggered by IdleEvent::EndSession"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Main's ShutdownWaiter invokes `daemon.shutdown()` once woken by `on_shutdown`.
+    daemon_a.shutdown();
+    assert!(!cap_a.is_grabbed());
+    cap_b.wait_controlled(false, Duration::from_secs(2));
+    emit_b.wait_release_all_at_least(releases_before + 1, Duration::from_secs(2));
+
+    #[cfg(unix)]
+    assert!(
+        !dir.0.join("ipc").join("endsess-alpha.sock").exists(),
+        "IPC socket path should be cleaned up on EndSession shutdown"
+    );
+
+    let mut c_b = IpcClient::connect(&ipc_b).unwrap();
+    let peers_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let peers = c_b.list_peers().unwrap();
+        if peers.trusted.iter().all(|p| !p.connected) {
+            break;
+        }
+        assert!(
+            Instant::now() < peers_deadline,
+            "peer B did not observe Disconnect(Shutdown)"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    daemon_b.shutdown();
+}
+
+#[test]
+fn p8c_interface_change_fake_watcher_refreshes_hints_and_triggers_immediate_reconnect() {
+    let dir = TempDir::new("p8c-netwatch");
+    let cfg_a = test_daemon_config(&dir, "nw-alpha");
+    let mut cfg_b = test_daemon_config(&dir, "nw-beta");
+
+    let clock_b = Arc::new(omniput_net::ManualClock::new());
+    let fake_watcher = omniput_core::net_watch::FakeNetworkWatcher::new();
+    cfg_b.clock = clock_b;
+    cfg_b.network_watcher = fake_watcher.source();
+
+    let ipc_a = cfg_a.ipc_endpoint.clone();
+    let ipc_b = cfg_b.ipc_endpoint.clone();
+    let state_b_path = cfg_b.state_path.clone();
+
+    let (mut daemon_a, _cap_a, _emit_a) = spawn_test_daemon(cfg_a.clone());
+    let (mut daemon_b, _cap_b, _emit_b) = spawn_test_daemon(cfg_b);
+    let fp_b = daemon_b.local_fingerprint();
+
+    // Keep a stable UDP relay socket open so restarting daemon_a never hits
+    // ephemeral port reuse / AddrInUse under heavy parallel test load.
+    let relay = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let relay_addr = relay.local_addr().unwrap();
+    relay
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
+    let target_a = Arc::new(Mutex::new(daemon_a.local_addr()));
+    let target_b = daemon_b.local_addr();
+    let relay_stop = Arc::new(AtomicBool::new(false));
+    let target_a_c = Arc::clone(&target_a);
+    let relay_stop_c = Arc::clone(&relay_stop);
+    let relay_thread = thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while !relay_stop_c.load(Ordering::Acquire) {
+            if let Ok((n, src)) = relay.recv_from(&mut buf) {
+                let dst = if src == target_b {
+                    *target_a_c.lock().unwrap()
+                } else {
+                    target_b
+                };
+                let _ = relay.send_to(&buf[..n], dst);
+            }
+        }
+    });
+
+    pair_daemons_via_ipc(&ipc_b, &ipc_a, relay_addr, None, true);
+
+    // Verify own address hints were populated on startup.
+    let st_b = omniput_config::ManagedState::load_or_default(&state_b_path).unwrap();
+    let local_b_hex = fp_b.to_hex();
+    let b_hints = st_b
+        .member(&local_b_hex)
+        .map(|m| m.addr_hints.clone())
+        .unwrap_or_default();
+    assert!(
+        !b_hints.is_empty(),
+        "daemon B should publish local addr_hints in ManagedState"
+    );
+
+    // Shut down A and wait until B's ControlLoop has emitted PeerChanged(connected=false)
+    // and entered pending_reconnects before A2 spawns.
+    let sub_b = IpcClient::connect(&ipc_b).unwrap().subscribe().unwrap();
+    daemon_a.shutdown();
+    wait_ipc_event(
+        &sub_b,
+        Duration::from_secs(2),
+        |ev| matches!(ev, ipc_event::Kind::PeerChanged(pc) if !pc.connected),
+    );
+    drop(sub_b);
+    let mut c_b = IpcClient::connect(&ipc_b).unwrap();
+    assert!(
+        c_b.list_peers()
+            .unwrap()
+            .trusted
+            .iter()
+            .all(|p| !p.connected),
+        "B must report A disconnected after PeerChanged(connected=false)"
+    );
+
+    // Point A's stored address for B at a dead UDP port so A2 does not
+    // initiate a connection to B on startup; B must initiate reconnect when its
+    // interface watcher fires.
+    let dead_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let dead_addr = dead_sock.local_addr().unwrap();
+    drop(dead_sock);
+    let mut trust_a =
+        omniput_net::TrustStore::load_or_create(cfg_a.trust_path.clone(), &cfg_a.device_name)
+            .unwrap();
+    trust_a.update_peer_addr(&fp_b, dead_addr);
+    trust_a.save_atomic().unwrap();
+    let mut state_a = omniput_config::ManagedState::load_or_default(&cfg_a.state_path).unwrap();
+    if let Some(m) = state_a
+        .members
+        .iter_mut()
+        .find(|m| m.fingerprint == local_b_hex)
+    {
+        m.addr_hints.clear();
+    }
+    state_a.save_atomic(&cfg_a.state_path).unwrap();
+
+    // Bring A back on a fresh ephemeral port and point the relay to it.
+    let (mut daemon_a2, _cap_a2, _emit_a2) = spawn_test_daemon(cfg_a);
+    *target_a.lock().unwrap() = daemon_a2.local_addr();
+
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        c_b.list_peers()
+            .unwrap()
+            .trusted
+            .iter()
+            .all(|p| !p.connected),
+        "B must stay disconnected while ManualClock backoff is frozen"
+    );
+
+    // Trigger FakeNetworkWatcher -> CoreMsg::NetworkInterfacesChanged -> immediate reconnect!
+    fake_watcher.trigger();
+
+    let reconn_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if c_b
+            .list_peers()
+            .unwrap()
+            .trusted
+            .iter()
+            .any(|p| p.connected)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < reconn_deadline,
+            "interface change did not trigger immediate reconnect"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    relay_stop.store(true, Ordering::Release);
+    let _ = relay_thread.join();
+    daemon_a2.shutdown();
     daemon_b.shutdown();
 }

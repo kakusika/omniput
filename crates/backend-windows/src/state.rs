@@ -3,6 +3,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use omniput_backend::CannotInjectReason;
+
 /// Fixed-capacity lock-free bitset covering Win32 virtual-key codes `0..256`.
 ///
 /// Tracks keys pressed while ungrabbed so their releases pass through to the
@@ -210,16 +212,164 @@ pub enum IntegrityReadError {
     Unavailable,
 }
 
+/// Explicit classification of the active Windows input desktop and session state.
+///
+/// While [`Self::SecureDesktop`] or [`Self::SessionLocked`] is active, remote
+/// input injection and local grabs are out of scope and must never be treated as
+/// allowed even when `GetForegroundWindow` returns `NULL` / unreadable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputDesktopState {
+    /// Normal interactive user desktop (`"Default"`), session unlocked and connected.
+    UserDesktop,
+    /// Secure desktop (UAC prompt, Winlogon, Ctrl+Alt+Del) or input desktop unreadable.
+    SecureDesktop,
+    /// Workstation session locked (`WTS_SESSION_LOCK`) or console/remote disconnected.
+    SessionLocked,
+}
+
 /// Decision whether `SendInput` from `daemon` can reach the foreground window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForegroundIntegrityVerdict {
-    /// Foreground window is at or below the daemon's UIPI boundary (or vanished mid-check).
+    /// Foreground window is at or below the daemon's UIPI boundary on the normal user desktop.
     Allowed,
     /// Foreground window has a higher integrity level than the daemon (UIPI blocks `SendInput`).
     BlockedHigherIntegrity {
         daemon_rid: u32,
         foreground_rid: Option<u32>,
     },
+    /// The input desktop is locked, disconnected, or switched to a secure desktop.
+    BlockedSecureOrLockedDesktop(InputDesktopState),
+}
+
+/// Pure event fed into [`SessionDesktopState`] to model Windows session and
+/// input-desktop transitions deterministically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionDesktopEvent {
+    SessionLocked,
+    SessionDisconnected,
+    SessionUnlocked,
+    SessionConnected,
+    DesktopSwitched(InputDesktopState),
+    EndSession,
+}
+
+/// Actions emitted by [`SessionDesktopState::on_event`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SessionTransitionActions {
+    /// Release any active exclusive grab immediately (centering the cursor).
+    pub release_grab_centered: bool,
+    /// Notify peer and exit controlled mode (`release_all` + clear per-mode state).
+    pub notify_cannot_inject: Option<CannotInjectReason>,
+    /// Clear `ungrabbed_vks` and per-mode held key/button sets.
+    pub clear_held_state: bool,
+    /// Verify/reinstall low-level hooks on return to the interactive user desktop.
+    pub verify_hooks: bool,
+    /// Trigger clean daemon shutdown (`WM_ENDSESSION`).
+    pub trigger_shutdown: bool,
+}
+
+/// Pure Windows session & input-desktop state machine shared across capture,
+/// foreground monitoring, and unit tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SessionDesktopState {
+    pub session_locked: bool,
+    pub secure_desktop: bool,
+    pub grabbed: bool,
+    pub controlled: bool,
+    pub ending_session: bool,
+}
+
+impl SessionDesktopState {
+    /// Creates an unlocked `UserDesktop` state.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            session_locked: false,
+            secure_desktop: false,
+            grabbed: false,
+            controlled: false,
+            ending_session: false,
+        }
+    }
+
+    /// Returns the effective [`InputDesktopState`].
+    #[must_use]
+    pub const fn desktop_state(&self) -> InputDesktopState {
+        if self.session_locked {
+            InputDesktopState::SessionLocked
+        } else if self.secure_desktop {
+            InputDesktopState::SecureDesktop
+        } else {
+            InputDesktopState::UserDesktop
+        }
+    }
+
+    /// Returns `true` when input capture and injection are permitted on the normal
+    /// user desktop.
+    #[must_use]
+    pub const fn is_desktop_available(&self) -> bool {
+        !self.ending_session && matches!(self.desktop_state(), InputDesktopState::UserDesktop)
+    }
+
+    /// Applies a session or desktop event and returns the required actions.
+    pub fn on_event(&mut self, event: SessionDesktopEvent) -> SessionTransitionActions {
+        let was_available = self.is_desktop_available();
+        let mut actions = SessionTransitionActions::default();
+
+        match event {
+            SessionDesktopEvent::SessionLocked | SessionDesktopEvent::SessionDisconnected => {
+                self.session_locked = true;
+            }
+            SessionDesktopEvent::SessionUnlocked | SessionDesktopEvent::SessionConnected => {
+                self.session_locked = false;
+            }
+            SessionDesktopEvent::DesktopSwitched(InputDesktopState::UserDesktop) => {
+                self.secure_desktop = false;
+            }
+            SessionDesktopEvent::DesktopSwitched(InputDesktopState::SecureDesktop) => {
+                self.secure_desktop = true;
+            }
+            SessionDesktopEvent::DesktopSwitched(InputDesktopState::SessionLocked) => {
+                self.session_locked = true;
+            }
+            SessionDesktopEvent::EndSession => {
+                self.ending_session = true;
+                actions.trigger_shutdown = true;
+                actions.clear_held_state = true;
+                if self.grabbed {
+                    self.grabbed = false;
+                    actions.release_grab_centered = true;
+                }
+                if self.controlled {
+                    self.controlled = false;
+                }
+                return actions;
+            }
+        }
+
+        let is_available = self.is_desktop_available();
+        if was_available && !is_available {
+            actions.clear_held_state = true;
+            if self.grabbed {
+                self.grabbed = false;
+                actions.release_grab_centered = true;
+            }
+            if self.controlled {
+                self.controlled = false;
+                actions.notify_cannot_inject = Some(match self.desktop_state() {
+                    InputDesktopState::SessionLocked => CannotInjectReason::TargetLocked,
+                    InputDesktopState::SecureDesktop | InputDesktopState::UserDesktop => {
+                        CannotInjectReason::HigherIntegrityForeground
+                    }
+                });
+            }
+        } else if !was_available && is_available {
+            actions.clear_held_state = true;
+            actions.verify_hooks = true;
+        }
+
+        actions
+    }
 }
 
 /// Number of `WM_INPUT` mouse packets with zero `WH_MOUSE_LL` callbacks
@@ -402,12 +552,20 @@ impl HookReinstallTracker {
 }
 
 /// Evaluates whether a daemon with `daemon` token privileges can inject input
-/// into a foreground window whose integrity query returned `foreground`.
+/// given the current `desktop` state and foreground token query result.
+///
+/// Secure desktops (e.g. UAC / Winlogon) and locked/disconnected sessions are
+/// never reported as [`ForegroundIntegrityVerdict::Allowed`], even when the
+/// foreground window handle is unreadable (`Unavailable`).
 #[must_use]
 pub const fn evaluate_foreground_integrity(
     daemon: ProcessPrivilege,
+    desktop: InputDesktopState,
     foreground: Result<u32, IntegrityReadError>,
 ) -> ForegroundIntegrityVerdict {
+    if !matches!(desktop, InputDesktopState::UserDesktop) {
+        return ForegroundIntegrityVerdict::BlockedSecureOrLockedDesktop(desktop);
+    }
     match foreground {
         Ok(fg_rid) => {
             if fg_rid > daemon.integrity_rid
@@ -481,7 +639,7 @@ mod tests {
     }
 
     #[test]
-    fn foreground_integrity_comparison_enforces_uipi_boundaries() {
+    fn foreground_integrity_comparison_enforces_uipi_boundaries_and_desktop_state() {
         let medium = ProcessPrivilege {
             integrity_rid: SECURITY_MANDATORY_MEDIUM_RID,
             ui_access: false,
@@ -496,46 +654,78 @@ mod tests {
         };
 
         assert_eq!(
-            evaluate_foreground_integrity(medium, Ok(SECURITY_MANDATORY_LOW_RID)),
+            evaluate_foreground_integrity(
+                medium,
+                InputDesktopState::UserDesktop,
+                Ok(SECURITY_MANDATORY_LOW_RID)
+            ),
             ForegroundIntegrityVerdict::Allowed
         );
         assert_eq!(
-            evaluate_foreground_integrity(medium, Ok(SECURITY_MANDATORY_MEDIUM_RID)),
+            evaluate_foreground_integrity(
+                medium,
+                InputDesktopState::UserDesktop,
+                Ok(SECURITY_MANDATORY_MEDIUM_RID)
+            ),
             ForegroundIntegrityVerdict::Allowed
         );
         assert_eq!(
-            evaluate_foreground_integrity(medium, Ok(SECURITY_MANDATORY_MEDIUM_PLUS_RID)),
+            evaluate_foreground_integrity(
+                medium,
+                InputDesktopState::UserDesktop,
+                Ok(SECURITY_MANDATORY_MEDIUM_PLUS_RID)
+            ),
             ForegroundIntegrityVerdict::BlockedHigherIntegrity {
                 daemon_rid: SECURITY_MANDATORY_MEDIUM_RID,
                 foreground_rid: Some(SECURITY_MANDATORY_MEDIUM_PLUS_RID),
             }
         );
         assert_eq!(
-            evaluate_foreground_integrity(medium, Ok(SECURITY_MANDATORY_HIGH_RID)),
+            evaluate_foreground_integrity(
+                medium,
+                InputDesktopState::UserDesktop,
+                Ok(SECURITY_MANDATORY_HIGH_RID)
+            ),
             ForegroundIntegrityVerdict::BlockedHigherIntegrity {
                 daemon_rid: SECURITY_MANDATORY_MEDIUM_RID,
                 foreground_rid: Some(SECURITY_MANDATORY_HIGH_RID),
             }
         );
         assert_eq!(
-            evaluate_foreground_integrity(medium, Err(IntegrityReadError::AccessDenied)),
+            evaluate_foreground_integrity(
+                medium,
+                InputDesktopState::UserDesktop,
+                Err(IntegrityReadError::AccessDenied)
+            ),
             ForegroundIntegrityVerdict::BlockedHigherIntegrity {
                 daemon_rid: SECURITY_MANDATORY_MEDIUM_RID,
                 foreground_rid: None,
             }
         );
         assert_eq!(
-            evaluate_foreground_integrity(medium, Err(IntegrityReadError::Unavailable)),
+            evaluate_foreground_integrity(
+                medium,
+                InputDesktopState::UserDesktop,
+                Err(IntegrityReadError::Unavailable)
+            ),
             ForegroundIntegrityVerdict::Allowed
         );
 
         // `uiAccess` can cross up to High integrity, but not System.
         assert_eq!(
-            evaluate_foreground_integrity(medium_ui_access, Ok(SECURITY_MANDATORY_HIGH_RID)),
+            evaluate_foreground_integrity(
+                medium_ui_access,
+                InputDesktopState::UserDesktop,
+                Ok(SECURITY_MANDATORY_HIGH_RID)
+            ),
             ForegroundIntegrityVerdict::Allowed
         );
         assert_eq!(
-            evaluate_foreground_integrity(medium_ui_access, Ok(SECURITY_MANDATORY_SYSTEM_RID)),
+            evaluate_foreground_integrity(
+                medium_ui_access,
+                InputDesktopState::UserDesktop,
+                Ok(SECURITY_MANDATORY_SYSTEM_RID)
+            ),
             ForegroundIntegrityVerdict::BlockedHigherIntegrity {
                 daemon_rid: SECURITY_MANDATORY_MEDIUM_RID,
                 foreground_rid: Some(SECURITY_MANDATORY_SYSTEM_RID),
@@ -544,16 +734,132 @@ mod tests {
 
         // Elevated daemon can inject into High, blocked on System.
         assert_eq!(
-            evaluate_foreground_integrity(high, Ok(SECURITY_MANDATORY_HIGH_RID)),
+            evaluate_foreground_integrity(
+                high,
+                InputDesktopState::UserDesktop,
+                Ok(SECURITY_MANDATORY_HIGH_RID)
+            ),
             ForegroundIntegrityVerdict::Allowed
         );
         assert_eq!(
-            evaluate_foreground_integrity(high, Ok(SECURITY_MANDATORY_SYSTEM_RID)),
+            evaluate_foreground_integrity(
+                high,
+                InputDesktopState::UserDesktop,
+                Ok(SECURITY_MANDATORY_SYSTEM_RID)
+            ),
             ForegroundIntegrityVerdict::BlockedHigherIntegrity {
                 daemon_rid: SECURITY_MANDATORY_HIGH_RID,
                 foreground_rid: Some(SECURITY_MANDATORY_SYSTEM_RID),
             }
         );
+
+        // Secure desktop and locked session MUST NEVER report Allowed even when
+        // foreground window is unreadable (`Unavailable`) or low integrity.
+        for desktop in [
+            InputDesktopState::SecureDesktop,
+            InputDesktopState::SessionLocked,
+        ] {
+            assert_eq!(
+                evaluate_foreground_integrity(high, desktop, Err(IntegrityReadError::Unavailable)),
+                ForegroundIntegrityVerdict::BlockedSecureOrLockedDesktop(desktop)
+            );
+            assert_eq!(
+                evaluate_foreground_integrity(high, desktop, Ok(SECURITY_MANDATORY_LOW_RID)),
+                ForegroundIntegrityVerdict::BlockedSecureOrLockedDesktop(desktop)
+            );
+        }
+    }
+
+    #[test]
+    fn session_desktop_state_machine_handles_lock_unlock_secure_desktop_and_endsession() {
+        let mut st = SessionDesktopState::new();
+        assert!(st.is_desktop_available());
+        assert_eq!(st.desktop_state(), InputDesktopState::UserDesktop);
+
+        // 1. Lock while grabbed -> release centered + clear held state.
+        st.grabbed = true;
+        let act = st.on_event(SessionDesktopEvent::SessionLocked);
+        assert!(!st.is_desktop_available());
+        assert!(!st.grabbed);
+        assert!(act.release_grab_centered);
+        assert!(act.clear_held_state);
+        assert_eq!(act.notify_cannot_inject, None);
+
+        // Unlock -> returns to user desktop, clears held state, verifies hooks.
+        let act = st.on_event(SessionDesktopEvent::SessionUnlocked);
+        assert!(st.is_desktop_available());
+        assert!(act.clear_held_state);
+        assert!(act.verify_hooks);
+
+        // 2. Lock while controlled -> notify peer TargetLocked + clear held state.
+        st.controlled = true;
+        let act = st.on_event(SessionDesktopEvent::SessionLocked);
+        assert!(!st.is_desktop_available());
+        assert!(!st.controlled);
+        assert_eq!(
+            act.notify_cannot_inject,
+            Some(CannotInjectReason::TargetLocked)
+        );
+        assert!(act.clear_held_state);
+
+        // Secure desktop switch while already locked stays unavailable without duplicate notify.
+        let act = st.on_event(SessionDesktopEvent::DesktopSwitched(
+            InputDesktopState::SecureDesktop,
+        ));
+        assert!(!st.is_desktop_available());
+        assert_eq!(act, SessionTransitionActions::default());
+
+        // Switching back to UserDesktop while session is still locked stays unavailable.
+        let act = st.on_event(SessionDesktopEvent::DesktopSwitched(
+            InputDesktopState::UserDesktop,
+        ));
+        assert!(!st.is_desktop_available());
+        assert_eq!(st.desktop_state(), InputDesktopState::SessionLocked);
+        assert_eq!(act, SessionTransitionActions::default());
+
+        // Now unlock -> becomes available and verifies hooks.
+        let act = st.on_event(SessionDesktopEvent::SessionUnlocked);
+        assert!(st.is_desktop_available());
+        assert!(act.verify_hooks);
+
+        // 3. Secure desktop switch while controlled -> notify HigherIntegrityForeground.
+        st.controlled = true;
+        let act = st.on_event(SessionDesktopEvent::DesktopSwitched(
+            InputDesktopState::SecureDesktop,
+        ));
+        assert!(!st.is_desktop_available());
+        assert!(!st.controlled);
+        assert_eq!(
+            act.notify_cannot_inject,
+            Some(CannotInjectReason::HigherIntegrityForeground)
+        );
+        assert!(act.clear_held_state);
+
+        let act = st.on_event(SessionDesktopEvent::DesktopSwitched(
+            InputDesktopState::UserDesktop,
+        ));
+        assert!(st.is_desktop_available());
+        assert!(act.verify_hooks);
+
+        // 4. Console/remote disconnect acts like session lock; connect restores.
+        st.controlled = true;
+        let act = st.on_event(SessionDesktopEvent::SessionDisconnected);
+        assert_eq!(
+            act.notify_cannot_inject,
+            Some(CannotInjectReason::TargetLocked)
+        );
+        assert!(!st.is_desktop_available());
+        let act = st.on_event(SessionDesktopEvent::SessionConnected);
+        assert!(st.is_desktop_available());
+        assert!(act.verify_hooks);
+
+        // 5. EndSession triggers shutdown and releases any active grab centered.
+        st.grabbed = true;
+        let act = st.on_event(SessionDesktopEvent::EndSession);
+        assert!(act.trigger_shutdown);
+        assert!(act.release_grab_centered);
+        assert!(act.clear_held_state);
+        assert!(!st.is_desktop_available());
     }
 
     #[test]

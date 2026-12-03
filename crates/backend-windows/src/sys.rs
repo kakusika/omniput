@@ -9,6 +9,8 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::mem::{size_of, size_of_val};
+use std::net::UdpSocket;
+use std::os::windows::io::AsRawSocket;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,10 +24,17 @@ use windows_sys::Win32::Devices::HumanInterfaceDevice::{
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_HOOK_HANDLE, ERROR_IO_PENDING,
     ERROR_OPERATION_ABORTED, GetLastError, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE, LPARAM,
-    LRESULT, POINT, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+    LRESULT, NO_ERROR, POINT, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    CancelMibChangeNotify2, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
+    NotifyIpInterfaceChange, NotifyUnicastIpAddressChange,
+};
+use windows_sys::Win32::Networking::WinSock::{
+    AF_UNSPEC, SIO_UDP_CONNRESET, SOCKET, SOCKET_ERROR, WSAGetLastError, WSAIoctl,
 };
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
@@ -39,6 +48,12 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
+use windows_sys::Win32::System::StationsAndDesktops::{
+    CloseDesktop, DESKTOP_READOBJECTS, GetUserObjectInformationW, HDESK, OpenInputDesktop, UOI_NAME,
+};
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentThreadId, INFINITE, OpenProcess, OpenProcessToken,
@@ -66,29 +81,31 @@ use windows_sys::Win32::UI::Input::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetWindowThreadProcessId, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED,
-    LLKHF_LOWER_IL_INJECTED, LLKHF_UP, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, LWA_ALPHA,
-    MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC,
+    EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetWindowThreadProcessId, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, KillTimer,
+    LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLKHF_UP, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED,
+    LWA_ALPHA, MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC,
     PBT_APMRESUMESTANDBY, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PM_NOREMOVE, PM_REMOVE,
     PeekMessageW, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW,
     SPI_GETMOUSE, SPI_GETMOUSESPEED, SPI_SETMOUSE, SPI_SETMOUSESPEED, SW_HIDE, SWP_NOACTIVATE,
     SWP_SHOWWINDOW, SetCursor, SetCursorPos, SetLayeredWindowAttributes, SetTimer, SetWindowPos,
     SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx,
     UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WTSSESSION_CHANGE,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT,
+    WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF, WTS_SESSION_UNLOCK,
 };
 
 use crate::error::WindowsError;
 use crate::geometry::MonitorRect;
 use crate::scancode::{WinMouseButton, xbutton_to_evdev};
 use crate::state::{
-    ForegroundIntegrityVerdict, HookReinstallTracker, IntegrityReadError, ProcessPrivilege,
-    evaluate_foreground_integrity,
+    ForegroundIntegrityVerdict, HookReinstallTracker, InputDesktopState, IntegrityReadError,
+    ProcessPrivilege, evaluate_foreground_integrity,
 };
 
 const HC_ACTION_I32: i32 = 0;
@@ -224,6 +241,18 @@ pub trait CaptureEventSink: Send + Sync {
     fn on_power_suspend(&self);
     /// Handles `WM_POWERBROADCAST(PBT_APMRESUME*)`.
     fn on_power_resume(&self);
+    /// Handles `WM_WTSSESSION_CHANGE` lock/disconnect/logoff.
+    fn on_session_lock_or_disconnect(&self);
+    /// Handles `WM_WTSSESSION_CHANGE` unlock/connect.
+    fn on_session_unlock_or_connect(&self);
+    /// Handles `WM_ENDSESSION` (`wParam != 0`).
+    fn on_end_session(&self);
+    /// Returns `true` when the interactive user desktop is locked or switched
+    /// away to a secure desktop, so background hook-reinstall backoff should wait.
+    fn is_desktop_unavailable(&self) -> bool;
+    /// Atomically consumes a request to reset the hook-reinstall retry counter
+    /// (e.g. upon session unlock or returning from the secure desktop).
+    fn take_reinstall_tracker_reset(&self) -> bool;
     /// Records a fatal hook-reinstall failure once retries are exhausted.
     fn set_fatal_reinstall_error(&self, attempts: u32, err: std::io::Error);
 }
@@ -233,6 +262,40 @@ thread_local! {
     static CUR_HWND: Cell<HWND> = const { Cell::new(null_mut()) };
     static CUR_KBD_HOOK: Cell<HHOOK> = const { Cell::new(null_mut()) };
     static CUR_MOUSE_HOOK: Cell<HHOOK> = const { Cell::new(null_mut()) };
+    static WTS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Disables `SIO_UDP_CONNRESET` on a bound Windows UDP socket so ICMP Port
+/// Unreachable replies from dead/unreachable peers do not cause `recv_from`
+/// to return spurious `WSAECONNRESET` errors.
+pub fn disable_udp_connreset(socket: &UdpSocket) -> Result<(), WindowsError> {
+    let new_behavior: i32 = 0; // FALSE
+    let mut bytes_returned: u32 = 0;
+    // SAFETY: `socket` owns a valid WinSock UDP handle for the duration of this
+    // call; `new_behavior` (`BOOL`) and `bytes_returned` (`DWORD`) are valid
+    // stack storage matching `SIO_UDP_CONNRESET`.
+    let rc = unsafe {
+        WSAIoctl(
+            socket.as_raw_socket() as SOCKET,
+            SIO_UDP_CONNRESET,
+            (&raw const new_behavior).cast::<c_void>(),
+            size_of::<i32>() as u32,
+            null_mut(),
+            0,
+            &raw mut bytes_returned,
+            null_mut(),
+            None,
+        )
+    };
+    if rc == SOCKET_ERROR {
+        // SAFETY: `WSAGetLastError` reads the calling thread's Winsock error code.
+        let code = unsafe { WSAGetLastError() };
+        return Err(WindowsError::Win32 {
+            api: "WSAIoctl(SIO_UDP_CONNRESET)",
+            source: std::io::Error::from_raw_os_error(code),
+        });
+    }
+    Ok(())
 }
 
 /// Enables per-monitor DPI v2 awareness for the calling thread so
@@ -570,6 +633,12 @@ pub fn run_capture_message_loop(
         return Ok(());
     }
 
+    // SAFETY: `hwnd` is an owned window in this user session; unregister happens
+    // in `cleanup_thread_resources` before `DestroyWindow`.
+    if unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) } != 0 {
+        WTS_REGISTERED.set(true);
+    }
+
     on_ready(Ok(WindowHandle(hwnd as usize)));
 
     let mut msg = MSG {
@@ -597,7 +666,19 @@ pub fn run_capture_message_loop(
             DispatchMessageW(&msg);
         }
 
+        if sink.take_reinstall_tracker_reset() {
+            reinstall_tracker.on_success();
+            // SAFETY: `hwnd` is owned by this thread; cancels any pending backoff timer.
+            unsafe {
+                let _ = KillTimer(hwnd, REINSTALL_TIMER_ID);
+            }
+        }
+
         if sink.take_hook_reinstall_needed() {
+            if sink.is_desktop_unavailable() {
+                // Defer hook reinstallation until session unlock / return to Default desktop.
+                continue;
+            }
             match reinstall_hooks(hinstance) {
                 Ok(()) => {
                     reinstall_tracker.on_success();
@@ -756,6 +837,12 @@ fn cleanup_thread_resources() {
     unhook_all();
     let hwnd = CUR_HWND.replace(null_mut());
     if !hwnd.is_null() {
+        if WTS_REGISTERED.replace(false) {
+            // SAFETY: `hwnd` was registered via `WTSRegisterSessionNotification` on this thread.
+            unsafe {
+                let _ = WTSUnRegisterSessionNotification(hwnd);
+            }
+        }
         // SAFETY: `hwnd` is owned by the current thread and has not been destroyed yet.
         unsafe {
             DestroyWindow(hwnd);
@@ -994,6 +1081,46 @@ unsafe extern "system" fn capture_wnd_proc(
                 });
                 return 1;
             }
+        }
+        WM_WTSSESSION_CHANGE => {
+            let event = w_param as u32;
+            match event {
+                WTS_SESSION_LOCK
+                | WTS_CONSOLE_DISCONNECT
+                | WTS_REMOTE_DISCONNECT
+                | WTS_SESSION_LOGOFF => {
+                    release_confinement(hwnd, None);
+                    SINK.with_borrow(|slot| {
+                        if let Some(sink) = slot.as_ref() {
+                            sink.on_session_lock_or_disconnect();
+                        }
+                    });
+                    return 0;
+                }
+                WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => {
+                    SINK.with_borrow(|slot| {
+                        if let Some(sink) = slot.as_ref() {
+                            sink.on_session_unlock_or_connect();
+                        }
+                    });
+                    return 0;
+                }
+                _ => {}
+            }
+        }
+        WM_QUERYENDSESSION => {
+            return 1;
+        }
+        WM_ENDSESSION => {
+            if w_param != 0 {
+                release_confinement(hwnd, None);
+                SINK.with_borrow(|slot| {
+                    if let Some(sink) = slot.as_ref() {
+                        sink.on_end_session();
+                    }
+                });
+            }
+            return 0;
         }
         WM_APP_GRAB => {
             let coords = SINK.with_borrow(|slot| slot.as_ref().map(|s| s.take_grab_request()));
@@ -1419,6 +1546,12 @@ unsafe extern "system" fn env_wnd_proc(
     l_param: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_QUERYENDSESSION => {
+            return 1;
+        }
+        WM_ENDSESSION => {
+            return 0;
+        }
         WM_CLOSE => {
             // SAFETY: Destroys the reader's own hidden window on close.
             unsafe {
@@ -1454,12 +1587,17 @@ impl Drop for OwnedHandle {
     }
 }
 
-/// Callbacks for the non-hot-path foreground-integrity WinEvent monitor thread.
+/// Callbacks for the non-hot-path foreground-integrity and desktop-switch
+/// WinEvent monitor thread.
 pub trait ForegroundEventSink: Send + Sync {
     /// Returns `true` when this PC is currently remotely controlled.
     fn is_controlled(&self) -> bool;
+    /// Returns `true` when `WM_WTSSESSION_CHANGE` currently marks the session locked/disconnected.
+    fn is_session_locked(&self) -> bool;
     /// Invoked when the foreground window has a higher integrity level than the daemon.
     fn on_higher_integrity_foreground(&self);
+    /// Invoked when the input desktop state is queried or switched.
+    fn on_desktop_state_changed(&self, state: InputDesktopState);
     /// Signals completion of an explicit `WM_APP_FG_CHECK` request.
     fn ack_foreground_check(&self);
 }
@@ -1488,6 +1626,62 @@ impl ForegroundThreadHandle {
 thread_local! {
     static FG_CTX: RefCell<Option<(Arc<dyn ForegroundEventSink>, ProcessPrivilege)>> =
         const { RefCell::new(None) };
+}
+
+struct OwnedDesktop(HDESK);
+
+impl Drop for OwnedDesktop {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was returned by `OpenInputDesktop` and is closed once on drop.
+            unsafe {
+                CloseDesktop(self.0);
+            }
+            self.0 = null_mut();
+        }
+    }
+}
+
+/// Queries the active input desktop off the hot path via `OpenInputDesktop` and
+/// `GetUserObjectInformationW(UOI_NAME)` so secure desktops (`Winlogon`, UAC)
+/// and locked sessions are never mistaken for an allowed user desktop.
+pub fn query_input_desktop_state(session_locked: bool) -> InputDesktopState {
+    if session_locked {
+        return InputDesktopState::SessionLocked;
+    }
+    // SAFETY: Queries read-only metadata on the current input desktop; returned handle
+    // is closed immediately by `OwnedDesktop`.
+    let hdesk = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
+    if hdesk.is_null() {
+        return InputDesktopState::SecureDesktop;
+    }
+    let _desk_guard = OwnedDesktop(hdesk);
+
+    let mut name_buf = [0u16; 128];
+    let mut needed: u32 = 0;
+    // SAFETY: `hdesk` is a valid open `HDESK`; `name_buf` is valid writable storage.
+    let ok = unsafe {
+        GetUserObjectInformationW(
+            hdesk,
+            UOI_NAME,
+            name_buf.as_mut_ptr().cast::<c_void>(),
+            size_of_val(&name_buf) as u32,
+            &raw mut needed,
+        )
+    };
+    if ok == 0 {
+        return InputDesktopState::SecureDesktop;
+    }
+    let nul_pos = name_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(name_buf.len());
+    let name = String::from_utf16_lossy(&name_buf[..nul_pos]);
+    if name.eq_ignore_ascii_case("Default") {
+        InputDesktopState::UserDesktop
+    } else {
+        InputDesktopState::SecureDesktop
+    }
 }
 
 fn read_token_integrity_rid(token: HANDLE) -> Result<u32, IntegrityReadError> {
@@ -1631,14 +1825,19 @@ fn read_foreground_integrity() -> Result<u32, IntegrityReadError> {
 }
 
 fn check_foreground_and_notify(sink: &dyn ForegroundEventSink, daemon_priv: ProcessPrivilege) {
+    let desktop = query_input_desktop_state(sink.is_session_locked());
+    sink.on_desktop_state_changed(desktop);
     if !sink.is_controlled() {
         return;
     }
-    if matches!(
-        evaluate_foreground_integrity(daemon_priv, read_foreground_integrity()),
-        ForegroundIntegrityVerdict::BlockedHigherIntegrity { .. }
-    ) {
-        sink.on_higher_integrity_foreground();
+    match evaluate_foreground_integrity(daemon_priv, desktop, read_foreground_integrity()) {
+        ForegroundIntegrityVerdict::BlockedHigherIntegrity { .. } => {
+            sink.on_higher_integrity_foreground();
+        }
+        ForegroundIntegrityVerdict::BlockedSecureOrLockedDesktop(d) => {
+            sink.on_desktop_state_changed(d);
+        }
+        ForegroundIntegrityVerdict::Allowed => {}
     }
 }
 
@@ -1651,7 +1850,7 @@ unsafe extern "system" fn fg_win_event_proc(
     _event_thread: u32,
     _event_time: u32,
 ) {
-    if event != EVENT_SYSTEM_FOREGROUND {
+    if event != EVENT_SYSTEM_FOREGROUND && event != EVENT_SYSTEM_DESKTOPSWITCH {
         return;
     }
     FG_CTX.with_borrow(|slot| {
@@ -1661,9 +1860,10 @@ unsafe extern "system" fn fg_win_event_proc(
     });
 }
 
-/// Runs a dedicated non-hot-path Win32 message loop owning a
-/// `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` hook and checking foreground
-/// token integrity whenever control is granted or the foreground window changes.
+/// Runs a dedicated non-hot-path Win32 message loop owning out-of-context
+/// `EVENT_SYSTEM_FOREGROUND` and `EVENT_SYSTEM_DESKTOPSWITCH` WinEvent hooks,
+/// checking desktop availability and foreground token integrity whenever control
+/// is granted, focus changes, or the input desktop switches.
 pub fn run_foreground_monitor_loop(
     sink: Arc<dyn ForegroundEventSink>,
     on_ready: impl FnOnce(Result<ForegroundThreadHandle, WindowsError>),
@@ -1697,7 +1897,7 @@ pub fn run_foreground_monitor_loop(
 
     // SAFETY: `WINEVENT_OUTOFCONTEXT` delivers `EVENT_SYSTEM_FOREGROUND` on this
     // dedicated thread's message loop with no DLL injection.
-    let hook = unsafe {
+    let fg_hook = unsafe {
         SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_FOREGROUND,
@@ -1708,7 +1908,7 @@ pub fn run_foreground_monitor_loop(
             WINEVENT_OUTOFCONTEXT,
         )
     };
-    if hook.is_null() {
+    if fg_hook.is_null() {
         FG_CTX.with_borrow_mut(|slot| {
             *slot = None;
         });
@@ -1716,6 +1916,36 @@ pub fn run_foreground_monitor_loop(
         on_ready(Err(err));
         return Ok(());
     }
+
+    // SAFETY: `WINEVENT_OUTOFCONTEXT` delivers `EVENT_SYSTEM_DESKTOPSWITCH` on
+    // this dedicated thread's message loop with no DLL injection.
+    let desktop_hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_DESKTOPSWITCH,
+            EVENT_SYSTEM_DESKTOPSWITCH,
+            null_mut(),
+            Some(fg_win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        )
+    };
+    if desktop_hook.is_null() {
+        // SAFETY: `fg_hook` was returned by `SetWinEventHook` on this thread.
+        unsafe {
+            UnhookWinEvent(fg_hook);
+        }
+        FG_CTX.with_borrow_mut(|slot| {
+            *slot = None;
+        });
+        let err = win32_err("SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH)");
+        on_ready(Err(err));
+        return Ok(());
+    }
+
+    // Perform an initial desktop state query at startup.
+    let initial_desktop = query_input_desktop_state(sink.is_session_locked());
+    sink.on_desktop_state_changed(initial_desktop);
 
     let tid = current_thread_id();
     on_ready(Ok(ForegroundThreadHandle(tid)));
@@ -1744,9 +1974,10 @@ pub fn run_foreground_monitor_loop(
         }
     };
 
-    // SAFETY: `hook` was returned by `SetWinEventHook` on this same thread.
+    // SAFETY: Both hooks were returned by `SetWinEventHook` on this same thread.
     unsafe {
-        UnhookWinEvent(hook);
+        UnhookWinEvent(desktop_hook);
+        UnhookWinEvent(fg_hook);
     }
     FG_CTX.with_borrow_mut(|slot| {
         *slot = None;
@@ -2064,5 +2295,203 @@ pub fn unbiased_interrupt_time() -> Duration {
         Duration::from_nanos(ticks.saturating_mul(100))
     } else {
         Duration::from_millis(tick_count_ms())
+    }
+}
+
+/// Thread-safe shutdown waker for [`WindowsNetWatcher`].
+#[derive(Clone)]
+pub struct WindowsNetWatcherWaker {
+    stopped: Arc<AtomicBool>,
+    stop_event: Arc<ManualResetEvent>,
+}
+
+impl WindowsNetWatcherWaker {
+    /// Signals [`WindowsNetWatcher::wait_for_change`] to exit cleanly.
+    pub fn wake(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.stop_event.signal();
+    }
+}
+
+/// Outcome of waiting on [`WindowsNetWatcher::wait_raw`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetWatchWaitOutcome {
+    Changed,
+    Timeout,
+    Stopped,
+}
+
+unsafe extern "system" fn ip_iface_change_cb(
+    callercontext: *const c_void,
+    _row: *const MIB_IPINTERFACE_ROW,
+    _notificationtype: MIB_NOTIFICATION_TYPE,
+) {
+    if !callercontext.is_null() {
+        // SAFETY: `callercontext` is `Arc::as_ptr(&self.change_event)`, kept
+        // alive until after `CancelMibChangeNotify2` returns in `Drop`.
+        unsafe {
+            (&*callercontext.cast::<ManualResetEvent>()).signal();
+        }
+    }
+}
+
+unsafe extern "system" fn unicast_addr_change_cb(
+    callercontext: *const c_void,
+    _row: *const MIB_UNICASTIPADDRESS_ROW,
+    _notificationtype: MIB_NOTIFICATION_TYPE,
+) {
+    if !callercontext.is_null() {
+        // SAFETY: `callercontext` is `Arc::as_ptr(&self.change_event)`, kept
+        // alive until after `CancelMibChangeNotify2` returns in `Drop`.
+        unsafe {
+            (&*callercontext.cast::<ManualResetEvent>()).signal();
+        }
+    }
+}
+
+/// Synchronous Windows network interface and unicast IP change watcher backed
+/// by `NotifyIpInterfaceChange` and `NotifyUnicastIpAddressChange`.
+pub struct WindowsNetWatcher {
+    change_event: Arc<ManualResetEvent>,
+    stop_event: Arc<ManualResetEvent>,
+    stopped: Arc<AtomicBool>,
+    iface_handle: HANDLE,
+    addr_handle: HANDLE,
+    _not_send: PhantomData<Cell<()>>,
+}
+
+impl WindowsNetWatcher {
+    /// Registers OS IP-interface and unicast-address change notifications.
+    pub fn new() -> Result<Self, WindowsError> {
+        let change_event = Arc::new(ManualResetEvent::new()?);
+        let stop_event = Arc::new(ManualResetEvent::new()?);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let ctx = Arc::as_ptr(&change_event).cast::<c_void>();
+
+        let mut iface_handle: HANDLE = null_mut();
+        // SAFETY: `ctx` points to the heap-allocated `ManualResetEvent` kept
+        // alive until `CancelMibChangeNotify2` finishes in `Drop`.
+        let rc_iface = unsafe {
+            NotifyIpInterfaceChange(
+                AF_UNSPEC,
+                Some(ip_iface_change_cb),
+                ctx,
+                0,
+                &raw mut iface_handle,
+            )
+        };
+        if rc_iface != NO_ERROR {
+            return Err(WindowsError::Win32 {
+                api: "NotifyIpInterfaceChange",
+                source: std::io::Error::from_raw_os_error(rc_iface as i32),
+            });
+        }
+
+        let mut addr_handle: HANDLE = null_mut();
+        // SAFETY: Same lifetime invariant as `NotifyIpInterfaceChange`.
+        let rc_addr = unsafe {
+            NotifyUnicastIpAddressChange(
+                AF_UNSPEC,
+                Some(unicast_addr_change_cb),
+                ctx,
+                0,
+                &raw mut addr_handle,
+            )
+        };
+        if rc_addr != NO_ERROR {
+            // SAFETY: `iface_handle` was registered above and must be cancelled
+            // before dropping `change_event`.
+            unsafe {
+                CancelMibChangeNotify2(iface_handle);
+            }
+            return Err(WindowsError::Win32 {
+                api: "NotifyUnicastIpAddressChange",
+                source: std::io::Error::from_raw_os_error(rc_addr as i32),
+            });
+        }
+
+        Ok(Self {
+            change_event,
+            stop_event,
+            stopped,
+            iface_handle,
+            addr_handle,
+            _not_send: PhantomData,
+        })
+    }
+
+    /// Returns a thread-safe waker that unblocks [`Self::wait_for_change`].
+    #[must_use]
+    pub fn waker(&self) -> WindowsNetWatcherWaker {
+        WindowsNetWatcherWaker {
+            stopped: Arc::clone(&self.stopped),
+            stop_event: Arc::clone(&self.stop_event),
+        }
+    }
+
+    /// Waits up to `timeout` for a network change notification or shutdown wake.
+    pub fn wait_raw(&self, timeout: Option<Duration>) -> Result<NetWatchWaitOutcome, WindowsError> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Ok(NetWatchWaitOutcome::Stopped);
+        }
+        let ms = match timeout {
+            Some(d) => d.as_millis().min(u128::from(INFINITE - 1)) as u32,
+            None => INFINITE,
+        };
+        let handles = [self.change_event.0, self.stop_event.0];
+        // SAFETY: Both handles are valid Win32 event handles owned until `Drop`.
+        let res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, ms) };
+        if res == WAIT_OBJECT_0 {
+            self.change_event.reset();
+            if self.stopped.load(Ordering::Acquire) {
+                Ok(NetWatchWaitOutcome::Stopped)
+            } else {
+                Ok(NetWatchWaitOutcome::Changed)
+            }
+        } else if res == WAIT_OBJECT_0 + 1 {
+            Ok(NetWatchWaitOutcome::Stopped)
+        } else if res == WAIT_TIMEOUT {
+            Ok(NetWatchWaitOutcome::Timeout)
+        } else {
+            Err(win32_err("WaitForMultipleObjects(net_watcher)"))
+        }
+    }
+
+    /// Blocks until a debounced (`100 ms`) network interface/address change
+    /// occurs (`Ok(true)`) or shutdown is signaled (`Ok(false)`).
+    pub fn wait_for_change(&self) -> Result<bool, WindowsError> {
+        const DEBOUNCE: Duration = Duration::from_millis(100);
+        let mut deadline: Option<std::time::Instant> = None;
+        loop {
+            let timeout =
+                deadline.map(|dl| dl.saturating_duration_since(std::time::Instant::now()));
+            match self.wait_raw(timeout)? {
+                NetWatchWaitOutcome::Stopped => return Ok(false),
+                NetWatchWaitOutcome::Timeout => return Ok(true),
+                NetWatchWaitOutcome::Changed => {
+                    deadline = Some(std::time::Instant::now() + DEBOUNCE);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for WindowsNetWatcher {
+    fn drop(&mut self) {
+        if !self.addr_handle.is_null() {
+            // SAFETY: `CancelMibChangeNotify2` waits for any running callback to
+            // finish before returning, keeping `change_event` valid.
+            unsafe {
+                CancelMibChangeNotify2(self.addr_handle);
+            }
+            self.addr_handle = null_mut();
+        }
+        if !self.iface_handle.is_null() {
+            // SAFETY: Same guarantee as above.
+            unsafe {
+                CancelMibChangeNotify2(self.iface_handle);
+            }
+            self.iface_handle = null_mut();
+        }
     }
 }

@@ -2,6 +2,7 @@
 //! sender, dedicated blocking receiver, and timer/liveness maintenance.
 
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -45,6 +46,104 @@ use crate::{
 const RECV_BUF_BYTES: usize = 65536;
 const MAX_CACHED_HANDSHAKE_REPLIES: usize = 64;
 const TIMER_POLL_CAP: Duration = Duration::from_millis(50);
+const TRANSIENT_ERROR_REPORT_INTERVAL: Duration = Duration::from_secs(5);
+const RECV_TRANSIENT_BACKOFF: Duration = Duration::from_millis(10);
+const RECV_WOULDBLOCK_BACKOFF: Duration = Duration::from_millis(5);
+
+/// Minimum interval between disk writes when updating a peer's working address
+/// in `trust.ctmt` on handshake or authenticated roaming.
+pub const DEFAULT_TRUST_PERSIST_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Maximum number of candidate addresses probed concurrently in one KK
+/// reconnect round.
+pub const MAX_PROBE_CANDIDATES: usize = 8;
+
+/// Classification for UDP `recv_from` / `send_to` I/O errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UdpErrorClass {
+    /// Syscall interrupted (`EINTR`); retry immediately without logging or sleeping.
+    RetryImmediate,
+    /// Non-blocking / timeout (`WouldBlock`, `TimedOut`); short sleep, no log.
+    TransientSilent,
+    /// Network or peer condition (network down/unreachable, host unreachable,
+    /// connection reset/aborted/refused, address not available, buffer pressure,
+    /// oversized datagram); rate-limited log, short sleep, continue.
+    TransientNetwork,
+    /// Closed/invalid socket or non-recoverable socket error (`EBADF`,
+    /// `ENOTSOCK`, `InvalidInput`, etc.); terminates the worker loop fatally.
+    Fatal,
+}
+
+fn is_transient_raw_os_error(code: i32) -> bool {
+    // Platform-specific network/buffer error codes that may not map to a
+    // dedicated `ErrorKind` variant on every target.
+    matches!(
+        code,
+        90      // Linux EMSGSIZE
+        | 99    // Linux EADDRNOTAVAIL
+        | 100   // Linux ENETDOWN
+        | 101   // Linux ENETUNREACH
+        | 102   // Linux ENETRESET
+        | 103   // Linux ECONNABORTED
+        | 104   // Linux ECONNRESET
+        | 105   // Linux ENOBUFS
+        | 111   // Linux ECONNREFUSED
+        | 112   // Linux EHOSTDOWN
+        | 113   // Linux EHOSTUNREACH
+        | 10040 // Windows WSAEMSGSIZE
+        | 10049 // Windows WSAEADDRNOTAVAIL
+        | 10050 // Windows WSAENETDOWN
+        | 10051 // Windows WSAENETUNREACH
+        | 10052 // Windows WSAENETRESET
+        | 10053 // Windows WSAECONNABORTED
+        | 10054 // Windows WSAECONNRESET
+        | 10055 // Windows WSAENOBUFS
+        | 10061 // Windows WSAECONNREFUSED
+        | 10064 // Windows WSAEHOSTDOWN
+        | 10065 // Windows WSAEHOSTUNREACH
+    )
+}
+
+/// Classifies a UDP `recv_from` error into [`UdpErrorClass`].
+#[must_use]
+pub fn classify_udp_recv_error(err: &std::io::Error) -> UdpErrorClass {
+    match err.kind() {
+        ErrorKind::Interrupted => UdpErrorClass::RetryImmediate,
+        ErrorKind::WouldBlock | ErrorKind::TimedOut => UdpErrorClass::TransientSilent,
+        ErrorKind::NetworkDown
+        | ErrorKind::NetworkUnreachable
+        | ErrorKind::HostUnreachable
+        | ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::ConnectionRefused
+        | ErrorKind::AddrNotAvailable
+        | ErrorKind::OutOfMemory => UdpErrorClass::TransientNetwork,
+        _ => {
+            if err.raw_os_error().is_some_and(is_transient_raw_os_error) {
+                UdpErrorClass::TransientNetwork
+            } else {
+                UdpErrorClass::Fatal
+            }
+        }
+    }
+}
+
+/// Classifies a UDP `send_to` error into [`UdpErrorClass`].
+#[must_use]
+pub fn classify_udp_send_error(err: &std::io::Error) -> UdpErrorClass {
+    match classify_udp_recv_error(err) {
+        UdpErrorClass::Fatal => {
+            // Local firewall/policy drops (`EACCES`/`EPERM`) on an outbound
+            // datagram behave like a dropped packet rather than killing a grab.
+            if err.kind() == ErrorKind::PermissionDenied {
+                UdpErrorClass::TransientNetwork
+            } else {
+                UdpErrorClass::Fatal
+            }
+        }
+        other => other,
+    }
+}
 
 /// Identifier for an in-flight pairing session surfaced to the UI/CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -117,8 +216,16 @@ pub enum NetEvent {
     },
     /// Encrypted Noise session became active (KK handshake or confirmed XX).
     PeerConnected { peer: Fingerprint, addr: SocketAddr },
-    /// Decrypted, deduplicated, in-order input event from a trusted peer.
-    InputReceived { peer: Fingerprint, event: Event },
+    /// Authenticated traffic from a connected peer arrived from a new source
+    /// address (roaming between interfaces / NAT rebind).
+    PeerAddrChanged { peer: Fingerprint, addr: SocketAddr },
+    /// Decrypted, deduplicated, in-order input event from a trusted peer,
+    /// tagged with the sender's control-plane `focus_seq` (`0` if unset).
+    InputReceived {
+        peer: Fingerprint,
+        focus_seq: u64,
+        event: Event,
+    },
     /// Authenticated group state snapshot received over the Noise control channel.
     GroupStateSyncReceived {
         peer: Fingerprint,
@@ -133,7 +240,7 @@ pub enum NetEvent {
         position: f64,
     },
     /// Remote controller released focus on this PC.
-    FocusLeaveReceived { peer: Fingerprint },
+    FocusLeaveReceived { peer: Fingerprint, seq: u64 },
     /// Controlled peer reported reaching one of its outer edges at `position` (`[0.0, 1.0]`).
     EdgeReachedReceived {
         peer: Fingerprint,
@@ -175,6 +282,8 @@ pub enum NetEvent {
     /// The suspend-inclusive clock jumped ahead of the awake clock, indicating
     /// OS resume from suspend; active sessions were torn down.
     SystemResumed,
+    /// Rate-limited transient UDP socket I/O error observed off the fatal path.
+    TransientSocketError { op: &'static str, detail: String },
     /// A `NetNode` worker thread (`omniput-net-recv` or `omniput-net-timer`)
     /// terminated unexpectedly due to a fatal I/O error or panic.
     FatalError {
@@ -213,6 +322,7 @@ struct TxSession {
     peer_addr: Mutex<SocketAddr>,
     cipher: Arc<StatelessTransportState>,
     tx_counter: AtomicU64,
+    active_focus_seq: AtomicU64,
     reliable: Mutex<ReliableSender>,
     last_tx_ms: AtomicU64,
     last_snapshot_ms: AtomicU64,
@@ -493,6 +603,12 @@ struct NodeInner {
     local_public_key: [u8; 32],
     local_fingerprint: Fingerprint,
     trust: Mutex<TrustStore>,
+    trust_dirty: AtomicBool,
+    last_trust_save: Mutex<Option<BootTime>>,
+    trust_persist_interval: Duration,
+    tx_transient_drops: AtomicU64,
+    last_tx_drop_report: Mutex<Option<BootTime>>,
+    last_recv_err_report: Mutex<Option<BootTime>>,
     pairing_window: Mutex<PairingWindow>,
     sessions: Mutex<SessionTable>,
     event_tx: mpsc::Sender<NetEvent>,
@@ -525,7 +641,11 @@ impl NodeInner {
     }
 
     fn send_bytes(&self, bytes: &[u8], addr: SocketAddr) {
-        let _ = self.socket.send_to(bytes, addr);
+        if let Err(err) = self.socket.send_to(bytes, addr)
+            && classify_udp_send_error(&err) != UdpErrorClass::Fatal
+        {
+            self.tx_transient_drops.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn wake_timer(&self) {
@@ -557,7 +677,23 @@ impl NetNode {
         trust: TrustStore,
         clock: Arc<dyn Clock>,
     ) -> Result<(Self, mpsc::Receiver<NetEvent>), NetError> {
+        Self::bind_with_clock_and_setup(config, trust, clock, |_| Ok(()))
+    }
+
+    /// Binds the single process UDP socket with an explicit [`Clock`] and
+    /// pre-traffic socket configuration hook (used on Windows to disable
+    /// `SIO_UDP_CONNRESET` at bind time before worker loops start).
+    pub fn bind_with_clock_and_setup<F>(
+        config: NetConfig,
+        trust: TrustStore,
+        clock: Arc<dyn Clock>,
+        setup_socket: F,
+    ) -> Result<(Self, mpsc::Receiver<NetEvent>), NetError>
+    where
+        F: FnOnce(&UdpSocket) -> std::io::Result<()>,
+    {
         let socket = UdpSocket::bind(config.listen_addr)?;
+        setup_socket(&socket)?;
         let local_addr = socket.local_addr()?;
         let local_private_key = *trust.local_private_key();
         let local_public_key = *trust.local_public_key();
@@ -577,6 +713,12 @@ impl NetNode {
             local_public_key,
             local_fingerprint,
             trust: Mutex::new(trust),
+            trust_dirty: AtomicBool::new(false),
+            last_trust_save: Mutex::new(None),
+            trust_persist_interval: DEFAULT_TRUST_PERSIST_INTERVAL,
+            tx_transient_drops: AtomicU64::new(0),
+            last_tx_drop_report: Mutex::new(None),
+            last_recv_err_report: Mutex::new(None),
             pairing_window: Mutex::new(PairingWindow::new()),
             sessions: Mutex::new(SessionTable::new()),
             event_tx,
@@ -821,6 +963,14 @@ impl NetNode {
                 return Err(NetError::InvalidFrame("failed to encode focus control"));
             }
             tx.last_tx_ms.store(self.inner.now_ms(), Ordering::Relaxed);
+            match kind {
+                PendingFocusKind::Enter { .. } => {
+                    tx.active_focus_seq.store(seq, Ordering::Release);
+                }
+                PendingFocusKind::Leave => {
+                    tx.active_focus_seq.store(0, Ordering::Release);
+                }
+            }
             let addr = slot.addr;
             slot.pending_focus = Some(PendingFocusControl {
                 seq,
@@ -1090,11 +1240,12 @@ impl NetNode {
     /// preserving peer addresses (e.g. upon OS resume). Returns fingerprints of
     /// peers whose sessions were torn down.
     pub fn reset_all_sessions(&self) -> Vec<Fingerprint> {
+        let mut detector = self.inner.resume_detector.lock().unwrap();
         let torn_down = {
             let mut table = self.inner.sessions.lock().unwrap();
             teardown_all_sessions_locked(&mut table)
         };
-        self.sync_resume_baseline();
+        detector.sync(self.inner.clock.as_ref());
         torn_down
     }
 
@@ -1297,6 +1448,32 @@ impl NetNode {
 
     /// Initiates a Noise KK connection to an already-trusted peer at `addr`.
     pub fn connect_peer(&self, peer_fp: &Fingerprint, addr: SocketAddr) -> Result<(), NetError> {
+        self.connect_peer_candidates(peer_fp, &[addr])
+    }
+
+    /// Initiates Noise KK handshakes concurrently to every ranked candidate
+    /// address (up to [`MAX_PROBE_CANDIDATES`]) for `peer_fp`.
+    ///
+    /// Whichever candidate responds first establishes the active session and
+    /// cancels the sibling probes.
+    pub fn connect_peer_candidates(
+        &self,
+        peer_fp: &Fingerprint,
+        addrs: &[SocketAddr],
+    ) -> Result<(), NetError> {
+        let mut unique_addrs = Vec::with_capacity(addrs.len().min(MAX_PROBE_CANDIDATES));
+        for &addr in addrs {
+            if addr.port() != 0 && !unique_addrs.contains(&addr) {
+                unique_addrs.push(addr);
+                if unique_addrs.len() >= MAX_PROBE_CANDIDATES {
+                    break;
+                }
+            }
+        }
+        if unique_addrs.is_empty() {
+            return Ok(());
+        }
+
         let peer_pk = {
             let trust = self.inner.trust.lock().unwrap();
             trust
@@ -1304,10 +1481,21 @@ impl NetNode {
                 .map(|p| p.public_key)
                 .ok_or_else(|| NetError::UnknownPeer(peer_fp.to_hex()))?
         };
-        let mut table = self.inner.sessions.lock().unwrap();
-        let wire = start_kk_locked(&self.inner, &mut table, *peer_fp, peer_pk, addr)?;
-        drop(table);
-        self.inner.send_bytes(&wire, addr);
+        let mut wires = Vec::with_capacity(unique_addrs.len());
+        {
+            let mut table = self.inner.sessions.lock().unwrap();
+            // Clear any prior probe round for `peer_fp` before launching the new round.
+            table
+                .kk_handshakes
+                .retain(|_, pending| pending.peer_fp != *peer_fp);
+            for &addr in &unique_addrs {
+                let wire = start_kk_probe_locked(&self.inner, &mut table, *peer_fp, peer_pk, addr)?;
+                wires.push((wire, addr));
+            }
+        }
+        for (wire, addr) in wires {
+            self.inner.send_bytes(&wire, addr);
+        }
         self.inner.wake_timer();
         Ok(())
     }
@@ -1331,20 +1519,23 @@ impl NetNode {
 
         let now = self.inner.now();
         let now_ms = self.inner.now_ms();
+        let focus_seq = tx.active_focus_seq.load(Ordering::Acquire);
         let is_reliable = matches!(event, Event::Key { .. } | Event::Button { .. });
 
         let pkt = if is_reliable {
             let seq = {
                 let mut rel = tx.reliable.lock().unwrap();
-                rel.record_transition(event, now)?
+                rel.record_transition_with_focus(event, focus_seq, now)?
             };
             let rel_msg = to_reliable_event(seq, event)?;
             InputPacket {
                 payload: Some(input_packet::Payload::Reliable(rel_msg)),
+                focus_seq,
             }
         } else {
             InputPacket {
                 payload: Some(input_packet::Payload::Unreliable(InputEvent::from(event))),
+                focus_seq,
             }
         };
 
@@ -1370,16 +1561,27 @@ impl NetNode {
         )?;
         tx.last_tx_ms.store(now_ms, Ordering::Relaxed);
         let addr = *tx.peer_addr.lock().unwrap();
-        self.inner.socket.send_to(&scratch.wire_buf, addr)?;
+        if let Err(err) = self.inner.socket.send_to(&scratch.wire_buf, addr) {
+            if classify_udp_send_error(&err) == UdpErrorClass::Fatal {
+                return Err(NetError::Io(err));
+            }
+            // Transient send failure behaves like a dropped UDP packet;
+            // reliability retransmits, snapshots, and liveness handle recovery.
+            self.inner
+                .tx_transient_drops
+                .fetch_add(1, Ordering::Relaxed);
+        }
         Ok(())
     }
 
-    /// Notifies all active peers of an orderly shutdown, then stops the receive
-    /// and timer threads and releases the UDP socket.
+    /// Notifies all active peers of an orderly shutdown, flushes any pending
+    /// trust updates, then stops the receive and timer threads and releases the
+    /// UDP socket.
     pub fn shutdown(&mut self) {
         if !self.inner.shutdown.load(Ordering::Acquire) {
             self.send_disconnect_all(DisconnectReason::Shutdown, "daemon shutdown");
         }
+        flush_dirty_trust(&self.inner, true);
         self.stop_threads();
     }
 
@@ -1448,7 +1650,16 @@ fn start_kk_locked(
     table
         .kk_handshakes
         .retain(|_, pending| pending.peer_fp != peer_fp);
+    start_kk_probe_locked(inner, table, peer_fp, peer_pk, addr)
+}
 
+fn start_kk_probe_locked(
+    inner: &NodeInner,
+    table: &mut SessionTable,
+    peer_fp: Fingerprint,
+    peer_pk: [u8; 32],
+    addr: SocketAddr,
+) -> Result<Vec<u8>, NetError> {
     let params: snow::params::NoiseParams = NOISE_KK_PATTERN.parse()?;
     let mut hs = snow::Builder::new(params)
         .local_private_key(&inner.local_private_key)?
@@ -1580,23 +1791,43 @@ fn recv_loop(inner: &NodeInner) {
                 if inner.shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
+                match classify_udp_recv_error(&err) {
+                    UdpErrorClass::RetryImmediate => continue,
+                    UdpErrorClass::TransientSilent => {
+                        thread::sleep(RECV_WOULDBLOCK_BACKOFF);
+                        continue;
+                    }
+                    UdpErrorClass::TransientNetwork => {
+                        let now = inner.now();
+                        let should_log = {
+                            let mut last = inner.last_recv_err_report.lock().unwrap();
+                            let emit_now = last.is_none_or(|prev| {
+                                now.saturating_duration_since(prev)
+                                    >= TRANSIENT_ERROR_REPORT_INTERVAL
+                            });
+                            if emit_now {
+                                *last = Some(now);
+                            }
+                            emit_now
+                        };
+                        if should_log {
+                            inner.emit(NetEvent::TransientSocketError {
+                                op: "recv_from",
+                                detail: err.to_string(),
+                            });
+                        }
+                        thread::sleep(RECV_TRANSIENT_BACKOFF);
+                        continue;
+                    }
+                    UdpErrorClass::Fatal => {
+                        panic_guard.disarm();
+                        inner.emit(NetEvent::FatalError {
+                            worker: "omniput-net-recv",
+                            detail: format!("UDP recv_from failed: {err}"),
+                        });
+                        break;
+                    }
                 }
-                // On Windows, ICMP Port Unreachable can produce ConnectionReset on UDP recv_from.
-                if err.kind() == std::io::ErrorKind::ConnectionReset {
-                    continue;
-                }
-                if err.kind() == std::io::ErrorKind::WouldBlock {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
-                }
-                panic_guard.disarm();
-                inner.emit(NetEvent::FatalError {
-                    worker: "omniput-net-recv",
-                    detail: format!("UDP recv_from failed: {err}"),
-                });
-                break;
             }
         };
 
@@ -2155,23 +2386,23 @@ fn handle_kk_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
                 return;
             };
 
-            // Resolve simultaneous KK initiation deterministically: the peer
-            // with the smaller fingerprint wins as initiator; the other drops
-            // its pending initiation and answers this M1 as responder.
+            // Resolve simultaneous KK initiation deterministically: if we already
+            // have an in-flight probe targeting the same `src_addr`, the peer
+            // with the smaller fingerprint wins as initiator; otherwise drop
+            // stale/other-address probes and accept the peer's live M1 as
+            // responder so dead local candidates never block an incoming peer.
             {
                 let mut table = inner.sessions.lock().unwrap();
-                if table
+                let same_addr_probe = table
                     .kk_handshakes
                     .values()
-                    .any(|k| k.peer_fp == peer.fingerprint)
-                {
-                    if inner.local_fingerprint < peer.fingerprint {
-                        return;
-                    }
-                    table
-                        .kk_handshakes
-                        .retain(|_, k| k.peer_fp != peer.fingerprint);
+                    .any(|k| k.peer_fp == peer.fingerprint && k.peer_addr == src_addr);
+                if same_addr_probe && inner.local_fingerprint < peer.fingerprint {
+                    return;
                 }
+                table
+                    .kk_handshakes
+                    .retain(|_, k| k.peer_fp != peer.fingerprint);
             }
 
             let Ok(params) = NOISE_KK_PATTERN.parse::<snow::params::NoiseParams>() else {
@@ -2243,10 +2474,7 @@ fn handle_kk_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
             );
             drop(table);
 
-            {
-                let mut trust = inner.trust.lock().unwrap();
-                trust.update_peer_addr(&peer.fingerprint, src_addr);
-            }
+            record_working_addr(inner, peer.fingerprint, src_addr);
             inner.send_bytes(&wire_buf, src_addr);
             inner.emit(NetEvent::PeerConnected {
                 peer: peer.fingerprint,
@@ -2274,6 +2502,9 @@ fn handle_kk_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
                 return;
             };
 
+            // Cancel any sibling candidate probes launched in the same round.
+            table.kk_handshakes.retain(|_, k| k.peer_fp != kk.peer_fp);
+
             install_active_session(
                 inner,
                 &mut table,
@@ -2288,6 +2519,7 @@ fn handle_kk_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
             );
             drop(table);
 
+            record_working_addr(inner, kk.peer_fp, src_addr);
             inner.emit(NetEvent::PeerConnected {
                 peer: kk.peer_fp,
                 addr: src_addr,
@@ -2324,6 +2556,7 @@ fn install_active_session(
         cipher: Arc::clone(&cipher),
         tx_counter: AtomicU64::new(tx_counter),
         reliable: Mutex::new(ReliableSender::new()),
+        active_focus_seq: AtomicU64::new(0),
         last_tx_ms: AtomicU64::new(now_ms),
         last_snapshot_ms: AtomicU64::new(now_ms),
         rekey_requested: AtomicBool::new(false),
@@ -2357,6 +2590,53 @@ fn install_active_session(
             pending_measure_result: None,
         },
     );
+}
+
+/// Records an authenticated peer source address in `TrustStore` and marks it
+/// dirty for rate-limited disk persistence. Must NOT be called while holding
+/// `inner.sessions`.
+fn record_working_addr(inner: &NodeInner, peer_fp: Fingerprint, addr: SocketAddr) {
+    let changed = {
+        let mut trust = inner.trust.lock().unwrap();
+        if trust
+            .get_peer(&peer_fp)
+            .is_some_and(|p| p.last_addr == Some(addr))
+        {
+            false
+        } else {
+            trust.update_peer_addr(&peer_fp, addr)
+        }
+    };
+    if changed {
+        inner.trust_dirty.store(true, Ordering::Release);
+    }
+}
+
+/// Flushes dirty `TrustStore` working-address updates to disk at most once per
+/// `inner.trust_persist_interval` (or immediately when `force` is true).
+fn flush_dirty_trust(inner: &NodeInner, force: bool) {
+    if !inner.trust_dirty.load(Ordering::Acquire) {
+        return;
+    }
+    let now = inner.now();
+    let mut last_save = inner.last_trust_save.lock().unwrap();
+    let due = force
+        || last_save
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= inner.trust_persist_interval);
+    if !due {
+        return;
+    }
+    // Clear dirty before saving so concurrent updates re-dirty it cleanly.
+    inner.trust_dirty.store(false, Ordering::Release);
+    let res = {
+        let trust = inner.trust.lock().unwrap();
+        trust.save_atomic()
+    };
+    *last_save = Some(now);
+    if let Err(_err) = res {
+        // Restore dirty bit; next interval tick or shutdown will retry.
+        inner.trust_dirty.store(true, Ordering::Release);
+    }
 }
 
 fn build_disconnect_frame(
@@ -2608,12 +2888,13 @@ fn handle_decrypted_input(
     ack_wire_buf: &mut Vec<u8>,
     input_pkt: &mut InputPacket,
     out_events: &mut Vec<Event>,
-) -> bool {
+) -> (bool, u64) {
     out_events.clear();
     if decode_packet_into(plain_buf, input_pkt).is_err() {
-        return false;
+        return (false, 0);
     }
-    match input_pkt.payload.take() {
+    let focus_seq = input_pkt.focus_seq;
+    let send_ack = match input_pkt.payload.take() {
         Some(input_packet::Payload::Unreliable(ev_msg)) => {
             if let Ok(ev) = Event::try_from(ev_msg) {
                 out_events.push(ev);
@@ -2622,11 +2903,12 @@ fn handle_decrypted_input(
         }
         Some(input_packet::Payload::Reliable(rel)) => {
             let Ok((seq, ev)) = from_reliable_event(rel) else {
-                return false;
+                return (false, 0);
             };
             rx.reliable.on_reliable(seq, ev, out_events);
             let ack_pkt = InputPacket {
                 payload: Some(input_packet::Payload::Ack(Ack { seq })),
+                focus_seq: 0,
             };
             tx_opt
                 .and_then(|tx| {
@@ -2660,6 +2942,25 @@ fn handle_decrypted_input(
             false
         }
         None => false,
+    };
+    (send_ack, focus_seq)
+}
+
+struct RoamGuard<'a> {
+    inner: &'a NodeInner,
+    target: Option<(Fingerprint, SocketAddr)>,
+}
+
+impl Drop for RoamGuard<'_> {
+    fn drop(&mut self) {
+        if let Some((peer_fp, new_addr)) = self.target {
+            record_working_addr(self.inner, peer_fp, new_addr);
+            self.inner.emit(NetEvent::PeerAddrChanged {
+                peer: peer_fp,
+                addr: new_addr,
+            });
+            self.inner.wake_timer();
+        }
     }
 }
 
@@ -2676,6 +2977,11 @@ fn handle_transport(
     out_events: &mut Vec<Event>,
 ) {
     let now = inner.now();
+    // Declared before `table` so Drop runs strictly after releasing `sessions`.
+    let mut roam_guard = RoamGuard {
+        inner,
+        target: None,
+    };
     let mut table = inner.sessions.lock().unwrap();
 
     // Case 1: Active peer session
@@ -2707,7 +3013,10 @@ fn handle_transport(
         // Commit counter into anti-replay window ONLY after AEAD authentication succeeds.
         rx.replay.accept(hdr.counter);
         rx.last_rx = now;
-        slot.addr = src_addr;
+        if slot.addr != src_addr {
+            slot.addr = src_addr;
+            roam_guard.target = Some((peer_fp, src_addr));
+        }
 
         let tx_opt = slot.tx.clone();
         if let Some(tx) = &tx_opt {
@@ -2716,7 +3025,7 @@ fn handle_transport(
 
         match hdr.kind {
             PacketKind::Input => {
-                let send_ack = handle_decrypted_input(
+                let (send_ack, focus_seq) = handle_decrypted_input(
                     rx,
                     tx_opt.as_ref(),
                     plain_buf,
@@ -2732,6 +3041,7 @@ fn handle_transport(
                 for ev in out_events.drain(..) {
                     inner.emit(NetEvent::InputReceived {
                         peer: peer_fp,
+                        focus_seq,
                         event: ev,
                     });
                 }
@@ -2794,6 +3104,7 @@ fn handle_transport(
                         }
                     }
                     Some(control_packet::Kind::Disconnect(disc)) => {
+                        roam_guard.target = None;
                         let kind = match DisconnectReason::try_from(disc.code) {
                             Ok(DisconnectReason::Shutdown) => DisconnectKind::Shutdown,
                             Ok(DisconnectReason::Removed) => DisconnectKind::Removed,
@@ -2933,7 +3244,7 @@ fn handle_transport(
                             inner.send_bytes(ack_wire_buf, src_addr);
                         }
                         if is_fresh {
-                            inner.emit(NetEvent::FocusLeaveReceived { peer: peer_fp });
+                            inner.emit(NetEvent::FocusLeaveReceived { peer: peer_fp, seq });
                         }
                     }
                     Some(control_packet::Kind::FocusControlAck(ack))
@@ -3023,7 +3334,8 @@ fn handle_transport(
                             && let Ok(
                                 reason @ (FocusReturnReason::HigherIntegrityForeground
                                 | FocusReturnReason::EmitFailed
-                                | FocusReturnReason::LocalTakeover),
+                                | FocusReturnReason::LocalTakeover
+                                | FocusReturnReason::TargetLocked),
                             ) = FocusReturnReason::try_from(ret.reason)
                         {
                             inner.emit(NetEvent::FocusReturnReceived {
@@ -3478,7 +3790,7 @@ fn handle_transport(
                     table.sid_to_pairing.remove(&completed.local_sid);
                     let promote_events =
                         promote_confirmed_pairing(inner, &mut table, completed, now);
-                    let send_ack = if let Some(slot) = table.peers.get_mut(&peer_fp)
+                    let (send_ack, focus_seq) = if let Some(slot) = table.peers.get_mut(&peer_fp)
                         && let Some(rx) = slot.rx.as_mut()
                     {
                         let tx_opt = slot.tx.clone();
@@ -3492,7 +3804,7 @@ fn handle_transport(
                             out_events,
                         )
                     } else {
-                        false
+                        (false, 0)
                     };
                     drop(table);
                     if send_ack {
@@ -3505,6 +3817,7 @@ fn handle_transport(
                     for ev in out_events.drain(..) {
                         inner.emit(NetEvent::InputReceived {
                             peer: peer_fp,
+                            focus_seq,
                             event: ev,
                         });
                     }
@@ -3660,14 +3973,9 @@ fn timer_loop(inner: &NodeInner) {
         let timing = inner.config.timing;
         outbound.clear();
 
-        let resumed = inner
-            .resume_detector
-            .lock()
-            .unwrap()
-            .poll(inner.clock.as_ref())
-            .is_some();
-        if resumed {
-            {
+        let resumed = {
+            let mut detector = inner.resume_detector.lock().unwrap();
+            if detector.poll(inner.clock.as_ref()).is_some() {
                 let mut table = inner.sessions.lock().unwrap();
                 for slot in table.peers.values() {
                     if let Some(tx) = slot.tx.as_ref()
@@ -3682,6 +3990,16 @@ fn timer_loop(inner: &NodeInner) {
                     }
                 }
                 teardown_all_sessions_locked(&mut table);
+                true
+            } else {
+                false
+            }
+        };
+        if resumed {
+            // Send queued Disconnect(Shutdown) frames before emitting SystemResumed so an
+            // immediate reconnect round triggered by the caller never overtakes Disconnect.
+            for (bytes, addr) in outbound.drain(..) {
+                inner.send_bytes(&bytes, addr);
             }
             inner.emit(NetEvent::SystemResumed);
         } else {
@@ -3706,11 +4024,21 @@ fn timer_loop(inner: &NodeInner) {
             }
             for sid in expired_kk {
                 if let Some(kk) = table.kk_handshakes.remove(&sid) {
-                    inner.emit(NetEvent::PeerDisconnected {
-                        peer: kk.peer_fp,
-                        kind: DisconnectKind::Error,
-                        reason: "KK handshake timed out".to_string(),
-                    });
+                    let any_remaining = table
+                        .kk_handshakes
+                        .values()
+                        .any(|other| other.peer_fp == kk.peer_fp);
+                    let connected = table
+                        .peers
+                        .get(&kk.peer_fp)
+                        .is_some_and(|slot| slot.tx.is_some());
+                    if !any_remaining && !connected {
+                        inner.emit(NetEvent::PeerDisconnected {
+                            peer: kk.peer_fp,
+                            kind: DisconnectKind::Error,
+                            reason: "KK handshake timed out".to_string(),
+                        });
+                    }
                 }
             }
 
@@ -3890,16 +4218,17 @@ fn timer_loop(inner: &NodeInner) {
                 // Reliable key/button retransmits
                 {
                     let mut rel = tx.reliable.lock().unwrap();
-                    rel.collect_retransmits(
+                    rel.collect_retransmits_with_focus(
                         now,
                         timing.reliable_retransmit_interval,
                         &mut retrans_buf,
                     );
                 }
-                for &(seq, ev) in &retrans_buf {
+                for &(seq, focus_seq, ev) in &retrans_buf {
                     if let Ok(rel_msg) = to_reliable_event(seq, ev) {
                         let pkt = InputPacket {
                             payload: Some(input_packet::Payload::Reliable(rel_msg)),
+                            focus_seq,
                         };
                         let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
                         if ctr >= COUNTER_HARD_LIMIT {
@@ -3936,6 +4265,7 @@ fn timer_loop(inner: &NodeInner) {
                     if snap.seq > 0 {
                         let pkt = InputPacket {
                             payload: Some(input_packet::Payload::HeldSnapshot(snap.clone())),
+                            focus_seq: tx.active_focus_seq.load(Ordering::Acquire),
                         };
                         let ctr = tx.tx_counter.fetch_add(1, Ordering::Relaxed);
                         if ctr < COUNTER_HARD_LIMIT
@@ -4161,11 +4491,35 @@ fn timer_loop(inner: &NodeInner) {
             for tx in rekey_targets {
                 trigger_rekey(inner, &tx);
             }
+            let dropped = inner.tx_transient_drops.load(Ordering::Relaxed);
+            if dropped > 0 {
+                let should_report = {
+                    let mut last = inner.last_tx_drop_report.lock().unwrap();
+                    let due = last.is_none_or(|prev| {
+                        now.saturating_duration_since(prev) >= TRANSIENT_ERROR_REPORT_INTERVAL
+                    });
+                    if due {
+                        *last = Some(now);
+                    }
+                    due
+                };
+                if should_report {
+                    let count = inner.tx_transient_drops.swap(0, Ordering::AcqRel);
+                    if count > 0 {
+                        inner.emit(NetEvent::TransientSocketError {
+                            op: "send_to",
+                            detail: format!("{count} transient datagram send failure(s)"),
+                        });
+                    }
+                }
+            }
         }
 
         for (bytes, addr) in outbound.drain(..) {
             inner.send_bytes(&bytes, addr);
         }
+
+        flush_dirty_trust(inner, false);
 
         let step = inner
             .config
@@ -5742,7 +6096,7 @@ mod tests {
         let ev = wait_for_event(&rx_b, Duration::from_secs(2), |e| {
             matches!(e, NetEvent::FocusLeaveReceived { .. })
         });
-        assert!(matches!(ev, NetEvent::FocusLeaveReceived { peer } if peer == fp_a));
+        assert!(matches!(ev, NetEvent::FocusLeaveReceived { peer, .. } if peer == fp_a));
 
         drop_first_ctrl.store(true, Ordering::Release);
         node_b
@@ -6034,8 +6388,10 @@ mod tests {
         let addr_b = node_b.local_addr();
         pair_two_nodes(&node_a, &rx_a, &node_b, &rx_b, addr_b);
         let fp_b = node_b.local_fingerprint();
+        let fp_a = node_a.local_fingerprint();
         assert!(node_a.is_peer_connected(&fp_b));
         while rx_a.try_recv().is_ok() {}
+        while rx_b.try_recv().is_ok() {}
 
         clock_a.advance_suspend(Duration::from_secs(5));
         node_a.wake_timer();
@@ -6047,7 +6403,297 @@ mod tests {
         assert!(!node_a.is_peer_connected(&fp_b));
         assert_eq!(node_a.peer_addr(&fp_b), Some(addr_b));
 
+        // Immediate reconnect after SystemResumed must still deliver Disconnect(Shutdown) first.
+        node_a.connect_peer(&fp_b, addr_b).unwrap();
+        wait_for_event(&rx_b, Duration::from_secs(2), |e| {
+            matches!(
+                e,
+                NetEvent::PeerDisconnected {
+                    peer,
+                    kind: DisconnectKind::Shutdown,
+                    ..
+                } if *peer == fp_a
+            )
+        });
+        wait_for_event(
+            &rx_a,
+            Duration::from_secs(2),
+            |e| matches!(e, NetEvent::PeerConnected { peer, .. } if *peer == fp_b),
+        );
+
         node_a.shutdown();
+        node_b.shutdown();
+    }
+
+    #[test]
+    fn udp_error_classification_table() {
+        use std::io::{Error, ErrorKind};
+
+        let intr = Error::from(ErrorKind::Interrupted);
+        assert_eq!(
+            classify_udp_recv_error(&intr),
+            UdpErrorClass::RetryImmediate
+        );
+        assert_eq!(
+            classify_udp_send_error(&intr),
+            UdpErrorClass::RetryImmediate
+        );
+
+        for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut] {
+            let err = Error::from(kind);
+            assert_eq!(
+                classify_udp_recv_error(&err),
+                UdpErrorClass::TransientSilent,
+                "recv {kind:?}"
+            );
+            assert_eq!(
+                classify_udp_send_error(&err),
+                UdpErrorClass::TransientSilent,
+                "send {kind:?}"
+            );
+        }
+
+        for kind in [
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionRefused,
+            ErrorKind::NetworkUnreachable,
+            ErrorKind::HostUnreachable,
+            ErrorKind::NetworkDown,
+            ErrorKind::AddrNotAvailable,
+            ErrorKind::OutOfMemory,
+        ] {
+            let err = Error::from(kind);
+            assert_eq!(
+                classify_udp_recv_error(&err),
+                UdpErrorClass::TransientNetwork,
+                "recv {kind:?}"
+            );
+            assert_eq!(
+                classify_udp_send_error(&err),
+                UdpErrorClass::TransientNetwork,
+                "send {kind:?}"
+            );
+        }
+
+        // PermissionDenied is transient on send (firewall/policy drop) but fatal on recv.
+        let perm = Error::from(ErrorKind::PermissionDenied);
+        assert_eq!(classify_udp_recv_error(&perm), UdpErrorClass::Fatal);
+        assert_eq!(
+            classify_udp_send_error(&perm),
+            UdpErrorClass::TransientNetwork
+        );
+
+        for kind in [ErrorKind::BrokenPipe, ErrorKind::InvalidInput] {
+            let err = Error::from(kind);
+            assert_eq!(
+                classify_udp_recv_error(&err),
+                UdpErrorClass::Fatal,
+                "recv {kind:?}"
+            );
+            assert_eq!(
+                classify_udp_send_error(&err),
+                UdpErrorClass::Fatal,
+                "send {kind:?}"
+            );
+        }
+
+        for code in [
+            100,   // ENETDOWN
+            101,   // ENETUNREACH
+            104,   // ECONNRESET
+            113,   // EHOSTUNREACH
+            10050, // WSAENETDOWN
+            10051, // WSAENETUNREACH
+            10054, // WSAECONNRESET
+            10065, // WSAEHOSTUNREACH
+        ] {
+            let err = Error::from_raw_os_error(code);
+            assert_eq!(
+                classify_udp_recv_error(&err),
+                UdpErrorClass::TransientNetwork,
+                "recv raw {code}"
+            );
+            assert_eq!(
+                classify_udp_send_error(&err),
+                UdpErrorClass::TransientNetwork,
+                "send raw {code}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            // EBADF must remain fatal on both recv and send.
+            let ebadf = Error::from_raw_os_error(9);
+            assert_eq!(classify_udp_recv_error(&ebadf), UdpErrorClass::Fatal);
+            assert_eq!(classify_udp_send_error(&ebadf), UdpErrorClass::Fatal);
+        }
+    }
+
+    #[test]
+    fn connect_peer_candidates_reaches_peer_when_first_candidate_is_dead() {
+        let dir = TempDir::new("cand-probe");
+        let path_a = dir.0.join("a.ctmt");
+        let path_b = dir.0.join("b.ctmt");
+        let trust_a = TrustStore::load_or_create(path_a.clone(), "node-a").unwrap();
+        let trust_b = TrustStore::load_or_create(path_b, "node-b").unwrap();
+
+        let (mut node_a, rx_a) = NetNode::bind(fast_config("node-a"), trust_a).unwrap();
+        let (mut node_b, rx_b) = NetNode::bind(fast_config("node-b"), trust_b).unwrap();
+        let addr_b = node_b.local_addr();
+        pair_two_nodes(&node_a, &rx_a, &node_b, &rx_b, addr_b);
+        let fp_b = node_b.local_fingerprint();
+
+        node_a.shutdown();
+        while rx_b.try_recv().is_ok() {}
+        while rx_a.try_recv().is_ok() {}
+
+        // Reserve an unreachable local UDP port by binding then closing immediately.
+        let dead_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_sock.local_addr().unwrap();
+        drop(dead_sock);
+
+        let trust_a2 = TrustStore::load_or_create(path_a, "node-a").unwrap();
+        let (mut node_a2, rx_a2) = NetNode::bind(fast_config("node-a"), trust_a2).unwrap();
+        node_a2
+            .connect_peer_candidates(&fp_b, &[dead_addr, addr_b])
+            .unwrap();
+
+        let ev = wait_for_event(
+            &rx_a2,
+            Duration::from_secs(2),
+            |e| matches!(e, NetEvent::PeerConnected { peer, .. } if *peer == fp_b),
+        );
+        assert!(matches!(ev, NetEvent::PeerConnected { addr, .. } if addr == addr_b));
+        assert!(node_a2.is_peer_connected(&fp_b));
+
+        // Verify probing dead_addr did not spuriously emit PeerDisconnected after conn succeeded.
+        thread::sleep(Duration::from_millis(80));
+        while let Ok(ev) = rx_a2.try_recv() {
+            assert!(
+                !matches!(ev, NetEvent::PeerDisconnected { .. }),
+                "unexpected PeerDisconnected after sibling candidate succeeded: {ev:?}"
+            );
+        }
+
+        node_a2.shutdown();
+        node_b.shutdown();
+    }
+
+    #[test]
+    fn working_address_persisted_on_handshake_and_roam_with_rate_limiting() {
+        let dir = TempDir::new("working-addr-rate");
+        let path_a = dir.0.join("a.ctmt");
+        let path_b = dir.0.join("b.ctmt");
+        let trust_a = TrustStore::load_or_create(path_a.clone(), "node-a").unwrap();
+        let trust_b = TrustStore::load_or_create(path_b, "node-b").unwrap();
+
+        let clock_a = Arc::new(ManualClock::new());
+        let clock_b = Arc::new(ManualClock::new());
+
+        let (mut node_a, rx_a) =
+            NetNode::bind_with_clock(fast_config("node-a"), trust_a, clock_a.clone()).unwrap();
+        let (mut node_b, rx_b) =
+            NetNode::bind_with_clock(fast_config("node-b"), trust_b, clock_b).unwrap();
+
+        let addr_b = node_b.local_addr();
+        pair_two_nodes(&node_a, &rx_a, &node_b, &rx_b, addr_b);
+        let fp_a = node_a.local_fingerprint();
+        let fp_b = node_b.local_fingerprint();
+
+        node_a.shutdown();
+        while rx_a.try_recv().is_ok() {}
+        while rx_b.try_recv().is_ok() {}
+
+        let trust_a2 = TrustStore::load_or_create(path_a.clone(), "node-a").unwrap();
+        let (mut node_a2, rx_a2) =
+            NetNode::bind_with_clock(fast_config("node-a"), trust_a2, clock_a.clone()).unwrap();
+        let addr_a2 = node_a2.local_addr();
+
+        let r1b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let r1b_addr = r1b.local_addr().unwrap();
+        let r2b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let r2b_addr = r2b.local_addr().unwrap();
+        r1b.set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        r2b.set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let stop2_c = Arc::clone(&stop2);
+        let fwd2 = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while !stop2_c.load(Ordering::Acquire) {
+                if let Ok((n, src)) = r1b.recv_from(&mut buf) {
+                    let dst = if src == addr_a2 { addr_b } else { addr_a2 };
+                    let _ = r1b.send_to(&buf[..n], dst);
+                }
+                if let Ok((n, src)) = r2b.recv_from(&mut buf) {
+                    let dst = if src == addr_a2 { addr_b } else { addr_a2 };
+                    let _ = r2b.send_to(&buf[..n], dst);
+                }
+            }
+        });
+
+        // Handshake via r1b -> initial flush should persist r1b_addr immediately.
+        node_a2.connect_peer(&fp_b, r1b_addr).unwrap();
+        wait_for_event(
+            &rx_a2,
+            Duration::from_secs(2),
+            |e| matches!(e, NetEvent::PeerConnected { peer, .. } if *peer == fp_b),
+        );
+        wait_for_event(
+            &rx_b,
+            Duration::from_secs(2),
+            |e| matches!(e, NetEvent::PeerConnected { peer, .. } if *peer == fp_a),
+        );
+        let disk_deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let loaded = TrustStore::load_or_create(path_a.clone(), "node-a").unwrap();
+            if loaded.get_peer(&fp_b).and_then(|p| p.last_addr) == Some(r1b_addr) {
+                break;
+            }
+            assert!(
+                Instant::now() < disk_deadline,
+                "handshake working addr not persisted"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Reconnect from B via r2b within DEFAULT_TRUST_PERSIST_INTERVAL: updated in memory,
+        // rate-limited on disk until clock advances.
+        node_b.connect_peer(&fp_a, r2b_addr).unwrap();
+        wait_for_event(
+            &rx_a2,
+            Duration::from_secs(2),
+            |e| matches!(e, NetEvent::PeerConnected { peer, addr } if *peer == fp_b && *addr == r2b_addr),
+        );
+        thread::sleep(Duration::from_millis(80));
+        let disk_before = TrustStore::load_or_create(path_a.clone(), "node-a").unwrap();
+        assert_eq!(
+            disk_before.get_peer(&fp_b).and_then(|p| p.last_addr),
+            Some(r1b_addr),
+            "trust persistence should be rate-limited within DEFAULT_TRUST_PERSIST_INTERVAL"
+        );
+
+        // Advance clock past DEFAULT_TRUST_PERSIST_INTERVAL and wake timer -> disk updated.
+        clock_a.advance(DEFAULT_TRUST_PERSIST_INTERVAL + Duration::from_millis(10));
+        node_a2.wake_timer();
+        let disk_deadline2 = Instant::now() + Duration::from_secs(1);
+        loop {
+            let loaded = TrustStore::load_or_create(path_a.clone(), "node-a").unwrap();
+            if loaded.get_peer(&fp_b).and_then(|p| p.last_addr) == Some(r2b_addr) {
+                break;
+            }
+            assert!(
+                Instant::now() < disk_deadline2,
+                "rate-limited trust update never flushed"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        stop2.store(true, Ordering::Release);
+        let _ = fwd2.join();
+        node_a2.shutdown();
         node_b.shutdown();
     }
 }

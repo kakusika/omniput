@@ -81,6 +81,7 @@
 
 mod config_watch;
 pub mod daemon;
+pub mod net_watch;
 pub mod pipeline;
 mod pointer;
 mod sync;

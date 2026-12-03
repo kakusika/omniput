@@ -13,7 +13,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
@@ -33,6 +33,7 @@ impl ConfigWatcherHandle {
         base_paths: Vec<PathBuf>,
         top_path: Option<PathBuf>,
         core_tx: mpsc::Sender<CoreMsg>,
+        write_seq: Arc<AtomicU64>,
         logger: DaemonLogger,
     ) -> std::io::Result<Self> {
         if base_paths.is_empty() && top_path.is_none() {
@@ -42,7 +43,7 @@ impl ConfigWatcherHandle {
                 threads: Vec::new(),
             });
         }
-        spawn_platform_watcher(base_paths, top_path, core_tx, logger)
+        spawn_platform_watcher(base_paths, top_path, core_tx, write_seq, logger)
     }
 
     pub(crate) fn shutdown(&mut self) {
@@ -75,13 +76,22 @@ fn reload_and_send(
     base_paths: &[PathBuf],
     top_path: Option<&Path>,
     changed_path: Option<PathBuf>,
+    write_seq: &AtomicU64,
     core_tx: &mpsc::Sender<CoreMsg>,
 ) -> bool {
+    let seq_before = write_seq.load(Ordering::Acquire);
     let result: Result<MergedUserConfig, ConfigError> =
         load_layered_user_config(base_paths, top_path);
+    let seq_after = write_seq.load(Ordering::Acquire);
+    if (seq_before & 1) != 0 || seq_before != seq_after {
+        // Concurrent IPC config write in flight; its write notification will
+        // trigger a clean reload on the new even generation.
+        return true;
+    }
     core_tx
         .send(CoreMsg::ConfigWatched {
             changed_path,
+            write_seq: seq_after,
             result: Box::new(result),
         })
         .is_ok()
@@ -115,6 +125,7 @@ fn spawn_platform_watcher(
     base_paths: Vec<PathBuf>,
     top_path: Option<PathBuf>,
     core_tx: mpsc::Sender<CoreMsg>,
+    write_seq: Arc<AtomicU64>,
     _logger: DaemonLogger,
 ) -> std::io::Result<ConfigWatcherHandle> {
     use std::collections::HashMap;
@@ -312,7 +323,13 @@ fn spawn_platform_watcher(
                     // Debounce window elapsed: parse, merge, and push updated config.
                     debounce_deadline = None;
                     let changed = pending_changed.take();
-                    if !reload_and_send(&base_paths, top_path.as_deref(), changed, &core_tx) {
+                    if !reload_and_send(
+                        &base_paths,
+                        top_path.as_deref(),
+                        changed,
+                        &write_seq,
+                        &core_tx,
+                    ) {
                         break;
                     }
                     continue;
@@ -430,6 +447,7 @@ fn spawn_platform_watcher(
     base_paths: Vec<PathBuf>,
     top_path: Option<PathBuf>,
     core_tx: mpsc::Sender<CoreMsg>,
+    write_seq: Arc<AtomicU64>,
     logger: DaemonLogger,
 ) -> std::io::Result<ConfigWatcherHandle> {
     use std::sync::Mutex;
@@ -451,6 +469,7 @@ fn spawn_platform_watcher(
         let base_t = Arc::clone(&base_paths);
         let top_t = Arc::clone(&top_path);
         let core_tx_t = core_tx.clone();
+        let write_seq_t = Arc::clone(&write_seq);
         let logger_t = logger.clone();
         let (ready_tx, ready_rx) =
             mpsc::sync_channel::<std::io::Result<WindowsConfigWatcherWaker>>(1);
@@ -486,6 +505,7 @@ fn spawn_platform_watcher(
                                 &base_t,
                                 top_t.as_deref(),
                                 Some(watch_path.clone()),
+                                &write_seq_t,
                                 &core_tx_t,
                             ) {
                                 break;
@@ -558,6 +578,7 @@ fn spawn_platform_watcher(
     _base_paths: Vec<PathBuf>,
     _top_path: Option<PathBuf>,
     _core_tx: mpsc::Sender<CoreMsg>,
+    _write_seq: Arc<AtomicU64>,
     _logger: DaemonLogger,
 ) -> std::io::Result<ConfigWatcherHandle> {
     Ok(ConfigWatcherHandle {

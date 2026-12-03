@@ -74,4 +74,7 @@ message InputPacket {
     Ack ack = 3;
     HeldStateSnapshot held_snapshot = 4;
   }
+  // Control-plane focus episode sequence number (`FocusEnter.seq`) tying input
+  // packets to the active remote-control episode (`0` when unset).
+  uint64 focus_seq = 5;
 }

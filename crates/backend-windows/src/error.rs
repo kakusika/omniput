@@ -47,6 +47,11 @@ pub enum WindowsError {
         #[source]
         source: std::io::Error,
     },
+
+    /// The interactive user desktop is currently unavailable because the
+    /// workstation is locked, disconnected, or switched to a secure desktop.
+    #[error("user input desktop unavailable (locked, disconnected, or secure desktop active)")]
+    DesktopUnavailable,
 }
 
 impl BackendError for WindowsError {
@@ -55,7 +60,9 @@ impl BackendError for WindowsError {
             Self::ThreadSpawn(_) | Self::ThreadExited | Self::HookReinstallFailed { .. } => {
                 ErrorClass::Fatal
             }
-            Self::HookLost | Self::SendInputBlocked { .. } => ErrorClass::Transient,
+            Self::HookLost | Self::SendInputBlocked { .. } | Self::DesktopUnavailable => {
+                ErrorClass::Transient
+            }
             Self::Win32 { api, .. } => match *api {
                 "WaitForSingleObject"
                 | "PostMessageW"

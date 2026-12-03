@@ -14,6 +14,7 @@ use mdns_sd::{
 use thiserror::Error;
 
 use crate::NetError;
+use crate::addrs::rank_ip_addrs;
 use crate::pairing::Fingerprint;
 
 /// DNS-SD service type advertised by omniput nodes.
@@ -73,16 +74,24 @@ pub struct DiscoveredPeer {
 }
 
 impl DiscoveredPeer {
-    /// Selects the preferred [`SocketAddr`] (preferring IPv4 over link-local IPv6
-    /// when both exist) for connecting to this peer.
+    /// Returns all discovered [`SocketAddr`]s ordered deterministically by
+    /// preference (routable LAN IPv4, overlay/global IPv4, routable IPv6,
+    /// loopback, bridge subnets, link-local).
+    #[must_use]
+    pub fn ranked_addrs(&self) -> Vec<SocketAddr> {
+        let mut addrs = self.addresses.clone();
+        rank_ip_addrs(&mut addrs);
+        addrs
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, self.port))
+            .collect()
+    }
+
+    /// Selects the preferred [`SocketAddr`] (preferring routable LAN/overlay
+    /// addresses over bridge and link-local addresses) for connecting to this peer.
     #[must_use]
     pub fn preferred_addr(&self) -> Option<SocketAddr> {
-        let ip = self
-            .addresses
-            .iter()
-            .find(|ip| ip.is_ipv4())
-            .or_else(|| self.addresses.first())?;
-        Some(SocketAddr::new(*ip, self.port))
+        self.ranked_addrs().into_iter().next()
     }
 }
 
@@ -215,12 +224,13 @@ pub fn parse_discovered_peer<'a, I>(
     fullname: &str,
     host_name: &str,
     port: u16,
-    addresses: Vec<IpAddr>,
+    mut addresses: Vec<IpAddr>,
     txt_pairs: I,
 ) -> Result<DiscoveredPeer, DiscoveryError>
 where
     I: IntoIterator<Item = (&'a str, Option<&'a str>)>,
 {
+    rank_ip_addrs(&mut addresses);
     if addresses.is_empty() {
         return Err(DiscoveryError::NoAddresses);
     }
@@ -267,8 +277,7 @@ where
 pub fn parse_resolved_service(
     resolved: &ResolvedService,
 ) -> Result<DiscoveredPeer, DiscoveryError> {
-    let mut addresses: Vec<IpAddr> = resolved.addresses.iter().map(|s| s.to_ip_addr()).collect();
-    addresses.sort_by_key(|ip| ip.is_ipv6());
+    let addresses: Vec<IpAddr> = resolved.addresses.iter().map(|s| s.to_ip_addr()).collect();
     let props: Vec<(&str, Option<&str>)> = txt_iter(&resolved.txt_properties).collect();
     parse_discovered_peer(
         &resolved.fullname,
@@ -348,11 +357,26 @@ impl MdnsDiscovery {
     /// Starts browsing for `_omniput._udp.local.` services on the LAN,
     /// returning a synchronous receiver of [`DiscoveryEvent`]s.
     pub fn browse(&self) -> Result<std::sync::mpsc::Receiver<DiscoveryEvent>, NetError> {
+        let (tx, out_rx) = std::sync::mpsc::channel();
+        self.browse_into(tx)?;
+        Ok(out_rx)
+    }
+
+    /// Refreshes mDNS interface bindings and restarts service browsing into an
+    /// existing [`DiscoveryEvent`] sender (replacing any prior browse querier).
+    pub fn refresh_browse(
+        &self,
+        out_tx: std::sync::mpsc::Sender<DiscoveryEvent>,
+    ) -> Result<(), NetError> {
+        let _ = self.daemon.enable_interface(mdns_sd::IfKind::All);
+        self.browse_into(out_tx)
+    }
+
+    fn browse_into(&self, tx: std::sync::mpsc::Sender<DiscoveryEvent>) -> Result<(), NetError> {
         let rx = self
             .daemon
             .browse(SERVICE_TYPE)
             .map_err(|err| NetError::Mdns(err.to_string()))?;
-        let (tx, out_rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("omniput-mdns-bridge".to_string())
             .spawn(move || {
@@ -375,7 +399,7 @@ impl MdnsDiscovery {
                 }
             })
             .map_err(NetError::Io)?;
-        Ok(out_rx)
+        Ok(())
     }
 
     /// Gracefully shuts down the mDNS daemon.
@@ -477,5 +501,46 @@ mod tests {
             ],
         );
         assert_eq!(bad_fp, Err(DiscoveryError::InvalidFingerprint));
+    }
+
+    #[test]
+    fn discovery_prefers_routable_lan_and_overlay_over_bridge_and_link_local() {
+        let fp = fingerprint_from_pubkey(&[0x33u8; 32]);
+        let fp_hex = fp.to_hex();
+        let peer = parse_discovered_peer(
+            "peer._omniput._udp.local.",
+            "peer.local.",
+            24950,
+            vec![
+                "169.254.1.5".parse().unwrap(),
+                "172.17.0.1".parse().unwrap(),
+                "fe80::1".parse().unwrap(),
+                "100.64.9.8".parse().unwrap(),
+                "192.168.122.1".parse().unwrap(),
+                "192.168.1.77".parse().unwrap(),
+            ],
+            [
+                ("ver", Some("1")),
+                ("name", Some("peer")),
+                ("fp", Some(&fp_hex)),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(
+            peer.preferred_addr(),
+            Some("192.168.1.77:24950".parse().unwrap())
+        );
+        assert_eq!(
+            peer.ranked_addrs(),
+            vec![
+                "192.168.1.77:24950".parse().unwrap(),
+                "100.64.9.8:24950".parse().unwrap(),
+                "172.17.0.1:24950".parse().unwrap(),
+                "192.168.122.1:24950".parse().unwrap(),
+                "169.254.1.5:24950".parse().unwrap(),
+                "[fe80::1]:24950".parse().unwrap(),
+            ]
+        );
     }
 }

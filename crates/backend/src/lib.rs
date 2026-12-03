@@ -122,8 +122,11 @@ pub struct EdgeHit {
 /// Reason an actively controlled PC detected that it cannot inject input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CannotInjectReason {
-    /// Target foreground window has a higher integrity level than the daemon (e.g. Windows UIPI).
+    /// Target foreground window has a higher integrity level than the daemon (e.g. Windows UIPI)
+    /// or a secure desktop (e.g. UAC) is active.
     HigherIntegrityForeground,
+    /// Target user session is locked or disconnected (e.g. Windows lock screen or RDP/console disconnect).
+    TargetLocked,
     /// Target emit backend failed to inject input.
     EmitFailed,
 }
@@ -176,6 +179,9 @@ pub enum IdleEvent {
     PowerSuspend,
     /// The OS resumed from suspend (`WM_POWERBROADCAST` resume on Windows).
     PowerResume,
+    /// The user session is ending (`WM_ENDSESSION` on Windows) and the daemon
+    /// should run its normal shutdown sequence before process termination.
+    EndSession,
 }
 
 /// Synchronous screen-edge monitor used while input focus is local (ungrabbed).

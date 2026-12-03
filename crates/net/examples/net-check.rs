@@ -297,7 +297,7 @@ fn run_responder(
                 println!("Peer connected: {peer} ({addr})");
                 active_peer = Some(peer);
             }
-            Ok(NetEvent::InputReceived { peer, event }) => {
+            Ok(NetEvent::InputReceived { peer, event, .. }) => {
                 // Echo synthetic input event back to the initiator to measure RTT.
                 let _ = node.send_input(&peer, event, &mut scratch);
             }
@@ -314,7 +314,9 @@ fn run_responder(
                 }
             }
             Ok(
-                NetEvent::PongReceived { .. }
+                NetEvent::PeerAddrChanged { .. }
+                | NetEvent::TransientSocketError { .. }
+                | NetEvent::PongReceived { .. }
                 | NetEvent::GroupStateSyncReceived { .. }
                 | NetEvent::FocusEnterReceived { .. }
                 | NetEvent::FocusLeaveReceived { .. }
@@ -397,7 +399,9 @@ fn run_initiator(
         while Instant::now() < deadline {
             let rem = deadline.saturating_duration_since(Instant::now());
             match events.recv_timeout(rem) {
-                Ok(NetEvent::InputReceived { peer, event }) if peer == peer_fp && event == ev => {
+                Ok(NetEvent::InputReceived { peer, event, .. })
+                    if peer == peer_fp && event == ev =>
+                {
                     rtts.push(sent_at.elapsed());
                     echoed = true;
                     break;

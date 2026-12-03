@@ -892,6 +892,7 @@ dependencies = [
  "blake2",
  "directories",
  "getrandom 0.4.3",
+ "if-addrs",
  "mdns-sd",
  "omniput-config",
  "omniput-proto",

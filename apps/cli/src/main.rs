@@ -1833,7 +1833,9 @@ mod tests {
                 grab_dispatch_step: Duration::from_millis(15),
                 logger: Default::default(),
                 clock: omniput_core::daemon::default_platform_clock(),
+                network_watcher: Default::default(),
                 on_fatal: None,
+                on_shutdown: None,
             }
         };
 

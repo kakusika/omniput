@@ -15,7 +15,7 @@
 
 use std::cell::Cell;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -33,7 +33,10 @@ use crate::geometry::{
 };
 use crate::ring::{HookEventRing, RawHookEvent};
 use crate::scancode::ll_hook_to_evdev;
-use crate::state::{AbsoluteMotionTracker, EvdevBitset, HookLossState};
+use crate::state::{
+    AbsoluteMotionTracker, EvdevBitset, HookLossState, InputDesktopState, SessionDesktopEvent,
+    SessionDesktopState,
+};
 use crate::sys::{
     self, CaptureEventSink, ForegroundEventSink, ForegroundThreadHandle, WM_APP_FG_CHECK,
     WM_APP_FG_QUIT, WM_APP_GRAB, WM_APP_QUIT, WM_APP_REINSTALL_HOOKS, WM_APP_RELEASE, WinEvent,
@@ -83,6 +86,15 @@ struct SharedCaptureState {
     higher_il_detected: AtomicBool,
     power_suspend_pending: AtomicBool,
     power_resume_pending: AtomicBool,
+    session_state: Mutex<SessionDesktopState>,
+    session_locked: AtomicBool,
+    desktop_unavailable: AtomicBool,
+    session_unavailable_pending: AtomicBool,
+    session_cannot_inject_reason: AtomicU8,
+    session_restored_pending: AtomicBool,
+    reinstall_tracker_reset: AtomicBool,
+    end_session_pending: AtomicBool,
+    window_handle: OnceLock<WindowHandle>,
     fatal_reinstall_error: Mutex<Option<(u32, String)>>,
 
     cmd_x: AtomicI32,
@@ -147,6 +159,64 @@ impl SharedCaptureState {
         }
         Ok(())
     }
+
+    fn sync_session_atomics(&self, st: &SessionDesktopState) {
+        self.session_locked
+            .store(st.session_locked, Ordering::Release);
+        self.desktop_unavailable
+            .store(!st.is_desktop_available(), Ordering::Release);
+    }
+
+    fn apply_session_event(&self, ev: SessionDesktopEvent) {
+        let actions = {
+            let mut st = self.session_state.lock().unwrap();
+            let actions = st.on_event(ev);
+            self.sync_session_atomics(&st);
+            actions
+        };
+        if actions.clear_held_state {
+            self.hook_state.ungrabbed_vks.clear();
+        }
+        if actions.trigger_shutdown {
+            self.end_session_pending.store(true, Ordering::Release);
+            self.wake_event.signal();
+        }
+        if actions.release_grab_centered {
+            self.session_unavailable_pending
+                .store(true, Ordering::Release);
+            self.wake_event.signal();
+        }
+        if let Some(reason) = actions.notify_cannot_inject {
+            let code = match reason {
+                CannotInjectReason::TargetLocked => 2,
+                CannotInjectReason::HigherIntegrityForeground | CannotInjectReason::EmitFailed => 1,
+            };
+            self.session_cannot_inject_reason
+                .store(code, Ordering::Release);
+            self.wake_event.signal();
+        }
+        if actions.verify_hooks {
+            self.session_restored_pending.store(true, Ordering::Release);
+            self.reinstall_tracker_reset.store(true, Ordering::Release);
+            self.hook_state.request_reinstall();
+            if let Some(win) = self.window_handle.get() {
+                let _ = win.post_command(WM_APP_REINSTALL_HOOKS);
+            }
+            self.wake_event.signal();
+        }
+    }
+
+    fn set_session_grabbed(&self, grabbed: bool) {
+        let mut st = self.session_state.lock().unwrap();
+        st.grabbed = grabbed;
+        self.sync_session_atomics(&st);
+    }
+
+    fn set_session_controlled(&self, controlled: bool) {
+        let mut st = self.session_state.lock().unwrap();
+        st.controlled = controlled;
+        self.sync_session_atomics(&st);
+    }
 }
 
 impl ForegroundEventSink for SharedCaptureState {
@@ -154,9 +224,17 @@ impl ForegroundEventSink for SharedCaptureState {
         self.controlled.load(Ordering::Acquire)
     }
 
+    fn is_session_locked(&self) -> bool {
+        self.session_locked.load(Ordering::Acquire)
+    }
+
     fn on_higher_integrity_foreground(&self) {
         self.higher_il_detected.store(true, Ordering::Release);
         self.wake_event.signal();
+    }
+
+    fn on_desktop_state_changed(&self, state: InputDesktopState) {
+        self.apply_session_event(SessionDesktopEvent::DesktopSwitched(state));
     }
 
     fn ack_foreground_check(&self) {
@@ -379,6 +457,26 @@ impl CaptureEventSink for SharedCaptureState {
         self.wake_event.signal();
     }
 
+    fn on_session_lock_or_disconnect(&self) {
+        self.apply_session_event(SessionDesktopEvent::SessionLocked);
+    }
+
+    fn on_session_unlock_or_connect(&self) {
+        self.apply_session_event(SessionDesktopEvent::SessionUnlocked);
+    }
+
+    fn on_end_session(&self) {
+        self.apply_session_event(SessionDesktopEvent::EndSession);
+    }
+
+    fn is_desktop_unavailable(&self) -> bool {
+        self.desktop_unavailable.load(Ordering::Acquire)
+    }
+
+    fn take_reinstall_tracker_reset(&self) -> bool {
+        self.reinstall_tracker_reset.swap(false, Ordering::AcqRel)
+    }
+
     fn set_fatal_reinstall_error(&self, attempts: u32, err: std::io::Error) {
         if let Ok(mut guard) = self.fatal_reinstall_error.lock() {
             *guard = Some((attempts, err.to_string()));
@@ -433,6 +531,15 @@ impl WindowsCaptureBackend {
             higher_il_detected: AtomicBool::new(false),
             power_suspend_pending: AtomicBool::new(false),
             power_resume_pending: AtomicBool::new(false),
+            session_state: Mutex::new(SessionDesktopState::new()),
+            session_locked: AtomicBool::new(false),
+            desktop_unavailable: AtomicBool::new(false),
+            session_unavailable_pending: AtomicBool::new(false),
+            session_cannot_inject_reason: AtomicU8::new(0),
+            session_restored_pending: AtomicBool::new(false),
+            reinstall_tracker_reset: AtomicBool::new(false),
+            end_session_pending: AtomicBool::new(false),
+            window_handle: OnceLock::new(),
             fatal_reinstall_error: Mutex::new(None),
             cmd_x: AtomicI32::new(0),
             cmd_y: AtomicI32::new(0),
@@ -482,6 +589,7 @@ impl WindowsCaptureBackend {
                 return Err(WindowsError::ThreadExited);
             }
         };
+        let _ = shared.window_handle.set(window);
 
         let fg_startup_event = Arc::new(WinEvent::new_auto_reset()?);
         let fg_startup_res = Arc::new(Mutex::new(None));
@@ -580,10 +688,14 @@ impl WindowsCaptureBackend {
     }
 
     fn release_grab_internal(&mut self) {
+        self.shared.set_session_grabbed(false);
         let now = Instant::now();
         let last_hit = self.edge_tracker.take_last_hit();
         let mut release_hint = self.release_hint.take();
-        if release_hint.is_none() && self.shared.hook_state.hook_lost.load(Ordering::Acquire) {
+        if release_hint.is_none()
+            && (self.shared.hook_state.hook_lost.load(Ordering::Acquire)
+                || self.shared.desktop_unavailable.load(Ordering::Acquire))
+        {
             release_hint = Some(ReleaseCursorHint::Center);
         }
 
@@ -664,6 +776,27 @@ impl WindowsCaptureBackend {
             self.shared.check_thread_health()?;
             if self
                 .shared
+                .end_session_pending
+                .swap(false, Ordering::AcqRel)
+                && on_event(IdleEvent::EndSession).is_break()
+            {
+                return Ok(ControlFlow::Break(()));
+            }
+            if self
+                .shared
+                .session_restored_pending
+                .swap(false, Ordering::AcqRel)
+            {
+                self.clear_held_state();
+                self.shared
+                    .local_takeover_reported
+                    .store(false, Ordering::Release);
+                self.shared
+                    .higher_il_detected
+                    .store(false, Ordering::Release);
+            }
+            if self
+                .shared
                 .power_suspend_pending
                 .swap(false, Ordering::AcqRel)
                 && on_event(IdleEvent::PowerSuspend).is_break()
@@ -678,6 +811,23 @@ impl WindowsCaptureBackend {
             {
                 return Ok(ControlFlow::Break(()));
             }
+            let reason_code = self
+                .shared
+                .session_cannot_inject_reason
+                .swap(0, Ordering::AcqRel);
+            if reason_code != 0 {
+                self.clear_held_state();
+                if self.shared.controlled.load(Ordering::Acquire) {
+                    let reason = if reason_code == 2 {
+                        CannotInjectReason::TargetLocked
+                    } else {
+                        CannotInjectReason::HigherIntegrityForeground
+                    };
+                    if on_event(IdleEvent::CannotInject(reason)).is_break() {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                }
+            }
             if self.shared.higher_il_detected.swap(false, Ordering::AcqRel)
                 && self.shared.controlled.load(Ordering::Acquire)
                 && on_event(IdleEvent::CannotInject(
@@ -688,19 +838,25 @@ impl WindowsCaptureBackend {
                 return Ok(ControlFlow::Break(()));
             }
 
+            let desktop_unavailable = self.shared.desktop_unavailable.load(Ordering::Acquire);
             while let Some(raw) = self.shared.ring.pop() {
                 match raw {
                     RawHookEvent::LocalTakeover => {
-                        if self.shared.controlled.load(Ordering::Acquire)
+                        if !desktop_unavailable
+                            && self.shared.controlled.load(Ordering::Acquire)
                             && on_event(IdleEvent::LocalTakeover).is_break()
                         {
                             return Ok(ControlFlow::Break(()));
                         }
                     }
                     RawHookEvent::MouseMove { x, y } => {
-                        if let Some(hit) =
-                            self.edge_tracker
-                                .on_pointer_move(&self.monitors, x, y, Instant::now())
+                        if !desktop_unavailable
+                            && let Some(hit) = self.edge_tracker.on_pointer_move(
+                                &self.monitors,
+                                x,
+                                y,
+                                Instant::now(),
+                            )
                             && on_event(IdleEvent::EdgeHit(hit)).is_break()
                         {
                             return Ok(ControlFlow::Break(()));
@@ -711,7 +867,9 @@ impl WindowsCaptureBackend {
                         flags,
                         vk,
                         pressed,
-                    } if self.shared.observe_ungrabbed_keys.load(Ordering::Acquire) => {
+                    } if !desktop_unavailable
+                        && self.shared.observe_ungrabbed_keys.load(Ordering::Acquire) =>
+                    {
                         if let Some(code) = ll_hook_to_evdev(scan, flags, vk) {
                             let should_emit = if pressed {
                                 self.held_ungrabbed_keys.insert(code.raw())
@@ -787,8 +945,7 @@ impl EdgeMonitor for WindowsCaptureBackend {
 
     fn set_controlled_mode(&mut self, state: ControlledState) -> Result<(), Self::Error> {
         let now = Instant::now();
-        self.shared.hook_state.ungrabbed_vks.clear();
-        self.held_ungrabbed_keys.clear();
+        self.clear_held_state();
         match state {
             ControlledState::Controlled { entry_edge } => {
                 self.shared
@@ -797,22 +954,41 @@ impl EdgeMonitor for WindowsCaptureBackend {
                 self.shared
                     .higher_il_detected
                     .store(false, Ordering::Release);
+                self.shared
+                    .session_cannot_inject_reason
+                    .store(0, Ordering::Release);
                 self.shared.controlled.store(true, Ordering::Release);
+                self.shared.set_session_controlled(true);
                 self.edge_tracker.enter_controlled(entry_edge, now);
                 if !self.shared.fg_thread_exited.load(Ordering::Acquire)
                     && self.fg_thread_handle.post_command(WM_APP_FG_CHECK).is_ok()
                 {
                     let _ = self.shared.fg_ack_event.wait(Some(FG_CHECK_TIMEOUT));
                 }
+                if self.shared.desktop_unavailable.load(Ordering::Acquire) {
+                    let code = if self.shared.session_locked.load(Ordering::Acquire) {
+                        2
+                    } else {
+                        1
+                    };
+                    self.shared
+                        .session_cannot_inject_reason
+                        .store(code, Ordering::Release);
+                    self.shared.wake_event.signal();
+                }
             }
             ControlledState::Local => {
                 self.shared.controlled.store(false, Ordering::Release);
+                self.shared.set_session_controlled(false);
                 self.shared
                     .local_takeover_reported
                     .store(false, Ordering::Release);
                 self.shared
                     .higher_il_detected
                     .store(false, Ordering::Release);
+                self.shared
+                    .session_cannot_inject_reason
+                    .store(0, Ordering::Release);
                 self.edge_tracker.exit_controlled(now);
             }
         }
@@ -836,7 +1012,8 @@ impl EdgeMonitor for WindowsCaptureBackend {
             | IdleEvent::LocalTakeover
             | IdleEvent::CannotInject(_)
             | IdleEvent::PowerSuspend
-            | IdleEvent::PowerResume => ControlFlow::Continue(()),
+            | IdleEvent::PowerResume
+            | IdleEvent::EndSession => ControlFlow::Continue(()),
         })
     }
 
@@ -859,6 +1036,9 @@ impl CaptureBackend for WindowsCaptureBackend {
 
     fn grab(&mut self) -> Result<GrabGuard<Self::Session<'_>>, Self::Error> {
         self.shared.check_thread_health()?;
+        if self.shared.desktop_unavailable.load(Ordering::Acquire) {
+            return Err(WindowsError::DesktopUnavailable);
+        }
 
         let (px, py) = sys::cursor_pos().unwrap_or((0, 0));
         let (cx, cy) = confinement_origin(&self.monitors, px, py);
@@ -870,6 +1050,7 @@ impl CaptureBackend for WindowsCaptureBackend {
         self.shared.ring.clear();
         self.shared.cmd_x.store(cx, Ordering::Release);
         self.shared.cmd_y.store(cy, Ordering::Release);
+        self.shared.set_session_grabbed(true);
 
         let mut guard = GrabGuard::new(WindowsCaptureSession {
             backend: self,
@@ -947,6 +1128,21 @@ impl CaptureSession for WindowsCaptureSession<'_> {
                     .backend
                     .shared
                     .power_resume_pending
+                    .load(Ordering::Acquire)
+                || self
+                    .backend
+                    .shared
+                    .desktop_unavailable
+                    .load(Ordering::Acquire)
+                || self
+                    .backend
+                    .shared
+                    .session_unavailable_pending
+                    .swap(false, Ordering::AcqRel)
+                || self
+                    .backend
+                    .shared
+                    .end_session_pending
                     .load(Ordering::Acquire)
             {
                 self.backend.release_hint = Some(ReleaseCursorHint::Center);

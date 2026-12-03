@@ -63,6 +63,7 @@
 //!   device name, and public-key fingerprint in TXT records. Pure record
 //!   building and parsing live in [`discovery`] and are tested without multicast.
 
+pub mod addrs;
 pub mod clock;
 pub mod discovery;
 pub mod node;
@@ -247,6 +248,11 @@ pub enum NetError {
 /// Optional location override or path wrapper used by trust-store helpers.
 pub type TrustPath = PathBuf;
 
+pub use addrs::{
+    IpAddrTier, LocalInterfaceAddr, classify_ip_tier, enumerate_local_addr_hints,
+    enumerate_local_unicast_ips, filter_usable_interface_ips, is_likely_bridge_ip,
+    is_virtual_bridge_interface_name, rank_ip_addrs, rank_peer_candidates,
+};
 pub use clock::{
     BootTime, Clock, DEFAULT_RESUME_JUMP_THRESHOLD, ManualClock, ResumeDetector, SystemClock,
     system_clock,
@@ -256,7 +262,9 @@ pub use discovery::{
     ServiceAdvertisement, parse_discovered_peer, validate_device_name,
 };
 pub use node::{
-    DisconnectKind, NetEvent, NetNode, PairingFailure, PairingId, PairingReplacement, SendScratch,
+    DEFAULT_TRUST_PERSIST_INTERVAL, DisconnectKind, MAX_PROBE_CANDIDATES, NetEvent, NetNode,
+    PairingFailure, PairingId, PairingReplacement, SendScratch, UdpErrorClass,
+    classify_udp_recv_error, classify_udp_send_error,
 };
 pub use omniput_config::{GroupInfo, TrustMode, TrustScope};
 pub use omniput_proto::net_wire::net::{FocusReturnReason as NetFocusReturnReason, NetEdge};

@@ -101,6 +101,7 @@ impl EvdevBitset {
 #[derive(Debug, Clone, Copy)]
 struct PendingReliable {
     seq: u64,
+    focus_seq: u64,
     event: Event,
     last_sent: BootTime,
 }
@@ -135,6 +136,18 @@ impl ReliableSender {
     /// Records a key or button transition, updates held-state tracking, and
     /// returns the assigned sequence number (`>= 1`).
     pub fn record_transition(&mut self, event: Event, now: BootTime) -> Result<u64, NetError> {
+        self.record_transition_with_focus(event, 0, now)
+    }
+
+    /// Records a key or button transition tagged with its control-plane
+    /// `focus_seq`, updates held-state tracking, and returns the assigned
+    /// sequence number (`>= 1`).
+    pub fn record_transition_with_focus(
+        &mut self,
+        event: Event,
+        focus_seq: u64,
+        now: BootTime,
+    ) -> Result<u64, NetError> {
         match event {
             Event::Key { code, state } => match state {
                 KeyState::Press => self.held_keys.insert(code.raw()),
@@ -157,6 +170,7 @@ impl ReliableSender {
         self.next_seq += 1;
         self.unacked.push(PendingReliable {
             seq,
+            focus_seq,
             event,
             last_sent: now,
         });
@@ -192,6 +206,22 @@ impl ReliableSender {
             if now.saturating_duration_since(item.last_sent) >= interval {
                 item.last_sent = now;
                 out.push((item.seq, item.event));
+            }
+        }
+    }
+
+    /// Collects transitions due for retransmission along with their `focus_seq`.
+    pub fn collect_retransmits_with_focus(
+        &mut self,
+        now: BootTime,
+        interval: Duration,
+        out: &mut Vec<(u64, u64, Event)>,
+    ) {
+        out.clear();
+        for item in &mut self.unacked {
+            if now.saturating_duration_since(item.last_sent) >= interval {
+                item.last_sent = now;
+                out.push((item.seq, item.focus_seq, item.event));
             }
         }
     }
