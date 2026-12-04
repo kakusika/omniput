@@ -1,7 +1,9 @@
 # `omniput-gui`: tray, desktop notifications, and Slint status/config UI.
 {
   lib,
+  stdenv,
   craneLib,
+  autoPatchelfHook,
   pkg-config,
   protobuf,
   wayland,
@@ -30,12 +32,20 @@ craneLib.buildPackage {
   nativeBuildInputs = [
     pkg-config
     protobuf
+    autoPatchelfHook
   ];
   buildInputs = [
     wayland
     libxkbcommon
     fontconfig
     freetype
+    # libgcc_s, which autoPatchelfHook must resolve explicitly.
+    (lib.getLib stdenv.cc.cc)
+  ];
+  # winit dlopens these at runtime; autoPatchelfHook adds them to the RPATH.
+  runtimeDependencies = [
+    wayland
+    libxkbcommon
   ];
 
   cargoExtraArgs = "--locked -p omniput-gui --bin omniput-gui";
