@@ -351,6 +351,13 @@ fn build_elevated_child_args(
             args.push("service".to_string());
             args.push("install".to_string());
             args.extend(opts.to_daemon_args());
+            // Install-only flags are not daemon arguments; forward them too.
+            if opts.no_clipboard {
+                args.push("--no-clipboard".to_string());
+            }
+            if opts.gui {
+                args.push("--gui".to_string());
+            }
         }
         Command::Service {
             command: ServiceCommand::Uninstall,
@@ -2939,6 +2946,42 @@ mod tests {
                 .iter()
                 .any(|a| a.ends_with("config.ctmt") && a.contains("work"))
         );
+    }
+
+    #[test]
+    fn elevated_child_args_keep_install_only_flags() {
+        let cli = Cli::try_parse_from([
+            "omniput",
+            "service",
+            "install",
+            "--name",
+            "windows",
+            "--gui",
+            "--no-clipboard",
+        ])
+        .unwrap();
+        let built = build_elevated_child_args(
+            None,
+            &cli.command,
+            Path::new(r"C:\Temp\out.txt"),
+            Path::new(r"C:\Temp\err.txt"),
+            None,
+        )
+        .unwrap();
+        let child =
+            Cli::try_parse_from(std::iter::once("omniput".to_string()).chain(built)).unwrap();
+        let Command::Service {
+            command: ServiceCommand::Install(args),
+        } = child.command
+        else {
+            panic!("elevated child must run `service install`");
+        };
+        assert!(args.gui, "--gui must reach the elevated install");
+        assert!(
+            args.no_clipboard,
+            "--no-clipboard must reach the elevated install"
+        );
+        assert_eq!(args.name.as_deref(), Some("windows"));
     }
 
     #[test]
