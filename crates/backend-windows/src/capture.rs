@@ -818,6 +818,7 @@ impl WindowsCaptureBackend {
 
     fn release_grab_internal(&mut self) {
         self.shared.set_session_grabbed(false);
+        let _ = self.refresh_monitors();
         let last_hit = self.edge_tracker.take_last_hit();
         let mut release_hint = self.release_hint.take();
         if release_hint.is_none()
@@ -1171,6 +1172,7 @@ impl CaptureBackend for WindowsCaptureBackend {
         }
 
         let (px, py) = sys::cursor_pos().unwrap_or((0, 0));
+        self.refresh_monitors()?;
         let (cx, cy) = confinement_origin(&self.monitors, px, py);
 
         self.park_origin = (cx, cy);
@@ -1213,6 +1215,10 @@ impl CaptureBackend for WindowsCaptureBackend {
         if let Some(t) = tap {
             let _ = self.shared.measure_tap.set(t);
         }
+    }
+
+    fn clear_pending_edge_hit(&mut self) {
+        self.edge_tracker.clear_last_hit();
     }
 }
 

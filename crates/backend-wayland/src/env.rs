@@ -486,8 +486,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for EnvWaylandState {
                         registry.bind(name, version.min(3), qh, ());
                     for output in &mut state.outputs {
                         if output.xdg_output.is_none() {
-                            output.xdg_output =
-                                Some(mgr.get_xdg_output(&output.wl_output, qh, output.id));
+                            output.attach_xdg_output(mgr.get_xdg_output(
+                                &output.wl_output,
+                                qh,
+                                output.id,
+                            ));
                         }
                     }
                     state.xdg_output_manager = Some(mgr);

@@ -206,6 +206,8 @@ pub struct OutputEntry {
     pub xdg_y: Option<i32>,
     pub xdg_w: Option<i32>,
     pub xdg_h: Option<i32>,
+    pub wl_done: bool,
+    pub xdg_done: bool,
     pub geometry: OutputGeometry,
 }
 
@@ -233,6 +235,8 @@ impl OutputEntry {
             xdg_y: None,
             xdg_w: None,
             xdg_h: None,
+            wl_done: false,
+            xdg_done: false,
             geometry: OutputGeometry {
                 id,
                 x: 0,
@@ -242,6 +246,23 @@ impl OutputEntry {
                 position_known: false,
             },
         }
+    }
+
+    /// Attaches a newly bound `zxdg_output_v1` handle and marks xdg-output
+    /// geometry as pending completion (`done`).
+    pub fn attach_xdg_output(&mut self, xdg_output: zxdg_output_v1::ZxdgOutputV1) {
+        self.xdg_output = Some(xdg_output);
+        self.xdg_done = false;
+    }
+
+    /// Returns `true` once the compositor has delivered `done` for `wl_output`
+    /// (and `zxdg_output_v1`, when bound) with non-empty logical dimensions.
+    #[must_use]
+    pub const fn is_ready(&self) -> bool {
+        self.wl_done
+            && (self.xdg_output.is_none() || self.xdg_done)
+            && self.geometry.width > 0
+            && self.geometry.height > 0
     }
 
     /// Recomputes logical `geometry` from `zxdg_output_v1` (preferred) or `wl_output`.
@@ -320,14 +341,26 @@ impl OutputEntry {
             }
             wl_output::Event::Done => {
                 let prev = self.geometry;
+                let was_ready = self.is_ready();
+                self.wl_done = true;
+                // Under xdg-output-unstable-v1 v3, `zxdg_output_v1.done` is
+                // deprecated and `wl_output.done` finalizes xdg-output state.
+                if self.xdg_output.is_some()
+                    && self.xdg_x.is_some()
+                    && self.xdg_y.is_some()
+                    && self.xdg_w.is_some()
+                    && self.xdg_h.is_some()
+                {
+                    self.xdg_done = true;
+                }
                 self.recompute_geometry();
-                self.geometry != prev
+                self.geometry != prev || (!was_ready && self.is_ready())
             }
             _ => false,
         }
     }
 
-    /// Applies a `zxdg_output_v1::Event`, returning `true` if `geometry` changed.
+    /// Applies a `zxdg_output_v1::Event`, returning `true` if `geometry` or readiness changed.
     pub fn apply_xdg_event(&mut self, event: zxdg_output_v1::Event) -> bool {
         match event {
             zxdg_output_v1::Event::LogicalPosition { x, y } => {
@@ -346,8 +379,10 @@ impl OutputEntry {
             }
             zxdg_output_v1::Event::Done => {
                 let prev = self.geometry;
+                let was_ready = self.is_ready();
+                self.xdg_done = true;
                 self.recompute_geometry();
-                self.geometry != prev
+                self.geometry != prev || (!was_ready && self.is_ready())
             }
             _ => false,
         }
@@ -466,5 +501,63 @@ mod tests {
             err.is_fatal(),
             "Wayland socket disconnect must classify as Fatal, got: {err}"
         );
+    }
+
+    #[test]
+    fn output_entry_waits_for_wl_and_xdg_done_before_ready() {
+        use std::os::unix::net::UnixStream;
+        use wayland_client::{delegate_noop, protocol::wl_registry};
+        use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1;
+
+        struct DummyState;
+        delegate_noop!(DummyState: ignore wl_registry::WlRegistry);
+        delegate_noop!(DummyState: ignore wl_output::WlOutput);
+        delegate_noop!(DummyState: ignore zxdg_output_manager_v1::ZxdgOutputManagerV1);
+        delegate_noop!(DummyState: ignore zxdg_output_v1::ZxdgOutputV1);
+
+        let (sock_a, _sock_b) = UnixStream::pair().unwrap();
+        let conn = wayland_client::Connection::from_socket(sock_a).unwrap();
+        let queue: EventQueue<DummyState> = conn.new_event_queue();
+        let qh = queue.handle();
+        let display = conn.display();
+        let reg = display.get_registry(&qh, ());
+
+        // Bind a wl_output and optional zxdg_output_v1 proxy over the disconnected socketpair
+        // solely to drive OutputEntry state transitions.
+        let wl_out: wl_output::WlOutput = reg.bind(10, 4, &qh, ());
+        let mut entry = OutputEntry::new(10, wl_out.clone(), None);
+        assert!(!entry.is_ready());
+
+        entry.apply_wl_event(wl_output::Event::Mode {
+            flags: WEnum::Value(wl_output::Mode::Current),
+            width: 1920,
+            height: 1080,
+            refresh: 60000,
+        });
+        assert!(!entry.is_ready());
+        assert!(entry.apply_wl_event(wl_output::Event::Done));
+        assert!(entry.is_ready());
+
+        // When xdg_output is attached, readiness waits for xdg logical coords + done.
+        let xdg_mgr: zxdg_output_manager_v1::ZxdgOutputManagerV1 = reg.bind(11, 3, &qh, ());
+        let xdg_out = xdg_mgr.get_xdg_output(&wl_out, &qh, ());
+        entry.attach_xdg_output(xdg_out);
+        assert!(!entry.is_ready());
+
+        // A bare wl_output::Done before xdg_output events arrive does not mark xdg ready.
+        entry.apply_wl_event(wl_output::Event::Done);
+        assert!(!entry.is_ready());
+
+        // Receiving LogicalPosition + LogicalSize + wl_output::Done (xdg-output v3) marks ready.
+        entry.apply_xdg_event(zxdg_output_v1::Event::LogicalPosition { x: 1920, y: 0 });
+        entry.apply_xdg_event(zxdg_output_v1::Event::LogicalSize {
+            width: 2560,
+            height: 1440,
+        });
+        assert!(!entry.is_ready());
+        assert!(entry.apply_wl_event(wl_output::Event::Done));
+        assert!(entry.is_ready());
+        assert_eq!(entry.geometry.x, 1920);
+        assert_eq!(entry.geometry.width, 2560);
     }
 }

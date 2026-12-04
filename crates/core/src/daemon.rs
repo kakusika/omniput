@@ -80,7 +80,8 @@ use crate::sync::{
     decode_hex_32, encode_hex_32, managed_state_to_proto, proto_to_managed_state, states_equivalent,
 };
 use omniput_ipc::{
-    ClientHandle, IncomingRequest, IpcEndpoint, IpcError, IpcServer, default_ipc_endpoint,
+    ClientHandle, IncomingRequest, IpcEndpoint, IpcError, IpcServer, SendEventStatus,
+    default_ipc_endpoint,
 };
 
 const DEFAULT_IDLE_STEP: Duration = Duration::from_millis(25);
@@ -520,6 +521,18 @@ impl CaptureSharedState {
             .and_then(|fp| self.peer_factors.get(&fp).copied())
             .unwrap_or(1.0);
         active_factor.set(factor);
+    }
+
+    /// Acknowledge the pending IPC focus caller if it matches `seq`, leaving
+    /// any newer caller untouched for a later sequence transition.
+    fn ack_client_if_seq(&mut self, seq: u64, make_resp: impl FnOnce(u64) -> DaemonResponse) {
+        if let Some((ack_seq, req_id, client)) = self.pending_client_ack.take() {
+            if ack_seq == seq {
+                client.send_response(make_resp(req_id));
+            } else {
+                self.pending_client_ack = Some((ack_seq, req_id, client));
+            }
+        }
     }
 }
 
@@ -2972,11 +2985,10 @@ impl ControlLoop {
         guard.entry_hint = entry_hint;
         guard.release_hint = release_hint;
         guard.return_info = return_info.map(|info| (seq, info));
+        if let Some((_, prev_req, prev_client)) = guard.pending_client_ack.take() {
+            prev_client.send_response(error_resp(prev_req, "superseded by newer focus request"));
+        }
         if let Some((req_id, client)) = ack {
-            if let Some((_, prev_req, prev_client)) = guard.pending_client_ack.take() {
-                prev_client
-                    .send_response(error_resp(prev_req, "superseded by newer focus request"));
-            }
             guard.pending_client_ack = Some((seq, req_id, client));
         }
         drop(guard);
@@ -3117,6 +3129,12 @@ impl ControlLoop {
             guard.entry_hint = None;
             guard.release_hint = None;
             guard.return_info = None;
+            if let Some((_, prev_req, prev_client)) = guard.pending_client_ack.take() {
+                prev_client.send_response(error_resp(
+                    prev_req,
+                    "superseded by incoming remote control",
+                ));
+            }
             self.controlled_seq += 1;
             guard.controlled_seq = self.controlled_seq;
             guard.controlled_entry_edge = entry_edge;
@@ -4823,14 +4841,33 @@ impl ControlLoop {
     }
 
     fn broadcast_event(&mut self, ev: &IpcEvent) {
-        let mut sent_ids = HashSet::new();
-        self.subscribers.retain(|sub| {
-            sent_ids.insert(sub.id());
-            sub.send_event(ev)
-        });
+        let mut dropped_slow_subs: Option<Vec<u64>> = None;
+        self.subscribers
+            .retain(|sub| match sub.send_event_checked(ev) {
+                SendEventStatus::Sent => true,
+                SendEventStatus::Closed => false,
+                SendEventStatus::SlowSubscriberDropped => {
+                    dropped_slow_subs
+                        .get_or_insert_with(Vec::new)
+                        .push(sub.id());
+                    false
+                }
+            });
+        if let Some(ids) = dropped_slow_subs {
+            for id in ids {
+                self.logger.log(&format!(
+                    "omniput-core: dropped slow IPC subscriber (client_id={id})"
+                ));
+            }
+        }
         for client in self.module_registry.clients() {
-            if sent_ids.insert(client.id()) {
-                client.send_event(ev);
+            let cid = client.id();
+            if !self.subscribers.iter().any(|s| s.id() == cid)
+                && client.send_event_checked(ev) == SendEventStatus::SlowSubscriberDropped
+            {
+                self.logger.log(&format!(
+                    "omniput-core: dropped slow IPC module subscriber (client_id={cid})"
+                ));
             }
         }
     }
@@ -5129,14 +5166,8 @@ fn run_capture_thread<C, CF>(
                     ack_controlled_seq = Some(last_controlled_seq);
                 }
             }
-            if desired_focus == FocusTarget::Local
-                && let Some((ack_seq, req_id, client)) = g.pending_client_ack.take()
-            {
-                if ack_seq == last_seq {
-                    client.send_response(ok_resp(req_id));
-                } else {
-                    g.pending_client_ack = Some((ack_seq, req_id, client));
-                }
+            if desired_focus == FocusTarget::Local {
+                g.ack_client_if_seq(last_seq, ok_resp);
             }
             drop(g);
 
@@ -5286,14 +5317,8 @@ fn run_capture_thread<C, CF>(
                             .take()
                             .and_then(|(s, info)| (s == last_seq).then_some(info));
                     }
-                    if desired_focus == FocusTarget::Local
-                        && let Some((ack_seq, req_id, client)) = g.pending_client_ack.take()
-                    {
-                        if ack_seq == last_seq {
-                            client.send_response(ok_resp(req_id));
-                        } else {
-                            g.pending_client_ack = Some((ack_seq, req_id, client));
-                        }
+                    if desired_focus == FocusTarget::Local {
+                        g.ack_client_if_seq(last_seq, ok_resp);
                     }
                 }
                 let controlled_now = ctrl.controlled.load(Ordering::Acquire);
@@ -5419,12 +5444,15 @@ fn run_capture_thread<C, CF>(
 
         // Ensure target peer is still connected before acquiring exclusive grab.
         if !routes.connected_fps.contains(&initial_fp) {
+            backend.clear_pending_edge_hit();
             let mut g = ctrl.state.lock().unwrap();
-            if let Some((_, req_id, client)) = g.pending_client_ack.take() {
-                client.send_response(error_resp(req_id, "target peer is not connected"));
+            if g.desired_seq == last_seq {
+                g.ack_client_if_seq(last_seq, |req_id| {
+                    error_resp(req_id, "target peer is not connected")
+                });
+                g.desired_focus = FocusTarget::Local;
+                desired_focus = FocusTarget::Local;
             }
-            g.desired_focus = FocusTarget::Local;
-            desired_focus = FocusTarget::Local;
             continue;
         }
 
@@ -5571,6 +5599,9 @@ fn run_capture_thread<C, CF>(
             });
             Ok(ExitReason::Stopped)
         } else {
+            if entry_hint.is_none() {
+                backend.clear_pending_edge_hit();
+            }
             run_guarded_with_release_hint(
                 &mut backend,
                 &mut guard,
@@ -5580,9 +5611,7 @@ fn run_capture_thread<C, CF>(
                         st.announced_grab = true;
                         *st.focus_gen += 1;
                         let mut g = ctrl.state.lock().unwrap();
-                        if let Some((_, req_id, client)) = g.pending_client_ack.take() {
-                            client.send_response(ok_resp(req_id));
-                        }
+                        g.ack_client_if_seq(*st.last_seq, ok_resp);
                         drop(g);
                         let _ = core_tx.send(CoreMsg::CaptureFocusChanged {
                             focus: FocusTarget::Remote {
@@ -5652,13 +5681,7 @@ fn run_capture_thread<C, CF>(
                                 .and_then(|(s, info)| (s == *st.last_seq).then_some(info));
                         }
                         let controlled_changed = g.controlled_seq != st.last_controlled_seq;
-                        if let Some((ack_seq, req_id, client)) = g.pending_client_ack.take() {
-                            if ack_seq == *st.last_seq {
-                                client.send_response(ok_resp(req_id));
-                            } else {
-                                g.pending_client_ack = Some((ack_seq, req_id, client));
-                            }
-                        }
+                        g.ack_client_if_seq(*st.last_seq, ok_resp);
                         drop(g);
 
                         if controlled_changed {
@@ -5851,9 +5874,7 @@ fn run_capture_thread<C, CF>(
                     centered_cursor: true,
                 });
                 let mut g = ctrl.state.lock().unwrap();
-                if let Some((_, req_id, client)) = g.pending_client_ack.take() {
-                    client.send_response(error_resp(req_id, &err.to_string()));
-                }
+                g.ack_client_if_seq(last_seq, |req_id| error_resp(req_id, &err.to_string()));
                 if err.is_fatal() {
                     grab_fatal_err = Some(err.to_string());
                 }
@@ -5888,9 +5909,13 @@ fn run_capture_thread<C, CF>(
             if g.desired_seq == last_seq {
                 g.desired_focus = FocusTarget::Local;
                 desired_focus = FocusTarget::Local;
-            }
-            if let Some((_, req_id, client)) = g.pending_client_ack.take() {
-                client.send_response(ok_resp(req_id));
+                if !announced_grab && send_failed {
+                    g.ack_client_if_seq(last_seq, |req_id| {
+                        error_resp(req_id, "failed to forward focus-gained input")
+                    });
+                } else {
+                    g.ack_client_if_seq(last_seq, ok_resp);
+                }
             }
         }
 

@@ -48,4 +48,6 @@ mod win_pipe;
 pub use client::{IpcClient, IpcClientWriter, IpcEventReceiver, IpcSubscription};
 pub use endpoint::{AmbiguousTargetCandidate, IpcEndpoint, IpcError, default_ipc_endpoint};
 pub use framing::{IpcFrameError, MAX_IPC_FRAME_BYTES};
-pub use server::{ClientHandle, IncomingRequest, IpcServer};
+pub use server::{
+    ClientHandle, IncomingRequest, IpcServer, MAX_IPC_OUTBOUND_EVENT_BYTES, SendEventStatus,
+};

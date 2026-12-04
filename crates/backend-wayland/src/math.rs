@@ -576,152 +576,90 @@ fn target_outer_edge_point(
         .map(|(_, &o)| o)
         .collect();
 
-    if outer.is_empty() {
-        let w = f64::from((max_x - min_x).max(1));
-        let h = f64::from((max_y - min_y).max(1));
-        let mx = edge_clearance_margin(w);
-        let my = edge_clearance_margin(h);
-        let ix = clamped_inward_offset(w, DEFAULT_ENTRY_NUDGE_PX);
-        let iy = clamped_inward_offset(h, DEFAULT_ENTRY_NUDGE_PX);
-        let along_x = (f64::from(min_x) + pos * (w - 1.0)).clamp(
-            f64::from(min_x) + mx,
-            (f64::from(max_x) - mx).max(f64::from(min_x) + mx),
-        );
-        let along_y = (f64::from(min_y) + pos * (h - 1.0)).clamp(
-            f64::from(min_y) + my,
-            (f64::from(max_y) - my).max(f64::from(min_y) + my),
-        );
-        return match edge {
-            Edge::Left => (f64::from(min_x) + ix, along_y),
-            Edge::Right => (
-                (f64::from(max_x) - 1.0 - ix).clamp(
-                    f64::from(min_x) + mx,
-                    (f64::from(max_x) - mx).max(f64::from(min_x) + mx),
-                ),
-                along_y,
-            ),
-            Edge::Top => (along_x, f64::from(min_y) + iy),
-            Edge::Bottom => (
-                along_x,
-                (f64::from(max_y) - 1.0 - iy).clamp(
-                    f64::from(min_y) + my,
-                    (f64::from(max_y) - my).max(f64::from(min_y) + my),
-                ),
-            ),
-        };
-    }
+    let bbox = OutputGeometry {
+        id: 0,
+        x: min_x,
+        y: min_y,
+        width: (max_x - min_x).max(1),
+        height: (max_y - min_y).max(1),
+        position_known: true,
+    };
+    let candidates = if outer.is_empty() {
+        std::slice::from_ref(&bbox)
+    } else {
+        outer.as_slice()
+    };
 
-    match edge {
-        Edge::Left => {
-            let extreme = outer.iter().map(|o| o.x).min().unwrap_or(min_x);
-            let seg_outputs: Vec<OutputGeometry> =
-                outer.iter().copied().filter(|o| o.x == extreme).collect();
-            let (seg_start, seg_end) =
-                merged_span_at(seg_outputs.iter().map(|o| (o.y, o.y + o.height)));
-            let span = f64::from((seg_end - seg_start).max(1));
-            let my = edge_clearance_margin(span);
-            let ly = (f64::from(seg_start) + pos * (span - 1.0)).clamp(
-                f64::from(seg_start) + my,
-                (f64::from(seg_end) - my).max(f64::from(seg_start) + my),
-            );
-            let target_w = seg_outputs
-                .iter()
-                .find(|o| ly >= f64::from(o.y) && ly < f64::from(o.y + o.height))
-                .or_else(|| seg_outputs.first())
-                .map_or(max_x - min_x, |o| o.width);
-            let wf = f64::from(target_w.max(1));
-            let mx = edge_clearance_margin(wf);
-            let ix = clamped_inward_offset(wf, DEFAULT_ENTRY_NUDGE_PX);
-            let lx = (f64::from(extreme) + ix).clamp(
-                f64::from(extreme) + mx,
-                (f64::from(extreme) + wf - mx).max(f64::from(extreme) + mx),
-            );
-            (lx, ly)
+    let is_horizontal_edge = matches!(edge, Edge::Top | Edge::Bottom);
+    let is_far_side = matches!(edge, Edge::Right | Edge::Bottom);
+    let perp_interval = |o: &OutputGeometry| {
+        if is_horizontal_edge {
+            (o.x, o.x + o.width)
+        } else {
+            (o.y, o.y + o.height)
         }
-        Edge::Right => {
-            let extreme = outer.iter().map(|o| o.x + o.width).max().unwrap_or(max_x);
-            let seg_outputs: Vec<OutputGeometry> = outer
-                .iter()
-                .copied()
-                .filter(|o| o.x + o.width == extreme)
-                .collect();
-            let (seg_start, seg_end) =
-                merged_span_at(seg_outputs.iter().map(|o| (o.y, o.y + o.height)));
-            let span = f64::from((seg_end - seg_start).max(1));
-            let my = edge_clearance_margin(span);
-            let ly = (f64::from(seg_start) + pos * (span - 1.0)).clamp(
-                f64::from(seg_start) + my,
-                (f64::from(seg_end) - my).max(f64::from(seg_start) + my),
-            );
-            let target_w = seg_outputs
-                .iter()
-                .find(|o| ly >= f64::from(o.y) && ly < f64::from(o.y + o.height))
-                .or_else(|| seg_outputs.first())
-                .map_or(max_x - min_x, |o| o.width);
-            let wf = f64::from(target_w.max(1));
-            let mx = edge_clearance_margin(wf);
-            let ix = clamped_inward_offset(wf, DEFAULT_ENTRY_NUDGE_PX);
-            let lx = (f64::from(extreme) - 1.0 - ix).clamp(
-                f64::from(extreme) - wf + mx,
-                (f64::from(extreme) - mx).max(f64::from(extreme) - wf + mx),
-            );
-            (lx, ly)
+    };
+    let outer_coord = |o: &OutputGeometry| match edge {
+        Edge::Left => o.x,
+        Edge::Right => o.x + o.width,
+        Edge::Top => o.y,
+        Edge::Bottom => o.y + o.height,
+    };
+    let edge_depth = |o: &OutputGeometry| {
+        if is_horizontal_edge {
+            o.height
+        } else {
+            o.width
         }
-        Edge::Top => {
-            let extreme = outer.iter().map(|o| o.y).min().unwrap_or(min_y);
-            let seg_outputs: Vec<OutputGeometry> =
-                outer.iter().copied().filter(|o| o.y == extreme).collect();
-            let (seg_start, seg_end) =
-                merged_span_at(seg_outputs.iter().map(|o| (o.x, o.x + o.width)));
-            let span = f64::from((seg_end - seg_start).max(1));
-            let mx = edge_clearance_margin(span);
-            let lx = (f64::from(seg_start) + pos * (span - 1.0)).clamp(
-                f64::from(seg_start) + mx,
-                (f64::from(seg_end) - mx).max(f64::from(seg_start) + mx),
-            );
-            let target_h = seg_outputs
-                .iter()
-                .find(|o| lx >= f64::from(o.x) && lx < f64::from(o.x + o.width))
-                .or_else(|| seg_outputs.first())
-                .map_or(max_y - min_y, |o| o.height);
-            let hf = f64::from(target_h.max(1));
-            let my = edge_clearance_margin(hf);
-            let iy = clamped_inward_offset(hf, DEFAULT_ENTRY_NUDGE_PX);
-            let ly = (f64::from(extreme) + iy).clamp(
-                f64::from(extreme) + my,
-                (f64::from(extreme) + hf - my).max(f64::from(extreme) + my),
-            );
-            (lx, ly)
-        }
-        Edge::Bottom => {
-            let extreme = outer.iter().map(|o| o.y + o.height).max().unwrap_or(max_y);
-            let seg_outputs: Vec<OutputGeometry> = outer
-                .iter()
-                .copied()
-                .filter(|o| o.y + o.height == extreme)
-                .collect();
-            let (seg_start, seg_end) =
-                merged_span_at(seg_outputs.iter().map(|o| (o.x, o.x + o.width)));
-            let span = f64::from((seg_end - seg_start).max(1));
-            let mx = edge_clearance_margin(span);
-            let lx = (f64::from(seg_start) + pos * (span - 1.0)).clamp(
-                f64::from(seg_start) + mx,
-                (f64::from(seg_end) - mx).max(f64::from(seg_start) + mx),
-            );
-            let target_h = seg_outputs
-                .iter()
-                .find(|o| lx >= f64::from(o.x) && lx < f64::from(o.x + o.width))
-                .or_else(|| seg_outputs.first())
-                .map_or(max_y - min_y, |o| o.height);
-            let hf = f64::from(target_h.max(1));
-            let my = edge_clearance_margin(hf);
-            let iy = clamped_inward_offset(hf, DEFAULT_ENTRY_NUDGE_PX);
-            let ly = (f64::from(extreme) - 1.0 - iy).clamp(
-                f64::from(extreme) - hf + my,
-                (f64::from(extreme) - my).max(f64::from(extreme) - hf + my),
-            );
-            (lx, ly)
-        }
+    };
+
+    let extreme = if is_far_side {
+        candidates.iter().map(outer_coord).max()
+    } else {
+        candidates.iter().map(outer_coord).min()
+    }
+    .unwrap_or_else(|| outer_coord(&bbox));
+
+    let seg_outputs: Vec<OutputGeometry> = candidates
+        .iter()
+        .copied()
+        .filter(|o| outer_coord(o) == extreme)
+        .collect();
+    let (seg_start, seg_end) = merged_span_at(seg_outputs.iter().map(perp_interval));
+    let span = f64::from((seg_end - seg_start).max(1));
+    let m_along = edge_clearance_margin(span);
+    let along = (f64::from(seg_start) + pos * (span - 1.0)).clamp(
+        f64::from(seg_start) + m_along,
+        (f64::from(seg_end) - m_along).max(f64::from(seg_start) + m_along),
+    );
+
+    let fallback_depth = edge_depth(&bbox);
+    let target_depth = seg_outputs
+        .iter()
+        .find(|o| {
+            let (s, e) = perp_interval(o);
+            along >= f64::from(s) && along < f64::from(e)
+        })
+        .or_else(|| seg_outputs.first())
+        .map_or(fallback_depth, edge_depth);
+    let depth = f64::from(target_depth.max(1));
+    let m_in = edge_clearance_margin(depth);
+    let nudge = clamped_inward_offset(depth, DEFAULT_ENTRY_NUDGE_PX);
+    let extreme_f = f64::from(extreme);
+    let inward = if is_far_side {
+        let min_in = extreme_f - depth + m_in;
+        let max_in = (extreme_f - m_in).max(min_in);
+        (extreme_f - 1.0 - nudge).clamp(min_in, max_in)
+    } else {
+        let min_in = extreme_f + m_in;
+        let max_in = (extreme_f + depth - m_in).max(min_in);
+        (extreme_f + nudge).clamp(min_in, max_in)
+    };
+
+    if is_horizontal_edge {
+        (along, inward)
+    } else {
+        (inward, along)
     }
 }
 

@@ -1,8 +1,16 @@
 //! Local IPC server accepting client connections and dispatching incoming
 //! requests and broadcast events.
+//!
+//! Each client has its own writer thread fed by an unbounded channel, so the
+//! daemon never blocks on a client. Responses are request-driven and therefore
+//! bounded by the client itself. Events are pushed by the daemon, so a client
+//! that stops reading would grow its queue forever: the encoded bytes of
+//! events queued but not yet written are counted, and a client whose backlog
+//! would exceed [`MAX_IPC_OUTBOUND_EVENT_BYTES`] is disconnected on the spot.
+//! Nothing waits; the decision is made from the backlog alone.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
@@ -11,6 +19,7 @@ use omniput_proto::ipc_wire::ipc::{
     ClientMessage, DaemonMessage, DaemonResponse, ErrorResponse, IpcEvent, OkResponse,
     daemon_message, daemon_response,
 };
+use prost::Message;
 
 use crate::endpoint::{IpcEndpoint, IpcError};
 use crate::framing::write_ipc_frame;
@@ -20,7 +29,28 @@ type PlatformListener = crate::unix::UnixIpcListener;
 #[cfg(target_os = "windows")]
 type PlatformListener = crate::win_pipe::PipeIpcListener;
 
-pub(crate) type ClientCloser = Box<dyn Fn() + Send>;
+/// Largest backlog of unwritten event bytes a client may have before it is
+/// disconnected as not reading.
+///
+/// Module blob chunks are the heaviest event stream (paced at 8 MiB/s), so
+/// this budget is one second of that stream: a client that is reading keeps
+/// its backlog far below it, and one that has stopped reading is dropped
+/// before it costs more than this in memory.
+pub const MAX_IPC_OUTBOUND_EVENT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Outcome of pushing an [`IpcEvent`] to a client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendEventStatus {
+    /// The event was queued for delivery.
+    Sent,
+    /// The client connection was already closed.
+    Closed,
+    /// The client was not reading: its event backlog would have exceeded
+    /// [`MAX_IPC_OUTBOUND_EVENT_BYTES`], so it was disconnected.
+    SlowSubscriberDropped,
+}
+
+pub(crate) type ClientCloser = Arc<dyn Fn() + Send + Sync>;
 pub(crate) type AcceptedClient<R, W> = (R, W, ClientCloser);
 
 /// An authenticated local IPC request paired with a handle to reply on the
@@ -36,10 +66,16 @@ pub struct IncomingRequest {
 pub struct ClientHandle {
     client_id: u64,
     writer: Arc<Mutex<ClientWriterQueue>>,
+    /// Encoded bytes of events queued but not yet written to the client.
+    event_backlog: Arc<AtomicUsize>,
+    closer: ClientCloser,
 }
 
+/// A queued frame with the event bytes it accounts for (0 for responses).
+type Outbound = (DaemonMessage, usize);
+
 struct ClientWriterQueue {
-    tx: Option<mpsc::Sender<DaemonMessage>>,
+    tx: Option<mpsc::Sender<Outbound>>,
 }
 
 impl ClientHandle {
@@ -85,24 +121,45 @@ impl ClientHandle {
         self.send_result(request_id, daemon_response::Result::Error(error));
     }
 
-    /// Pushes a subscription [`IpcEvent`] to this client, returning `false` if
-    /// the client connection has closed.
+    /// Pushes an [`IpcEvent`] to this client, returning `false` if the client
+    /// is closed or was just disconnected for not reading.
     pub fn send_event(&self, ev: &IpcEvent) -> bool {
+        self.send_event_checked(ev) == SendEventStatus::Sent
+    }
+
+    /// Pushes an [`IpcEvent`] to this client without ever blocking.
+    ///
+    /// If the client's unwritten event backlog would exceed
+    /// [`MAX_IPC_OUTBOUND_EVENT_BYTES`], the client is disconnected instead and
+    /// [`SendEventStatus::SlowSubscriberDropped`] is returned.
+    pub fn send_event_checked(&self, ev: &IpcEvent) -> SendEventStatus {
         let msg = DaemonMessage {
             kind: Some(daemon_message::Kind::Event(ev.clone())),
         };
-        let guard = self.writer.lock().unwrap();
-        if let Some(tx) = &guard.tx {
-            tx.send(msg).is_ok()
-        } else {
-            false
+        let len = msg.encoded_len();
+        let mut guard = self.writer.lock().unwrap();
+        let Some(tx) = &guard.tx else {
+            return SendEventStatus::Closed;
+        };
+        let backlog = self.event_backlog.fetch_add(len, Ordering::AcqRel) + len;
+        if backlog > MAX_IPC_OUTBOUND_EVENT_BYTES {
+            self.event_backlog.fetch_sub(len, Ordering::AcqRel);
+            guard.tx = None;
+            drop(guard);
+            (self.closer)();
+            return SendEventStatus::SlowSubscriberDropped;
         }
+        if tx.send((msg, len)).is_err() {
+            self.event_backlog.fetch_sub(len, Ordering::AcqRel);
+            return SendEventStatus::Closed;
+        }
+        SendEventStatus::Sent
     }
 
     fn send(&self, msg: DaemonMessage) {
         let guard = self.writer.lock().unwrap();
         if let Some(tx) = &guard.tx {
-            let _ = tx.send(msg);
+            let _ = tx.send((msg, 0));
         }
     }
 
@@ -161,23 +218,30 @@ impl IpcServer {
                                 break;
                             }
                             let client_id = next_client_id.fetch_add(1, Ordering::Relaxed);
-                            closers_bg.lock().unwrap().insert(client_id, closer);
+                            closers_bg
+                                .lock()
+                                .unwrap()
+                                .insert(client_id, Arc::clone(&closer));
 
-                            let (out_tx, out_rx) = mpsc::channel::<DaemonMessage>();
+                            let (out_tx, out_rx) = mpsc::channel::<Outbound>();
+                            let event_backlog = Arc::new(AtomicUsize::new(0));
                             let handle = ClientHandle {
                                 client_id,
                                 writer: Arc::new(Mutex::new(ClientWriterQueue {
                                     tx: Some(out_tx),
                                 })),
+                                event_backlog: Arc::clone(&event_backlog),
+                                closer,
                             };
 
                             let writer_handle = thread::Builder::new()
                                 .name("omniput-ipc-writer".to_string())
                                 .spawn(move || {
                                     let mut scratch = Vec::with_capacity(256);
-                                    while let Ok(msg) = out_rx.recv() {
-                                        if write_ipc_frame(&mut writer, &msg, &mut scratch).is_err()
-                                        {
+                                    while let Ok((msg, len)) = out_rx.recv() {
+                                        let res = write_ipc_frame(&mut writer, &msg, &mut scratch);
+                                        event_backlog.fetch_sub(len, Ordering::AcqRel);
+                                        if res.is_err() {
                                             break;
                                         }
                                     }
@@ -272,5 +336,149 @@ impl IpcServer {
 impl Drop for IpcServer {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    use omniput_proto::ipc_wire::ipc::{
+        DaemonStoppingEvent, GetStatusRequest, ModuleNoticeEvent, SubscribeResponse,
+        client_message, ipc_event,
+    };
+
+    use crate::client::IpcClient;
+    use crate::framing::write_ipc_frame;
+
+    fn temp_endpoint(tag: &str) -> (std::path::PathBuf, IpcEndpoint) {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "omniput-ipc-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ep = IpcEndpoint::from_path(dir.join("ipc.sock"));
+        (dir, ep)
+    }
+
+    fn notice(bytes: usize) -> IpcEvent {
+        IpcEvent {
+            kind: Some(ipc_event::Kind::ModuleNotice(ModuleNoticeEvent {
+                module_name: "test".to_string(),
+                event_kind: "notice".to_string(),
+                reason: "x".repeat(bytes),
+                ..Default::default()
+            })),
+        }
+    }
+
+    #[test]
+    fn client_that_stops_reading_is_dropped_without_blocking() {
+        let (dir, ep) = temp_endpoint("frozen");
+        let (req_tx, req_rx) = mpsc::channel();
+        let (disc_tx, disc_rx) = mpsc::channel();
+        let mut server =
+            IpcServer::bind_with_disconnect(ep.clone(), req_tx, Some(disc_tx)).unwrap();
+
+        // A raw client that sends one request and then never reads.
+        let mut frozen = UnixStream::connect(ep.as_path()).unwrap();
+        let req = ClientMessage {
+            request_id: 1,
+            kind: Some(client_message::Kind::GetStatus(GetStatusRequest {})),
+        };
+        write_ipc_frame(&mut frozen, &req, &mut Vec::new()).unwrap();
+        let handle = req_rx.recv_timeout(Duration::from_secs(2)).unwrap().reply;
+
+        // Pushing never blocks, so this loop ends by the budget, not by time.
+        let ev = notice(32 * 1024);
+        let mut sent = 0usize;
+        let status = loop {
+            match handle.send_event_checked(&ev) {
+                SendEventStatus::Sent => sent += 1,
+                other => break other,
+            }
+            assert!(
+                sent <= 2 * MAX_IPC_OUTBOUND_EVENT_BYTES / (32 * 1024),
+                "a client that never reads must be dropped once its backlog passes the budget"
+            );
+        };
+        assert_eq!(status, SendEventStatus::SlowSubscriberDropped);
+        assert_eq!(handle.send_event_checked(&ev), SendEventStatus::Closed);
+        assert_eq!(
+            disc_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            handle.id()
+        );
+
+        drop(frozen);
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reading_client_receives_a_full_budget_burst_and_its_responses() {
+        let (dir, ep) = temp_endpoint("burst");
+        let (req_tx, req_rx) = mpsc::channel();
+        let mut server = IpcServer::bind(ep.clone(), req_tx).unwrap();
+
+        let sub_thread = thread::spawn(move || IpcClient::connect(&ep).unwrap().subscribe());
+        let sub_req = req_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let handle = sub_req.reply.clone();
+        sub_req.reply.send_result(
+            sub_req.message.request_id,
+            daemon_response::Result::Subscribe(SubscribeResponse {}),
+        );
+        let sub = sub_thread.join().unwrap().unwrap();
+
+        // A burst exactly as large as the budget is always accepted: the
+        // backlog can never exceed what was pushed.
+        let ev = notice(1024);
+        let per_event = DaemonMessage {
+            kind: Some(daemon_message::Kind::Event(ev.clone())),
+        }
+        .encoded_len();
+        // Leave room for the trailing DaemonStopping event.
+        let total = (MAX_IPC_OUTBOUND_EVENT_BYTES - 64) / per_event;
+        for _ in 0..total {
+            assert_eq!(handle.send_event_checked(&ev), SendEventStatus::Sent);
+        }
+        handle.send_event(&IpcEvent {
+            kind: Some(ipc_event::Kind::DaemonStopping(DaemonStoppingEvent {})),
+        });
+
+        let (writer, events) = sub.split();
+        let responder = thread::spawn(move || {
+            let incoming = req_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            incoming.reply.send_ok(incoming.message.request_id);
+        });
+        writer
+            .request(client_message::Kind::GetStatus(GetStatusRequest {}))
+            .unwrap();
+        responder.join().unwrap();
+
+        for i in 0..total {
+            let ev = events
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap_or_else(|| panic!("missing burst event {i}"));
+            assert!(matches!(ev.kind, Some(ipc_event::Kind::ModuleNotice(_))));
+        }
+        let last = events
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            last.kind,
+            Some(ipc_event::Kind::DaemonStopping(_))
+        ));
+
+        drop(writer);
+        drop(events);
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

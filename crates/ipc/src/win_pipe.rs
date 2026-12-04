@@ -144,7 +144,7 @@ impl PipeIpcListener {
         let shared = Arc::new(pipe);
         let reader_stop = Arc::new(WinEvent::new_manual_reset()?);
         let closer_ref = Arc::clone(&reader_stop);
-        let closer: ClientCloser = Box::new(move || {
+        let closer: ClientCloser = Arc::new(move || {
             closer_ref.signal();
         });
         let reader = PipeFrameReader {

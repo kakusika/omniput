@@ -173,18 +173,15 @@ pub fn inward_nudge_point(
 
 /// Computes an outer-edge entry placement point `(monitor_id, (x, y))` nudged
 /// inward off `edge` at normalized `position` (`[0.0, 1.0]`) across `monitors`
-/// (physical coordinates for `SetCursorPos`).
+/// (physical coordinates for `SetCursorPos`) using per-segment outer-edge
+/// mapping.
 #[must_use]
 pub fn edge_placement_point(
     monitors: &[MonitorRect],
     edge: Edge,
     position: f64,
 ) -> Option<(u32, (i32, i32))> {
-    let m = pick_outer_monitor(monitors, edge)?;
-    Some((
-        m.id,
-        inward_nudge_on_monitor(m, edge, position, DEFAULT_ENTRY_NUDGE_PX),
-    ))
+    per_segment_edge_placement(monitors, edge, position, DEFAULT_ENTRY_NUDGE_PX)
 }
 
 /// Computes an inward-nudged return point `(monitor_id, (x, y))` for `edge` at
@@ -198,56 +195,188 @@ pub fn inward_nudge_for_edge(
     preferred_monitor_id: Option<u32>,
     nudge_px: i32,
 ) -> Option<(u32, (i32, i32))> {
-    let m = preferred_monitor_id
-        .and_then(|id| {
-            monitors
-                .iter()
-                .copied()
-                .find(|m| m.is_valid() && m.id == id)
-        })
-        .or_else(|| pick_outer_monitor(monitors, edge))?;
-    Some((m.id, inward_nudge_on_monitor(m, edge, position, nudge_px)))
+    if let Some(m) = preferred_monitor_id.and_then(|id| {
+        monitors
+            .iter()
+            .copied()
+            .find(|m| m.is_valid() && m.id == id)
+    }) {
+        return Some((m.id, inward_nudge_on_monitor(m, edge, position, nudge_px)));
+    }
+    per_segment_edge_placement(monitors, edge, position, nudge_px)
 }
 
-fn pick_outer_monitor(monitors: &[MonitorRect], edge: Edge) -> Option<MonitorRect> {
+fn per_segment_edge_placement(
+    monitors: &[MonitorRect],
+    edge: Edge,
+    position: f64,
+    nudge_px: i32,
+) -> Option<(u32, (i32, i32))> {
     let valid: Vec<MonitorRect> = monitors.iter().copied().filter(|m| m.is_valid()).collect();
     if valid.is_empty() {
         return None;
     }
 
-    let mut candidates: Vec<MonitorRect> = valid
+    let is_horizontal_edge = matches!(edge, Edge::Top | Edge::Bottom);
+    let is_far_side = matches!(edge, Edge::Right | Edge::Bottom);
+    let perp_interval = |m: MonitorRect| {
+        if is_horizontal_edge {
+            (m.left, m.right)
+        } else {
+            (m.top, m.bottom)
+        }
+    };
+    let outer_coord = |m: MonitorRect| match edge {
+        Edge::Left => m.left,
+        Edge::Right => m.right,
+        Edge::Top => m.top,
+        Edge::Bottom => m.bottom,
+    };
+
+    // Collect every monitor whose `edge` has at least one exposed outer segment.
+    let exposed: Vec<(MonitorRect, i32, i32)> = valid
         .iter()
         .enumerate()
-        .filter(|&(idx, &m)| {
-            let (px, py) = match edge {
-                Edge::Left => (m.left, m.top + m.height() / 2),
-                Edge::Right => (m.right - 1, m.top + m.height() / 2),
-                Edge::Top => (m.left + m.width() / 2, m.top),
-                Edge::Bottom => (m.left + m.width() / 2, m.bottom - 1),
-            };
-            is_outer_edge_at(&valid, idx, edge, px, py)
-        })
-        .map(|(_, &m)| m)
+        .flat_map(|(idx, &m)| exposed_edge_segments(&valid, idx, m, edge))
         .collect();
 
-    if candidates.is_empty() {
-        candidates = valid;
+    if exposed.is_empty() {
+        let fallback = if is_far_side {
+            valid
+                .into_iter()
+                .max_by_key(|&m| (outer_coord(m), m.is_primary))
+        } else {
+            valid
+                .into_iter()
+                .min_by_key(|&m| (outer_coord(m), !m.is_primary))
+        }?;
+        return Some((
+            fallback.id,
+            inward_nudge_on_monitor(fallback, edge, position, nudge_px),
+        ));
     }
 
-    match edge {
-        Edge::Left => candidates
-            .into_iter()
-            .min_by_key(|m| (m.left, !m.is_primary, m.top)),
-        Edge::Right => candidates
-            .into_iter()
-            .max_by_key(|m| (m.right, m.is_primary, -m.top)),
-        Edge::Top => candidates
-            .into_iter()
-            .min_by_key(|m| (m.top, !m.is_primary, m.left)),
-        Edge::Bottom => candidates
-            .into_iter()
-            .max_by_key(|m| (m.bottom, m.is_primary, -m.left)),
+    let extreme = if is_far_side {
+        exposed.iter().map(|&(m, _, _)| outer_coord(m)).max()
+    } else {
+        exposed.iter().map(|&(m, _, _)| outer_coord(m)).min()
+    }?;
+
+    let mut segs: Vec<(MonitorRect, i32, i32)> = exposed
+        .into_iter()
+        .filter(|&(m, _, _)| outer_coord(m) == extreme)
+        .collect();
+    segs.sort_by_key(|&(_, s, e)| (s, e));
+
+    let seg_start = segs[0].1;
+    let mut seg_end = segs[0].2;
+    for &(_, s, e) in &segs[1..] {
+        if s <= seg_end + 1 {
+            seg_end = seg_end.max(e);
+        } else {
+            break;
+        }
     }
+
+    let pos = if position.is_finite() {
+        position.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let span = (seg_end - seg_start).max(1);
+    let margin_along = axis_clearance_margin(span);
+    let min_along = seg_start + margin_along;
+    let max_along = (seg_end - 1 - margin_along).max(min_along);
+    let along = (seg_start + (pos * f64::from((span - 1).max(0))).round() as i32)
+        .clamp(min_along, max_along);
+
+    let target = segs
+        .iter()
+        .find(|&&(_, s, e)| along >= s && along < e)
+        .map(|&(m, _, _)| m)
+        .or_else(|| {
+            segs.iter()
+                .find(|&&(m, _, _)| {
+                    let (s, e) = perp_interval(m);
+                    along >= s && along < e
+                })
+                .map(|&(m, _, _)| m)
+        })
+        .unwrap_or(segs[0].0);
+
+    let local_pos = {
+        let (ms, me) = perp_interval(target);
+        let m_span = (me - ms).max(1);
+        if m_span <= 1 {
+            0.5
+        } else {
+            (f64::from(along - ms) / f64::from(m_span - 1)).clamp(0.0, 1.0)
+        }
+    };
+    let (mut nx, mut ny) = inward_nudge_on_monitor(target, edge, local_pos, nudge_px);
+    if is_horizontal_edge {
+        nx = target.clamp_point(along, ny).0;
+    } else {
+        ny = target.clamp_point(nx, along).1;
+    }
+    Some((target.id, target.clamp_point(nx, ny)))
+}
+
+fn exposed_edge_segments(
+    monitors: &[MonitorRect],
+    idx: usize,
+    cur: MonitorRect,
+    edge: Edge,
+) -> Vec<(MonitorRect, i32, i32)> {
+    let (start, end, probe_fixed) = match edge {
+        Edge::Left => (cur.top, cur.bottom, cur.left.saturating_sub(1)),
+        Edge::Right => (cur.top, cur.bottom, cur.right),
+        Edge::Top => (cur.left, cur.right, cur.top.saturating_sub(1)),
+        Edge::Bottom => (cur.left, cur.right, cur.bottom),
+    };
+    let mut covered: Vec<(i32, i32)> = monitors
+        .iter()
+        .enumerate()
+        .filter_map(|(other_idx, &other)| {
+            if other_idx == idx || !other.is_valid() {
+                return None;
+            }
+            match edge {
+                Edge::Left | Edge::Right => {
+                    if probe_fixed >= other.left && probe_fixed < other.right {
+                        let s = other.top.max(start);
+                        let e = other.bottom.min(end);
+                        (s < e).then_some((s, e))
+                    } else {
+                        None
+                    }
+                }
+                Edge::Top | Edge::Bottom => {
+                    if probe_fixed >= other.top && probe_fixed < other.bottom {
+                        let s = other.left.max(start);
+                        let e = other.right.min(end);
+                        (s < e).then_some((s, e))
+                    } else {
+                        None
+                    }
+                }
+            }
+        })
+        .collect();
+    covered.sort_unstable();
+
+    let mut out = Vec::new();
+    let mut cursor = start;
+    for (cs, ce) in covered {
+        if cs > cursor {
+            out.push((cur, cursor, cs));
+        }
+        cursor = cursor.max(ce);
+    }
+    if cursor < end {
+        out.push((cur, cursor, end));
+    }
+    out
 }
 
 fn axis_clearance_margin(span: i32) -> i32 {
@@ -357,6 +486,11 @@ impl EdgeTracker {
     /// Takes and clears the most recent [`EdgeHit`].
     pub fn take_last_hit(&mut self) -> Option<EdgeHit> {
         self.last_hit.take()
+    }
+
+    /// Clears any pending [`EdgeHit`] before a non-edge-initiated grab.
+    pub fn clear_last_hit(&mut self) {
+        self.last_hit = None;
     }
 
     /// Resets active-edge state on grab release and optionally records the
@@ -703,5 +837,54 @@ mod tests {
             Some((20, (1280, 720)))
         );
         assert_eq!(monitor_center_for_point(&[], 0, 0), None);
+    }
+
+    #[test]
+    fn per_segment_outer_edge_mapping_spans_multi_monitor_and_staggered_edges() {
+        let mons = dual_monitors();
+
+        // Top edge spans [0, 4480) across both monitors.
+        let (top_left_id, top_left_pt) = edge_placement_point(&mons, Edge::Top, 0.1).unwrap();
+        assert_eq!(top_left_id, 1);
+        assert!(top_left_pt.0 < 1920 && top_left_pt.1 == 8);
+
+        let (top_right_id, top_right_pt) = edge_placement_point(&mons, Edge::Top, 0.8).unwrap();
+        assert_eq!(top_right_id, 2);
+        assert!(top_right_pt.0 > 1920 && top_right_pt.1 == 8);
+
+        // Staggered monitors where monitor 2's midpoint on Left is covered by monitor 1,
+        // while [0, 200) and [1080, 1440) remain exposed outer segments.
+        let staggered = [
+            MonitorRect {
+                id: 1,
+                left: -1920,
+                top: 200,
+                right: 0,
+                bottom: 1080,
+                is_primary: true,
+            },
+            MonitorRect {
+                id: 2,
+                left: 0,
+                top: 0,
+                right: 2560,
+                bottom: 1440,
+                is_primary: false,
+            },
+        ];
+        // Extreme Left is monitor 1 at left = -1920; extreme Top is monitor 2 at top = 0.
+        let (l_id, l_pt) = edge_placement_point(&staggered, Edge::Left, 0.5).unwrap();
+        assert_eq!(l_id, 1);
+        assert_eq!(l_pt, (-1912, 640));
+
+        // If monitor 2 is the leftmost monitor (covering [0, 200) and [1080, 1440) outside mon 1
+        // sitting on its left? No, mon 1 covers [200, 1080) of mon 2 at left=0 when mon 1 is at x=-1920,
+        // so on Left at x=0, only monitor 2's exposed segments [0,200) and [1080,1440) exist if mon 1 is removed;
+        // check exposed_edge_segments directly on monitor 2!
+        let exposed = exposed_edge_segments(&staggered, 1, staggered[1], Edge::Left);
+        assert_eq!(
+            exposed,
+            vec![(staggered[1], 0, 200), (staggered[1], 1080, 1440)]
+        );
     }
 }

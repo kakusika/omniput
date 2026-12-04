@@ -81,7 +81,7 @@ impl UnixIpcListener {
                 }
                 let writer = stream.try_clone()?;
                 let shutdown_handle = stream.try_clone()?;
-                let closer: ClientCloser = Box::new(move || {
+                let closer: ClientCloser = Arc::new(move || {
                     let _ = shutdown_handle.shutdown(Shutdown::Both);
                 });
                 Ok(Some((UnixFrameReader { stream }, writer, closer)))

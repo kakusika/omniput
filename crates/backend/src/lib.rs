@@ -334,6 +334,10 @@ pub trait CaptureBackend {
     /// guarantees release when dropped.
     fn grab(&mut self) -> Result<GrabGuard<Self::Session<'_>>, Self::Error>;
 
+    /// Clears any pending edge-hit context before acquiring a non-edge-initiated
+    /// grab (such as `omniput go` or a keyboard focus hotkey).
+    fn clear_pending_edge_hit(&mut self) {}
+
     /// Attaches a cursor-position tap used only while a pointer-speed
     /// measurement is active (e.g. injected `WH_MOUSE_LL` coordinates on
     /// Windows). Backends that obtain cursor positions elsewhere keep the

@@ -188,7 +188,6 @@ struct CaptureState {
     pending_hits: Vec<EdgeHit>,
     last_hit: Option<EdgeHit>,
     release_hint: Option<ReleaseCursorHint>,
-    pointer_on_strip: Option<StripKey>,
     post_release_barrier: PostReleaseBarrier,
     release_sync_seq: u64,
 }
@@ -223,7 +222,6 @@ impl CaptureState {
             pending_hits: Vec::with_capacity(16),
             last_hit: None,
             release_hint: None,
-            pointer_on_strip: None,
             post_release_barrier: PostReleaseBarrier::new(),
             release_sync_seq: 0,
         }
@@ -237,7 +235,6 @@ impl CaptureState {
         width: u32,
         height: u32,
     ) {
-        self.pointer_on_strip = Some(strip_key);
         if self.post_release_barrier.is_active() {
             return;
         }
@@ -247,7 +244,6 @@ impl CaptureState {
             position,
             output_id: strip_key.output_id,
         };
-        self.last_hit = Some(hit);
         self.pending_hits.push(hit);
     }
 
@@ -315,7 +311,7 @@ impl CaptureState {
         let geometries: Vec<OutputGeometry> = self.outputs.iter().map(|o| o.geometry).collect();
         let mut desired: Vec<StripKey> = Vec::new();
         for (idx, output) in self.outputs.iter().enumerate() {
-            if output.geometry.width <= 0 || output.geometry.height <= 0 {
+            if !output.is_ready() {
                 continue;
             }
             for &edge in &self.monitored_edges {
@@ -336,9 +332,6 @@ impl CaptureState {
                 i += 1;
             } else {
                 let removed = self.strips.swap_remove(i);
-                if self.pointer_on_strip == Some(removed.key) {
-                    self.pointer_on_strip = None;
-                }
                 removed.destroy();
             }
         }
@@ -584,7 +577,7 @@ impl WaylandCaptureBackend {
         };
 
         let mut hint = self.state.release_hint.take();
-        let last_hit = self.state.last_hit;
+        let last_hit = self.state.last_hit.take();
         if hint.is_none() && grab.closed {
             hint = Some(ReleaseCursorHint::Center);
         }
@@ -628,7 +621,6 @@ impl WaylandCaptureBackend {
             .sync(&self.qh, SyncKind::PostRelease(seq));
         self.state.post_release_barrier.arm(seq);
 
-        self.state.pointer_on_strip = None;
         self.state.motion_acc.reset();
         self.state.scroll_acc.reset();
         self.state.pending_events.clear();
@@ -676,7 +668,7 @@ impl EdgeMonitor for WaylandCaptureBackend {
         self.state.scroll_acc.reset();
         self.state.pending_events.clear();
         self.state.pending_hits.clear();
-        self.state.pointer_on_strip = None;
+        self.state.last_hit = None;
     }
 
     fn set_controlled_mode(&mut self, state: ControlledState) -> Result<(), Self::Error> {
@@ -726,9 +718,11 @@ impl EdgeMonitor for WaylandCaptureBackend {
 
         for hit in self.state.pending_hits.drain(..) {
             if on_hit(hit).is_break() {
+                self.state.last_hit = Some(hit);
                 return Ok(ControlFlow::Break(()));
             }
         }
+        self.state.last_hit = None;
         Ok(ControlFlow::Continue(()))
     }
 }
@@ -799,7 +793,6 @@ impl CaptureBackend for WaylandCaptureBackend {
 
         self.state.post_release_barrier.clear();
         self.state.set_strips_suppressed(true, &self.qh);
-        self.state.pointer_on_strip = None;
         self.state.release_hint = None;
 
         let surface = compositor.create_surface(&self.qh, ());
@@ -922,6 +915,10 @@ impl CaptureBackend for WaylandCaptureBackend {
 
         Ok(guard)
     }
+
+    fn clear_pending_edge_hit(&mut self) {
+        self.state.last_hit = None;
+    }
 }
 
 /// Active exclusive Wayland grab session owned by [`GrabGuard`].
@@ -1029,8 +1026,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for CaptureState {
                         registry.bind(name, version.min(3), qh, ());
                     for output in &mut state.outputs {
                         if output.xdg_output.is_none() {
-                            output.xdg_output =
-                                Some(mgr.get_xdg_output(&output.wl_output, qh, output.id));
+                            output.attach_xdg_output(mgr.get_xdg_output(
+                                &output.wl_output,
+                                qh,
+                                output.id,
+                            ));
                         }
                     }
                     state.xdg_output_manager = Some(mgr);
@@ -1252,22 +1252,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for CaptureState {
                     return;
                 };
                 state.handle_strip_enter(strip_key, surface_x, surface_y, strip_w, strip_h);
-            }
-            wl_pointer::Event::Leave { surface, .. } => {
-                if state.grab.is_some() {
-                    return;
-                }
-                let Some(strip_key) = state
-                    .strips
-                    .iter()
-                    .find(|s| s.surface.id() == surface.id())
-                    .map(|s| s.key)
-                else {
-                    return;
-                };
-                if state.pointer_on_strip == Some(strip_key) {
-                    state.pointer_on_strip = None;
-                }
             }
             wl_pointer::Event::Button {
                 button,
@@ -1549,5 +1533,41 @@ mod tests {
         // centers off every strip instead of skipping the hint.
         let (cx, cy) = state.resolve_release_hint_coords(Some((2560, 1440)), None, None, None);
         assert_eq!((cx, cy), (1280.0, 720.0));
+    }
+
+    #[test]
+    fn last_hit_is_scoped_to_edge_initiated_grabs() {
+        let mut state = CaptureState::new(WaylandCaptureConfig::default());
+        let strip = test_strip();
+
+        // A raw strip enter queues a hit without setting `last_hit` until a grab accepts it.
+        state.handle_strip_enter(strip, 0.0, 540.0, 1, 1080);
+        assert!(state.last_hit.is_none());
+        assert_eq!(state.pending_hits.len(), 1);
+
+        // Draining hits without breaking (`Continue`) leaves `last_hit` cleared.
+        for hit in state.pending_hits.drain(..) {
+            let flow: ControlFlow<()> = ControlFlow::Continue(());
+            if flow.is_break() {
+                state.last_hit = Some(hit);
+            }
+        }
+        assert!(state.last_hit.is_none());
+
+        // When a hit triggers a break, `last_hit` is recorded; `take()` on release
+        // consumes it so a subsequent non-edge grab does not teleport back to that edge.
+        state.handle_strip_enter(strip, 0.0, 270.0, 1, 1080);
+        if let Some(hit) = state.pending_hits.drain(..).next() {
+            state.last_hit = Some(hit);
+        }
+        assert!(state.last_hit.is_some());
+        let consumed = state.last_hit.take();
+        assert!(consumed.is_some());
+        assert!(state.last_hit.is_none());
+
+        // Subsequent non-edge grab (`hint=None`, `last_hit=None`) centers instead of teleporting.
+        let (rx, ry) =
+            state.resolve_release_hint_coords(Some((1920, 1080)), None, None, state.last_hit);
+        assert_eq!((rx, ry), (960.0, 540.0));
     }
 }

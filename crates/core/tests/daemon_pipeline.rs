@@ -232,6 +232,9 @@ struct FakeCaptureState {
     controlled: AtomicBool,
     grab_count: AtomicUsize,
     release_count: AtomicUsize,
+    clear_edge_hit_calls: AtomicUsize,
+    grab_blocked: AtomicBool,
+    grab_entered: AtomicUsize,
     monitored_edges: Mutex<Vec<Edge>>,
 }
 
@@ -248,6 +251,9 @@ impl FakeCaptureState {
             controlled: AtomicBool::new(false),
             grab_count: AtomicUsize::new(0),
             release_count: AtomicUsize::new(0),
+            clear_edge_hit_calls: AtomicUsize::new(0),
+            grab_blocked: AtomicBool::new(false),
+            grab_entered: AtomicUsize::new(0),
             monitored_edges: Mutex::new(Vec::new()),
         })
     }
@@ -446,6 +452,13 @@ impl CaptureBackend for FakeCaptureBackend {
         Self: 'a;
 
     fn grab(&mut self) -> Result<GrabGuard<Self::Session<'_>>, Self::Error> {
+        self.shared.grab_entered.fetch_add(1, Ordering::AcqRel);
+        if self.shared.grab_blocked.load(Ordering::Acquire) {
+            let mut q = self.shared.raw_queue.lock().unwrap();
+            while self.shared.grab_blocked.load(Ordering::Acquire) {
+                q = self.shared.wake.wait(q).unwrap();
+            }
+        }
         self.shared.raw_queue.lock().unwrap().clear();
         self.shared.grabbed.store(true, Ordering::Release);
         self.shared.grab_count.fetch_add(1, Ordering::AcqRel);
@@ -455,6 +468,12 @@ impl CaptureBackend for FakeCaptureBackend {
             release_hint: None,
             released: false,
         }))
+    }
+
+    fn clear_pending_edge_hit(&mut self) {
+        self.shared
+            .clear_edge_hit_calls
+            .fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -5307,4 +5326,87 @@ fn p9a_concurrent_multi_mib_blob_never_delays_or_reorders_input() {
     mod_b.shutdown();
     daemon_a.shutdown();
     daemon_b.shutdown();
+}
+
+#[test]
+fn displaced_go_callers_receive_error_and_never_hang() {
+    let dir = TempDir::new("double-go");
+    let cfg_a = test_daemon_config(&dir, "alice");
+    let cfg_b = test_daemon_config(&dir, "bob");
+    let ep_a = cfg_a.ipc_endpoint.clone();
+    let ep_b = cfg_b.ipc_endpoint.clone();
+
+    let (mut daemon_a, cap_a, _emit_a) = spawn_test_daemon(cfg_a);
+    let (mut daemon_b, _cap_b, _emit_b) = spawn_test_daemon(cfg_b);
+
+    pair_daemons_via_ipc(&ep_a, &ep_b, daemon_b.local_addr(), None, true);
+    let mut ipc_a = IpcClient::connect(&ep_a).unwrap();
+    wait_peer_connected_state(&mut ipc_a, "bob", true, Duration::from_secs(5));
+
+    // Hold capture inside `grab()` so the first `go` stays in `pending_client_ack`.
+    cap_a.grab_blocked.store(true, Ordering::Release);
+
+    let ep_a1 = ep_a.clone();
+    let t1 = thread::spawn(move || IpcClient::connect(&ep_a1).unwrap().go_peer("bob"));
+
+    let dl = Instant::now() + Duration::from_secs(3);
+    while cap_a.grab_entered.load(Ordering::Acquire) < 1 {
+        assert!(Instant::now() < dl, "timed out waiting for grab entry");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Second concurrent `go_peer` displaces the first; first caller must get an error immediately.
+    let ep_a2 = ep_a.clone();
+    let t2 = thread::spawn(move || IpcClient::connect(&ep_a2).unwrap().go_peer("bob"));
+
+    let err1 = t1
+        .join()
+        .unwrap()
+        .expect_err("displaced first go_peer must fail, not hang");
+    assert!(
+        err1.to_string().contains("superseded"),
+        "unexpected displaced go error: {err1}"
+    );
+
+    // Unblock grab so the second `go_peer` finishes cleanly, then return home.
+    cap_a.grab_blocked.store(false, Ordering::Release);
+    cap_a.wake.notify_all();
+    t2.join().unwrap().unwrap();
+    assert!(
+        cap_a.clear_edge_hit_calls.load(Ordering::Acquire) >= 1,
+        "non-edge go_peer must clear any stale pending edge hit"
+    );
+    ipc_a.go_home().unwrap();
+    cap_a.wait_grabbed(false, Duration::from_secs(3));
+
+    // Now test a pending `go_peer` displaced by an internal `ack: None` focus
+    // return (`daemon_b.shutdown()` -> `request_return_to_local(..., None)`).
+    let entered_before = cap_a.grab_entered.load(Ordering::Acquire);
+    cap_a.grab_blocked.store(true, Ordering::Release);
+    let ep_a3 = ep_a.clone();
+    let t3 = thread::spawn(move || IpcClient::connect(&ep_a3).unwrap().go_peer("bob"));
+
+    let dl2 = Instant::now() + Duration::from_secs(3);
+    while cap_a.grab_entered.load(Ordering::Acquire) == entered_before {
+        assert!(
+            Instant::now() < dl2,
+            "timed out waiting for second grab entry"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    daemon_b.shutdown();
+
+    let err3 = t3
+        .join()
+        .unwrap()
+        .expect_err("go_peer superseded by peer disconnect must fail, not hang");
+    assert!(
+        err3.to_string().contains("superseded"),
+        "unexpected disconnect-supersede error: {err3}"
+    );
+
+    cap_a.grab_blocked.store(false, Ordering::Release);
+    cap_a.wake.notify_all();
+    daemon_a.shutdown();
 }

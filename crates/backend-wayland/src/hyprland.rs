@@ -23,8 +23,12 @@ use omniput_backend::{
     EmitAlert, EmitAlertSink, HyprlandDevicePointer, HyprlandPointerSettings, OsPointerSettings,
     PointerEnvironment, PointerMeasureTap, ScreenOutput,
 };
+use wayland_client::protocol::{wl_output, wl_registry};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
+use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 
 use crate::error::WaylandError;
+use crate::wayland_util::{OutputEntry, dispatch_nonblocking};
 
 const IPC_TIMEOUT: Duration = Duration::from_millis(200);
 const MEASURE_SAMPLE_INTERVAL: Duration = Duration::from_millis(15);
@@ -435,19 +439,144 @@ pub struct HyprlandDivergenceThread {
     handle: Option<JoinHandle<()>>,
 }
 
+struct WaylandTopologyState {
+    xdg_output_manager: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
+    outputs: Vec<OutputEntry>,
+    tap: Arc<EmitMotionTap>,
+    needs_sync: bool,
+    armed: bool,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for WaylandTopologyState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => match interface.as_str() {
+                "zxdg_output_manager_v1" if state.xdg_output_manager.is_none() => {
+                    let mgr: zxdg_output_manager_v1::ZxdgOutputManagerV1 =
+                        registry.bind(name, version.min(3), qh, ());
+                    for output in &mut state.outputs {
+                        if output.xdg_output.is_none() {
+                            output.attach_xdg_output(mgr.get_xdg_output(
+                                &output.wl_output,
+                                qh,
+                                output.id,
+                            ));
+                            state.needs_sync = true;
+                        }
+                    }
+                    state.xdg_output_manager = Some(mgr);
+                }
+                "wl_output" => {
+                    let wl_out: wl_output::WlOutput = registry.bind(name, version.min(4), qh, name);
+                    let xdg_out = state
+                        .xdg_output_manager
+                        .as_ref()
+                        .map(|mgr| mgr.get_xdg_output(&wl_out, qh, name));
+                    state.outputs.push(OutputEntry::new(name, wl_out, xdg_out));
+                    state.needs_sync = true;
+                    if state.armed {
+                        state.tap.record_place_reset();
+                    }
+                }
+                _ => {}
+            },
+            wl_registry::Event::GlobalRemove { name } => {
+                if let Some(pos) = state.outputs.iter().position(|o| o.id == name) {
+                    let removed = state.outputs.swap_remove(pos);
+                    removed.destroy_proxies();
+                    if state.armed {
+                        state.tap.record_place_reset();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, u32> for WaylandTopologyState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_output::WlOutput,
+        event: wl_output::Event,
+        output_id: &u32,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let Some(entry) = state.outputs.iter_mut().find(|o| o.id == *output_id)
+            && entry.apply_wl_event(event)
+            && state.armed
+        {
+            state.tap.record_place_reset();
+        }
+    }
+}
+
+impl Dispatch<zxdg_output_v1::ZxdgOutputV1, u32> for WaylandTopologyState {
+    fn event(
+        state: &mut Self,
+        _proxy: &zxdg_output_v1::ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        output_id: &u32,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let Some(entry) = state.outputs.iter_mut().find(|o| o.id == *output_id)
+            && entry.apply_xdg_event(event)
+            && state.armed
+        {
+            state.tap.record_place_reset();
+        }
+    }
+}
+
+delegate_noop!(WaylandTopologyState: ignore zxdg_output_manager_v1::ZxdgOutputManagerV1);
+
 impl HyprlandDivergenceThread {
-    /// Spawns the non-hot-path divergence watcher thread.
+    /// Spawns the non-hot-path divergence watcher thread, driving output
+    /// topology resets from Wayland `wl_registry` / `wl_output` / `zxdg_output_v1`
+    /// events on `wayland_conn`.
     pub fn spawn(
         client: HyprlandIpcClient,
+        wayland_conn: Connection,
         tap: Arc<EmitMotionTap>,
         alert_sink: EmitAlertSink,
     ) -> io::Result<Self> {
-        Self::spawn_with_interval(client, tap, alert_sink, DIVERGENCE_POLL_INTERVAL)
+        Self::spawn_with_wayland_and_interval(
+            client,
+            Some(wayland_conn),
+            tap,
+            alert_sink,
+            DIVERGENCE_POLL_INTERVAL,
+        )
     }
 
     /// Spawns the divergence watcher with a custom poll interval (for testing).
     pub fn spawn_with_interval(
         client: HyprlandIpcClient,
+        tap: Arc<EmitMotionTap>,
+        alert_sink: EmitAlertSink,
+        poll_interval: Duration,
+    ) -> io::Result<Self> {
+        Self::spawn_with_wayland_and_interval(client, None, tap, alert_sink, poll_interval)
+    }
+
+    /// Spawns the divergence watcher with an optional Wayland [`Connection`]
+    /// for topology-change baseline resets and a custom poll interval.
+    pub fn spawn_with_wayland_and_interval(
+        client: HyprlandIpcClient,
+        wayland_conn: Option<Connection>,
         tap: Arc<EmitMotionTap>,
         alert_sink: EmitAlertSink,
         poll_interval: Duration,
@@ -458,6 +587,26 @@ impl HyprlandDivergenceThread {
             .name("omniput-hypr-takeover".to_string())
             .spawn(move || {
                 let mut detector = CursorDivergenceDetector::new(CursorDivergenceConfig::default());
+                let mut wayland_monitor = wayland_conn.map(|conn| {
+                    let mut queue: EventQueue<WaylandTopologyState> = conn.new_event_queue();
+                    let qh = queue.handle();
+                    let _reg = conn.display().get_registry(&qh, ());
+                    let mut state = WaylandTopologyState {
+                        xdg_output_manager: None,
+                        outputs: Vec::new(),
+                        tap: Arc::clone(&tap),
+                        needs_sync: true,
+                        armed: false,
+                    };
+                    while state.needs_sync {
+                        state.needs_sync = false;
+                        if queue.roundtrip(&mut state).is_err() {
+                            break;
+                        }
+                    }
+                    state.armed = true;
+                    (queue, state)
+                });
                 let mut last_reset_seq = tap.reset_seq();
                 let _ = tap.take_motion();
                 if let Ok(pos) = client.cursor_pos() {
@@ -470,6 +619,10 @@ impl HyprlandDivergenceThread {
                         break;
                     }
                     let now = Instant::now();
+                    if let Some((queue, state)) = &mut wayland_monitor {
+                        let _ = dispatch_nonblocking(queue, state);
+                    }
+
                     let cur_reset_seq = tap.reset_seq();
                     if cur_reset_seq != last_reset_seq {
                         last_reset_seq = cur_reset_seq;
@@ -482,6 +635,13 @@ impl HyprlandDivergenceThread {
                         alert_sink(EmitAlert::LocalTakeover);
                         break;
                     }
+                }
+
+                if let Some((queue, state)) = wayland_monitor {
+                    for output in &state.outputs {
+                        output.destroy_proxies();
+                    }
+                    let _ = queue.flush();
                 }
             })?;
         Ok(Self {
@@ -1225,5 +1385,179 @@ mod tests {
         stop_srv.store(true, Ordering::Release);
         let _ = srv.join();
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn divergence_thread_resets_baseline_on_wayland_topology_event() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicUsize;
+
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let cmd_path =
+            std::env::temp_dir().join(format!("omniput-hypr-cmd-{}-{n}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&cmd_path);
+
+        let cmd_listener = UnixListener::bind(&cmd_path).unwrap();
+        cmd_listener.set_nonblocking(true).unwrap();
+
+        let pos = Arc::new(Mutex::new((1900i32, 500i32)));
+        let pos_srv = Arc::clone(&pos);
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let reqs_srv = Arc::clone(&reqs);
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_c = Arc::clone(&stop_srv);
+
+        let cmd_srv = thread::spawn(move || {
+            while !stop_srv_c.load(Ordering::Acquire) {
+                match cmd_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 64];
+                        let _ = stream.read(&mut buf);
+                        let (x, y) = *pos_srv.lock().unwrap();
+                        let _ = stream.write_all(format!("{x}, {y}\n").as_bytes());
+                        reqs_srv.fetch_add(1, Ordering::Release);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let (wl_client, mut wl_server) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(wl_client).unwrap();
+
+        let (trigger_tx, trigger_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let pos_wl = Arc::clone(&pos);
+        let wl_srv = thread::spawn(move || {
+            let mut hdr = [0u8; 8];
+            let mut body = Vec::new();
+            let read_msg = |s: &mut UnixStream, h: &mut [u8; 8], b: &mut Vec<u8>| -> (u32, u32) {
+                s.read_exact(h).unwrap();
+                let obj_id = u32::from_ne_bytes(h[0..4].try_into().unwrap());
+                let word = u32::from_ne_bytes(h[4..8].try_into().unwrap());
+                let size = (word >> 16) as usize;
+                let opcode = word & 0xffff;
+                let blen = size.saturating_sub(8);
+                b.resize(blen, 0);
+                if blen > 0 {
+                    s.read_exact(b).unwrap();
+                }
+                (obj_id, opcode)
+            };
+
+            let mut reg_id = 0u32;
+            let mut out_id = 0u32;
+            // Roundtrip 1: get_registry + sync -> emit wl_output global + callback.done
+            loop {
+                let (obj, op) = read_msg(&mut wl_server, &mut hdr, &mut body);
+                if obj == 1 && op == 1 {
+                    reg_id = u32::from_ne_bytes(body[0..4].try_into().unwrap());
+                } else if obj == 1 && op == 0 {
+                    let cb_id = u32::from_ne_bytes(body[0..4].try_into().unwrap());
+                    let mut wire = Vec::with_capacity(48);
+                    // wl_registry::global(name=1, interface="wl_output", version=4)
+                    wire.extend_from_slice(&reg_id.to_ne_bytes());
+                    wire.extend_from_slice(&(32u32 << 16).to_ne_bytes());
+                    wire.extend_from_slice(&1u32.to_ne_bytes());
+                    wire.extend_from_slice(&10u32.to_ne_bytes());
+                    wire.extend_from_slice(b"wl_output\0\0\0");
+                    wire.extend_from_slice(&4u32.to_ne_bytes());
+                    // wl_callback::done
+                    wire.extend_from_slice(&cb_id.to_ne_bytes());
+                    wire.extend_from_slice(&(12u32 << 16).to_ne_bytes());
+                    wire.extend_from_slice(&0u32.to_ne_bytes());
+                    wl_server.write_all(&wire).unwrap();
+                    break;
+                }
+            }
+
+            // Roundtrip 2: registry.bind + sync -> emit initial wl_output::mode + done + callback.done
+            loop {
+                let (obj, op) = read_msg(&mut wl_server, &mut hdr, &mut body);
+                if obj == reg_id && op == 0 && body.len() >= 4 {
+                    let n = body.len();
+                    out_id = u32::from_ne_bytes(body[n - 4..n].try_into().unwrap());
+                } else if obj == 1 && op == 0 {
+                    let cb_id = u32::from_ne_bytes(body[0..4].try_into().unwrap());
+                    let mut wire = Vec::with_capacity(48);
+                    wire.extend_from_slice(&out_id.to_ne_bytes());
+                    wire.extend_from_slice(&((24u32 << 16) | 1u32).to_ne_bytes());
+                    wire.extend_from_slice(&1u32.to_ne_bytes());
+                    wire.extend_from_slice(&1920i32.to_ne_bytes());
+                    wire.extend_from_slice(&1080i32.to_ne_bytes());
+                    wire.extend_from_slice(&60000i32.to_ne_bytes());
+                    wire.extend_from_slice(&out_id.to_ne_bytes());
+                    wire.extend_from_slice(&((8u32 << 16) | 2u32).to_ne_bytes());
+                    wire.extend_from_slice(&cb_id.to_ne_bytes());
+                    wire.extend_from_slice(&(12u32 << 16).to_ne_bytes());
+                    wire.extend_from_slice(&0u32.to_ne_bytes());
+                    wl_server.write_all(&wire).unwrap();
+                    break;
+                }
+            }
+
+            // Wait for test trigger, then deliver a scale/geometry change on existing output.
+            if trigger_rx.recv().is_ok() {
+                let mut wire = Vec::with_capacity(24);
+                // wl_output::scale(factor=2) + wl_output::done
+                wire.extend_from_slice(&out_id.to_ne_bytes());
+                wire.extend_from_slice(&((12u32 << 16) | 3u32).to_ne_bytes());
+                wire.extend_from_slice(&2i32.to_ne_bytes());
+                wire.extend_from_slice(&out_id.to_ne_bytes());
+                wire.extend_from_slice(&((8u32 << 16) | 2u32).to_ne_bytes());
+                wl_server.write_all(&wire).unwrap();
+                *pos_wl.lock().unwrap() = (959, 500);
+            }
+            let _ = done_rx.recv();
+        });
+
+        let tap = Arc::new(EmitMotionTap::new());
+        let alerts = Arc::new(Mutex::new(Vec::<EmitAlert>::new()));
+        let alerts_c = Arc::clone(&alerts);
+        let sink: EmitAlertSink = Arc::new(move |a| {
+            alerts_c.lock().unwrap().push(a);
+        });
+
+        let mut watcher = HyprlandDivergenceThread::spawn_with_wayland_and_interval(
+            HyprlandIpcClient::with_socket_path(cmd_path.clone()),
+            Some(conn),
+            Arc::clone(&tap),
+            sink,
+            Duration::from_millis(10),
+        )
+        .unwrap();
+
+        let baseline_deadline = Instant::now() + Duration::from_secs(2);
+        while reqs.load(Ordering::Acquire) < 1 && Instant::now() < baseline_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(reqs.load(Ordering::Acquire) >= 1);
+
+        // Trigger Wayland scale change clamping cursor 1900 -> 959 with zero injected motion.
+        trigger_tx.send(()).unwrap();
+        thread::sleep(Duration::from_millis(130));
+        assert!(
+            alerts.lock().unwrap().is_empty(),
+            "Wayland output geometry/scale change must reset CursorDivergenceDetector baseline"
+        );
+
+        // After settle_grace expires, real unexplained local motion still triggers.
+        *pos.lock().unwrap() = (990, 500);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while alerts.lock().unwrap().is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*alerts.lock().unwrap(), vec![EmitAlert::LocalTakeover]);
+
+        watcher.stop_and_join();
+        let _ = done_tx.send(());
+        let _ = wl_srv.join();
+        stop_srv.store(true, Ordering::Release);
+        let _ = cmd_srv.join();
+        let _ = std::fs::remove_file(&cmd_path);
     }
 }

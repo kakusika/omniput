@@ -35,6 +35,8 @@ struct EmitState {
     seat_keyboard: Option<wl_keyboard::WlKeyboard>,
     virtual_keyboard: Option<zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1>,
     outputs: Vec<OutputEntry>,
+    needs_output_sync: bool,
+    motion_tap: Arc<EmitMotionTap>,
 
     xkb: XkbTracker,
     keymap_mirrored_from_seat: bool,
@@ -56,6 +58,33 @@ impl EmitState {
         );
         Ok(())
     }
+
+    /// Completes any pending `wl_output` / `zxdg_output_v1` initial enumeration
+    /// via `wl_display::sync` roundtrip(s). By Wayland protocol, the compositor
+    /// sends all output geometry and `done` events before replying to the
+    /// subsequent `wl_display::sync` callback. Any output still not ready after
+    /// the roundtrip is ignored by [`Self::ready_geometries`].
+    fn wait_for_outputs_ready(
+        queue: &mut EventQueue<Self>,
+        state: &mut Self,
+    ) -> Result<(), WaylandError> {
+        while state.needs_output_sync && state.outputs.iter().any(|o| !o.is_ready()) {
+            state.needs_output_sync = false;
+            queue.roundtrip(state)?;
+            if let Some(err) = state.pending_error.take() {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    fn ready_geometries(&self) -> Vec<OutputGeometry> {
+        self.outputs
+            .iter()
+            .filter(|o| o.is_ready())
+            .map(|o| o.geometry)
+            .collect()
+    }
 }
 
 /// Synchronous Wayland input injection backend implementing [`EmitBackend`].
@@ -65,7 +94,7 @@ impl EmitState {
 /// seat's `wl_keyboard::keymap` (and following runtime keymap changes) while
 /// tracking modifier state via `xkbcommon`.
 pub struct WaylandEmitBackend {
-    _conn: Connection,
+    conn: Connection,
     queue: EventQueue<EmitState>,
     state: EmitState,
     virtual_pointer: zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
@@ -87,6 +116,7 @@ impl WaylandEmitBackend {
         let mut queue: EventQueue<EmitState> = conn.new_event_queue();
         let qh = queue.handle();
 
+        let motion_tap = Arc::new(EmitMotionTap::new());
         let fallback_xkb = XkbTracker::new_default()?;
         let mut state = EmitState {
             seat: None,
@@ -96,6 +126,8 @@ impl WaylandEmitBackend {
             seat_keyboard: None,
             virtual_keyboard: None,
             outputs: Vec::new(),
+            needs_output_sync: false,
+            motion_tap: Arc::clone(&motion_tap),
             xkb: fallback_xkb,
             keymap_mirrored_from_seat: false,
             held_buttons: EvdevBitset::new(),
@@ -146,7 +178,7 @@ impl WaylandEmitBackend {
         }
 
         Ok(Self {
-            _conn: conn,
+            conn,
             queue,
             state,
             virtual_pointer,
@@ -154,7 +186,7 @@ impl WaylandEmitBackend {
             start: Instant::now(),
             measure_tap: None,
             hypr_measure: None,
-            motion_tap: Arc::new(EmitMotionTap::new()),
+            motion_tap,
             alert_sink: None,
             hypr_divergence: None,
         })
@@ -206,8 +238,8 @@ impl EmitBackend for WaylandEmitBackend {
     fn place_cursor(&mut self, edge: Edge, position: f64) -> Result<(), Self::Error> {
         self.motion_tap.record_place_reset();
         self.sync_pending_events()?;
-        let geometries: Vec<OutputGeometry> =
-            self.state.outputs.iter().map(|o| o.geometry).collect();
+        EmitState::wait_for_outputs_ready(&mut self.queue, &mut self.state)?;
+        let geometries = self.state.ready_geometries();
         let (x, y, x_extent, y_extent) = virtual_pointer_edge_coords(&geometries, edge, position);
         let time = self.timestamp_ms();
         self.virtual_pointer
@@ -352,6 +384,7 @@ impl EmitBackend for WaylandEmitBackend {
             && let (Some(sink), Some(client)) = (&self.alert_sink, HyprlandIpcClient::from_env())
             && let Ok(thread) = HyprlandDivergenceThread::spawn(
                 client,
+                self.conn.clone(),
                 Arc::clone(&self.motion_tap),
                 Arc::clone(sink),
             )
@@ -409,8 +442,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for EmitState {
                         registry.bind(name, version.min(3), qh, ());
                     for output in &mut state.outputs {
                         if output.xdg_output.is_none() {
-                            output.xdg_output =
-                                Some(mgr.get_xdg_output(&output.wl_output, qh, output.id));
+                            output.attach_xdg_output(mgr.get_xdg_output(
+                                &output.wl_output,
+                                qh,
+                                output.id,
+                            ));
+                            state.needs_output_sync = true;
                         }
                     }
                     state.xdg_output_manager = Some(mgr);
@@ -422,6 +459,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for EmitState {
                         .as_ref()
                         .map(|mgr| mgr.get_xdg_output(&wl_out, qh, name));
                     state.outputs.push(OutputEntry::new(name, wl_out, xdg_out));
+                    state.needs_output_sync = true;
+                    state.motion_tap.record_place_reset();
                 }
                 _ => {}
             },
@@ -429,6 +468,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for EmitState {
                 if let Some(pos) = state.outputs.iter().position(|o| o.id == name) {
                     let removed = state.outputs.swap_remove(pos);
                     removed.destroy_proxies();
+                    state.motion_tap.record_place_reset();
                 }
             }
             _ => {}
@@ -515,8 +555,10 @@ impl Dispatch<wl_output::WlOutput, u32> for EmitState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let Some(entry) = state.outputs.iter_mut().find(|o| o.id == *output_id) {
-            entry.apply_wl_event(event);
+        if let Some(entry) = state.outputs.iter_mut().find(|o| o.id == *output_id)
+            && entry.apply_wl_event(event)
+        {
+            state.motion_tap.record_place_reset();
         }
     }
 }
@@ -530,8 +572,10 @@ impl Dispatch<zxdg_output_v1::ZxdgOutputV1, u32> for EmitState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let Some(entry) = state.outputs.iter_mut().find(|o| o.id == *output_id) {
-            entry.apply_xdg_event(event);
+        if let Some(entry) = state.outputs.iter_mut().find(|o| o.id == *output_id)
+            && entry.apply_xdg_event(event)
+        {
+            state.motion_tap.record_place_reset();
         }
     }
 }
@@ -541,3 +585,142 @@ delegate_noop!(EmitState: ignore zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1);
 delegate_noop!(EmitState: ignore zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1);
 delegate_noop!(EmitState: ignore zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1);
 delegate_noop!(EmitState: ignore zxdg_output_manager_v1::ZxdgOutputManagerV1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use wayland_client::Proxy;
+
+    fn read_until_wl_display_sync(stream: &mut UnixStream) -> u32 {
+        let mut hdr = [0u8; 8];
+        let mut payload = Vec::new();
+        loop {
+            stream.read_exact(&mut hdr).unwrap();
+            let obj_id = u32::from_ne_bytes(hdr[0..4].try_into().unwrap());
+            let word = u32::from_ne_bytes(hdr[4..8].try_into().unwrap());
+            let size = (word >> 16) as usize;
+            let opcode = word & 0xffff;
+            let body_len = size.saturating_sub(8);
+            payload.resize(body_len, 0);
+            if body_len > 0 {
+                stream.read_exact(&mut payload).unwrap();
+            }
+            if obj_id == 1 && opcode == 0 && body_len == 4 {
+                return u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+            }
+        }
+    }
+
+    fn push_wl_callback_done(wire: &mut Vec<u8>, callback_id: u32) {
+        wire.extend_from_slice(&callback_id.to_ne_bytes());
+        wire.extend_from_slice(&(12u32 << 16).to_ne_bytes());
+        wire.extend_from_slice(&0u32.to_ne_bytes());
+    }
+
+    #[test]
+    fn place_cursor_waits_for_hotplugged_output_done_via_sync_and_ignores_unready() {
+        let (sock_client, mut sock_server) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(sock_client).unwrap();
+        let mut queue: EventQueue<EmitState> = conn.new_event_queue();
+        let qh = queue.handle();
+
+        let motion_tap = Arc::new(EmitMotionTap::new());
+        let mut state = EmitState {
+            seat: None,
+            virtual_pointer_manager: None,
+            virtual_keyboard_manager: None,
+            xdg_output_manager: None,
+            seat_keyboard: None,
+            virtual_keyboard: None,
+            outputs: Vec::new(),
+            needs_output_sync: false,
+            motion_tap: Arc::clone(&motion_tap),
+            xkb: XkbTracker::new_default().unwrap(),
+            keymap_mirrored_from_seat: false,
+            held_buttons: EvdevBitset::new(),
+            scroll_acc: ScrollEmitAccumulator::new(),
+            pending_error: None,
+        };
+
+        let reg = conn.display().get_registry(&qh, ());
+        let wl_out_ready: wl_output::WlOutput = reg.bind(1, 4, &qh, 1u32);
+        let wl_out_ready_id = wl_out_ready.id().protocol_id();
+        state.outputs.push(OutputEntry::new(1, wl_out_ready, None));
+
+        // Second output never receives `mode`/`done` before `wl_display.sync`:
+        // protocol fact must be handled by ignoring it rather than falling back to 0x0.
+        let wl_out_unready: wl_output::WlOutput = reg.bind(2, 4, &qh, 2u32);
+        state
+            .outputs
+            .push(OutputEntry::new(2, wl_out_unready, None));
+        state.needs_output_sync = true;
+        assert!(!state.outputs[0].is_ready());
+        assert!(!state.outputs[1].is_ready());
+        let seq_before = motion_tap.reset_seq();
+
+        // Server answers `wl_display::sync` after delivering `wl_output::mode` + `done`
+        // for output 1, and leaves output 2 unready.
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let srv_handle = std::thread::spawn(move || {
+            let cb_id = read_until_wl_display_sync(&mut sock_server);
+            let mut wire = Vec::with_capacity(44);
+            // wl_output::mode (opcode 1, 24 bytes: flags=Current(1), 1280x720)
+            wire.extend_from_slice(&wl_out_ready_id.to_ne_bytes());
+            wire.extend_from_slice(&((24u32 << 16) | 1u32).to_ne_bytes());
+            wire.extend_from_slice(&1u32.to_ne_bytes());
+            wire.extend_from_slice(&1280i32.to_ne_bytes());
+            wire.extend_from_slice(&720i32.to_ne_bytes());
+            wire.extend_from_slice(&60000i32.to_ne_bytes());
+            // wl_output::done (opcode 2, 8 bytes)
+            wire.extend_from_slice(&wl_out_ready_id.to_ne_bytes());
+            wire.extend_from_slice(&((8u32 << 16) | 2u32).to_ne_bytes());
+            // wl_callback::done
+            push_wl_callback_done(&mut wire, cb_id);
+            sock_server.write_all(&wire).unwrap();
+
+            // Wait for second sync check to verify existing-output scale/rearrange reset.
+            let cb2_id = read_until_wl_display_sync(&mut sock_server);
+            let mut wire2 = Vec::with_capacity(32);
+            // wl_output::scale (opcode 3, 12 bytes: factor=2)
+            wire2.extend_from_slice(&wl_out_ready_id.to_ne_bytes());
+            wire2.extend_from_slice(&((12u32 << 16) | 3u32).to_ne_bytes());
+            wire2.extend_from_slice(&2i32.to_ne_bytes());
+            // wl_output::done (opcode 2, 8 bytes)
+            wire2.extend_from_slice(&wl_out_ready_id.to_ne_bytes());
+            wire2.extend_from_slice(&((8u32 << 16) | 2u32).to_ne_bytes());
+            push_wl_callback_done(&mut wire2, cb2_id);
+            sock_server.write_all(&wire2).unwrap();
+
+            let _ = done_rx.recv();
+        });
+
+        EmitState::wait_for_outputs_ready(&mut queue, &mut state).unwrap();
+
+        assert!(state.outputs[0].is_ready());
+        assert!(!state.outputs[1].is_ready());
+        assert!(
+            motion_tap.reset_seq() > seq_before,
+            "wl_output geometry readiness must bump EmitMotionTap reset_seq"
+        );
+        let geoms = state.ready_geometries();
+        assert_eq!(geoms.len(), 1, "unready output 2 must be ignored");
+        assert_eq!((geoms[0].width, geoms[0].height), (1280, 720));
+        let (_, _, xe, ye) = virtual_pointer_edge_coords(&geoms, Edge::Left, 0.5);
+        assert_eq!((xe, ye), (1280 * 256, 720 * 256));
+
+        // Existing output scale/geometry change + done must also bump reset_seq.
+        let seq_after_ready = motion_tap.reset_seq();
+        queue.roundtrip(&mut state).unwrap();
+        assert!(
+            motion_tap.reset_seq() > seq_after_ready,
+            "scale/geometry change on existing output must trigger record_place_reset()"
+        );
+        let geoms2 = state.ready_geometries();
+        assert_eq!((geoms2[0].width, geoms2[0].height), (640, 360));
+
+        let _ = done_tx.send(());
+        srv_handle.join().unwrap();
+    }
+}
