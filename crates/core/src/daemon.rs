@@ -1825,7 +1825,7 @@ impl ControlLoop {
                 if self.controlled_by == Some(peer) {
                     self.exit_controlled_mode();
                 }
-                if self.active_remote_focus_matches(peer) {
+                if self.focus_targets_peer(peer) {
                     self.request_return_to_local(
                         FocusReturnReason::PeerTimeout,
                         "peer silent past liveness timeout".to_string(),
@@ -1862,12 +1862,13 @@ impl ControlLoop {
                 if self.controlled_by == Some(peer) {
                     self.exit_controlled_mode();
                 }
-                if self.active_remote_focus_matches(peer) {
+                if self.focus_targets_peer(peer) {
                     let ret_reason = match kind {
                         DisconnectKind::Shutdown => FocusReturnReason::TargetShutdown,
                         DisconnectKind::Removed
                         | DisconnectKind::Explicit
-                        | DisconnectKind::Error => FocusReturnReason::TargetDisconnected,
+                        | DisconnectKind::Error
+                        | DisconnectKind::SessionReplaced => FocusReturnReason::TargetDisconnected,
                     };
                     self.request_return_to_local(
                         ret_reason,
@@ -1888,6 +1889,7 @@ impl ControlLoop {
                     DisconnectKind::Removed => format!("peer removed us: {reason}"),
                     DisconnectKind::Explicit => format!("disconnected: {reason}"),
                     DisconnectKind::Error => format!("error: {reason}"),
+                    DisconnectKind::SessionReplaced => reason.clone(),
                 };
                 let name = self.peer_name_for_fp(&peer);
                 self.broadcast_event(&IpcEvent {
@@ -3221,6 +3223,17 @@ impl ControlLoop {
             FocusTarget::Remote { peer_fp, .. } if *peer_fp != peer
         );
         active_matches && !switching_elsewhere
+    }
+
+    fn focus_targets_peer(&self, peer: Fingerprint) -> bool {
+        if self.active_remote_focus_matches(peer) {
+            return true;
+        }
+        let g = self.capture_ctrl.state.lock().unwrap();
+        matches!(
+            &g.desired_focus,
+            FocusTarget::Remote { peer_fp, .. } if *peer_fp == peer
+        )
     }
 
     fn handle_edge_reached(&mut self, peer: Fingerprint, edge: Edge, position: f64) {
@@ -5884,7 +5897,15 @@ fn run_capture_thread<C, CF>(
         guard.reset();
         hotkey.reset();
         backend.clear_held_state();
-        if !send_failed && routes.connected_fps.contains(&active_fp) {
+        let target_already_lost = matches!(
+            final_return_info.as_ref().map(|i| i.reason),
+            Some(
+                FocusReturnReason::TargetDisconnected
+                    | FocusReturnReason::TargetShutdown
+                    | FocusReturnReason::PeerTimeout
+            )
+        );
+        if !send_failed && !target_already_lost && routes.connected_fps.contains(&active_fp) {
             release_held_to_target(
                 &net_node,
                 active_fp,

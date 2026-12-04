@@ -20,12 +20,12 @@ use omniput_config::{MANAGED_STATE_HEADER, parse_managed_state};
 use omniput_core::daemon::{DaemonLogger, RECONNECT_MAX_DELAY};
 use omniput_core::{CoreDaemon, DaemonConfig};
 use omniput_ipc::{IpcClient, IpcEndpoint, IpcSubscription};
-use omniput_net::{ManualClock, NetConfig, NetEvent, NetNode, TimingConfig, TrustStore};
+use omniput_net::{ManualClock, NetConfig, NetEdge, NetEvent, NetNode, TimingConfig, TrustStore};
 use omniput_proto::ipc_wire::ipc::{
-    AccelVerdict, AcceptPairingRequest, ConfigLoadState, ConfigValueSource, FocusKind,
-    FocusReturnReason, GetStatusRequest, GoPeerRequest, LayoutRelation, RemovePeerRequest,
-    RespondPairingRequest, SetLayoutRequest, StartPairingRequest, client_message, daemon_response,
-    ipc_event,
+    AccelVerdict, AcceptPairingRequest, ConfigLoadState, ConfigValueSource, FocusChangeReason,
+    FocusKind, FocusReturnReason, GetStatusRequest, GoPeerRequest, LayoutRelation,
+    RemovePeerRequest, RespondPairingRequest, SetLayoutRequest, StartPairingRequest,
+    client_message, daemon_response, ipc_event,
 };
 use omniput_proto::{ButtonCode, Event, KeyCode, KeyState};
 use thiserror::Error;
@@ -5409,4 +5409,385 @@ fn displaced_go_callers_receive_error_and_never_hang() {
     cap_a.grab_blocked.store(false, Ordering::Release);
     cap_a.wake.notify_all();
     daemon_a.shutdown();
+}
+
+#[test]
+fn p12a_fast_session_replacement_resets_controlled_and_mirror_focus() {
+    let dir = TempDir::new("p12a-session-replace");
+
+    let clock_b = Arc::new(ManualClock::new());
+    let mut cfg_b = test_daemon_config(&dir, "beta");
+    cfg_b.clock = clock_b;
+    cfg_b.net.timing.liveness_timeout = Duration::from_secs(10);
+    let ep_b = cfg_b.ipc_endpoint.clone();
+    let (mut daemon_b, cap_b, emit_b) = spawn_test_daemon(cfg_b);
+    let fp_b = daemon_b.local_fingerprint();
+    let addr_b = daemon_b.local_addr();
+
+    let trust_a_path = dir.0.join("alpha.trust.ctmt");
+    let mut net_cfg_a = NetConfig::loopback("alpha");
+    net_cfg_a.timing = fast_timing();
+    net_cfg_a.timing.liveness_timeout = Duration::from_secs(10);
+    let (mut node_a, rx_a) = NetNode::bind_with_clock(
+        net_cfg_a.clone(),
+        TrustStore::load_or_create(trust_a_path.clone(), "alpha").unwrap(),
+        Arc::new(ManualClock::new()),
+    )
+    .unwrap();
+
+    // Pair node_a <-> daemon_b.
+    let sub_b = IpcClient::connect(&ep_b).unwrap().subscribe().unwrap();
+    let mut ipc_b = IpcClient::connect(&ep_b).unwrap();
+    assert!(matches!(
+        ipc_b
+            .request(client_message::Kind::AcceptPairing(AcceptPairingRequest {
+                duration_secs: 60,
+            }))
+            .unwrap(),
+        daemon_response::Result::AcceptPairing(_)
+    ));
+    let id_a = node_a.start_pairing(addr_b).unwrap();
+    let dl_pair = Instant::now() + Duration::from_secs(3);
+    let code_a = loop {
+        let rem = dl_pair.saturating_duration_since(Instant::now());
+        assert!(
+            !rem.is_zero(),
+            "timed out waiting for node_a PairingRequested"
+        );
+        if let NetEvent::PairingRequested { code, .. } = rx_a.recv_timeout(rem).unwrap() {
+            break code;
+        }
+    };
+    let (id_b, code_b) = wait_ipc_pairing_req(&sub_b, Duration::from_secs(3));
+    assert_eq!(code_a, code_b);
+
+    node_a.respond_pairing(id_a, true).unwrap();
+    ipc_b
+        .request(client_message::Kind::RespondPairing(
+            RespondPairingRequest {
+                pairing_id: id_b,
+                accept: true,
+            },
+        ))
+        .unwrap();
+    let dl_conn = Instant::now() + Duration::from_secs(3);
+    loop {
+        let rem = dl_conn.saturating_duration_since(Instant::now());
+        assert!(
+            !rem.is_zero(),
+            "timed out waiting for initial node_a PeerConnected"
+        );
+        if matches!(rx_a.recv_timeout(rem).unwrap(), NetEvent::PeerConnected { peer, .. } if peer == fp_b)
+        {
+            break;
+        }
+    }
+    wait_ipc_event(
+        &sub_b,
+        Duration::from_secs(3),
+        |k| matches!(k, ipc_event::Kind::PeerChanged(pc) if pc.peer_name == "alpha" && pc.connected),
+    );
+    wait_peer_connected_state(&mut ipc_b, "alpha", true, Duration::from_secs(3));
+
+    // Part 1: A controls B and holds KeyCode::A on B.
+    let mut scratch = omniput_net::SendScratch::new();
+    node_a
+        .send_focus_enter(&fp_b, Some(NetEdge::Right), 0.5)
+        .unwrap();
+    cap_b.wait_controlled(true, Duration::from_secs(3));
+    wait_ipc_event(&sub_b, Duration::from_secs(3), |k| {
+        matches!(
+            k,
+            ipc_event::Kind::FocusChanged(fc) if fc.reason == FocusChangeReason::RemoteEnter as i32
+        )
+    });
+
+    node_a
+        .send_input(
+            &fp_b,
+            Event::Key {
+                code: KeyCode::A,
+                state: KeyState::Press,
+            },
+            &mut scratch,
+        )
+        .unwrap();
+    emit_b.wait_for_event(
+        |e| {
+            matches!(
+                e,
+                Event::Key {
+                    code: KeyCode::A,
+                    state: KeyState::Press
+                }
+            )
+        },
+        Duration::from_secs(3),
+    );
+
+    let rel_before = emit_b.release_all_count.load(Ordering::Acquire);
+
+    // Simulate A crashing silently and restarting immediately with the same identity
+    // before B's liveness timeout elapses.
+    node_a.reset_all_sessions();
+    node_a.shutdown();
+    let (mut node_a2, rx_a2) = NetNode::bind_with_clock(
+        net_cfg_a.clone(),
+        TrustStore::load(trust_a_path.clone()).unwrap(),
+        Arc::new(ManualClock::new()),
+    )
+    .unwrap();
+    node_a2.connect_peer(&fp_b, addr_b).unwrap();
+
+    let dl_reconn = Instant::now() + Duration::from_secs(3);
+    loop {
+        let rem = dl_reconn.saturating_duration_since(Instant::now());
+        assert!(
+            !rem.is_zero(),
+            "timed out waiting for node_a2 PeerConnected"
+        );
+        if matches!(rx_a2.recv_timeout(rem).unwrap(), NetEvent::PeerConnected { peer, .. } if peer == fp_b)
+        {
+            break;
+        }
+    }
+
+    // B must release all held keys/buttons, exit controlled mode, and process
+    // disconnect -> connect in order.
+    emit_b.wait_release_all_at_least(rel_before + 1, Duration::from_secs(3));
+    cap_b.wait_controlled(false, Duration::from_secs(3));
+
+    let mut saw_disc = false;
+    let mut saw_remote_leave = false;
+    let dl_ipc = Instant::now() + Duration::from_secs(3);
+    loop {
+        let rem = dl_ipc.saturating_duration_since(Instant::now());
+        assert!(
+            !rem.is_zero(),
+            "timed out waiting for B disconnect/reconnect IPC events"
+        );
+        if let Some(ev) = sub_b.recv_event_timeout(rem).unwrap()
+            && let Some(kind) = ev.kind
+        {
+            match kind {
+                ipc_event::Kind::PeerChanged(pc) if pc.peer_name == "alpha" && !pc.connected => {
+                    saw_disc = true;
+                }
+                ipc_event::Kind::FocusChanged(fc)
+                    if fc.reason == FocusChangeReason::RemoteLeave as i32 =>
+                {
+                    saw_remote_leave = true;
+                }
+                ipc_event::Kind::PeerChanged(pc) if pc.peer_name == "alpha" && pc.connected => {
+                    assert!(
+                        saw_disc,
+                        "B emitted PeerChanged(connected=true) without PeerChanged(connected=false) first"
+                    );
+                    assert!(
+                        saw_remote_leave,
+                        "B emitted PeerChanged(connected=true) without exiting controlled mode first"
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // New session must work: A can take control again (with fresh focus_seq=1) and send input.
+    let emitted_since = emit_b.emitted.lock().unwrap().len();
+    node_a2
+        .send_focus_enter(&fp_b, Some(NetEdge::Right), 0.5)
+        .unwrap();
+    cap_b.wait_controlled(true, Duration::from_secs(3));
+    node_a2
+        .send_input(
+            &fp_b,
+            Event::Key {
+                code: KeyCode::B,
+                state: KeyState::Press,
+            },
+            &mut scratch,
+        )
+        .unwrap();
+    emit_b.wait_for_event_since(
+        emitted_since,
+        |e| {
+            matches!(
+                e,
+                Event::Key {
+                    code: KeyCode::B,
+                    state: KeyState::Press
+                }
+            )
+        },
+        Duration::from_secs(3),
+    );
+    node_a2
+        .send_input(
+            &fp_b,
+            Event::Key {
+                code: KeyCode::B,
+                state: KeyState::Release,
+            },
+            &mut scratch,
+        )
+        .unwrap();
+    emit_b.wait_for_event_since(
+        emitted_since,
+        |e| {
+            matches!(
+                e,
+                Event::Key {
+                    code: KeyCode::B,
+                    state: KeyState::Release
+                }
+            )
+        },
+        Duration::from_secs(3),
+    );
+    node_a2.send_focus_leave(&fp_b).unwrap();
+    cap_b.wait_controlled(false, Duration::from_secs(3));
+
+    // Part 2 (Mirror case): B is grabbing and forwarding to A when A restarts rapidly.
+    ipc_b.go_peer("alpha").unwrap();
+    cap_b.wait_grabbed(true, Duration::from_secs(3));
+    let dl_fe = Instant::now() + Duration::from_secs(3);
+    loop {
+        let rem = dl_fe.saturating_duration_since(Instant::now());
+        assert!(
+            !rem.is_zero(),
+            "timed out waiting for FocusEnter on node_a2"
+        );
+        if matches!(
+            rx_a2.recv_timeout(rem).unwrap(),
+            NetEvent::FocusEnterReceived { peer, .. } if peer == fp_b
+        ) {
+            break;
+        }
+    }
+    cap_b.push_raw(Event::Key {
+        code: KeyCode::C,
+        state: KeyState::Press,
+    });
+    let dl_key_c = Instant::now() + Duration::from_secs(3);
+    loop {
+        let rem = dl_key_c.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for Key::C on node_a2");
+        if matches!(
+            rx_a2.recv_timeout(rem).unwrap(),
+            NetEvent::InputReceived {
+                peer,
+                event: Event::Key {
+                    code: KeyCode::C,
+                    state: KeyState::Press,
+                },
+                ..
+            } if peer == fp_b
+        ) {
+            break;
+        }
+    }
+
+    node_a2.reset_all_sessions();
+    node_a2.shutdown();
+    let (mut node_a3, rx_a3) = NetNode::bind_with_clock(
+        net_cfg_a,
+        TrustStore::load(trust_a_path).unwrap(),
+        Arc::new(ManualClock::new()),
+    )
+    .unwrap();
+    node_a3.connect_peer(&fp_b, addr_b).unwrap();
+
+    let dl_reconn3 = Instant::now() + Duration::from_secs(3);
+    loop {
+        let rem = dl_reconn3.saturating_duration_since(Instant::now());
+        assert!(
+            !rem.is_zero(),
+            "timed out waiting for node_a3 PeerConnected"
+        );
+        if matches!(rx_a3.recv_timeout(rem).unwrap(), NetEvent::PeerConnected { peer, .. } if peer == fp_b)
+        {
+            break;
+        }
+    }
+
+    cap_b.wait_grabbed(false, Duration::from_secs(3));
+    let mut saw_disc2 = false;
+    let mut saw_conn2 = false;
+    let mut saw_focus_returned = false;
+    let dl_ipc2 = Instant::now() + Duration::from_secs(3);
+    while !(saw_conn2 && saw_focus_returned) {
+        let rem = dl_ipc2.saturating_duration_since(Instant::now());
+        assert!(
+            !rem.is_zero(),
+            "timed out waiting for mirror disconnect/reconnect/return IPC events (disc={saw_disc2}, conn={saw_conn2}, ret={saw_focus_returned})"
+        );
+        if let Some(ev) = sub_b.recv_event_timeout(rem).unwrap()
+            && let Some(kind) = ev.kind
+        {
+            match kind {
+                ipc_event::Kind::PeerChanged(pc) if pc.peer_name == "alpha" && !pc.connected => {
+                    saw_disc2 = true;
+                }
+                ipc_event::Kind::PeerChanged(pc) if pc.peer_name == "alpha" && pc.connected => {
+                    assert!(
+                        saw_disc2,
+                        "mirror PeerChanged(connected=true) arrived without preceding PeerChanged(connected=false)"
+                    );
+                    saw_conn2 = true;
+                }
+                ipc_event::Kind::FocusReturned(fr)
+                    if fr.reason == FocusReturnReason::TargetDisconnected as i32 =>
+                {
+                    saw_focus_returned = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // B can grab onto A again on the new session and forward input cleanly,
+    // without leaking stale Key::C Release or FocusLeave from the dead session.
+    ipc_b.go_peer("alpha").unwrap();
+    cap_b.wait_grabbed(true, Duration::from_secs(3));
+    cap_b.push_raw(Event::Key {
+        code: KeyCode::D,
+        state: KeyState::Press,
+    });
+    let dl_key_d = Instant::now() + Duration::from_secs(3);
+    loop {
+        let rem = dl_key_d.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for Key::D on node_a3");
+        match rx_a3.recv_timeout(rem).unwrap() {
+            NetEvent::FocusLeaveReceived { .. } => {
+                panic!("stale FocusLeave must not be sent onto replacement session");
+            }
+            NetEvent::InputReceived {
+                event:
+                    Event::Key {
+                        code: KeyCode::C,
+                        state: KeyState::Release,
+                    },
+                ..
+            } => {
+                panic!("stale Key::C Release must not be sent onto replacement session");
+            }
+            NetEvent::InputReceived {
+                peer,
+                event:
+                    Event::Key {
+                        code: KeyCode::D,
+                        state: KeyState::Press,
+                    },
+                ..
+            } if peer == fp_b => break,
+            _ => {}
+        }
+    }
+
+    ipc_b.go_home().unwrap();
+    cap_b.wait_grabbed(false, Duration::from_secs(3));
+    node_a3.shutdown();
+    daemon_b.shutdown();
 }

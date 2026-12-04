@@ -208,6 +208,8 @@ pub enum DisconnectKind {
     Explicit,
     /// Session or handshake failed due to rejection or timeout.
     Error,
+    /// Existing live session was replaced by a new session for the same peer.
+    SessionReplaced,
 }
 
 /// High-level events emitted by [`NetNode`] for the core daemon or CLI/UI.
@@ -2956,7 +2958,7 @@ fn handle_kk_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
             table.kk_handshakes.retain(|_, k| k.peer_fp != kk.peer_fp);
             table.staged_sessions.retain(|_, s| s.peer_fp != kk.peer_fp);
 
-            install_active_session(
+            let replaced = install_active_session(
                 inner,
                 &mut table,
                 kk.peer_fp,
@@ -3006,14 +3008,7 @@ fn handle_kk_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
             }
             drop(table);
 
-            if let Some(tx) = connected_tx {
-                inner
-                    .module_state
-                    .lock()
-                    .unwrap()
-                    .on_peer_connected(kk.peer_fp, tx, src_addr);
-            }
-            record_working_addr(inner, kk.peer_fp, src_addr);
+            finalize_session_install(inner, kk.peer_fp, src_addr, connected_tx, replaced);
             if let Some(wire) = ping_wire {
                 inner.send_bytes(&wire, src_addr);
             }
@@ -3025,6 +3020,40 @@ fn handle_kk_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
         }
         _ => {}
     }
+}
+
+/// Emits disconnect notifications for any replaced live session before registering
+/// the new session with `module_state` and persisting the peer's working address.
+fn finalize_session_install(
+    inner: &NodeInner,
+    peer_fp: Fingerprint,
+    addr: SocketAddr,
+    connected_tx: Option<Arc<TxSession>>,
+    replaced_live: bool,
+) {
+    if replaced_live {
+        inner.emit(NetEvent::PeerDisconnected {
+            peer: peer_fp,
+            kind: DisconnectKind::SessionReplaced,
+            reason: "session replaced".to_string(),
+        });
+        let mod_evs = inner
+            .module_state
+            .lock()
+            .unwrap()
+            .on_peer_disconnected(&peer_fp, "session replaced");
+        for ev in mod_evs {
+            inner.emit(ev);
+        }
+    }
+    if let Some(tx) = connected_tx {
+        inner
+            .module_state
+            .lock()
+            .unwrap()
+            .on_peer_connected(peer_fp, tx, addr);
+    }
+    record_working_addr(inner, peer_fp, addr);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3040,12 +3069,15 @@ fn install_active_session(
     tx_counter: u64,
     now: BootTime,
     confirmed_by_peer: bool,
-) {
-    if let Some(old) = table.peers.get(&peer_fp)
-        && let Some(old_rx) = &old.rx
-    {
-        table.sid_to_peer.remove(&old_rx.local_sid);
-    }
+) -> bool {
+    let replaced_live = if let Some(old) = table.peers.get(&peer_fp) {
+        if let Some(old_rx) = &old.rx {
+            table.sid_to_peer.remove(&old_rx.local_sid);
+        }
+        old.tx.is_some() || old.rx.is_some()
+    } else {
+        false
+    };
     let now_ms = inner.now_ms();
     let tx = Arc::new(TxSession {
         peer_fp,
@@ -3092,6 +3124,7 @@ fn install_active_session(
             pending_module_presence: None,
         },
     );
+    replaced_live
 }
 
 /// Records an authenticated peer source address in `TrustStore` and marks it
@@ -3313,12 +3346,14 @@ fn merge_pairing_replacements(
     out
 }
 
+type InstalledSessionInfo = (Fingerprint, Arc<TxSession>, SocketAddr, bool);
+
 fn promote_confirmed_pairing(
     inner: &NodeInner,
     table: &mut SessionTable,
     pending: PendingXx,
     now: BootTime,
-) -> Vec<NetEvent> {
+) -> (Vec<NetEvent>, Option<InstalledSessionInfo>) {
     let XxPhase::AwaitingConfirm {
         peer_pubkey,
         peer_fp,
@@ -3330,17 +3365,20 @@ fn promote_confirmed_pairing(
         ..
     } = pending.phase
     else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
 
     let local_replaces = match evaluate_local_pairing_conflict(inner, table, &peer_name, peer_fp) {
         Ok(replaces) => replaces,
         Err(reason) => {
-            return vec![NetEvent::PairingFailed {
-                id: Some(pending.id),
-                addr: pending.addr,
-                reason: PairingFailure::DuplicateOnlineName(reason),
-            }];
+            return (
+                vec![NetEvent::PairingFailed {
+                    id: Some(pending.id),
+                    addr: pending.addr,
+                    reason: PairingFailure::DuplicateOnlineName(reason),
+                }],
+                None,
+            );
         }
     };
 
@@ -3353,13 +3391,16 @@ fn promote_confirmed_pairing(
     }) {
         Ok(peer) => peer,
         Err(err) => {
-            return vec![NetEvent::PairingFailed {
-                id: Some(pending.id),
-                addr: pending.addr,
-                reason: PairingFailure::ProtocolError(format!(
-                    "failed to persist trust store: {err}"
-                )),
-            }];
+            return (
+                vec![NetEvent::PairingFailed {
+                    id: Some(pending.id),
+                    addr: pending.addr,
+                    reason: PairingFailure::ProtocolError(format!(
+                        "failed to persist trust store: {err}"
+                    )),
+                }],
+                None,
+            );
         }
     };
 
@@ -3376,9 +3417,10 @@ fn promote_confirmed_pairing(
             table.sid_to_peer.remove(&rx.local_sid);
         }
     }
+    table.kk_handshakes.retain(|_, k| k.peer_fp != peer_fp);
     table.staged_sessions.retain(|_, s| s.peer_fp != peer_fp);
 
-    install_active_session(
+    let replaced = install_active_session(
         inner,
         table,
         peer_fp,
@@ -3391,20 +3433,28 @@ fn promote_confirmed_pairing(
         now,
         true,
     );
+    let installed = table.peers.get(&peer_fp).and_then(|slot| {
+        slot.tx
+            .as_ref()
+            .map(|tx| (peer_fp, Arc::clone(tx), slot.addr, replaced))
+    });
 
-    vec![
-        NetEvent::PairingSucceeded {
-            id: pending.id,
-            peer,
-            addr: pending.addr,
-            remote_group,
-            replaced_peers: local_replaces,
-        },
-        NetEvent::PeerConnected {
-            peer: peer_fp,
-            addr: pending.addr,
-        },
-    ]
+    (
+        vec![
+            NetEvent::PairingSucceeded {
+                id: pending.id,
+                peer,
+                addr: pending.addr,
+                remote_group,
+                replaced_peers: local_replaces,
+            },
+            NetEvent::PeerConnected {
+                peer: peer_fp,
+                addr: pending.addr,
+            },
+        ],
+        installed,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4141,7 +4191,7 @@ fn handle_transport(
         table.staged_sessions.retain(|_, s| s.peer_fp != peer_fp);
         table.kk_handshakes.retain(|_, k| k.peer_fp != peer_fp);
 
-        install_active_session(
+        let replaced = install_active_session(
             inner,
             &mut table,
             peer_fp,
@@ -4177,14 +4227,7 @@ fn handle_transport(
             out_net_events,
         );
         drop(table);
-        if let Some(tx) = connected_tx {
-            inner
-                .module_state
-                .lock()
-                .unwrap()
-                .on_peer_connected(peer_fp, tx, src_addr);
-        }
-        record_working_addr(inner, peer_fp, src_addr);
+        finalize_session_install(inner, peer_fp, src_addr, connected_tx, replaced);
         apply_deferred_module_effects(inner, effects, src_addr, ack_wire_buf, out_net_events);
         inner.wake_timer();
         return;
@@ -4488,12 +4531,8 @@ fn handle_transport(
 
                     let completed = table.xx_pairings.remove(&pairing_id).unwrap();
                     table.sid_to_pairing.remove(&completed.local_sid);
-                    let promote_events =
+                    let (promote_events, installed) =
                         promote_confirmed_pairing(inner, &mut table, completed, now);
-                    let connected_tx = table
-                        .peers
-                        .get(&peer_fp)
-                        .and_then(|slot| slot.tx.as_ref().map(Arc::clone));
                     let (send_ack, focus_seq) = if let Some(slot) = table.peers.get_mut(&peer_fp)
                         && let Some(rx) = slot.rx.as_mut()
                     {
@@ -4511,12 +4550,8 @@ fn handle_transport(
                         (false, 0)
                     };
                     drop(table);
-                    if let Some(tx) = connected_tx {
-                        inner
-                            .module_state
-                            .lock()
-                            .unwrap()
-                            .on_peer_connected(peer_fp, tx, src_addr);
+                    if let Some((fp, tx, addr, replaced)) = installed {
+                        finalize_session_install(inner, fp, addr, Some(tx), replaced);
                     }
                     if send_ack {
                         inner.send_bytes(ack_wire_buf, src_addr);
@@ -4587,30 +4622,16 @@ fn handle_transport(
                             *both_accepted_at = Some(now);
                         }
                         let ready = *local_decision == Some(true) && *remote_acked_ours;
-                        let (promote_events, connected_info) = if ready {
+                        let (promote_events, installed) = if ready {
                             let completed = table.xx_pairings.remove(&pairing_id).unwrap();
                             table.sid_to_pairing.remove(&completed.local_sid);
-                            let fp = match &completed.phase {
-                                XxPhase::AwaitingConfirm { peer_fp, .. } => Some(*peer_fp),
-                                _ => None,
-                            };
-                            let evs = promote_confirmed_pairing(inner, &mut table, completed, now);
-                            let conn = fp.and_then(|fp| {
-                                table.peers.get(&fp).and_then(|s| {
-                                    s.tx.as_ref().map(|tx| (fp, Arc::clone(tx), s.addr))
-                                })
-                            });
-                            (evs, conn)
+                            promote_confirmed_pairing(inner, &mut table, completed, now)
                         } else {
                             (Vec::new(), None)
                         };
                         drop(table);
-                        if let Some((fp, tx, addr)) = connected_info {
-                            inner
-                                .module_state
-                                .lock()
-                                .unwrap()
-                                .on_peer_connected(fp, tx, addr);
+                        if let Some((fp, tx, addr, replaced)) = installed {
+                            finalize_session_install(inner, fp, addr, Some(tx), replaced);
                         }
                         if ack_ok {
                             inner.send_bytes(ack_wire_buf, src_addr);
@@ -4626,30 +4647,16 @@ fn handle_transport(
                         *remote_acked_ours = true;
                         *remote_acked_prepare = true;
                         let ready = *local_decision == Some(true) && *remote_decision == Some(true);
-                        let (promote_events, connected_info) = if ready {
+                        let (promote_events, installed) = if ready {
                             let completed = table.xx_pairings.remove(&pairing_id).unwrap();
                             table.sid_to_pairing.remove(&completed.local_sid);
-                            let fp = match &completed.phase {
-                                XxPhase::AwaitingConfirm { peer_fp, .. } => Some(*peer_fp),
-                                _ => None,
-                            };
-                            let evs = promote_confirmed_pairing(inner, &mut table, completed, now);
-                            let conn = fp.and_then(|fp| {
-                                table.peers.get(&fp).and_then(|s| {
-                                    s.tx.as_ref().map(|tx| (fp, Arc::clone(tx), s.addr))
-                                })
-                            });
-                            (evs, conn)
+                            promote_confirmed_pairing(inner, &mut table, completed, now)
                         } else {
                             (Vec::new(), None)
                         };
                         drop(table);
-                        if let Some((fp, tx, addr)) = connected_info {
-                            inner
-                                .module_state
-                                .lock()
-                                .unwrap()
-                                .on_peer_connected(fp, tx, addr);
+                        if let Some((fp, tx, addr, replaced)) = installed {
+                            finalize_session_install(inner, fp, addr, Some(tx), replaced);
                         }
                         if !promote_events.is_empty() {
                             for ev in promote_events {
@@ -8317,5 +8324,131 @@ mod tests {
         }
 
         node.shutdown();
+    }
+
+    #[test]
+    fn session_replacement_emits_disconnect_before_connected_and_initial_does_not() {
+        let dir = TempDir::new("session-replace-order");
+        let path_a = dir.0.join("a.ctmt");
+        let path_b = dir.0.join("b.ctmt");
+
+        let clock_a = Arc::new(ManualClock::new());
+        let clock_b = Arc::new(ManualClock::new());
+
+        let mut cfg_a = fast_config("node-a");
+        cfg_a.timing.liveness_timeout = Duration::from_secs(10);
+        let mut cfg_b = fast_config("node-b");
+        cfg_b.timing.liveness_timeout = Duration::from_secs(10);
+
+        let (mut node_a, rx_a) = NetNode::bind_with_clock(
+            cfg_a,
+            TrustStore::load_or_create(path_a.clone(), "node-a").unwrap(),
+            clock_a,
+        )
+        .unwrap();
+        let (mut node_b, rx_b) = NetNode::bind_with_clock(
+            cfg_b,
+            TrustStore::load_or_create(path_b, "node-b").unwrap(),
+            clock_b,
+        )
+        .unwrap();
+
+        let addr_b = node_b.local_addr();
+        let fp_a = node_a.local_fingerprint();
+        let fp_b = node_b.local_fingerprint();
+
+        node_b.open_default_pairing_window();
+        let id_a = node_a.start_pairing(addr_b).unwrap();
+        let code_a = match wait_for_event(&rx_a, Duration::from_secs(3), |e| {
+            matches!(e, NetEvent::PairingRequested { .. })
+        }) {
+            NetEvent::PairingRequested { code, .. } => code,
+            _ => unreachable!(),
+        };
+        let id_b = match wait_for_event(&rx_b, Duration::from_secs(3), |e| {
+            matches!(e, NetEvent::PairingRequested { .. })
+        }) {
+            NetEvent::PairingRequested { id, code, .. } => {
+                assert_eq!(code, code_a);
+                id
+            }
+            _ => unreachable!(),
+        };
+        node_a.respond_pairing(id_a, true).unwrap();
+        node_b.respond_pairing(id_b, true).unwrap();
+
+        wait_for_event(
+            &rx_a,
+            Duration::from_secs(3),
+            |e| matches!(e, NetEvent::PeerConnected { peer, .. } if *peer == fp_b),
+        );
+        let dl_init = Instant::now() + Duration::from_secs(3);
+        loop {
+            let rem = dl_init.saturating_duration_since(Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for initial PeerConnected on B"
+            );
+            match rx_b.recv_timeout(rem).unwrap() {
+                NetEvent::PeerDisconnected { .. } | NetEvent::PeerLivenessLost { .. } => {
+                    panic!("initial connect must not emit disconnect or liveness loss");
+                }
+                NetEvent::PeerConnected { peer, .. } if peer == fp_a => break,
+                _ => {}
+            }
+        }
+        while rx_b.try_recv().is_ok() {}
+
+        // Crash A silently and reconnect a fresh node with the same identity before liveness timeout.
+        node_a.shutdown_silent();
+        let mut cfg_a2 = fast_config("node-a");
+        cfg_a2.timing.liveness_timeout = Duration::from_secs(10);
+        let (mut node_a2, rx_a2) = NetNode::bind_with_clock(
+            cfg_a2,
+            TrustStore::load(path_a).unwrap(),
+            Arc::new(ManualClock::new()),
+        )
+        .unwrap();
+        node_a2.connect_peer(&fp_b, addr_b).unwrap();
+
+        wait_for_event(
+            &rx_a2,
+            Duration::from_secs(3),
+            |e| matches!(e, NetEvent::PeerConnected { peer, .. } if *peer == fp_b),
+        );
+
+        let mut saw_replaced = false;
+        let dl_rep = Instant::now() + Duration::from_secs(3);
+        loop {
+            let rem = dl_rep.saturating_duration_since(Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for replacement PeerConnected on B"
+            );
+            match rx_b.recv_timeout(rem).unwrap() {
+                NetEvent::PeerLivenessLost { .. } => {
+                    panic!("session replacement must not emit PeerLivenessLost");
+                }
+                NetEvent::PeerDisconnected {
+                    peer,
+                    kind: DisconnectKind::SessionReplaced,
+                    ..
+                } if peer == fp_a => {
+                    assert!(!saw_replaced, "duplicate SessionReplaced event");
+                    saw_replaced = true;
+                }
+                NetEvent::PeerConnected { peer, .. } if peer == fp_a => {
+                    assert!(
+                        saw_replaced,
+                        "PeerConnected arrived without preceding PeerDisconnected(SessionReplaced)"
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        node_a2.shutdown();
+        node_b.shutdown();
     }
 }
