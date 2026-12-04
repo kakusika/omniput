@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use omniput_backend::{ScreenOutput, WindowsPointerSettings};
+use omniput_backend::{KeyRepeat, ScreenOutput, WindowsPointerSettings};
 use omniput_proto::ButtonCode;
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     HID_USAGE_GENERIC_KEYBOARD, HID_USAGE_GENERIC_MOUSE, HID_USAGE_PAGE_GENERIC,
@@ -87,17 +87,18 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     LWA_ALPHA, MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC,
     PBT_APMRESUMESTANDBY, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PM_NOREMOVE, PM_REMOVE,
     PeekMessageW, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW,
-    SPI_GETMOUSE, SPI_GETMOUSESPEED, SPI_SETMOUSE, SPI_SETMOUSESPEED, SW_HIDE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SetCursor, SetCursorPos, SetLayeredWindowAttributes, SetTimer, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx,
-    UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WTSSESSION_CHANGE,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT,
-    WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF, WTS_SESSION_UNLOCK,
+    SPI_GETKEYBOARDDELAY, SPI_GETKEYBOARDSPEED, SPI_GETMOUSE, SPI_GETMOUSESPEED, SPI_SETMOUSE,
+    SPI_SETMOUSESPEED, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetCursorPos,
+    SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_ENDSESSION, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST,
+    WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT,
+    WTS_SESSION_LOCK, WTS_SESSION_LOGOFF, WTS_SESSION_UNLOCK,
 };
 
 use crate::error::WindowsError;
@@ -106,6 +107,7 @@ use crate::scancode::{WinMouseButton, xbutton_to_evdev};
 use crate::state::{
     ForegroundIntegrityVerdict, HookReinstallTracker, InputDesktopState, IntegrityReadError,
     ProcessPrivilege, classify_desktop_query, evaluate_foreground_integrity,
+    windows_key_repeat_from_spi,
 };
 
 const HC_ACTION_I32: i32 = 0;
@@ -437,6 +439,42 @@ pub fn read_pointer_settings() -> Result<WindowsPointerSettings, WindowsError> {
         threshold1: mouse_params[0],
         threshold2: mouse_params[1],
     })
+}
+
+/// Reads the Windows OS keyboard auto-repeat delay (`SPI_GETKEYBOARDDELAY`, `0..=3`)
+/// and speed (`SPI_GETKEYBOARDSPEED`, `0..=31`) read-only.
+pub fn read_keyboard_repeat() -> Result<KeyRepeat, WindowsError> {
+    let mut delay: i32 = 1;
+    // SAFETY: `delay` is a valid writable `i32` on the stack as required by
+    // `SPI_GETKEYBOARDDELAY`.
+    let ok_delay = unsafe {
+        SystemParametersInfoW(
+            SPI_GETKEYBOARDDELAY,
+            0,
+            (&mut delay as *mut i32).cast::<c_void>(),
+            0,
+        )
+    };
+    if ok_delay == 0 {
+        return Err(win32_err("SystemParametersInfoW(SPI_GETKEYBOARDDELAY)"));
+    }
+
+    let mut speed: u32 = 31;
+    // SAFETY: `speed` is a valid writable `u32` on the stack as required by
+    // `SPI_GETKEYBOARDSPEED`.
+    let ok_speed = unsafe {
+        SystemParametersInfoW(
+            SPI_GETKEYBOARDSPEED,
+            0,
+            (&mut speed as *mut u32).cast::<c_void>(),
+            0,
+        )
+    };
+    if ok_speed == 0 {
+        return Err(win32_err("SystemParametersInfoW(SPI_GETKEYBOARDSPEED)"));
+    }
+
+    Ok(windows_key_repeat_from_spi(delay.max(0) as u32, speed))
 }
 
 /// Enumerates active Windows display monitors with physical bounds and effective DPI.

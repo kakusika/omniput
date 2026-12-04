@@ -61,7 +61,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use omniput_proto::Event;
+use omniput_proto::{Event, KeyCode};
 
 pub mod pointer_measure;
 pub use pointer_measure::{
@@ -357,6 +357,18 @@ pub enum EmitAlert {
     },
 }
 
+/// Typematic key auto-repeat timing parameters for [`EmitBackend`]
+/// implementations that require synthesized repeat (for example Windows
+/// `SendInput`, which bypasses the kernel keyboard class driver's typematic
+/// repeat).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyRepeat {
+    /// Initial delay after a key press before the first repeat fires.
+    pub delay: Duration,
+    /// Interval between subsequent repeats after the initial delay.
+    pub interval: Duration,
+}
+
 /// Thread-safe callback invoked by background non-hot-path emit monitors.
 pub type EmitAlertSink = Arc<dyn Fn(EmitAlert) + Send + Sync>;
 
@@ -388,6 +400,22 @@ pub trait EmitBackend {
 
     /// Notifies the emit backend whether this PC is currently remotely controlled.
     fn set_controlled_mode(&mut self, _controlled: bool) {}
+
+    /// Returns typematic key auto-repeat parameters when the emit thread should
+    /// synthesize repeats for held keys, or `None` when the OS/compositor
+    /// handles repeat natively (the default).
+    fn key_repeat(&self) -> Option<KeyRepeat> {
+        None
+    }
+
+    /// Reports whether `code` is currently held by this backend.
+    ///
+    /// Used by the emit thread to stop synthesized repeat if the backend did
+    /// not accept or no longer holds the key. Backends that do not track held
+    /// keys keep the default (`true`).
+    fn is_key_held(&self, _code: KeyCode) -> bool {
+        true
+    }
 }
 
 /// Thread-safe handle used to wake a blocked [`PointerEnvironmentReader`]
@@ -988,5 +1016,25 @@ mod tests {
         assert!(!grabbed.get());
         assert_eq!(release_count.get(), 1);
         assert_eq!(release_hint.get(), Some(ReleaseCursorHint::Center));
+    }
+
+    #[test]
+    fn emit_backend_defaults_disable_synthesized_repeat() {
+        struct DefaultEmit;
+        impl EmitBackend for DefaultEmit {
+            type Error = Infallible;
+            fn place_cursor(&mut self, _edge: Edge, _position: f64) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn emit(&mut self, _event: Event) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn release_all(&mut self) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+        let emit = DefaultEmit;
+        assert_eq!(emit.key_repeat(), None);
+        assert!(emit.is_key_held(KeyCode::A));
     }
 }

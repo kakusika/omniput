@@ -4,13 +4,13 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
-use omniput_backend::{Edge, EmitBackend, PointerMeasureTap};
+use omniput_backend::{Edge, EmitBackend, KeyRepeat, PointerMeasureTap};
 use omniput_proto::{ButtonCode, Event, KeyCode, KeyState};
 
 use crate::error::WindowsError;
 use crate::geometry::{MonitorRect, edge_placement_point};
 use crate::scancode::{EmitKey, evdev_to_emit_key, evdev_to_win_button};
-use crate::state::EvdevBitset;
+use crate::state::{DEFAULT_WINDOWS_KEY_REPEAT, EvdevBitset};
 use crate::sys::{self, InputCmd, MAX_SEND_INPUT_BATCH};
 
 /// Synchronous Windows input injection backend implementing [`EmitBackend`].
@@ -79,22 +79,29 @@ impl EmitBackend for WindowsEmitBackend {
                 let Some(cmd) = Self::key_to_cmd(code, !state.is_pressed()) else {
                     return Ok(());
                 };
-                let changed = match state {
-                    KeyState::Press => self.held_keys.insert(code.raw()),
-                    KeyState::Release => self.held_keys.remove(code.raw()),
-                };
-                if !changed {
-                    return Ok(());
+                let was_held = self.held_keys.contains(code.raw());
+                match state {
+                    KeyState::Press => {
+                        // Allow repeated Press events while held so synthesized
+                        // key-downs generate Windows typematic repeat.
+                        self.held_keys.insert(code.raw());
+                    }
+                    KeyState::Release => {
+                        if !self.held_keys.remove(code.raw()) {
+                            return Ok(());
+                        }
+                    }
                 }
                 if let Err(err) = sys::send_inputs(&[cmd]) {
                     // Revert held tracking if injection was rejected before applying.
                     match state {
-                        KeyState::Press => {
+                        KeyState::Press if !was_held => {
                             self.held_keys.remove(code.raw());
                         }
                         KeyState::Release => {
                             self.held_keys.insert(code.raw());
                         }
+                        KeyState::Press => {}
                     }
                     return Err(err);
                 }
@@ -207,5 +214,13 @@ impl EmitBackend for WindowsEmitBackend {
         {
             tap.push_emit_anchor(x, y);
         }
+    }
+
+    fn key_repeat(&self) -> Option<KeyRepeat> {
+        Some(sys::read_keyboard_repeat().unwrap_or(DEFAULT_WINDOWS_KEY_REPEAT))
+    }
+
+    fn is_key_held(&self, code: KeyCode) -> bool {
+        self.held_keys.contains(code.raw())
     }
 }

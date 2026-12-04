@@ -4,8 +4,9 @@
 use std::any::Any;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
 
-use omniput_backend::CannotInjectReason;
+use omniput_backend::{CannotInjectReason, KeyRepeat};
 
 use crate::error::WindowsError;
 
@@ -833,6 +834,35 @@ impl CaptureThreadHealth {
     }
 }
 
+/// Fallback Windows typematic repeat parameters (`SPI_GETKEYBOARDDELAY = 1` ->
+/// 500 ms delay; `SPI_GETKEYBOARDSPEED = 31` -> ~30 repeats/s) used if a
+/// read-only `SystemParametersInfoW` query fails.
+pub const DEFAULT_WINDOWS_KEY_REPEAT: KeyRepeat = KeyRepeat {
+    delay: Duration::from_millis(500),
+    interval: Duration::from_nanos(33_333_333),
+};
+
+/// Converts raw Win32 `SPI_GETKEYBOARDDELAY` (`0..=3`) and
+/// `SPI_GETKEYBOARDSPEED` (`0..=31`) values into [`KeyRepeat`].
+///
+/// Out-of-range values are clamped to `[0, 3]` and `[0, 31]`:
+/// - `delay`: `250 ms * (n + 1)` (`250 ms ..= 1000 ms`)
+/// - `speed`: linear `2.5 ..= 30.0` repeats/s (`400 ms ..= ~33.3 ms`)
+#[must_use]
+pub fn windows_key_repeat_from_spi(delay: u32, speed: u32) -> KeyRepeat {
+    let clamped_delay = delay.min(3);
+    let delay_dur = Duration::from_millis(250 * u64::from(clamped_delay + 1));
+
+    let clamped_speed = speed.min(31);
+    let repeats_per_sec = 2.5 + (30.0 - 2.5) * f64::from(clamped_speed) / 31.0;
+    let interval = Duration::from_secs_f64(1.0 / repeats_per_sec);
+
+    KeyRepeat {
+        delay: delay_dur,
+        interval,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1314,5 +1344,28 @@ mod tests {
             }
             other => panic!("expected ThreadPanicked, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn windows_key_repeat_from_spi_maps_and_clamps_ranges() {
+        let min = windows_key_repeat_from_spi(0, 0);
+        assert_eq!(min.delay, Duration::from_millis(250));
+        assert_eq!(min.interval, Duration::from_millis(400));
+
+        let mid = windows_key_repeat_from_spi(1, 15);
+        assert_eq!(mid.delay, Duration::from_millis(500));
+        // rate = 2.5 + 27.5 * 15 / 31 ~= 15.806 repeats/s -> ~63.265 ms
+        assert!(
+            mid.interval > Duration::from_millis(62) && mid.interval < Duration::from_millis(65)
+        );
+
+        let max = windows_key_repeat_from_spi(3, 31);
+        assert_eq!(max.delay, Duration::from_millis(1000));
+        assert!(
+            max.interval > Duration::from_millis(33) && max.interval < Duration::from_millis(34)
+        );
+
+        // Out-of-range values clamp to (3, 31).
+        assert_eq!(windows_key_repeat_from_spi(99, 99), max);
     }
 }

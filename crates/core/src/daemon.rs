@@ -29,7 +29,7 @@ fn join_thread_bounded(handle: JoinHandle<()>, timeout: Duration) {
 
 use omniput_backend::{
     BackendError, CannotInjectReason, CaptureBackend, ControlledState, Edge, EdgeMonitor,
-    EmitAlert, EmitBackend, EnvironmentReaderWaker, ExitReason, GrabControl, IdleEvent,
+    EmitAlert, EmitBackend, EnvironmentReaderWaker, ExitReason, GrabControl, IdleEvent, KeyRepeat,
     PointerEnvironment, PointerEnvironmentReader, PointerMeasureReport, PointerMeasureTap,
     ReleaseCursorHint, run_guarded_with_release_hint,
 };
@@ -6109,6 +6109,159 @@ fn run_env_thread<R, RF>(
     worker_guard.disarm();
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveKeyRepeat {
+    code: KeyCode,
+    interval: Duration,
+    next_deadline: Instant,
+}
+
+/// Pure, allocation-free state machine driving synthesized typematic key repeat
+/// on the emit thread for backends that return `Some(KeyRepeat)`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeyRepeatState {
+    active: Option<ActiveKeyRepeat>,
+}
+
+impl KeyRepeatState {
+    pub(crate) const fn new() -> Self {
+        Self { active: None }
+    }
+
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.active.map(|a| a.next_deadline)
+    }
+
+    pub(crate) fn repeating_key(&self) -> Option<KeyCode> {
+        self.active.map(|a| a.code)
+    }
+
+    pub(crate) fn stop(&mut self) {
+        self.active = None;
+    }
+
+    pub(crate) fn on_event(&mut self, event: Event, repeat: Option<KeyRepeat>, now: Instant) {
+        match event {
+            Event::Key {
+                code,
+                state: KeyState::Press,
+            } => {
+                self.active = repeat.map(|params| ActiveKeyRepeat {
+                    code,
+                    interval: params.interval,
+                    next_deadline: now + params.delay,
+                });
+            }
+            Event::Key {
+                code,
+                state: KeyState::Release,
+            } => {
+                if self.active.is_some_and(|a| a.code == code) {
+                    self.active = None;
+                }
+            }
+            Event::Button { .. } | Event::PointerMotion { .. } | Event::Scroll { .. } => {}
+        }
+    }
+
+    pub(crate) fn on_tick(&mut self, now: Instant) -> Option<Event> {
+        let active = self.active.as_mut()?;
+        if now < active.next_deadline {
+            return None;
+        }
+        let code = active.code;
+        if active.interval.is_zero() {
+            self.active = None;
+        } else {
+            // Advance phase-aligned past `now` without burst catch-up after stalls.
+            let mut next = active.next_deadline + active.interval;
+            if next <= now {
+                let elapsed = now.saturating_duration_since(active.next_deadline);
+                let steps = elapsed.as_nanos() / active.interval.as_nanos() + 1;
+                let advance = active
+                    .interval
+                    .saturating_mul(steps.min(u128::from(u32::MAX)) as u32);
+                next = active.next_deadline + advance;
+                if next <= now {
+                    next = now + active.interval;
+                }
+            }
+            active.next_deadline = next;
+        }
+        Some(Event::Key {
+            code,
+            state: KeyState::Press,
+        })
+    }
+}
+
+fn handle_emit_error<E: EmitBackend>(
+    err: E::Error,
+    emit: &mut E,
+    target_chain: &mut StageChain,
+    key_repeat: &mut KeyRepeatState,
+    core_tx: &mpsc::Sender<CoreMsg>,
+) -> Option<String> {
+    // Release all held keys/buttons and notify controller on any emit error.
+    let _ = emit.release_all();
+    key_repeat.stop();
+    let mut tmp = StageCx::new();
+    target_chain.on_focus_change(FocusChange::Lost, &mut tmp);
+    if err.is_fatal() {
+        Some(err.to_string())
+    } else {
+        let _ = core_tx.send(CoreMsg::ControlledCannotInject {
+            reason: CannotInjectReason::EmitFailed,
+            detail: err.to_string(),
+        });
+        None
+    }
+}
+
+fn emit_stage_slice<E: EmitBackend>(
+    events: &[Event],
+    emit: &mut E,
+    target_chain: &mut StageChain,
+    key_repeat: &mut KeyRepeatState,
+    measure_tap: &PointerMeasureTap,
+    core_tx: &mpsc::Sender<CoreMsg>,
+    now: Option<Instant>,
+) -> Option<String> {
+    for &out_ev in events {
+        if let Event::PointerMotion { dx, dy } = out_ev {
+            measure_tap.push_emit_motion(dx, dy);
+        }
+        if let Err(err) = emit.emit(out_ev) {
+            return handle_emit_error(err, emit, target_chain, key_repeat, core_tx);
+        }
+        match out_ev {
+            Event::Key {
+                code,
+                state: KeyState::Press,
+            } => {
+                let repeat = if emit.is_key_held(code) {
+                    emit.key_repeat()
+                } else {
+                    None
+                };
+                if repeat.is_some() {
+                    key_repeat.on_event(out_ev, repeat, now.unwrap_or_else(Instant::now));
+                } else {
+                    key_repeat.stop();
+                }
+            }
+            Event::Key {
+                state: KeyState::Release,
+                ..
+            } => {
+                key_repeat.on_event(out_ev, None, now.unwrap_or_else(Instant::now));
+            }
+            Event::Button { .. } | Event::PointerMotion { .. } | Event::Scroll { .. } => {}
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_emit_thread<E, EF>(
     make_emit: EF,
@@ -6147,44 +6300,67 @@ fn run_emit_thread<E, EF>(
     let _ = ready_tx.send(Ok(()));
 
     let mut stage_cx = StageCx::new();
+    let mut key_repeat = KeyRepeatState::new();
 
     loop {
-        let cmd = match target_chain.next_deadline() {
+        let chain_dl = target_chain.next_deadline();
+        let repeat_dl = key_repeat.next_deadline();
+        let next_dl = match (chain_dl, repeat_dl) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let cmd = match next_dl {
             Some(dl) => {
                 let rem = dl.saturating_duration_since(Instant::now());
                 match rx.recv_timeout(rem) {
                     Ok(c) => c,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        stage_cx.clear();
-                        target_chain.on_tick(Instant::now(), &mut stage_cx);
-                        let mut fatal_msg = None;
-                        for &ev in stage_cx.as_slice() {
-                            if let Event::PointerMotion { dx, dy } = ev {
-                                measure_tap.push_emit_motion(dx, dy);
-                            }
-                            if let Err(err) = emit.emit(ev) {
-                                let _ = emit.release_all();
-                                let mut tmp = StageCx::new();
-                                target_chain.on_focus_change(FocusChange::Lost, &mut tmp);
-                                if err.is_fatal() {
-                                    fatal_msg = Some(err.to_string());
-                                } else {
-                                    let _ = core_tx.send(CoreMsg::ControlledCannotInject {
-                                        reason: CannotInjectReason::EmitFailed,
-                                        detail: err.to_string(),
-                                    });
-                                }
-                                break;
+                        let now = Instant::now();
+                        if chain_dl.is_some_and(|d| d <= now) {
+                            stage_cx.clear();
+                            target_chain.on_tick(now, &mut stage_cx);
+                            if let Some(msg) = emit_stage_slice(
+                                stage_cx.as_slice(),
+                                &mut emit,
+                                &mut target_chain,
+                                &mut key_repeat,
+                                &measure_tap,
+                                &core_tx,
+                                Some(now),
+                            ) {
+                                worker_guard.disarm();
+                                fatal.trigger("omniput-core-emit", &msg);
+                                return;
                             }
                         }
-                        if let Some(msg) = fatal_msg {
-                            worker_guard.disarm();
-                            fatal.trigger("omniput-core-emit", &msg);
-                            return;
+                        if let Some(code) = key_repeat.repeating_key()
+                            && !emit.is_key_held(code)
+                        {
+                            key_repeat.stop();
+                        }
+                        if let Some(repeat_ev) = key_repeat.on_tick(now) {
+                            if let Err(err) = emit.emit(repeat_ev) {
+                                if let Some(msg) = handle_emit_error(
+                                    err,
+                                    &mut emit,
+                                    &mut target_chain,
+                                    &mut key_repeat,
+                                    &core_tx,
+                                ) {
+                                    worker_guard.disarm();
+                                    fatal.trigger("omniput-core-emit", &msg);
+                                    return;
+                                }
+                            } else if let Event::Key { code, .. } = repeat_ev
+                                && !emit.is_key_held(code)
+                            {
+                                key_repeat.stop();
+                            }
                         }
                         continue;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        key_repeat.stop();
                         emit.set_controlled_mode(false);
                         let _ = emit.release_all();
                         if !ctrl.shutdown.load(Ordering::Acquire) {
@@ -6199,6 +6375,7 @@ fn run_emit_thread<E, EF>(
             None => match rx.recv() {
                 Ok(c) => c,
                 Err(_) => {
+                    key_repeat.stop();
                     emit.set_controlled_mode(false);
                     let _ = emit.release_all();
                     if !ctrl.shutdown.load(Ordering::Acquire) {
@@ -6213,12 +6390,14 @@ fn run_emit_thread<E, EF>(
 
         match cmd {
             EmitCmd::SetControlled(controlled) => {
+                key_repeat.stop();
                 emit.set_controlled_mode(controlled);
             }
             EmitCmd::PlaceCursor { edge, position } => {
                 measure_tap.push_emit_reset();
                 if let Err(err) = emit.place_cursor(edge, position) {
                     let _ = emit.release_all();
+                    key_repeat.stop();
                     if err.is_fatal() {
                         worker_guard.disarm();
                         fatal.trigger("omniput-core-emit", &err.to_string());
@@ -6233,34 +6412,22 @@ fn run_emit_thread<E, EF>(
             EmitCmd::Input(ev) => {
                 stage_cx.clear();
                 target_chain.on_event(ev, &mut stage_cx);
-                let mut fatal_msg = None;
-                for &out_ev in stage_cx.as_slice() {
-                    if let Event::PointerMotion { dx, dy } = out_ev {
-                        measure_tap.push_emit_motion(dx, dy);
-                    }
-                    if let Err(err) = emit.emit(out_ev) {
-                        // Release all held keys/buttons and notify controller on any emit error.
-                        let _ = emit.release_all();
-                        let mut tmp = StageCx::new();
-                        target_chain.on_focus_change(FocusChange::Lost, &mut tmp);
-                        if err.is_fatal() {
-                            fatal_msg = Some(err.to_string());
-                        } else {
-                            let _ = core_tx.send(CoreMsg::ControlledCannotInject {
-                                reason: CannotInjectReason::EmitFailed,
-                                detail: err.to_string(),
-                            });
-                        }
-                        break;
-                    }
-                }
-                if let Some(msg) = fatal_msg {
+                if let Some(msg) = emit_stage_slice(
+                    stage_cx.as_slice(),
+                    &mut emit,
+                    &mut target_chain,
+                    &mut key_repeat,
+                    &measure_tap,
+                    &core_tx,
+                    None,
+                ) {
                     worker_guard.disarm();
                     fatal.trigger("omniput-core-emit", &msg);
                     return;
                 }
             }
             EmitCmd::ReleaseAll => {
+                key_repeat.stop();
                 stage_cx.clear();
                 target_chain.on_focus_change(FocusChange::Lost, &mut stage_cx);
                 if let Err(err) = emit.release_all()
@@ -6280,6 +6447,7 @@ fn run_emit_thread<E, EF>(
                 let _ = reply.send(());
             }
             EmitCmd::Shutdown => {
+                key_repeat.stop();
                 emit.set_controlled_mode(false);
                 emit.set_pointer_measuring(false);
                 let _ = emit.release_all();
@@ -7052,5 +7220,569 @@ mod tests {
             n.shutdown();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_repeat_state_starts_after_delay_and_continues_at_interval() {
+        let t0 = Instant::now();
+        let params = Some(KeyRepeat {
+            delay: Duration::from_millis(500),
+            interval: Duration::from_millis(50),
+        });
+        let mut st = KeyRepeatState::new();
+        assert_eq!(st.next_deadline(), None);
+        assert_eq!(st.on_tick(t0), None);
+
+        st.on_event(
+            Event::Key {
+                code: KeyCode::A,
+                state: KeyState::Press,
+            },
+            params,
+            t0,
+        );
+        assert_eq!(st.repeating_key(), Some(KeyCode::A));
+        assert_eq!(st.next_deadline(), Some(t0 + Duration::from_millis(500)));
+
+        // Not due before delay elapses.
+        assert_eq!(st.on_tick(t0 + Duration::from_millis(499)), None);
+
+        // First repeat fires at delay, then schedules at interval.
+        assert_eq!(
+            st.on_tick(t0 + Duration::from_millis(500)),
+            Some(Event::Key {
+                code: KeyCode::A,
+                state: KeyState::Press,
+            })
+        );
+        assert_eq!(st.next_deadline(), Some(t0 + Duration::from_millis(550)));
+        assert_eq!(st.on_tick(t0 + Duration::from_millis(549)), None);
+        assert_eq!(
+            st.on_tick(t0 + Duration::from_millis(550)),
+            Some(Event::Key {
+                code: KeyCode::A,
+                state: KeyState::Press,
+            })
+        );
+        assert_eq!(st.next_deadline(), Some(t0 + Duration::from_millis(600)));
+
+        // Stall recovery emits one repeat and jumps phase-aligned past `now`.
+        assert_eq!(
+            st.on_tick(t0 + Duration::from_millis(720)),
+            Some(Event::Key {
+                code: KeyCode::A,
+                state: KeyState::Press,
+            })
+        );
+        assert_eq!(st.next_deadline(), Some(t0 + Duration::from_millis(750)));
+
+        // Releasing the repeating key stops repeat.
+        st.on_event(
+            Event::Key {
+                code: KeyCode::A,
+                state: KeyState::Release,
+            },
+            None,
+            t0 + Duration::from_millis(760),
+        );
+        assert_eq!(st.repeating_key(), None);
+        assert_eq!(st.next_deadline(), None);
+        assert_eq!(st.on_tick(t0 + Duration::from_millis(800)), None);
+    }
+
+    #[test]
+    fn key_repeat_state_switches_keys_and_does_not_resume_earlier_key() {
+        let t0 = Instant::now();
+        let params = Some(KeyRepeat {
+            delay: Duration::from_millis(250),
+            interval: Duration::from_millis(40),
+        });
+        let mut st = KeyRepeatState::new();
+
+        st.on_event(
+            Event::Key {
+                code: KeyCode::A,
+                state: KeyState::Press,
+            },
+            params,
+            t0,
+        );
+        // Pressing B moves repeat to B with a fresh delay.
+        st.on_event(
+            Event::Key {
+                code: KeyCode::B,
+                state: KeyState::Press,
+            },
+            params,
+            t0 + Duration::from_millis(100),
+        );
+        assert_eq!(st.repeating_key(), Some(KeyCode::B));
+        assert_eq!(st.next_deadline(), Some(t0 + Duration::from_millis(350)));
+        assert_eq!(st.on_tick(t0 + Duration::from_millis(250)), None);
+
+        // Releasing non-repeating key A keeps B repeating.
+        st.on_event(
+            Event::Key {
+                code: KeyCode::A,
+                state: KeyState::Release,
+            },
+            None,
+            t0 + Duration::from_millis(260),
+        );
+        assert_eq!(st.repeating_key(), Some(KeyCode::B));
+        assert_eq!(
+            st.on_tick(t0 + Duration::from_millis(350)),
+            Some(Event::Key {
+                code: KeyCode::B,
+                state: KeyState::Press,
+            })
+        );
+
+        // Releasing B stops repeat completely (even if another key had been held).
+        st.on_event(
+            Event::Key {
+                code: KeyCode::C,
+                state: KeyState::Press,
+            },
+            params,
+            t0 + Duration::from_millis(360),
+        );
+        st.on_event(
+            Event::Key {
+                code: KeyCode::C,
+                state: KeyState::Release,
+            },
+            None,
+            t0 + Duration::from_millis(370),
+        );
+        assert_eq!(st.repeating_key(), None);
+        assert_eq!(st.next_deadline(), None);
+    }
+
+    #[test]
+    fn key_repeat_state_handles_modifiers_mouse_buttons_stop_and_none() {
+        let t0 = Instant::now();
+        let params = Some(KeyRepeat {
+            delay: Duration::from_millis(200),
+            interval: Duration::from_millis(30),
+        });
+        let mut st = KeyRepeatState::new();
+
+        // Mouse buttons, motion, and scroll never arm repeat.
+        st.on_event(
+            Event::Button {
+                code: omniput_proto::ButtonCode::LEFT,
+                state: KeyState::Press,
+            },
+            params,
+            t0,
+        );
+        st.on_event(Event::PointerMotion { dx: 10, dy: -5 }, params, t0);
+        st.on_event(
+            Event::Scroll {
+                vertical: 120,
+                horizontal: 0,
+            },
+            params,
+            t0,
+        );
+        assert_eq!(st.next_deadline(), None);
+
+        // Modifiers repeat like any other key, and mouse buttons do not disturb them.
+        st.on_event(
+            Event::Key {
+                code: KeyCode::LEFT_SHIFT,
+                state: KeyState::Press,
+            },
+            params,
+            t0,
+        );
+        st.on_event(
+            Event::Button {
+                code: omniput_proto::ButtonCode::LEFT,
+                state: KeyState::Press,
+            },
+            params,
+            t0 + Duration::from_millis(50),
+        );
+        assert_eq!(
+            st.on_tick(t0 + Duration::from_millis(200)),
+            Some(Event::Key {
+                code: KeyCode::LEFT_SHIFT,
+                state: KeyState::Press,
+            })
+        );
+
+        // stop() clears active repeat (ReleaseAll / SetControlled(false) / Shutdown).
+        st.stop();
+        assert_eq!(st.next_deadline(), None);
+        assert_eq!(st.on_tick(t0 + Duration::from_millis(300)), None);
+
+        // Backends returning None never arm repeat.
+        st.on_event(
+            Event::Key {
+                code: KeyCode::A,
+                state: KeyState::Press,
+            },
+            None,
+            t0,
+        );
+        assert_eq!(st.next_deadline(), None);
+        assert_eq!(st.on_tick(t0 + Duration::from_secs(1)), None);
+    }
+
+    #[derive(Debug, Error)]
+    #[error("{0}")]
+    struct RepeatFakeError(&'static str);
+
+    impl omniput_backend::BackendError for RepeatFakeError {
+        fn classify(&self) -> omniput_backend::ErrorClass {
+            omniput_backend::ErrorClass::Transient
+        }
+    }
+
+    struct FakeRepeatState {
+        emitted: Mutex<Vec<Event>>,
+        repeat: Mutex<Option<KeyRepeat>>,
+        drop_hold_on_emit: AtomicBool,
+        held: Mutex<EvdevBitset>,
+        not_held_checks: Mutex<usize>,
+        controlled: AtomicBool,
+        release_all_count: Mutex<usize>,
+        wake: std::sync::Condvar,
+    }
+
+    impl FakeRepeatState {
+        fn new(repeat: Option<KeyRepeat>) -> Arc<Self> {
+            Arc::new(Self {
+                emitted: Mutex::new(Vec::new()),
+                repeat: Mutex::new(repeat),
+                drop_hold_on_emit: AtomicBool::new(false),
+                held: Mutex::new(EvdevBitset::new()),
+                not_held_checks: Mutex::new(0),
+                controlled: AtomicBool::new(false),
+                release_all_count: Mutex::new(0),
+                wake: std::sync::Condvar::new(),
+            })
+        }
+
+        fn wait_until<T>(
+            &self,
+            timeout: Duration,
+            mut pred: impl FnMut(&[Event]) -> Option<T>,
+        ) -> T {
+            let deadline = Instant::now() + timeout;
+            let mut guard = self.emitted.lock().unwrap();
+            loop {
+                if let Some(val) = pred(&guard) {
+                    return val;
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for fake emit condition");
+                let (next, _) = self.wake.wait_timeout(guard, rem).unwrap();
+                guard = next;
+            }
+        }
+
+        fn wait_release_all(&self, min_count: usize, timeout: Duration) {
+            let deadline = Instant::now() + timeout;
+            let mut guard = self.release_all_count.lock().unwrap();
+            while *guard < min_count {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for release_all");
+                let (next, _) = self.wake.wait_timeout(guard, rem).unwrap();
+                guard = next;
+            }
+        }
+
+        fn wait_not_held_check(&self, min_count: usize, timeout: Duration) {
+            let deadline = Instant::now() + timeout;
+            let mut guard = self.not_held_checks.lock().unwrap();
+            while *guard < min_count {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for is_key_held=false");
+                let (next, _) = self.wake.wait_timeout(guard, rem).unwrap();
+                guard = next;
+            }
+        }
+
+        fn count_since(&self, start: usize, target: Event) -> usize {
+            self.emitted.lock().unwrap()[start..]
+                .iter()
+                .filter(|&&e| e == target)
+                .count()
+        }
+    }
+
+    struct FakeRepeatEmit {
+        shared: Arc<FakeRepeatState>,
+    }
+
+    impl EmitBackend for FakeRepeatEmit {
+        type Error = RepeatFakeError;
+
+        fn place_cursor(&mut self, _edge: Edge, _position: f64) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn emit(&mut self, event: Event) -> Result<(), Self::Error> {
+            if let Event::Key { code, state } = event {
+                let mut held = self.shared.held.lock().unwrap();
+                match state {
+                    KeyState::Press => {
+                        if !self.shared.drop_hold_on_emit.load(Ordering::Acquire) {
+                            held.insert(code.raw());
+                        }
+                    }
+                    KeyState::Release => {
+                        held.remove(code.raw());
+                    }
+                }
+            }
+            self.shared.emitted.lock().unwrap().push(event);
+            self.shared.wake.notify_all();
+            Ok(())
+        }
+
+        fn release_all(&mut self) -> Result<(), Self::Error> {
+            self.shared.held.lock().unwrap().clear();
+            let mut count = self.shared.release_all_count.lock().unwrap();
+            *count += 1;
+            self.shared.wake.notify_all();
+            Ok(())
+        }
+
+        fn set_controlled_mode(&mut self, controlled: bool) {
+            self.shared.controlled.store(controlled, Ordering::Release);
+            self.shared.wake.notify_all();
+        }
+
+        fn key_repeat(&self) -> Option<KeyRepeat> {
+            *self.shared.repeat.lock().unwrap()
+        }
+
+        fn is_key_held(&self, code: KeyCode) -> bool {
+            let held = self.shared.held.lock().unwrap().contains(code.raw());
+            if !held {
+                let mut checks = self.shared.not_held_checks.lock().unwrap();
+                *checks += 1;
+                self.shared.wake.notify_all();
+            }
+            held
+        }
+    }
+
+    fn sync_emit_thread(tx: &mpsc::Sender<EmitCmd>) {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        tx.send(EmitCmd::StopPointerMeasure(ack_tx)).unwrap();
+        ack_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("emit thread did not acknowledge sync");
+    }
+
+    #[test]
+    fn emit_thread_synthesizes_repeat_switches_keys_and_stops_cleanly() {
+        let state = FakeRepeatState::new(Some(KeyRepeat {
+            delay: Duration::from_millis(12),
+            interval: Duration::from_millis(6),
+        }));
+        let emit_state = Arc::clone(&state);
+        let (emit_tx, emit_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (core_tx, _core_rx) = mpsc::channel();
+        let ctrl = Arc::new(SharedCaptureCtrl {
+            shutdown: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
+            controlled: AtomicBool::new(false),
+            clear_held_requested: AtomicBool::new(false),
+            active_factor: PointerFactorHandle::new(1.0),
+            emergency_handle: EmergencyConfigHandle::new(&Default::default()),
+            state: Mutex::new(CaptureSharedState {
+                desired_focus: FocusTarget::Local,
+                desired_seq: 0,
+                desired_reason: FocusChangeReason::Unspecified,
+                desired_detail: String::new(),
+                entry_hint: None,
+                release_hint: None,
+                return_info: None,
+                controlled_seq: 0,
+                controlled_entry_edge: None,
+                routes: CaptureRoutes {
+                    local_name: "local".to_string(),
+                    layout: ManagedState::default(),
+                    connected_by_name: HashMap::new(),
+                    ambiguous_names: HashSet::new(),
+                    connected_fps: HashSet::new(),
+                },
+                pending_client_ack: None,
+                active_grab_fp: None,
+                peer_factors: HashMap::new(),
+                config_gen: 0,
+                hotkeys: HotkeyConfig::default(),
+            }),
+        });
+        let fatal = Arc::new(FatalState {
+            error: Mutex::new(None),
+            triggered: AtomicBool::new(false),
+            on_fatal: None,
+            capture_ctrl: Arc::clone(&ctrl),
+            env_shutdown: Arc::new(AtomicBool::new(false)),
+            env_waker: Mutex::new(None),
+            core_tx: core_tx.clone(),
+            logger: DaemonLogger::default(),
+        });
+
+        let handle = thread::spawn(move || {
+            run_emit_thread(
+                move || Ok(FakeRepeatEmit { shared: emit_state }),
+                StageChain::new(),
+                emit_rx,
+                Arc::new(PointerMeasureTap::new()),
+                core_tx,
+                ready_tx,
+                ctrl,
+                fatal,
+            );
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+
+        let press_a = Event::Key {
+            code: KeyCode::A,
+            state: KeyState::Press,
+        };
+        let release_a = Event::Key {
+            code: KeyCode::A,
+            state: KeyState::Release,
+        };
+        let press_b = Event::Key {
+            code: KeyCode::B,
+            state: KeyState::Press,
+        };
+        let release_b = Event::Key {
+            code: KeyCode::B,
+            state: KeyState::Release,
+        };
+        let btn_press = Event::Button {
+            code: omniput_proto::ButtonCode::LEFT,
+            state: KeyState::Press,
+        };
+        let btn_release = Event::Button {
+            code: omniput_proto::ButtonCode::LEFT,
+            state: KeyState::Release,
+        };
+
+        // 1. Key Press starts repeating after delay; mouse buttons never repeat.
+        emit_tx.send(EmitCmd::SetControlled(true)).unwrap();
+        emit_tx.send(EmitCmd::Input(btn_press)).unwrap();
+        emit_tx.send(EmitCmd::Input(press_a)).unwrap();
+        state.wait_until(Duration::from_secs(2), |evs| {
+            (evs.iter().filter(|&&e| e == press_a).count() >= 3).then_some(())
+        });
+        emit_tx.send(EmitCmd::Input(btn_release)).unwrap();
+
+        // 2. Pressing B switches repeat to B; releasing A keeps B repeating; releasing B stops it.
+        emit_tx.send(EmitCmd::Input(press_b)).unwrap();
+        let b_start = state.wait_until(Duration::from_secs(2), |evs| {
+            evs.iter().position(|&e| e == press_b)
+        });
+        emit_tx.send(EmitCmd::Input(release_a)).unwrap();
+        state.wait_until(Duration::from_secs(2), |evs| {
+            (evs[b_start..].iter().filter(|&&e| e == press_b).count() >= 3).then_some(())
+        });
+        assert_eq!(state.count_since(b_start, press_a), 0);
+        emit_tx.send(EmitCmd::Input(release_b)).unwrap();
+        sync_emit_thread(&emit_tx);
+        let b_release_idx = state.wait_until(Duration::from_secs(2), |evs| {
+            evs.iter().rposition(|&e| e == release_b)
+        });
+        assert_eq!(state.count_since(b_release_idx + 1, press_b), 0);
+        assert_eq!(state.count_since(0, btn_press), 1);
+        assert_eq!(state.count_since(0, btn_release), 1);
+
+        // 3. ReleaseAll and SetControlled(false) stop repeat; dynamic settings update applies on next Press.
+        *state.repeat.lock().unwrap() = Some(KeyRepeat {
+            delay: Duration::from_millis(8),
+            interval: Duration::from_millis(5),
+        });
+        let press_c = Event::Key {
+            code: KeyCode::C,
+            state: KeyState::Press,
+        };
+        let c_start = state.emitted.lock().unwrap().len();
+        emit_tx.send(EmitCmd::Input(press_c)).unwrap();
+        state.wait_until(Duration::from_secs(2), |evs| {
+            (evs[c_start..].iter().filter(|&&e| e == press_c).count() >= 2).then_some(())
+        });
+        emit_tx.send(EmitCmd::ReleaseAll).unwrap();
+        state.wait_release_all(1, Duration::from_secs(2));
+        sync_emit_thread(&emit_tx);
+
+        let press_d = Event::Key {
+            code: KeyCode::D,
+            state: KeyState::Press,
+        };
+        let d_start = state.emitted.lock().unwrap().len();
+        emit_tx.send(EmitCmd::Input(press_d)).unwrap();
+        state.wait_until(Duration::from_secs(2), |evs| {
+            (evs[d_start..].iter().filter(|&&e| e == press_d).count() >= 2).then_some(())
+        });
+        emit_tx.send(EmitCmd::SetControlled(false)).unwrap();
+        sync_emit_thread(&emit_tx);
+        assert!(!state.controlled.load(Ordering::Acquire));
+
+        // 4. Backend reporting key not held stops repeat (both on initial press and mid-repeat).
+        state.drop_hold_on_emit.store(true, Ordering::Release);
+        let press_e = Event::Key {
+            code: KeyCode::E,
+            state: KeyState::Press,
+        };
+        let e_start = state.emitted.lock().unwrap().len();
+        emit_tx.send(EmitCmd::Input(press_e)).unwrap();
+        sync_emit_thread(&emit_tx);
+        assert_eq!(state.count_since(e_start, press_e), 1);
+        state.drop_hold_on_emit.store(false, Ordering::Release);
+
+        let not_held_before = *state.not_held_checks.lock().unwrap();
+        emit_tx.send(EmitCmd::Input(press_e)).unwrap();
+        state.wait_until(Duration::from_secs(2), |evs| {
+            (evs[e_start..].iter().filter(|&&e| e == press_e).count() >= 3).then_some(())
+        });
+        state.held.lock().unwrap().clear();
+        state.wait_not_held_check(not_held_before + 1, Duration::from_secs(2));
+        sync_emit_thread(&emit_tx);
+
+        // 5. Backend returning None never repeats.
+        *state.repeat.lock().unwrap() = None;
+        let press_f = Event::Key {
+            code: KeyCode::F,
+            state: KeyState::Press,
+        };
+        let release_f = Event::Key {
+            code: KeyCode::F,
+            state: KeyState::Release,
+        };
+        let f_start = state.emitted.lock().unwrap().len();
+        emit_tx.send(EmitCmd::Input(press_f)).unwrap();
+        sync_emit_thread(&emit_tx);
+        emit_tx.send(EmitCmd::Input(release_f)).unwrap();
+
+        // 6. Normal input arrives immediately without waiting for a long repeat deadline.
+        *state.repeat.lock().unwrap() = Some(KeyRepeat {
+            delay: Duration::from_secs(5),
+            interval: Duration::from_secs(5),
+        });
+        let motion = Event::PointerMotion { dx: 9, dy: -4 };
+        emit_tx.send(EmitCmd::Input(press_a)).unwrap();
+        emit_tx.send(EmitCmd::Input(motion)).unwrap();
+        state.wait_until(Duration::from_secs(1), |evs| {
+            evs.contains(&motion).then_some(())
+        });
+
+        emit_tx.send(EmitCmd::Shutdown).unwrap();
+        handle.join().unwrap();
+        assert_eq!(state.count_since(f_start, press_f), 1);
     }
 }
