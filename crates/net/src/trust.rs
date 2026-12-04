@@ -116,11 +116,17 @@ impl TrustStore {
         Self::from_data(path, data)
     }
 
-    /// Atomically persists the trust store to disk using cotomet formatting.
-    pub fn save_atomic(&self) -> Result<(), NetError> {
+    /// Renders an encoded snapshot of the trust store so disk I/O can run without holding locks.
+    pub(crate) fn prepare_atomic_save(&self) -> Result<(PathBuf, Vec<u8>), NetError> {
         let data = self.to_data();
         let rendered = render_trust_store(&data)?;
-        atomic_write_restricted(&self.path, rendered.as_bytes())
+        Ok((self.path.clone(), rendered.into_bytes()))
+    }
+
+    /// Atomically persists the trust store to disk using cotomet formatting.
+    pub fn save_atomic(&self) -> Result<(), NetError> {
+        let (path, bytes) = self.prepare_atomic_save()?;
+        atomic_write_restricted(&path, &bytes)
     }
 
     /// Path to the persisted `.ctmt` file.
@@ -367,7 +373,7 @@ impl TrustStore {
     }
 }
 
-fn atomic_write_restricted(path: &Path, bytes: &[u8]) -> Result<(), NetError> {
+pub(crate) fn atomic_write_restricted(path: &Path, bytes: &[u8]) -> Result<(), NetError> {
     let parent = path.parent().ok_or_else(|| {
         NetError::Trust(format!(
             "trust store path `{}` has no parent",

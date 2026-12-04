@@ -713,6 +713,7 @@ pub(crate) struct NodeInner {
     local_public_key: [u8; 32],
     local_fingerprint: Fingerprint,
     trust: Mutex<TrustStore>,
+    trust_write_lock: Mutex<()>,
     trust_dirty: AtomicBool,
     last_trust_save: Mutex<Option<BootTime>>,
     trust_persist_interval: Duration,
@@ -843,6 +844,7 @@ impl NetNode {
             local_public_key,
             local_fingerprint,
             trust: Mutex::new(trust),
+            trust_write_lock: Mutex::new(()),
             trust_dirty: AtomicBool::new(false),
             last_trust_save: Mutex::new(None),
             trust_persist_interval: DEFAULT_TRUST_PERSIST_INTERVAL,
@@ -949,6 +951,12 @@ impl NetNode {
         self.inner.trust.lock().unwrap().peers()
     }
 
+    /// Returns the local node's current trust mode.
+    #[must_use]
+    pub fn trust_mode(&self) -> TrustMode {
+        self.inner.trust.lock().unwrap().trust_mode()
+    }
+
     /// Returns the local node's current group identity, if any.
     #[must_use]
     pub fn trust_group(&self) -> Option<GroupInfo> {
@@ -961,9 +969,14 @@ impl NetNode {
         mode: TrustMode,
         group: Option<GroupInfo>,
     ) -> Result<(), NetError> {
-        let mut trust = self.inner.trust.lock().unwrap();
-        trust.set_group(mode, group);
-        trust.save_atomic()
+        persist_trust_mutated(&self.inner, |trust| {
+            if trust.trust_mode() == mode && trust.group() == group.as_ref() {
+                (false, ())
+            } else {
+                trust.set_group(mode, group);
+                (true, ())
+            }
+        })
     }
 
     /// Inserts or updates a trusted peer (e.g. learned through group membership
@@ -976,22 +989,33 @@ impl NetNode {
         introduced_by: Option<Fingerprint>,
         last_addr: Option<SocketAddr>,
     ) -> Result<TrustedPeer, NetError> {
-        let mut trust = self.inner.trust.lock().unwrap();
-        let peer = trust.upsert_peer(name, public_key, trust_scope, introduced_by, last_addr);
-        trust.save_atomic()?;
-        Ok(peer)
+        persist_trust_mutated(&self.inner, |trust| {
+            let fp = fingerprint_from_pubkey(&public_key);
+            if let Some(existing) = trust.get_peer(&fp) {
+                let merged_addr = last_addr.or(existing.last_addr);
+                if existing.name == name
+                    && existing.public_key == public_key
+                    && existing.trust_scope == trust_scope
+                    && existing.introduced_by == introduced_by
+                    && existing.last_addr == merged_addr
+                {
+                    return (false, existing.clone());
+                }
+            }
+            let peer = trust.upsert_peer(name, public_key, trust_scope, introduced_by, last_addr);
+            (true, peer)
+        })
     }
 
     /// Leaves the current group: clears all trusted peers, resets trust mode
     /// to pairwise without a group, persists `trust.ctmt`, and drops all active
     /// sessions and pending KK handshakes.
     pub fn leave_group(&self) -> Result<(), NetError> {
-        {
-            let mut trust = self.inner.trust.lock().unwrap();
+        persist_trust_mutated(&self.inner, |trust| {
             trust.clear_peers();
             trust.set_group(TrustMode::Pairwise, None);
-            trust.save_atomic()?;
-        }
+            (true, ())
+        })?;
         {
             let mut table = self.inner.sessions.lock().unwrap();
             table.peers.clear();
@@ -1530,14 +1554,10 @@ impl NetNode {
     /// Removes a trusted peer from the trust store and tears down its active session,
     /// sending a graceful [`DisconnectReason::Removed`] notice if currently connected.
     pub fn remove_peer(&self, fp: &Fingerprint) -> Result<bool, NetError> {
-        let removed = {
-            let mut trust = self.inner.trust.lock().unwrap();
+        let removed = persist_trust_mutated(&self.inner, |trust| {
             let existed = trust.remove_peer(fp).is_some();
-            if existed {
-                trust.save_atomic()?;
-            }
-            existed
-        };
+            (existed, existed)
+        })?;
         if removed {
             let mut outbound = None;
             {
@@ -3094,6 +3114,29 @@ fn record_working_addr(inner: &NodeInner, peer_fp: Fingerprint, addr: SocketAddr
     }
 }
 
+/// Mutates `TrustStore` and atomically writes the updated `.ctmt` snapshot to disk
+/// while keeping disk I/O (`fsync`/`rename`) outside `inner.trust.lock()`.
+fn persist_trust_mutated<R>(
+    inner: &NodeInner,
+    mutate: impl FnOnce(&mut TrustStore) -> (bool, R),
+) -> Result<R, NetError> {
+    let _write_guard = inner.trust_write_lock.lock().unwrap();
+    let (result, snapshot) = {
+        let mut trust = inner.trust.lock().unwrap();
+        let (changed, result) = mutate(&mut trust);
+        let snapshot = if changed {
+            Some(trust.prepare_atomic_save()?)
+        } else {
+            None
+        };
+        (result, snapshot)
+    };
+    if let Some((path, bytes)) = snapshot {
+        crate::trust::atomic_write_restricted(&path, &bytes)?;
+    }
+    Ok(result)
+}
+
 /// Flushes dirty `TrustStore` working-address updates to disk at most once per
 /// `inner.trust_persist_interval` (or immediately when `force` is true).
 fn flush_dirty_trust(inner: &NodeInner, force: bool) {
@@ -3110,10 +3153,7 @@ fn flush_dirty_trust(inner: &NodeInner, force: bool) {
     }
     // Clear dirty before saving so concurrent updates re-dirty it cleanly.
     inner.trust_dirty.store(false, Ordering::Release);
-    let res = {
-        let trust = inner.trust.lock().unwrap();
-        trust.save_atomic()
-    };
+    let res = persist_trust_mutated(inner, |_| (true, ()));
     *last_save = Some(now);
     if let Err(_err) = res {
         // Restore dirty bit; next interval tick or shutdown will retry.
@@ -3304,13 +3344,15 @@ fn promote_confirmed_pairing(
         }
     };
 
-    let peer = {
-        let mut trust = inner.trust.lock().unwrap();
+    let peer = match persist_trust_mutated(inner, |trust| {
         for old in &local_replaces {
             trust.remove_peer(&old.fingerprint);
         }
         let peer = trust.insert_direct_peer(peer_name.clone(), peer_pubkey, Some(pending.addr));
-        if let Err(err) = trust.save_atomic() {
+        (true, peer)
+    }) {
+        Ok(peer) => peer,
+        Err(err) => {
             return vec![NetEvent::PairingFailed {
                 id: Some(pending.id),
                 addr: pending.addr,
@@ -3319,7 +3361,6 @@ fn promote_confirmed_pairing(
                 )),
             }];
         }
-        peer
     };
 
     for old in &local_replaces {

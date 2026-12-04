@@ -596,10 +596,19 @@ impl FakeEmitState {
     }
 
     fn wait_for_event(&self, pred: impl Fn(&Event) -> bool, timeout: Duration) -> Event {
+        self.wait_for_event_since(0, pred, timeout)
+    }
+
+    fn wait_for_event_since(
+        &self,
+        start: usize,
+        pred: impl Fn(&Event) -> bool,
+        timeout: Duration,
+    ) -> Event {
         let deadline = Instant::now() + timeout;
         let mut list = self.emitted.lock().unwrap();
         loop {
-            if let Some(ev) = list.iter().find(|e| pred(e)).copied() {
+            if let Some(ev) = list[start..].iter().find(|e| pred(e)).copied() {
                 return ev;
             }
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -1245,9 +1254,21 @@ fn edge_hit_grabs_and_forwards_events_and_guard_releases_before_stages() {
     assert!(rel_place.is_release && rel_place.centered);
     assert_eq!(screen_a.cursor(), (960, 540));
 
+    // Held shifts sent before Esc x3 must have been released on B when leaving grab. Because
+    // reliable events are delivered strictly in send order, waiting for the release guarantees
+    // every preceding remapped key from the Esc burst has already been emitted on B.
+    emit_b.wait_for_event_since(
+        emitted_before_burst,
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::LEFT_SHIFT,
+                state: KeyState::Release,
+            }
+        },
+        Duration::from_secs(2),
+    );
     // Only 2 F13 presses (from Esc 1 and Esc 2) may appear after the burst; the 3rd Esc
     // (triggering event) must NEVER pass through the remap stage to B.
-    thread::sleep(Duration::from_millis(40));
     let f13_presses_in_burst = emit_b.emitted.lock().unwrap()[emitted_before_burst..]
         .iter()
         .filter(|e| {
@@ -1260,16 +1281,6 @@ fn edge_hit_grabs_and_forwards_events_and_guard_releases_before_stages() {
     assert_eq!(
         f13_presses_in_burst, 2,
         "3rd Guard Esc must not pass through remap stage to peer"
-    );
-    // Held shifts sent before Esc x3 must have been released on B when leaving grab.
-    emit_b.wait_for_event(
-        |e| {
-            *e == Event::Key {
-                code: KeyCode::LEFT_SHIFT,
-                state: KeyState::Release,
-            }
-        },
-        Duration::from_secs(2),
     );
 
     daemon_a.shutdown();
@@ -1878,6 +1889,8 @@ fn p6c_three_pc_edge_handoff_forward_and_back_preserves_ratios() {
         }))
         .unwrap();
     cap_a.wait_monitored_edge(Edge::Right, Duration::from_secs(2));
+    cap_b.wait_monitored_edge(Edge::Right, Duration::from_secs(2));
+    cap_c.wait_monitored_edge(Edge::Left, Duration::from_secs(2));
 
     let sub_a = IpcClient::connect(daemon_a.ipc_endpoint())
         .unwrap()
@@ -2802,6 +2815,7 @@ fn p7_mouse_two_button_hold_and_custom_keyboard_emergency_center_cursor_and_rele
     assert!(cap_a.is_grabbed());
 
     let before_f12 = emit_b.emitted.lock().unwrap().len();
+    let release_before = emit_b.release_all_count.load(Ordering::Acquire);
     cap_a.push_raw(Event::Key {
         code: KeyCode::F12,
         state: KeyState::Press,
@@ -2833,6 +2847,17 @@ fn p7_mouse_two_button_hold_and_custom_keyboard_emergency_center_cursor_and_rele
     assert!(p_kbd.is_release && p_kbd.centered);
     assert_eq!(screen_a.cursor(), (1280, 720));
 
+    emit_b.wait_for_event_since(
+        before_f12,
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::F14,
+                state: KeyState::Release,
+            }
+        },
+        Duration::from_secs(2),
+    );
+    emit_b.wait_release_all_at_least(release_before + 1, Duration::from_secs(2));
     let f14_count = emit_b.emitted.lock().unwrap()[before_f12..]
         .iter()
         .filter(|e| {
