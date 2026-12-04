@@ -1,5 +1,5 @@
 [package]
-name = "omniput-config"
+name              = "omniput-config"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,8 +8,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-cotomet.workspace = true
-directories = "6.0"
+cotomet.workspace       = true
+directories             = "6.0"
 omniput-proto.workspace = true
-serde.workspace = true
-thiserror.workspace = true
+serde.workspace         = true
+thiserror.workspace     = true

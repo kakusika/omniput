@@ -1,18 +1,18 @@
 [package]
-name = "omniput-ipc"
+name              = "omniput-ipc"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [lints.rust]
-unsafe_code = "deny"
+unsafe_code            = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 
 [dependencies]
-directories = "6.0"
+directories             = "6.0"
 omniput-proto.workspace = true
-prost.workspace = true
-thiserror.workspace = true
+prost.workspace         = true
+thiserror.workspace     = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.101.0", features = [

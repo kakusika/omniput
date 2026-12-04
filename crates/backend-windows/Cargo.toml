@@ -1,17 +1,17 @@
 [package]
-name = "omniput-backend-windows"
+name              = "omniput-backend-windows"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [lints.rust]
-unsafe_code = "deny"
+unsafe_code            = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 
 [dependencies]
 omniput-backend.workspace = true
-omniput-proto.workspace = true
-thiserror.workspace = true
+omniput-proto.workspace   = true
+thiserror.workspace       = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.101.0", features = [

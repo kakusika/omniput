@@ -1,5 +1,5 @@
 [package]
-name = "omniput-net"
+name              = "omniput-net"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,16 +8,16 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-blake2 = "0.11"
-directories = "6.0"
-getrandom = "0.4"
-if-addrs = "0.15"
-mdns-sd = { version = "0.22", default-features = false }
+blake2                   = "0.11"
+directories              = "6.0"
+getrandom                = "0.4"
+if-addrs                 = "0.15"
+mdns-sd                  = { version = "0.22", default-features = false }
 omniput-config.workspace = true
-omniput-proto.workspace = true
-snow = "0.10"
-socket2 = "0.6"
-thiserror.workspace = true
+omniput-proto.workspace  = true
+snow                     = "0.10"
+socket2                  = "0.6"
+thiserror.workspace      = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1.6", features = ["time"] }
