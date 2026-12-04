@@ -1,0 +1,798 @@
+//! Pure GUI state model, commands, and IPC event-to-notification mapping.
+
+use omniput_proto::ipc_wire::ipc::{
+    ConfigLoadState, ConfigValueSource, FocusChangeReason, FocusKind, FocusReturnReason,
+    FocusState, IpcEvent, LayoutAdjacency, LayoutAxis, LayoutRelation, ListPeersResponse,
+    ModuleNoticeSeverity, ScreenOutputInfo, StatusResponse, ipc_event,
+};
+
+use crate::layout::{LayoutEdge, NodeInput, OutputRect};
+
+const MAX_NOTICES: usize = 20;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FocusTarget {
+    Local,
+    Remote {
+        peer_name: String,
+        peer_fingerprint: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerSummary {
+    pub name: String,
+    pub fingerprint: String,
+    pub connected: bool,
+    pub trusted: bool,
+    pub rtt_ms: Option<u32>,
+    pub modules: Vec<String>,
+    pub outputs: Vec<OutputRect>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredPeerSummary {
+    pub name: String,
+    pub fingerprint: String,
+    pub addr: String,
+    pub trusted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalModuleSummary {
+    pub name: String,
+    pub protocol_version: u32,
+    pub error_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigLayerSummary {
+    pub file_path: String,
+    pub file_exists: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveConfigSummary {
+    pub key: String,
+    pub value: String,
+    pub source_label: String,
+    pub source_detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleConfigErrorSummary {
+    pub module_name: String,
+    pub file_path: String,
+    pub key_path: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConfigSummary {
+    pub file_path: String,
+    pub file_exists: bool,
+    pub is_error: bool,
+    pub error_text: String,
+    pub restart_required: Vec<String>,
+    pub base_layers: Vec<ConfigLayerSummary>,
+    pub effective_values: Vec<EffectiveConfigSummary>,
+    pub module_errors: Vec<ModuleConfigErrorSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPairing {
+    pub pairing_id: u64,
+    pub peer_name: String,
+    pub peer_fingerprint: String,
+    pub addr: String,
+    pub code: String,
+    pub replaces: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuiNotification {
+    pub title: String,
+    pub body: String,
+    pub urgent: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuiCommand {
+    ReturnHome,
+    GoPeer(String),
+    AcceptPairing,
+    StartPairing(String),
+    RespondPairing { pairing_id: u64, accept: bool },
+    RemovePeer(String),
+    SetLayout {
+        subject: String,
+        relation: LayoutRelation,
+        anchor: String,
+    },
+    Refresh,
+    ShowWindow,
+    Quit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GuiState {
+    pub connected: bool,
+    pub local_name: String,
+    pub local_fingerprint: String,
+    pub listen_addr: String,
+    pub local_outputs: Vec<OutputRect>,
+    pub focus: FocusTarget,
+    pub pairing_window_open: bool,
+    pub pairing_window_remaining_secs: u32,
+    pub peers: Vec<PeerSummary>,
+    pub adjacencies: Vec<LayoutEdge>,
+    pub discovered_peers: Vec<DiscoveredPeerSummary>,
+    pub local_modules: Vec<LocalModuleSummary>,
+    pub unclaimed_modules: Vec<String>,
+    pub config: ConfigSummary,
+    pub pending_pairing: Option<PendingPairing>,
+    pub notices: Vec<String>,
+    pub last_notice: Option<String>,
+}
+
+impl Default for FocusTarget {
+    fn default() -> Self {
+        Self::Local
+    }
+}
+
+impl GuiState {
+    pub fn mark_disconnected(&mut self) {
+        self.connected = false;
+        self.local_outputs.clear();
+        self.focus = FocusTarget::Local;
+        self.pairing_window_open = false;
+        self.pairing_window_remaining_secs = 0;
+        self.peers.clear();
+        self.adjacencies.clear();
+        self.discovered_peers.clear();
+        self.local_modules.clear();
+        self.unclaimed_modules.clear();
+        self.config = ConfigSummary::default();
+        self.pending_pairing = None;
+    }
+
+    pub fn push_notice(&mut self, msg: String) {
+        self.last_notice = Some(msg.clone());
+        if self.notices.first().is_some_and(|first| first == &msg) {
+            return;
+        }
+        self.notices.insert(0, msg);
+        self.notices.truncate(MAX_NOTICES);
+    }
+
+    pub fn apply_status(&mut self, status: StatusResponse) {
+        self.connected = true;
+        self.local_name = status.local_name;
+        self.local_fingerprint = status.local_fingerprint;
+        self.listen_addr = status.listen_addr;
+        self.local_outputs = status
+            .local_pointer_settings
+            .map(|ps| outputs_from_proto(ps.outputs))
+            .unwrap_or_default();
+        self.pairing_window_open = status.pairing_window_open;
+        self.pairing_window_remaining_secs = status.pairing_window_remaining_secs;
+        self.focus = focus_from_proto(status.focus);
+        self.peers = status
+            .peers
+            .into_iter()
+            .map(|p| PeerSummary {
+                name: p.name,
+                fingerprint: p.fingerprint,
+                connected: p.connected,
+                trusted: p.trusted,
+                rtt_ms: p.has_rtt.then_some(p.rtt_ms),
+                modules: p.modules.into_iter().map(|m| m.name).collect(),
+                outputs: p
+                    .pointer_settings
+                    .map(|ps| outputs_from_proto(ps.outputs))
+                    .unwrap_or_default(),
+            })
+            .collect();
+        self.adjacencies = edges_from_proto(status.adjacencies);
+        let mut module_errors = Vec::new();
+        self.local_modules = status
+            .local_modules
+            .into_iter()
+            .map(|m| {
+                for err in &m.config_errors {
+                    module_errors.push(ModuleConfigErrorSummary {
+                        module_name: m.name.clone(),
+                        file_path: err.file_path.clone(),
+                        key_path: err.key_path.clone(),
+                        message: err.message.clone(),
+                    });
+                }
+                LocalModuleSummary {
+                    name: m.name,
+                    protocol_version: m.protocol_version,
+                    error_count: m.config_errors.len(),
+                }
+            })
+            .collect();
+        if let Some(cfg) = status.config {
+            self.unclaimed_modules = cfg.unclaimed_modules;
+            let is_error =
+                ConfigLoadState::try_from(cfg.state) == Ok(ConfigLoadState::Error);
+            let error_text = cfg
+                .error
+                .map(|e| {
+                    if e.has_location {
+                        format!("{}:{}:{}: {}", e.file_path, e.line, e.column, e.message)
+                    } else if e.file_path.is_empty() {
+                        e.message
+                    } else {
+                        format!("{}: {}", e.file_path, e.message)
+                    }
+                })
+                .unwrap_or_default();
+            self.config = ConfigSummary {
+                file_path: cfg.file_path,
+                file_exists: cfg.file_exists,
+                is_error,
+                error_text,
+                restart_required: cfg.restart_required,
+                base_layers: cfg
+                    .base_layers
+                    .into_iter()
+                    .map(|l| ConfigLayerSummary {
+                        file_path: l.file_path,
+                        file_exists: l.file_exists,
+                    })
+                    .collect(),
+                effective_values: cfg
+                    .effective_values
+                    .into_iter()
+                    .map(|ev| {
+                        let source_label = config_source_label(ev.source).to_string();
+                        let source_detail = if !ev.source_file.is_empty() {
+                            ev.source_file
+                        } else {
+                            ev.source_files.join(", ")
+                        };
+                        EffectiveConfigSummary {
+                            key: ev.key,
+                            value: ev.value,
+                            source_label,
+                            source_detail,
+                        }
+                    })
+                    .collect(),
+                module_errors,
+            };
+        } else {
+            self.unclaimed_modules.clear();
+            self.config = ConfigSummary {
+                module_errors,
+                ..Default::default()
+            };
+        }
+        for n in status.notices {
+            if !n.message.is_empty() && !self.notices.contains(&n.message) {
+                self.push_notice(n.message);
+            }
+        }
+    }
+
+    pub fn apply_peers(&mut self, resp: ListPeersResponse) {
+        self.discovered_peers = resp
+            .discovered
+            .into_iter()
+            .map(|d| DiscoveredPeerSummary {
+                name: d.name,
+                fingerprint: d.fingerprint,
+                addr: d.addr,
+                trusted: d.trusted,
+            })
+            .collect();
+    }
+
+    pub fn apply_event(&mut self, event: &IpcEvent) -> Option<GuiNotification> {
+        let kind = event.kind.as_ref()?;
+        match kind {
+            ipc_event::Kind::FocusChanged(ev) => {
+                self.focus = focus_from_proto(ev.focus.clone());
+                None
+            }
+            ipc_event::Kind::FocusReturned(ev) => {
+                self.focus = FocusTarget::Local;
+                let reason = FocusReturnReason::try_from(ev.reason)
+                    .unwrap_or(FocusReturnReason::Unspecified);
+                if matches!(
+                    reason,
+                    FocusReturnReason::EdgeCrossing
+                        | FocusReturnReason::Hotkey
+                        | FocusReturnReason::CliOrIpc
+                ) {
+                    return None;
+                }
+                let body = if ev.detail.is_empty() {
+                    format!(
+                        "Returned from {} ({})",
+                        ev.from_peer_name,
+                        focus_return_label(reason)
+                    )
+                } else {
+                    format!("Returned from {}: {}", ev.from_peer_name, ev.detail)
+                };
+                self.push_notice(body.clone());
+                Some(GuiNotification {
+                    title: "omniput: Returned Home".to_string(),
+                    body,
+                    urgent: matches!(
+                        reason,
+                        FocusReturnReason::EmergencyMouse
+                            | FocusReturnReason::EmergencyKeyboard
+                            | FocusReturnReason::TargetHigherIntegrity
+                            | FocusReturnReason::TargetEmitFailed
+                    ),
+                })
+            }
+            ipc_event::Kind::PeerChanged(ev) => {
+                if let Some(peer) = self
+                    .peers
+                    .iter_mut()
+                    .find(|p| p.fingerprint == ev.peer_fingerprint)
+                {
+                    peer.name = ev.peer_name.clone();
+                    peer.connected = ev.connected;
+                }
+                None
+            }
+            ipc_event::Kind::LayoutChanged(ev) => {
+                self.adjacencies = edges_from_proto(ev.adjacencies.clone());
+                None
+            }
+            ipc_event::Kind::PairingRequested(ev) => {
+                let replaces = ev
+                    .replaces
+                    .iter()
+                    .map(|r| format!("{} ({})", r.name, &r.fingerprint[..r.fingerprint.len().min(8)]))
+                    .collect();
+                self.pending_pairing = Some(PendingPairing {
+                    pairing_id: ev.pairing_id,
+                    peer_name: ev.peer_name.clone(),
+                    peer_fingerprint: ev.peer_fingerprint.clone(),
+                    addr: ev.addr.clone(),
+                    code: ev.code.clone(),
+                    replaces,
+                });
+                let body = format!(
+                    "{} ({}) wants to pair. Code: {}",
+                    ev.peer_name, ev.addr, ev.code
+                );
+                self.push_notice(body.clone());
+                Some(GuiNotification {
+                    title: "omniput: Pairing Request".to_string(),
+                    body,
+                    urgent: true,
+                })
+            }
+            ipc_event::Kind::PairingSucceeded(ev) => {
+                self.pairing_window_open = false;
+                self.pairing_window_remaining_secs = 0;
+                if self
+                    .pending_pairing
+                    .as_ref()
+                    .is_some_and(|p| p.pairing_id == ev.pairing_id)
+                {
+                    self.pending_pairing = None;
+                }
+                let body = format!("Paired with {} ({})", ev.peer_name, ev.addr);
+                self.push_notice(body.clone());
+                Some(GuiNotification {
+                    title: "omniput: Pairing Succeeded".to_string(),
+                    body,
+                    urgent: false,
+                })
+            }
+            ipc_event::Kind::PairingFailed(ev) => {
+                if ev.has_pairing_id
+                    && self
+                        .pending_pairing
+                        .as_ref()
+                        .is_some_and(|p| p.pairing_id == ev.pairing_id)
+                {
+                    self.pending_pairing = None;
+                }
+                let body = format!("Pairing failed ({}): {}", ev.addr, ev.reason);
+                self.push_notice(body.clone());
+                Some(GuiNotification {
+                    title: "omniput: Pairing Failed".to_string(),
+                    body,
+                    urgent: false,
+                })
+            }
+            ipc_event::Kind::GroupMemberJoined(ev) => {
+                let body = if ev.message.is_empty() {
+                    format!(
+                        "{} joined the group (via {})",
+                        ev.peer_name, ev.introduced_by_name
+                    )
+                } else {
+                    ev.message.clone()
+                };
+                self.push_notice(body.clone());
+                Some(GuiNotification {
+                    title: "omniput: Peer Joined Group".to_string(),
+                    body,
+                    urgent: false,
+                })
+            }
+            ipc_event::Kind::GroupMemberRemoved(ev) => {
+                let body = if ev.message.is_empty() {
+                    format!("{} was removed from the group", ev.peer_name)
+                } else {
+                    ev.message.clone()
+                };
+                self.push_notice(body.clone());
+                Some(GuiNotification {
+                    title: "omniput: Peer Removed".to_string(),
+                    body,
+                    urgent: ev.is_self,
+                })
+            }
+            ipc_event::Kind::ConfigReloadFailed(ev) => {
+                let body = format!("{}: {}", ev.file_path, ev.message);
+                self.push_notice(body.clone());
+                Some(GuiNotification {
+                    title: "omniput: Config Reload Failed".to_string(),
+                    body,
+                    urgent: true,
+                })
+            }
+            ipc_event::Kind::ModuleNotice(ev) => {
+                let sev = ModuleNoticeSeverity::try_from(ev.severity)
+                    .unwrap_or(ModuleNoticeSeverity::Info);
+                let body = if ev.peer_name.is_empty() {
+                    format!("[{}] {}", ev.module_name, ev.reason)
+                } else {
+                    format!("[{} / {}] {}", ev.module_name, ev.peer_name, ev.reason)
+                };
+                self.push_notice(body.clone());
+                Some(GuiNotification {
+                    title: format!("omniput: {}", ev.module_name),
+                    body,
+                    urgent: matches!(sev, ModuleNoticeSeverity::Error),
+                })
+            }
+            ipc_event::Kind::DaemonStopping(_) => {
+                self.mark_disconnected();
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub fn layout_node_inputs(&self) -> Vec<NodeInput> {
+        if !self.connected {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(1 + self.peers.len());
+        out.push(NodeInput {
+            name: self.local_name.clone(),
+            fingerprint: self.local_fingerprint.clone(),
+            is_local: true,
+            connected: true,
+            outputs: self.local_outputs.clone(),
+        });
+        for p in &self.peers {
+            if p.trusted {
+                out.push(NodeInput {
+                    name: p.name.clone(),
+                    fingerprint: p.fingerprint.clone(),
+                    is_local: false,
+                    connected: p.connected,
+                    outputs: p.outputs.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn summary_text(&self) -> String {
+        if !self.connected {
+            return "Daemon: Disconnected (reconnecting...)".to_string();
+        }
+        let focus = match &self.focus {
+            FocusTarget::Local => format!("Local ({})", self.local_name),
+            FocusTarget::Remote { peer_name, .. } => format!("Remote -> {peer_name}"),
+        };
+        let online_count = self.peers.iter().filter(|p| p.connected).count();
+        format!(
+            "Focus: {focus} | Peers online: {online_count}/{}",
+            self.peers.len()
+        )
+    }
+
+    pub fn tray_tooltip(&self) -> String {
+        if !self.connected {
+            return "omniput (disconnected)".to_string();
+        }
+        match &self.focus {
+            FocusTarget::Local => format!("omniput — Local ({})", self.local_name),
+            FocusTarget::Remote { peer_name, .. } => format!("omniput — Controlling {peer_name}"),
+        }
+    }
+}
+
+fn focus_from_proto(focus: Option<FocusState>) -> FocusTarget {
+    let Some(focus) = focus else {
+        return FocusTarget::Local;
+    };
+    match FocusKind::try_from(focus.kind) {
+        Ok(FocusKind::Remote) => FocusTarget::Remote {
+            peer_name: focus.peer_name,
+            peer_fingerprint: focus.peer_fingerprint,
+        },
+        _ => FocusTarget::Local,
+    }
+}
+
+fn outputs_from_proto(outputs: Vec<ScreenOutputInfo>) -> Vec<OutputRect> {
+    outputs
+        .into_iter()
+        .map(|o| OutputRect {
+            name: o.name,
+            x: o.x,
+            y: o.y,
+            width: o.width,
+            height: o.height,
+            primary: o.primary,
+        })
+        .collect()
+}
+
+fn edges_from_proto(adjacencies: Vec<LayoutAdjacency>) -> Vec<LayoutEdge> {
+    adjacencies
+        .into_iter()
+        .map(|a| LayoutEdge {
+            first: a.first,
+            axis: LayoutAxis::try_from(a.axis).unwrap_or(LayoutAxis::Unspecified),
+            second: a.second,
+        })
+        .collect()
+}
+
+fn config_source_label(source: i32) -> &'static str {
+    match ConfigValueSource::try_from(source) {
+        Ok(ConfigValueSource::Default) => "default",
+        Ok(ConfigValueSource::Base) => "base",
+        Ok(ConfigValueSource::Config) => "config",
+        Ok(ConfigValueSource::Runtime) => "runtime",
+        _ => "unknown",
+    }
+}
+
+#[allow(dead_code)]
+fn _keep_focus_change_reason_used(_: FocusChangeReason) {}
+
+fn focus_return_label(reason: FocusReturnReason) -> &'static str {
+    match reason {
+        FocusReturnReason::EmergencyMouse => "mouse emergency",
+        FocusReturnReason::EmergencyKeyboard => "keyboard emergency",
+        FocusReturnReason::PeerTimeout => "peer timeout",
+        FocusReturnReason::TargetHigherIntegrity => "elevated window on target",
+        FocusReturnReason::TargetEmitFailed => "target emit failed",
+        FocusReturnReason::TargetLocalTakeover => "local input on target",
+        FocusReturnReason::TargetShutdown => "target shutdown",
+        FocusReturnReason::TargetDisconnected => "target disconnected",
+        FocusReturnReason::CaptureFailed => "capture failed",
+        FocusReturnReason::MaxGrab => "max grab timeout",
+        FocusReturnReason::DaemonShutdown => "daemon shutdown",
+        FocusReturnReason::TargetLocked => "target screen locked",
+        _ => "returned",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omniput_proto::ipc_wire::ipc::{
+        ConfigReloadFailedEvent, FocusReturnedEvent, FocusState, GroupMemberJoinedEvent,
+        ModuleNoticeEvent, PairingRequestedEvent, PairingSucceededEvent, PeerStatus,
+    };
+
+    #[test]
+    fn apply_status_populates_local_focus_and_peers() {
+        let mut state = GuiState::default();
+        state.apply_status(StatusResponse {
+            local_name: "hypr".into(),
+            local_fingerprint: "aaaa".into(),
+            focus: Some(FocusState {
+                kind: FocusKind::Remote as i32,
+                peer_name: "win".into(),
+                peer_fingerprint: "bbbb".into(),
+            }),
+            peers: vec![PeerStatus {
+                name: "win".into(),
+                fingerprint: "bbbb".into(),
+                trusted: true,
+                connected: true,
+                has_rtt: true,
+                rtt_ms: 4,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        assert!(state.connected);
+        assert_eq!(
+            state.focus,
+            FocusTarget::Remote {
+                peer_name: "win".into(),
+                peer_fingerprint: "bbbb".into()
+            }
+        );
+        assert_eq!(state.peers.len(), 1);
+        assert_eq!(state.peers[0].rtt_ms, Some(4));
+        assert!(state.summary_text().contains("Remote -> win"));
+    }
+
+    #[test]
+    fn focus_returned_normal_edge_does_not_notify_but_emergency_does() {
+        let mut state = GuiState::default();
+        state.connected = true;
+        state.focus = FocusTarget::Remote {
+            peer_name: "win".into(),
+            peer_fingerprint: "bbbb".into(),
+        };
+
+        let normal = IpcEvent {
+            kind: Some(ipc_event::Kind::FocusReturned(FocusReturnedEvent {
+                from_peer_name: "win".into(),
+                from_peer_fingerprint: "bbbb".into(),
+                reason: FocusReturnReason::EdgeCrossing as i32,
+                detail: String::new(),
+                centered_cursor: false,
+            })),
+        };
+        assert!(state.apply_event(&normal).is_none());
+        assert_eq!(state.focus, FocusTarget::Local);
+
+        let emergency = IpcEvent {
+            kind: Some(ipc_event::Kind::FocusReturned(FocusReturnedEvent {
+                from_peer_name: "win".into(),
+                from_peer_fingerprint: "bbbb".into(),
+                reason: FocusReturnReason::TargetHigherIntegrity as i32,
+                detail: "elevated foreground window".into(),
+                centered_cursor: true,
+            })),
+        };
+        let note = state.apply_event(&emergency).expect("should notify");
+        assert!(note.urgent);
+        assert!(note.body.contains("elevated foreground window"));
+    }
+
+    #[test]
+    fn group_join_config_error_and_module_notice_produce_notifications() {
+        let mut state = GuiState::default();
+
+        let join = IpcEvent {
+            kind: Some(ipc_event::Kind::GroupMemberJoined(GroupMemberJoinedEvent {
+                peer_name: "laptop".into(),
+                introduced_by_name: "win".into(),
+                ..Default::default()
+            })),
+        };
+        let note = state.apply_event(&join).unwrap();
+        assert!(!note.urgent);
+        assert!(note.body.contains("laptop"));
+
+        let cfg = IpcEvent {
+            kind: Some(ipc_event::Kind::ConfigReloadFailed(
+                ConfigReloadFailedEvent {
+                    file_path: "config.ctmt".into(),
+                    message: "unexpected token".into(),
+                    ..Default::default()
+                },
+            )),
+        };
+        let note = state.apply_event(&cfg).unwrap();
+        assert!(note.urgent);
+        assert!(note.body.contains("config.ctmt"));
+
+        let mod_note = IpcEvent {
+            kind: Some(ipc_event::Kind::ModuleNotice(ModuleNoticeEvent {
+                module_name: "clipboard".into(),
+                severity: ModuleNoticeSeverity::Error as i32,
+                peer_name: "win".into(),
+                reason: "blob fetch timed out".into(),
+                ..Default::default()
+            })),
+        };
+        let note = state.apply_event(&mod_note).unwrap();
+        assert!(note.urgent);
+        assert!(note.body.contains("blob fetch timed out"));
+    }
+
+    #[test]
+    fn pairing_requested_and_succeeded_updates_pending_pairing() {
+        let mut state = GuiState::default();
+        let req = IpcEvent {
+            kind: Some(ipc_event::Kind::PairingRequested(PairingRequestedEvent {
+                pairing_id: 42,
+                peer_name: "win".into(),
+                peer_fingerprint: "1234567890abcdef".into(),
+                addr: "192.168.1.20:24950".into(),
+                code: "123456".into(),
+                replaces: vec![],
+            })),
+        };
+        let note = state.apply_event(&req).unwrap();
+        assert!(note.urgent);
+        assert_eq!(state.pending_pairing.as_ref().unwrap().code, "123456");
+
+        let ok = IpcEvent {
+            kind: Some(ipc_event::Kind::PairingSucceeded(PairingSucceededEvent {
+                pairing_id: 42,
+                peer_name: "win".into(),
+                peer_fingerprint: "1234567890abcdef".into(),
+                addr: "192.168.1.20:24950".into(),
+            })),
+        };
+        state.apply_event(&ok);
+        assert!(state.pending_pairing.is_none());
+    }
+
+    #[test]
+    fn apply_status_populates_config_layers_effective_values_and_module_errors() {
+        use omniput_proto::ipc_wire::ipc::{
+            ConfigErrorInfo, ConfigLayerInfo, ConfigStatusInfo, EffectiveConfigEntry,
+            ModuleConfigError, ModuleStatusInfo,
+        };
+
+        let mut state = GuiState::default();
+        state.apply_status(StatusResponse {
+            local_name: "hypr".into(),
+            config: Some(ConfigStatusInfo {
+                file_path: "/home/user/.config/omniput/config.ctmt".into(),
+                file_exists: true,
+                state: ConfigLoadState::Error as i32,
+                error: Some(ConfigErrorInfo {
+                    file_path: "/home/user/.config/omniput/config.ctmt".into(),
+                    line: 12,
+                    column: 4,
+                    has_location: true,
+                    message: "expected `:`".into(),
+                }),
+                restart_required: vec!["device_name".into()],
+                base_layers: vec![ConfigLayerInfo {
+                    file_path: "/nix/store/...-base.ctmt".into(),
+                    file_exists: true,
+                }],
+                effective_values: vec![EffectiveConfigEntry {
+                    key: "pointer.speed.win".into(),
+                    value: "1.4".into(),
+                    source: ConfigValueSource::Config as i32,
+                    source_file: "/home/user/.config/omniput/config.ctmt".into(),
+                    source_files: vec![],
+                }],
+                unclaimed_modules: vec!["audio".into()],
+            }),
+            local_modules: vec![ModuleStatusInfo {
+                name: "clipboard".into(),
+                protocol_version: 1,
+                config_errors: vec![ModuleConfigError {
+                    file_path: "config.ctmt".into(),
+                    key_path: "clipboard.max_bytes".into(),
+                    message: "must be > 0".into(),
+                }],
+            }],
+            ..Default::default()
+        });
+
+        assert!(state.config.is_error);
+        assert!(state.config.error_text.contains(":12:4: expected `:`"));
+        assert_eq!(state.config.restart_required, vec!["device_name"]);
+        assert_eq!(state.config.base_layers.len(), 1);
+        assert_eq!(state.config.effective_values[0].source_label, "config");
+        assert_eq!(state.config.module_errors.len(), 1);
+        assert_eq!(state.config.module_errors[0].module_name, "clipboard");
+    }
+}

@@ -107,12 +107,16 @@ enum Command {
     /// Update installed omniput binaries (Windows) or show upgrade steps (Linux).
     Update {
         /// Directory containing `omniput.exe`, `omniput-daemon.exe`, and
-        /// `omniput-clipboard.exe`, or explicit binary paths (Windows).
+        /// `omniput-clipboard.exe` (plus `omniput-gui.exe` with `--gui`), or
+        /// explicit binary paths (Windows).
         #[arg(value_name = "DIR|FILE")]
         files: Vec<PathBuf>,
         /// Update only `omniput.exe` and `omniput-daemon.exe` (for `--no-clipboard` installs).
         #[arg(long)]
         no_clipboard: bool,
+        /// Also include `omniput-gui.exe` in the update (for `--gui` installs).
+        #[arg(long)]
+        gui: bool,
     },
     /// Show online peers, layout, and where input focus currently is.
     Status,
@@ -357,10 +361,14 @@ fn build_elevated_child_args(
         Command::Update {
             files,
             no_clipboard,
+            gui,
         } => {
             args.push("update".to_string());
             if *no_clipboard {
                 args.push("--no-clipboard".to_string());
+            }
+            if *gui {
+                args.push("--gui".to_string());
             }
             for f in files {
                 args.push(
@@ -1403,8 +1411,9 @@ fn maybe_run_elevated_windows(
         Command::Update {
             files,
             no_clipboard,
+            gui,
         } => {
-            if let Err(msg) = update::resolve_update_bundle(files, *no_clipboard) {
+            if let Err(msg) = update::resolve_update_bundle(files, *no_clipboard, *gui) {
                 let _ = writeln!(err_out, "error: {msg}");
                 return Some(ExitCode::FAILURE);
             }
@@ -1534,7 +1543,8 @@ fn dispatch_cli(cli: Cli, out: &mut dyn Write, err_out: &mut dyn Write) -> ExitC
                 Command::Update {
                     files,
                     no_clipboard,
-                } => update::run_update_command(files, no_clipboard, &ep, out),
+                    gui,
+                } => update::run_update_command(files, no_clipboard, gui, &ep, out),
                 Command::Status => run_status(&ep, out),
                 Command::Peers => run_peers(&ep, out),
                 Command::Pair(pair) => {
@@ -1700,6 +1710,7 @@ mod tests {
             Command::Update {
                 ref files,
                 no_clipboard: false,
+                gui: false,
             } if files.len() == 3
         ));
         assert!(matches!(
@@ -1709,6 +1720,7 @@ mod tests {
             Command::Update {
                 ref files,
                 no_clipboard: false,
+                gui: false,
             } if files.len() == 1
         ));
         assert!(matches!(
@@ -1724,7 +1736,18 @@ mod tests {
             Command::Update {
                 ref files,
                 no_clipboard: true,
+                gui: false,
             } if files.len() == 2
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["omniput", "update", "--gui", "C:\\dist"])
+                .unwrap()
+                .command,
+            Command::Update {
+                ref files,
+                no_clipboard: false,
+                gui: true,
+            } if files.len() == 1
         ));
         assert!(matches!(
             Cli::try_parse_from(["omniput", "status"]).unwrap().command,

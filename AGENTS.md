@@ -70,6 +70,15 @@ All commands, builds, and tests must run within the Nix development environment 
 
 Before starting implementation on any non-trivial task, create a new file under `.agents/tasks/` (one file per task, e.g. `.agents/tasks/<short-task-slug>.md`) that breaks the work into discrete steps. Update that file immediately after completing each step, marking it done. Keep it accurate and current so that if work is interrupted partway through, it can always be resumed from that file alone, without needing prior conversation context. Multiple task files may coexist under `.agents/tasks/` when several non-trivial tasks are in flight; do not let one task's file block or get overwritten by another's. Once all steps for a task are done and the task is complete, fold anything worth keeping into where it belongs, then delete that task's file.
 
+## Workspace isolation
+
+For non-trivial tasks, isolate work in a dedicated Jujutsu workspace under `.agents/workspaces/`:
+
+- Create the workspace before starting edits: `mkdir -p .agents/workspaces && jj workspace add .agents/workspaces/<short-task-slug>` (or `-r @` when building on the current working copy).
+- Perform edits, builds, and verification within that workspace directory.
+- Minor tasks (such as one-off typos or trivial single-file tweaks) may be performed directly in the default workspace.
+- When the task is completed and verified, clean up the workspace: `jj workspace forget <short-task-slug>` and remove the directory `rm -rf .agents/workspaces/<short-task-slug>`.
+
 ## Claude Code session limits
 
 If a warning appears indicating the usage limit is close to being reached, stop at the next safe checkpoint (finish the current atomic step rather than starting a new one) and record the current state and clear next steps in that task's file under `.agents/tasks/` before ending the session.

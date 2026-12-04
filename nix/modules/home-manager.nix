@@ -78,10 +78,10 @@ let
       "rule_files"
     ];
 
-  isValidModuleName = name: builtins.match "[a-z0-9-]{1,32}" name != null && !(isReservedCoreKey name);
+  isValidModuleName =
+    name: builtins.match "[a-z0-9-]{1,32}" name != null && !(isReservedCoreKey name);
 
-  renderKey =
-    k: if builtins.match "[A-Za-z_][A-Za-z0-9_-]*" k != null then k else builtins.toJSON k;
+  renderKey = k: if builtins.match "[A-Za-z_][A-Za-z0-9_-]*" k != null then k else builtins.toJSON k;
 
   renderCtmt =
     indent: v:
@@ -89,7 +89,9 @@ let
       let
         filtered = lib.filterAttrs (_: val: val != null) v;
         nextIndent = "${indent}  ";
-        entries = mapAttrsToList (k: val: "${nextIndent}${renderKey k}: ${renderCtmt nextIndent val}") filtered;
+        entries = mapAttrsToList (
+          k: val: "${nextIndent}${renderKey k}: ${renderCtmt nextIndent val}"
+        ) filtered;
       in
       if entries == [ ] then "()" else "(\n${concatStringsSep "\n" entries}\n${indent})"
     else if builtins.isList v then
@@ -171,6 +173,21 @@ in
         default = self.packages.${pkgs.stdenv.hostPlatform.system}.omniput-clipboard;
         defaultText = literalExpression "omniput.packages.\${system}.omniput-clipboard";
         description = "The package providing `omniput-clipboard`, run by the clipboard user service.";
+      };
+    };
+
+    gui = {
+      enable = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Whether to run `omniput-gui` (minimized to tray) in the graphical session.";
+      };
+
+      package = mkOption {
+        type = types.package;
+        default = self.packages.${pkgs.stdenv.hostPlatform.system}.omniput-gui;
+        defaultText = literalExpression "omniput.packages.\${system}.omniput-gui";
+        description = "The package providing `omniput-gui`, run by the GUI user service.";
       };
     };
 
@@ -306,6 +323,26 @@ in
         RestartSec = 2;
       };
       Install.WantedBy = [ "omniput.service" ];
+    };
+
+    systemd.user.services.omniput-gui = mkIf cfg.gui.enable {
+      Unit = {
+        Description = "omniput tray and status GUI";
+        PartOf = [ "graphical-session.target" ];
+        After = [
+          "graphical-session.target"
+          "omniput.service"
+        ];
+        StartLimitIntervalSec = 120;
+        StartLimitBurst = 25;
+      };
+      Service = {
+        Type = "simple";
+        ExecStart = "${lib.getExe cfg.gui.package} --minimized";
+        Restart = "on-failure";
+        RestartSec = 2;
+      };
+      Install.WantedBy = [ "graphical-session.target" ];
     };
   };
 }

@@ -1,0 +1,374 @@
+//! Windows system tray (`Shell_NotifyIconW`) and balloon notification helper.
+//!
+//! All Win32 FFI is isolated in this module. Also hosts the hidden window
+//! (`OmniputGuiTrayWindow`) that `single_instance` uses to ask an existing
+//! instance to show its main window.
+
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Shell::{
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_GRAYED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN,
+    TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
+    WNDCLASSW,
+};
+
+use crate::ipc::CommandSender;
+use crate::state::{FocusTarget, GuiCommand, GuiState};
+
+pub const WINDOW_CLASS_NAME: &str = "OmniputGuiTrayWindow";
+pub const WM_APP_SHOW_WINDOW: u32 = WM_APP + 1;
+const WM_APP_TRAY: u32 = WM_APP + 2;
+const WM_APP_SHUTDOWN: u32 = WM_APP + 3;
+const TRAY_ICON_ID: u32 = 1;
+
+const CMD_RETURN_HOME: u32 = 1001;
+const CMD_ACCEPT_PAIRING: u32 = 1002;
+const CMD_SHOW_WINDOW: u32 = 1003;
+const CMD_QUIT: u32 = 1004;
+const CMD_PEER_BASE: u32 = 2000;
+
+struct TrayShared {
+    state: Mutex<GuiState>,
+    cmd_tx: CommandSender,
+    on_action: Arc<dyn Fn() + Send + Sync>,
+}
+
+static TRAY_SHARED: OnceLock<Arc<TrayShared>> = OnceLock::new();
+
+#[derive(Clone)]
+pub struct WindowsTrayHandle {
+    hwnd: Arc<AtomicIsize>,
+    shared: Arc<TrayShared>,
+}
+
+pub fn spawn(cmd_tx: CommandSender, on_action: Box<dyn Fn() + Send + Sync>) -> WindowsTrayHandle {
+    let shared = Arc::new(TrayShared {
+        state: Mutex::new(GuiState::default()),
+        cmd_tx,
+        on_action: Arc::from(on_action),
+    });
+    let _ = TRAY_SHARED.set(Arc::clone(&shared));
+
+    let hwnd_cell = Arc::new(AtomicIsize::new(0));
+    let hwnd_thread = Arc::clone(&hwnd_cell);
+
+    let _ = thread::Builder::new()
+        .name("omniput-gui-win-tray".into())
+        .spawn(move || run_tray_thread(hwnd_thread));
+
+    WindowsTrayHandle {
+        hwnd: hwnd_cell,
+        shared,
+    }
+}
+
+impl WindowsTrayHandle {
+    pub fn update(&self, new_state: &GuiState) {
+        if let Ok(mut guard) = self.shared.state.lock() {
+            *guard = new_state.clone();
+        }
+        let hwnd = self.hwnd.load(Ordering::Acquire) as HWND;
+        if !hwnd.is_null() {
+            let tip = new_state.tray_tooltip();
+            unsafe {
+                update_tooltip(hwnd, &tip);
+            }
+        }
+    }
+
+    pub fn show_balloon(&self, title: &str, body: &str, urgent: bool) {
+        let hwnd = self.hwnd.load(Ordering::Acquire) as HWND;
+        if !hwnd.is_null() {
+            unsafe {
+                send_balloon(hwnd, title, body, urgent);
+            }
+        }
+    }
+
+    pub fn shutdown(&self) {
+        let hwnd = self.hwnd.load(Ordering::Acquire) as HWND;
+        if !hwnd.is_null() {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_APP_SHUTDOWN, 0, 0);
+            }
+        }
+    }
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn copy_wide_into(dst: &mut [u16], s: &str) {
+    dst.fill(0);
+    let max_chars = dst.len().saturating_sub(1);
+    for (slot, ch) in dst.iter_mut().take(max_chars).zip(s.encode_utf16()) {
+        *slot = ch;
+    }
+}
+
+fn run_tray_thread(hwnd_cell: Arc<AtomicIsize>) {
+    unsafe {
+        let hinstance = GetModuleHandleW(std::ptr::null());
+        let class_name = to_wide_null(WINDOW_CLASS_NAME);
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(tray_wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: class_name.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        RegisterClassW(&wc);
+
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            class_name.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinstance,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+
+        hwnd_cell.store(hwnd as isize, Ordering::Release);
+        add_tray_icon(hwnd);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        remove_tray_icon(hwnd);
+        hwnd_cell.store(0, Ordering::Release);
+    }
+}
+
+unsafe fn add_tray_icon(hwnd: HWND) {
+    unsafe {
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_ICON_ID;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_APP_TRAY;
+        nid.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+        copy_wide_into(&mut nid.szTip, "omniput");
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+}
+
+unsafe fn update_tooltip(hwnd: HWND, tip: &str) {
+    unsafe {
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_ICON_ID;
+        nid.uFlags = NIF_TIP;
+        copy_wide_into(&mut nid.szTip, tip);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+unsafe fn send_balloon(hwnd: HWND, title: &str, body: &str, urgent: bool) {
+    unsafe {
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_ICON_ID;
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = if urgent { NIIF_WARNING } else { NIIF_INFO };
+        copy_wide_into(&mut nid.szInfoTitle, title);
+        copy_wide_into(&mut nid.szInfo, body);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+unsafe fn remove_tray_icon(hwnd: HWND) {
+    unsafe {
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_ICON_ID;
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_APP_SHOW_WINDOW => {
+            if let Some(shared) = TRAY_SHARED.get() {
+                let _ = shared.cmd_tx.send(GuiCommand::ShowWindow);
+                (shared.on_action)();
+            }
+            0
+        }
+        WM_APP_SHUTDOWN => {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_APP_TRAY => {
+            let event = lparam as u32;
+            if event == WM_LBUTTONDBLCLK {
+                if let Some(shared) = TRAY_SHARED.get() {
+                    let _ = shared.cmd_tx.send(GuiCommand::ShowWindow);
+                    (shared.on_action)();
+                }
+            } else if event == WM_RBUTTONUP {
+                unsafe {
+                    show_context_menu(hwnd);
+                }
+            }
+            0
+        }
+        WM_DESTROY => {
+            unsafe {
+                PostQuitMessage(0);
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+unsafe fn show_context_menu(hwnd: HWND) {
+    let Some(shared) = TRAY_SHARED.get() else {
+        return;
+    };
+    let snapshot = shared
+        .state
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+
+        let summary_w = to_wide_null(&snapshot.summary_text());
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, summary_w.as_ptr());
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+
+        let is_remote = matches!(snapshot.focus, FocusTarget::Remote { .. });
+        let home_flags = if snapshot.connected && is_remote {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
+        let home_w = to_wide_null("Return Home");
+        let _ = AppendMenuW(menu, home_flags, CMD_RETURN_HOME as usize, home_w.as_ptr());
+
+        let online_peers: Vec<_> = snapshot
+            .peers
+            .iter()
+            .filter(|p| p.trusted && p.connected)
+            .collect();
+        let peers_menu = CreatePopupMenu();
+        if !peers_menu.is_null() {
+            if online_peers.is_empty() {
+                let empty_w = to_wide_null("(No online peers)");
+                let _ = AppendMenuW(peers_menu, MF_STRING | MF_GRAYED, 0, empty_w.as_ptr());
+            } else {
+                for (idx, peer) in online_peers.iter().enumerate() {
+                    let label = match peer.rtt_ms {
+                        Some(rtt) => format!("{} ({} ms)", peer.name, rtt),
+                        None => peer.name.clone(),
+                    };
+                    let label_w = to_wide_null(&label);
+                    let _ = AppendMenuW(
+                        peers_menu,
+                        MF_STRING,
+                        (CMD_PEER_BASE + idx as u32) as usize,
+                        label_w.as_ptr(),
+                    );
+                }
+            }
+            let go_w = to_wide_null("Go to");
+            let go_flags = if snapshot.connected {
+                MF_POPUP
+            } else {
+                MF_POPUP | MF_GRAYED
+            };
+            let _ = AppendMenuW(menu, go_flags, peers_menu as usize, go_w.as_ptr());
+        }
+
+        let accept_label = if snapshot.pairing_window_open {
+            format!("Accepting Pairing ({}s)", snapshot.pairing_window_remaining_secs)
+        } else {
+            "Accept Pairing (2m)".to_string()
+        };
+        let accept_flags = if snapshot.connected && !snapshot.pairing_window_open {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
+        let accept_w = to_wide_null(&accept_label);
+        let _ = AppendMenuW(menu, accept_flags, CMD_ACCEPT_PAIRING as usize, accept_w.as_ptr());
+
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        let show_w = to_wide_null("Show Window");
+        let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW_WINDOW as usize, show_w.as_ptr());
+        let quit_w = to_wide_null("Quit");
+        let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, quit_w.as_ptr());
+
+        let mut pt: POINT = std::mem::zeroed();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let chosen = TrackPopupMenu(
+            menu,
+            TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        ) as u32;
+        let _ = DestroyMenu(menu);
+
+        let cmd = match chosen {
+            CMD_RETURN_HOME => Some(GuiCommand::ReturnHome),
+            CMD_ACCEPT_PAIRING => Some(GuiCommand::AcceptPairing),
+            CMD_SHOW_WINDOW => Some(GuiCommand::ShowWindow),
+            CMD_QUIT => Some(GuiCommand::Quit),
+            id if id >= CMD_PEER_BASE => {
+                let idx = (id - CMD_PEER_BASE) as usize;
+                online_peers
+                    .get(idx)
+                    .map(|p| GuiCommand::GoPeer(p.fingerprint.clone()))
+            }
+            _ => None,
+        };
+
+        if let Some(cmd) = cmd {
+            let _ = shared.cmd_tx.send(cmd);
+            (shared.on_action)();
+        }
+    }
+}

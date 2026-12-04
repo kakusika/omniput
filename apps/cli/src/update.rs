@@ -24,7 +24,7 @@ use omniput_ipc::IpcEndpoint;
 
 use crate::service::{
     CommandRunner, IpcProbe, IpcStatusReport, ProcessWaiter, WINDOWS_CLIPBOARD_TASK_NAME,
-    WINDOWS_TASK_NAME,
+    WINDOWS_GUI_TASK_NAME, WINDOWS_TASK_NAME,
 };
 #[cfg(not(target_os = "linux"))]
 use crate::service::{
@@ -71,6 +71,7 @@ pub(crate) enum BinaryKind {
     Cli,
     Daemon,
     Clipboard,
+    Gui,
 }
 
 impl BinaryKind {
@@ -79,13 +80,14 @@ impl BinaryKind {
             Self::Cli => b'C',
             Self::Daemon => b'D',
             Self::Clipboard => b'L',
+            Self::Gui => b'G',
         }
     }
 
     const fn expected_pe_subsystem(self) -> u16 {
         match self {
             Self::Cli => IMAGE_SUBSYSTEM_WINDOWS_CUI,
-            Self::Daemon | Self::Clipboard => IMAGE_SUBSYSTEM_WINDOWS_GUI,
+            Self::Daemon | Self::Clipboard | Self::Gui => IMAGE_SUBSYSTEM_WINDOWS_GUI,
         }
     }
 
@@ -94,6 +96,7 @@ impl BinaryKind {
             Self::Cli => "omniput.exe (CLI)",
             Self::Daemon => "omniput-daemon.exe (daemon)",
             Self::Clipboard => "omniput-clipboard.exe (clipboard)",
+            Self::Gui => "omniput-gui.exe (GUI)",
         }
     }
 }
@@ -110,6 +113,7 @@ pub(crate) struct UpdateBundle {
     pub(crate) cli: VerifiedBinary,
     pub(crate) daemon: VerifiedBinary,
     pub(crate) clipboard: Option<VerifiedBinary>,
+    pub(crate) gui: Option<VerifiedBinary>,
 }
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
@@ -194,6 +198,7 @@ fn find_embedded_markers(bytes: &[u8]) -> Vec<(BinaryKind, String)> {
                     b'C' => Some(BinaryKind::Cli),
                     b'D' => Some(BinaryKind::Daemon),
                     b'L' => Some(BinaryKind::Clipboard),
+                    b'G' => Some(BinaryKind::Gui),
                     _ => None,
                 };
                 let ver_len = chunk[17] as usize;
@@ -293,6 +298,7 @@ fn expect_binary_in_dir(
 pub(crate) fn resolve_update_bundle(
     paths: &[PathBuf],
     no_clipboard: bool,
+    include_gui: bool,
 ) -> Result<UpdateBundle, String> {
     if paths.len() == 1 {
         let single = &paths[0];
@@ -308,40 +314,44 @@ pub(crate) fn resolve_update_bundle(
                     BinaryKind::Clipboard,
                 )?)
             };
+            let gui = if include_gui {
+                Some(expect_binary_in_dir(
+                    single,
+                    "omniput-gui.exe",
+                    BinaryKind::Gui,
+                )?)
+            } else {
+                None
+            };
             return Ok(UpdateBundle {
                 cli,
                 daemon,
                 clipboard,
+                gui,
             });
         }
         if !single.exists() {
             return Err(format!("update path `{}` does not exist", single.display()));
         }
         return Err(
-            "pass a directory containing omniput.exe, omniput-daemon.exe, and omniput-clipboard.exe, \
-             or pass all 3 binary paths explicitly (use --no-clipboard for 2-binary installs)"
+            "pass a directory containing omniput.exe, omniput-daemon.exe, and omniput-clipboard.exe \
+             (plus omniput-gui.exe with --gui), or pass the binary paths explicitly"
                 .to_string(),
         );
     }
 
-    let expected_count = if no_clipboard { 2 } else { 3 };
+    let expected_count = 2 + usize::from(!no_clipboard) + usize::from(include_gui);
     if paths.len() != expected_count {
-        return Err(if no_clipboard {
-            format!(
-                "expected 1 directory or 2 binary files (<omniput.exe> <omniput-daemon.exe>) with --no-clipboard, got {}",
-                paths.len()
-            )
-        } else {
-            format!(
-                "expected 1 directory or 3 binary files (<omniput.exe> <omniput-daemon.exe> <omniput-clipboard.exe>), got {} (pass --no-clipboard for 2-binary installs)",
-                paths.len()
-            )
-        });
+        return Err(format!(
+            "expected 1 directory or {expected_count} binary files, got {}",
+            paths.len()
+        ));
     }
 
     let mut cli: Option<VerifiedBinary> = None;
     let mut daemon: Option<VerifiedBinary> = None;
     let mut clipboard: Option<VerifiedBinary> = None;
+    let mut gui: Option<VerifiedBinary> = None;
 
     for p in paths {
         let verified = inspect_omniput_pe_file(p)?;
@@ -373,6 +383,19 @@ pub(crate) fn resolve_update_bundle(
                 }
                 clipboard = Some(verified);
             }
+            BinaryKind::Gui => {
+                if !include_gui {
+                    return Err(format!(
+                        "`{}` is {}, which requires `--gui`",
+                        p.display(),
+                        BinaryKind::Gui.label()
+                    ));
+                }
+                if gui.is_some() {
+                    return Err("duplicate omniput-gui.exe (GUI) binary supplied".to_string());
+                }
+                gui = Some(verified);
+            }
         }
     }
 
@@ -380,12 +403,13 @@ pub(crate) fn resolve_update_bundle(
         cli: cli.ok_or_else(|| "missing omniput.exe (CLI) binary".to_string())?,
         daemon: daemon.ok_or_else(|| "missing omniput-daemon.exe (daemon) binary".to_string())?,
         clipboard,
+        gui,
     })
 }
 
 pub(crate) trait ServiceTaskControl {
-    fn stop_tasks(&self, include_clipboard: bool) -> Result<(), String>;
-    fn start_tasks(&self, include_clipboard: bool) -> Result<(), String>;
+    fn stop_tasks(&self, include_clipboard: bool, include_gui: bool) -> Result<(), String>;
+    fn start_tasks(&self, include_clipboard: bool, include_gui: bool) -> Result<(), String>;
 }
 
 pub(crate) struct SchtasksControl<'a> {
@@ -435,17 +459,23 @@ impl SchtasksControl<'_> {
 }
 
 impl ServiceTaskControl for SchtasksControl<'_> {
-    fn stop_tasks(&self, include_clipboard: bool) -> Result<(), String> {
+    fn stop_tasks(&self, include_clipboard: bool, include_gui: bool) -> Result<(), String> {
+        if include_gui {
+            self.stop_one(WINDOWS_GUI_TASK_NAME)?;
+        }
         if include_clipboard {
             self.stop_one(WINDOWS_CLIPBOARD_TASK_NAME)?;
         }
         self.stop_one(WINDOWS_TASK_NAME)
     }
 
-    fn start_tasks(&self, include_clipboard: bool) -> Result<(), String> {
+    fn start_tasks(&self, include_clipboard: bool, include_gui: bool) -> Result<(), String> {
         self.start_one(WINDOWS_TASK_NAME)?;
         if include_clipboard {
             self.start_one(WINDOWS_CLIPBOARD_TASK_NAME)?;
+        }
+        if include_gui {
+            self.start_one(WINDOWS_GUI_TASK_NAME)?;
         }
         Ok(())
     }
@@ -585,6 +615,7 @@ pub(crate) fn perform_windows_update(
     let ipc_poll = ctx.ipc_poll;
 
     let has_clipboard = bundle.clipboard.is_some();
+    let has_gui = bundle.gui.is_some();
     let mut targets = vec![SwapTarget::new(
         install_dir,
         "omniput-daemon.exe",
@@ -597,6 +628,15 @@ pub(crate) fn perform_windows_update(
             install_dir,
             "omniput-clipboard.exe",
             clip.path.clone(),
+            true,
+            false,
+        ));
+    }
+    if let Some(gui) = &bundle.gui {
+        targets.push(SwapTarget::new(
+            install_dir,
+            "omniput-gui.exe",
+            gui.path.clone(),
             true,
             false,
         ));
@@ -617,6 +657,8 @@ pub(crate) fn perform_windows_update(
                 install_dir.display(),
                 if t.wait_exit && t.live.ends_with("omniput-clipboard.exe") {
                     " (or pass --no-clipboard if installed without clipboard)"
+                } else if t.wait_exit && t.live.ends_with("omniput-gui.exe") {
+                    " (with --gui)"
                 } else {
                     ""
                 }
@@ -648,8 +690,8 @@ pub(crate) fn perform_windows_update(
         }
     }
 
-    // Stop tasks and wait for running daemon/clipboard executables to exit.
-    if let Err(err) = task_ctrl.stop_tasks(has_clipboard) {
+    // Stop tasks and wait for running daemon/clipboard/GUI executables to exit.
+    if let Err(err) = task_ctrl.stop_tasks(has_clipboard, has_gui) {
         for cleanup in &targets {
             let _ = fs::remove_file(&cleanup.new);
         }
@@ -700,20 +742,20 @@ pub(crate) fn perform_windows_update(
             let _ = fs::remove_file(&cleanup.new);
         }
         let rb = rollback_targets(&targets);
-        let _ = task_ctrl.start_tasks(has_clipboard);
+        let _ = task_ctrl.start_tasks(has_clipboard, has_gui);
         return match rb {
             Ok(()) => Err(format!("{err} (previous binaries restored)")),
             Err(rb_err) => Err(format!("{err}; rollback also failed: {rb_err}")),
         };
     }
 
-    if let Err(start_err) = task_ctrl.start_tasks(has_clipboard) {
-        let _ = task_ctrl.stop_tasks(has_clipboard);
+    if let Err(start_err) = task_ctrl.start_tasks(has_clipboard, has_gui) {
+        let _ = task_ctrl.stop_tasks(has_clipboard, has_gui);
         for t in targets.iter().filter(|t| t.wait_exit) {
             let _ = waiter.wait_for_exit(&t.live, exit_timeout);
         }
         let rb = rollback_targets(&targets);
-        let _ = task_ctrl.start_tasks(has_clipboard);
+        let _ = task_ctrl.start_tasks(has_clipboard, has_gui);
         return match rb {
             Ok(()) => Err(format!(
                 "failed to start updated service ({start_err}); restored previous binaries"
@@ -752,24 +794,22 @@ pub(crate) fn perform_windows_update(
                     }
                 }
             }
+            let mut parts = vec![
+                format!("CLI {}", bundle.cli.version),
+                format!("daemon {}", bundle.daemon.version),
+            ];
             if let Some(clip) = &bundle.clipboard {
-                let _ = writeln!(
-                    out,
-                    "Updated omniput (CLI {}, daemon {}, clipboard {}) in `{}`.",
-                    bundle.cli.version,
-                    bundle.daemon.version,
-                    clip.version,
-                    install_dir.display()
-                );
-            } else {
-                let _ = writeln!(
-                    out,
-                    "Updated omniput (CLI {}, daemon {}) in `{}`.",
-                    bundle.cli.version,
-                    bundle.daemon.version,
-                    install_dir.display()
-                );
+                parts.push(format!("clipboard {}", clip.version));
             }
+            if let Some(gui) = &bundle.gui {
+                parts.push(format!("gui {}", gui.version));
+            }
+            let _ = writeln!(
+                out,
+                "Updated omniput ({}) in `{}`.",
+                parts.join(", "),
+                install_dir.display()
+            );
             let _ = writeln!(out, "Daemon IPC ({endpoint}): {}", report.summary);
             if let Some(m) = report.find_module("clipboard") {
                 let _ = writeln!(
@@ -781,12 +821,12 @@ pub(crate) fn perform_windows_update(
             Ok(())
         }
         Err(health_err) => {
-            let _ = task_ctrl.stop_tasks(has_clipboard);
+            let _ = task_ctrl.stop_tasks(has_clipboard, has_gui);
             for t in targets.iter().filter(|t| t.wait_exit) {
                 let _ = waiter.wait_for_exit(&t.live, exit_timeout);
             }
             let rb = rollback_targets(&targets);
-            let restart_res = task_ctrl.start_tasks(has_clipboard);
+            let restart_res = task_ctrl.start_tasks(has_clipboard, has_gui);
             match (rb, restart_res) {
                 (Ok(()), Ok(())) => Err(format!(
                     "updated install failed health check within {}s ({health_err}); restored previous binaries and restarted tasks",
@@ -826,12 +866,13 @@ pub(crate) fn run_update_linux(files: &[PathBuf], out: &mut dyn Write) -> Result
 pub(crate) fn run_update_command(
     files: Vec<PathBuf>,
     no_clipboard: bool,
+    include_gui: bool,
     endpoint: &IpcEndpoint,
     out: &mut dyn Write,
 ) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        let bundle = resolve_update_bundle(&files, no_clipboard)?;
+        let bundle = resolve_update_bundle(&files, no_clipboard, include_gui)?;
         let env = ProcessEnv;
         let install_dir = windows_install_dir(InstallScope::System, &env)?;
         let runner = SystemCommandRunner;
@@ -856,7 +897,7 @@ pub(crate) fn run_update_command(
 
     #[cfg(target_os = "linux")]
     {
-        let _ = (no_clipboard, endpoint);
+        let _ = (no_clipboard, include_gui, endpoint);
         run_update_linux(&files, out)
     }
 
@@ -865,6 +906,7 @@ pub(crate) fn run_update_command(
         let _ = (
             files,
             no_clipboard,
+            include_gui,
             endpoint,
             out,
             ProcessEnv,
@@ -1022,45 +1064,63 @@ mod tests {
         fs::write(&cli_path, &cli_bytes).unwrap();
         fs::write(&daemon_path, &daemon_bytes).unwrap();
         // Missing omniput-clipboard.exe in dir is rejected unless --no-clipboard
-        let err_missing = resolve_update_bundle(std::slice::from_ref(&dir), false).unwrap_err();
+        let err_missing =
+            resolve_update_bundle(std::slice::from_ref(&dir), false, false).unwrap_err();
         assert!(err_missing.contains("omniput-clipboard.exe"));
 
         // With --no-clipboard, 2 binaries in dir or explicit args succeed
-        let b_noclip_dir = resolve_update_bundle(std::slice::from_ref(&dir), true).unwrap();
+        let b_noclip_dir =
+            resolve_update_bundle(std::slice::from_ref(&dir), true, false).unwrap();
         assert!(b_noclip_dir.clipboard.is_none());
         let b_noclip_files =
-            resolve_update_bundle(&[daemon_path.clone(), cli_path.clone()], true).unwrap();
+            resolve_update_bundle(&[daemon_path.clone(), cli_path.clone()], true, false).unwrap();
         assert!(b_noclip_files.clipboard.is_none());
 
         // Write omniput-clipboard.exe -> directory and 3-file modes both work in any order
         fs::write(&clip_path, &clip_bytes).unwrap();
-        let b_dir = resolve_update_bundle(std::slice::from_ref(&dir), false).unwrap();
+        let b_dir = resolve_update_bundle(std::slice::from_ref(&dir), false, false).unwrap();
         assert_eq!(b_dir.cli.path, cli_path);
         assert_eq!(b_dir.daemon.path, daemon_path);
         assert_eq!(b_dir.clipboard.as_ref().unwrap().path, clip_path);
+        assert!(b_dir.gui.is_none());
 
         let b_reordered = resolve_update_bundle(
             &[clip_path.clone(), daemon_path.clone(), cli_path.clone()],
+            false,
             false,
         )
         .unwrap();
         assert_eq!(b_reordered, b_dir);
 
+        // With --gui, omniput-gui.exe is required and verified
+        let gui_path = dir.join("omniput-gui.exe");
+        let gui_bytes =
+            build_synthetic_pe(IMAGE_SUBSYSTEM_WINDOWS_GUI, false, &build_test_marker(b'G', b"0.2.0"));
+        assert!(resolve_update_bundle(std::slice::from_ref(&dir), false, true).is_err());
+        fs::write(&gui_path, &gui_bytes).unwrap();
+        let b_gui = resolve_update_bundle(std::slice::from_ref(&dir), false, true).unwrap();
+        assert_eq!(b_gui.gui.as_ref().unwrap().path, gui_path);
+
         // Rejects wrong binary kind in dir (e.g. daemon bytes placed at omniput-clipboard.exe)
         fs::write(&clip_path, &daemon_bytes).unwrap();
-        let err_wrong_kind = resolve_update_bundle(std::slice::from_ref(&dir), false).unwrap_err();
+        let err_wrong_kind =
+            resolve_update_bundle(std::slice::from_ref(&dir), false, false).unwrap_err();
         assert!(err_wrong_kind.contains("expected omniput-clipboard.exe"));
 
         // Rejects duplicate explicit kinds or missing count
         assert!(
             resolve_update_bundle(
                 &[cli_path.clone(), cli_path.clone(), daemon_path.clone()],
+                false,
                 false
             )
             .is_err()
         );
-        assert!(resolve_update_bundle(&[cli_path.clone(), daemon_path], false).is_err());
-        assert!(resolve_update_bundle(std::slice::from_ref(&dir.join("missing")), false).is_err());
+        assert!(resolve_update_bundle(&[cli_path.clone(), daemon_path], false, false).is_err());
+        assert!(
+            resolve_update_bundle(std::slice::from_ref(&dir.join("missing")), false, false)
+                .is_err()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1142,7 +1202,7 @@ mod tests {
         fs::write(stage_dir.join("omniput.exe"), &new_cli_bytes).unwrap();
         fs::write(stage_dir.join("omniput-daemon.exe"), &new_daemon_bytes).unwrap();
         fs::write(stage_dir.join("omniput-clipboard.exe"), &new_clip_bytes).unwrap();
-        resolve_update_bundle(std::slice::from_ref(&stage_dir.to_path_buf()), false).unwrap()
+        resolve_update_bundle(std::slice::from_ref(&stage_dir.to_path_buf()), false, false).unwrap()
     }
 
     #[test]

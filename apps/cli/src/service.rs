@@ -21,11 +21,14 @@ use omniput_ipc::{IpcClient, IpcEndpoint};
 
 pub(crate) const WINDOWS_TASK_NAME: &str = "Omniput";
 pub(crate) const WINDOWS_CLIPBOARD_TASK_NAME: &str = "Omniput Clipboard";
+pub(crate) const WINDOWS_GUI_TASK_NAME: &str = "Omniput GUI";
 pub(crate) const SYSTEMD_UNIT_NAME: &str = "omniput.service";
 pub(crate) const CLIPBOARD_SYSTEMD_UNIT_NAME: &str = "omniput-clipboard.service";
+pub(crate) const GUI_SYSTEMD_UNIT_NAME: &str = "omniput-gui.service";
 pub(crate) const CLI_BINARY_BASE: &str = "omniput";
 pub(crate) const DAEMON_BINARY_BASE: &str = "omniput-daemon";
 pub(crate) const CLIPBOARD_BINARY_BASE: &str = "omniput-clipboard";
+pub(crate) const GUI_BINARY_BASE: &str = "omniput-gui";
 
 const PROCESS_EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -96,6 +99,9 @@ pub(crate) struct ServiceInstallArgs {
     /// Do not install or enable the omniput-clipboard service.
     #[arg(long)]
     pub(crate) no_clipboard: bool,
+    /// Also install and autostart `omniput-gui` (minimized to tray).
+    #[arg(long)]
+    pub(crate) gui: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -110,6 +116,7 @@ pub(crate) struct DaemonInstallOptions {
     pub(crate) max_grab: Option<u64>,
     pub(crate) no_mdns: bool,
     pub(crate) no_clipboard: bool,
+    pub(crate) gui: bool,
 }
 
 impl DaemonInstallOptions {
@@ -125,6 +132,7 @@ impl DaemonInstallOptions {
             max_grab: args.max_grab,
             no_mdns: args.no_mdns,
             no_clipboard: args.no_clipboard,
+            gui: args.gui,
         }
     }
 
@@ -454,6 +462,10 @@ pub(crate) fn linux_clipboard_systemd_unit_path(env: &dyn EnvLookup) -> Result<P
     linux_systemd_unit_path_for(CLIPBOARD_SYSTEMD_UNIT_NAME, env)
 }
 
+pub(crate) fn linux_gui_systemd_unit_path(env: &dyn EnvLookup) -> Result<PathBuf, String> {
+    linux_systemd_unit_path_for(GUI_SYSTEMD_UNIT_NAME, env)
+}
+
 pub(crate) fn sibling_binary_path(
     current_exe: &Path,
     binary_name: &str,
@@ -529,6 +541,18 @@ impl WindowsTaskSpec {
             run_level: TaskRunLevel::LeastPrivilege,
             command: clipboard_exe,
             arguments,
+            restart_interval: "PT1M".to_string(),
+            restart_count: 3,
+        }
+    }
+
+    pub(crate) fn for_gui(user_id: String, gui_exe: PathBuf) -> Self {
+        Self {
+            description: "omniput tray and status GUI".to_string(),
+            user_id,
+            run_level: TaskRunLevel::LeastPrivilege,
+            command: gui_exe,
+            arguments: Some("--minimized".to_string()),
             restart_interval: "PT1M".to_string(),
             restart_count: 3,
         }
@@ -703,6 +727,23 @@ impl SystemdUnitSpec {
             wanted_by: vec![SYSTEMD_UNIT_NAME.to_string()],
             exec_start: clipboard_bin,
             args,
+            restart_sec: 2,
+            start_limit_interval_sec: 120,
+            start_limit_burst: 25,
+        }
+    }
+
+    pub(crate) fn for_gui(gui_bin: PathBuf) -> Self {
+        Self {
+            description: "omniput tray and status GUI".to_string(),
+            part_of: vec!["graphical-session.target".to_string()],
+            after: vec![
+                "graphical-session.target".to_string(),
+                SYSTEMD_UNIT_NAME.to_string(),
+            ],
+            wanted_by: vec!["graphical-session.target".to_string()],
+            exec_start: gui_bin,
+            args: vec!["--minimized".to_string()],
             restart_sec: 2,
             start_limit_interval_sec: 120,
             start_limit_burst: 25,
@@ -957,12 +998,28 @@ pub(crate) fn install_windows_service(
         }
         Some(path)
     };
+    let src_gui = if opts.gui {
+        let path = sibling_binary_path(current_exe, "omniput-gui.exe")?;
+        if !path.is_file() {
+            return Err(format!(
+                "cannot find `{}` next to running `{}`; keep omniput-gui.exe next to omniput.exe when installing with --gui",
+                path.display(),
+                current_exe.display()
+            ));
+        }
+        Some(path)
+    } else {
+        None
+    };
 
     let dst_cli = install_dir.join("omniput.exe");
     let dst_daemon = install_dir.join("omniput-daemon.exe");
     let dst_clipboard = install_dir.join("omniput-clipboard.exe");
+    let dst_gui = install_dir.join("omniput-gui.exe");
 
-    // Stop any existing scheduled clipboard and daemon tasks before replacing binaries.
+    // Stop any existing scheduled GUI, clipboard, and daemon tasks before replacing binaries.
+    let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_GUI_TASK_NAME]);
+    wait_if_exe_exists(ctx.waiter, &dst_gui, "omniput-gui.exe", "install")?;
     let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_CLIPBOARD_TASK_NAME]);
     wait_if_exe_exists(
         ctx.waiter,
@@ -1015,9 +1072,28 @@ pub(crate) fn install_windows_service(
             }
         }
     }
+    if let Some(src_g) = &src_gui {
+        if !paths_refer_to_same_windows_file(src_g, &dst_gui) {
+            fs::copy(src_g, &dst_gui).map_err(|e| {
+                format!(
+                    "failed to copy `{}` to `{}`: {e}",
+                    src_g.display(),
+                    dst_gui.display()
+                )
+            })?;
+        }
+    } else {
+        let _ = delete_windows_task_if_present(ctx.runner, WINDOWS_GUI_TASK_NAME);
+        for obsolete in [&dst_gui, &install_dir.join("omniput-gui.exe.old")] {
+            if obsolete.exists() {
+                let _ = fs::remove_file(obsolete);
+            }
+        }
+    }
     if !dst_cli.is_file()
         || !dst_daemon.is_file()
         || (src_clipboard.is_some() && !dst_clipboard.is_file())
+        || (src_gui.is_some() && !dst_gui.is_file())
     {
         return Err(format!(
             "installed binaries missing in `{}`",
@@ -1040,13 +1116,23 @@ pub(crate) fn install_windows_service(
     if src_clipboard.is_some() {
         let clipboard_args = opts.to_clipboard_args();
         let clipboard_spec =
-            WindowsTaskSpec::for_clipboard(user_id, dst_clipboard.clone(), &clipboard_args);
+            WindowsTaskSpec::for_clipboard(user_id.clone(), dst_clipboard.clone(), &clipboard_args);
         register_windows_task(
             ctx.runner,
             WINDOWS_CLIPBOARD_TASK_NAME,
             &clipboard_spec,
             temp_dir,
             "clipboard-task",
+        )?;
+    }
+    if src_gui.is_some() {
+        let gui_spec = WindowsTaskSpec::for_gui(user_id, dst_gui.clone());
+        register_windows_task(
+            ctx.runner,
+            WINDOWS_GUI_TASK_NAME,
+            &gui_spec,
+            temp_dir,
+            "gui-task",
         )?;
     }
 
@@ -1066,6 +1152,15 @@ pub(crate) fn install_windows_service(
             ));
         }
     }
+    if src_gui.is_some() {
+        let gui_run_out = schtasks_run(ctx.runner, &["/Run", "/TN", WINDOWS_GUI_TASK_NAME])?;
+        if !gui_run_out.success() {
+            return Err(format!(
+                "schtasks /Run ({WINDOWS_GUI_TASK_NAME}) failed: {}",
+                gui_run_out.combined_detail()
+            ));
+        }
+    }
 
     let _ = writeln!(
         out,
@@ -1080,6 +1175,12 @@ pub(crate) fn install_windows_service(
         let _ = writeln!(
             out,
             "Registered and started Task Scheduler task `{WINDOWS_CLIPBOARD_TASK_NAME}` (LeastPrivilege)."
+        );
+    }
+    if src_gui.is_some() {
+        let _ = writeln!(
+            out,
+            "Registered and started Task Scheduler task `{WINDOWS_GUI_TASK_NAME}` (LeastPrivilege)."
         );
     }
     if !daemon_args.is_empty() {
@@ -1101,7 +1202,10 @@ pub(crate) fn uninstall_windows_service(
     let dst_cli = install_dir.join("omniput.exe");
     let dst_daemon = install_dir.join("omniput-daemon.exe");
     let dst_clipboard = install_dir.join("omniput-clipboard.exe");
+    let dst_gui = install_dir.join("omniput-gui.exe");
 
+    let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_GUI_TASK_NAME]);
+    wait_if_exe_exists(ctx.waiter, &dst_gui, "omniput-gui.exe", "uninstall")?;
     let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_CLIPBOARD_TASK_NAME]);
     wait_if_exe_exists(
         ctx.waiter,
@@ -1112,6 +1216,10 @@ pub(crate) fn uninstall_windows_service(
     let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_TASK_NAME]);
     wait_if_exe_exists(ctx.waiter, &dst_daemon, "omniput-daemon.exe", "uninstall")?;
 
+    let gui_task_existed = delete_windows_task_if_present(ctx.runner, WINDOWS_GUI_TASK_NAME)?;
+    if gui_task_existed {
+        let _ = writeln!(out, "Removed Task Scheduler task `{WINDOWS_GUI_TASK_NAME}`.");
+    }
     let clip_task_existed =
         delete_windows_task_if_present(ctx.runner, WINDOWS_CLIPBOARD_TASK_NAME)?;
     if clip_task_existed {
@@ -1127,6 +1235,7 @@ pub(crate) fn uninstall_windows_service(
 
     let mut removed_any = false;
     for extra in [
+        "omniput-gui.exe.old",
         "omniput-clipboard.exe.old",
         "omniput-daemon.exe.old",
         "omniput.exe.old",
@@ -1135,6 +1244,11 @@ pub(crate) fn uninstall_windows_service(
         if p.exists() {
             let _ = fs::remove_file(&p);
         }
+    }
+    if dst_gui.exists() {
+        fs::remove_file(&dst_gui)
+            .map_err(|e| format!("failed to remove `{}`: {e}", dst_gui.display()))?;
+        removed_any = true;
     }
     if dst_clipboard.exists() {
         fs::remove_file(&dst_clipboard)
@@ -1199,6 +1313,7 @@ pub(crate) fn control_windows_service(
     let install_dir = windows_install_dir(ctx.scope, ctx.env)?;
     let dst_daemon = install_dir.join("omniput-daemon.exe");
     let dst_clipboard = install_dir.join("omniput-clipboard.exe");
+    let dst_gui = install_dir.join("omniput-gui.exe");
 
     match action {
         ServiceCommand::Start => {
@@ -1221,9 +1336,31 @@ pub(crate) fn control_windows_service(
                     "Started Task Scheduler task `{WINDOWS_CLIPBOARD_TASK_NAME}`."
                 );
             }
+            if is_windows_task_registered(ctx.runner, WINDOWS_GUI_TASK_NAME)? {
+                let gui_res = schtasks_run(ctx.runner, &["/Run", "/TN", WINDOWS_GUI_TASK_NAME])?;
+                if !gui_res.success() {
+                    return Err(format!(
+                        "schtasks /Run ({WINDOWS_GUI_TASK_NAME}) failed: {}",
+                        gui_res.combined_detail()
+                    ));
+                }
+                let _ = writeln!(out, "Started Task Scheduler task `{WINDOWS_GUI_TASK_NAME}`.");
+            }
             Ok(())
         }
         ServiceCommand::Stop => {
+            let has_gui = is_windows_task_registered(ctx.runner, WINDOWS_GUI_TASK_NAME)?;
+            if has_gui {
+                let gui_res = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_GUI_TASK_NAME])?;
+                if !gui_res.success() {
+                    return Err(format!(
+                        "schtasks /End ({WINDOWS_GUI_TASK_NAME}) failed: {}",
+                        gui_res.combined_detail()
+                    ));
+                }
+                wait_if_exe_exists(ctx.waiter, &dst_gui, "omniput-gui.exe", "stop")?;
+                let _ = writeln!(out, "Stopped Task Scheduler task `{WINDOWS_GUI_TASK_NAME}`.");
+            }
             let has_clipboard =
                 is_windows_task_registered(ctx.runner, WINDOWS_CLIPBOARD_TASK_NAME)?;
             if has_clipboard {
@@ -1259,6 +1396,11 @@ pub(crate) fn control_windows_service(
             Ok(())
         }
         ServiceCommand::Restart => {
+            let has_gui = is_windows_task_registered(ctx.runner, WINDOWS_GUI_TASK_NAME)?;
+            if has_gui {
+                let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_GUI_TASK_NAME]);
+                wait_if_exe_exists(ctx.waiter, &dst_gui, "omniput-gui.exe", "restart")?;
+            }
             let has_clipboard =
                 is_windows_task_registered(ctx.runner, WINDOWS_CLIPBOARD_TASK_NAME)?;
             if has_clipboard {
@@ -1300,11 +1442,27 @@ pub(crate) fn control_windows_service(
                     "Restarted Task Scheduler task `{WINDOWS_CLIPBOARD_TASK_NAME}`."
                 );
             }
+            if has_gui {
+                let gui_res = schtasks_run(ctx.runner, &["/Run", "/TN", WINDOWS_GUI_TASK_NAME])?;
+                if !gui_res.success() {
+                    return Err(format!(
+                        "schtasks /Run ({WINDOWS_GUI_TASK_NAME}) failed: {}",
+                        gui_res.combined_detail()
+                    ));
+                }
+                let _ = writeln!(
+                    out,
+                    "Restarted Task Scheduler task `{WINDOWS_GUI_TASK_NAME}`."
+                );
+            }
             Ok(())
         }
         ServiceCommand::Status => {
             print_windows_task_status(ctx.runner, WINDOWS_TASK_NAME, out)?;
             print_windows_task_status(ctx.runner, WINDOWS_CLIPBOARD_TASK_NAME, out)?;
+            if is_windows_task_registered(ctx.runner, WINDOWS_GUI_TASK_NAME)? {
+                print_windows_task_status(ctx.runner, WINDOWS_GUI_TASK_NAME, out)?;
+            }
             write_ipc_and_clipboard_status(ctx.ipc_probe, endpoint, out);
             Ok(())
         }
@@ -1351,9 +1509,27 @@ pub(crate) fn install_linux_service(
                 .unwrap_or_else(|_| absolutize_cli_path(&clipboard_path, None, false)),
         )
     };
+    let gui_abs = if opts.gui {
+        let gui_path = sibling_binary_path(current_exe, GUI_BINARY_BASE)?;
+        if !gui_path.is_file() {
+            return Err(format!(
+                "cannot find `{}` next to running `{}`; keep omniput-gui next to omniput when installing with --gui",
+                gui_path.display(),
+                current_exe.display()
+            ));
+        }
+        Some(
+            fs::canonicalize(&gui_path)
+                .unwrap_or_else(|_| absolutize_cli_path(&gui_path, None, false)),
+        )
+    } else {
+        None
+    };
 
+    let gui_unit_path = linux_gui_systemd_unit_path(env)?;
     let was_installed = unit_path.exists();
     let was_clipboard_installed = clipboard_unit_path.exists();
+    let was_gui_installed = gui_unit_path.exists();
     if let Some(parent) = unit_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
@@ -1379,6 +1555,15 @@ pub(crate) fn install_linux_service(
         let _ = systemctl_user_run(runner, &["disable", "--now", CLIPBOARD_SYSTEMD_UNIT_NAME]);
         fs::remove_file(&clipboard_unit_path)
             .map_err(|e| format!("failed to remove `{}`: {e}", clipboard_unit_path.display()))?;
+    }
+    if let Some(gui_bin) = &gui_abs {
+        let gui_text = render_systemd_unit(&SystemdUnitSpec::for_gui(gui_bin.clone()));
+        fs::write(&gui_unit_path, gui_text.as_bytes())
+            .map_err(|e| format!("failed to write `{}`: {e}", gui_unit_path.display()))?;
+    } else if was_gui_installed {
+        let _ = systemctl_user_run(runner, &["disable", "--now", GUI_SYSTEMD_UNIT_NAME]);
+        fs::remove_file(&gui_unit_path)
+            .map_err(|e| format!("failed to remove `{}`: {e}", gui_unit_path.display()))?;
     }
 
     let reload_out = systemctl_user_run(runner, &["daemon-reload"])?;
@@ -1407,6 +1592,16 @@ pub(crate) fn install_linux_service(
             ));
         }
     }
+    if gui_abs.is_some() {
+        let gui_enable_out =
+            systemctl_user_run(runner, &["enable", "--now", GUI_SYSTEMD_UNIT_NAME])?;
+        if !gui_enable_out.success() {
+            return Err(format!(
+                "systemctl --user enable --now {GUI_SYSTEMD_UNIT_NAME} failed: {}",
+                gui_enable_out.combined_detail()
+            ));
+        }
+    }
 
     if was_installed {
         let restart_out = systemctl_user_run(runner, &["restart", SYSTEMD_UNIT_NAME])?;
@@ -1426,6 +1621,15 @@ pub(crate) fn install_linux_service(
             ));
         }
     }
+    if gui_abs.is_some() && was_gui_installed {
+        let restart_out = systemctl_user_run(runner, &["restart", GUI_SYSTEMD_UNIT_NAME])?;
+        if !restart_out.success() {
+            return Err(format!(
+                "systemctl --user restart {GUI_SYSTEMD_UNIT_NAME} failed: {}",
+                restart_out.combined_detail()
+            ));
+        }
+    }
 
     let _ = writeln!(out, "Wrote systemd user unit `{}`.", unit_path.display());
     let _ = writeln!(out, "Enabled and started `{SYSTEMD_UNIT_NAME}`.");
@@ -1436,6 +1640,14 @@ pub(crate) fn install_linux_service(
             clipboard_unit_path.display()
         );
         let _ = writeln!(out, "Enabled and started `{CLIPBOARD_SYSTEMD_UNIT_NAME}`.");
+    }
+    if gui_abs.is_some() {
+        let _ = writeln!(
+            out,
+            "Wrote systemd user unit `{}`.",
+            gui_unit_path.display()
+        );
+        let _ = writeln!(out, "Enabled and started `{GUI_SYSTEMD_UNIT_NAME}`.");
     }
     if !daemon_args.is_empty() {
         let _ = writeln!(
@@ -1454,6 +1666,13 @@ pub(crate) fn uninstall_linux_service(
 ) -> Result<(), String> {
     let unit_path = linux_systemd_unit_path(env)?;
     let clipboard_unit_path = linux_clipboard_systemd_unit_path(env)?;
+    let gui_unit_path = linux_gui_systemd_unit_path(env)?;
+    let gui_existed = gui_unit_path.exists();
+    if gui_existed {
+        let _ = systemctl_user_run(runner, &["disable", "--now", GUI_SYSTEMD_UNIT_NAME]);
+        fs::remove_file(&gui_unit_path)
+            .map_err(|e| format!("failed to remove `{}`: {e}", gui_unit_path.display()))?;
+    }
     let clipboard_existed = clipboard_unit_path.exists();
     if clipboard_existed {
         let _ = systemctl_user_run(runner, &["disable", "--now", CLIPBOARD_SYSTEMD_UNIT_NAME]);
@@ -1512,6 +1731,9 @@ pub(crate) fn control_linux_service(
     let has_clipboard = linux_clipboard_systemd_unit_path(env)
         .map(|p| p.exists())
         .unwrap_or(false);
+    let has_gui = linux_gui_systemd_unit_path(env)
+        .map(|p| p.exists())
+        .unwrap_or(false);
     match action {
         ServiceCommand::Start => {
             let res = systemctl_user_run(runner, &["start", SYSTEMD_UNIT_NAME])?;
@@ -1528,9 +1750,29 @@ pub(crate) fn control_linux_service(
                     "Clipboard service `{CLIPBOARD_SYSTEMD_UNIT_NAME}` is managed alongside `{SYSTEMD_UNIT_NAME}`."
                 );
             }
+            if has_gui {
+                let gui_res = systemctl_user_run(runner, &["start", GUI_SYSTEMD_UNIT_NAME])?;
+                if !gui_res.success() {
+                    return Err(format!(
+                        "systemctl --user start {GUI_SYSTEMD_UNIT_NAME} failed: {}",
+                        gui_res.combined_detail()
+                    ));
+                }
+                let _ = writeln!(out, "Started `{GUI_SYSTEMD_UNIT_NAME}`.");
+            }
             Ok(())
         }
         ServiceCommand::Stop => {
+            if has_gui {
+                let gui_res = systemctl_user_run(runner, &["stop", GUI_SYSTEMD_UNIT_NAME])?;
+                if !gui_res.success() {
+                    return Err(format!(
+                        "systemctl --user stop {GUI_SYSTEMD_UNIT_NAME} failed: {}",
+                        gui_res.combined_detail()
+                    ));
+                }
+                let _ = writeln!(out, "Stopped `{GUI_SYSTEMD_UNIT_NAME}`.");
+            }
             let res = systemctl_user_run(runner, &["stop", SYSTEMD_UNIT_NAME])?;
             if !res.success() {
                 return Err(format!(
@@ -1550,6 +1792,16 @@ pub(crate) fn control_linux_service(
                 ));
             }
             let _ = writeln!(out, "Restarted `{SYSTEMD_UNIT_NAME}`.");
+            if has_gui {
+                let gui_res = systemctl_user_run(runner, &["restart", GUI_SYSTEMD_UNIT_NAME])?;
+                if !gui_res.success() {
+                    return Err(format!(
+                        "systemctl --user restart {GUI_SYSTEMD_UNIT_NAME} failed: {}",
+                        gui_res.combined_detail()
+                    ));
+                }
+                let _ = writeln!(out, "Restarted `{GUI_SYSTEMD_UNIT_NAME}`.");
+            }
             Ok(())
         }
         ServiceCommand::Status => {
@@ -1566,6 +1818,14 @@ pub(crate) fn control_linux_service(
                 let clip_text = clip_res.combined_detail();
                 if !clip_text.is_empty() {
                     let _ = writeln!(out, "{clip_text}");
+                }
+            }
+            if has_gui {
+                let gui_res =
+                    systemctl_user_run(runner, &["status", GUI_SYSTEMD_UNIT_NAME, "--no-pager"])?;
+                let gui_text = gui_res.combined_detail();
+                if !gui_text.is_empty() {
+                    let _ = writeln!(out, "{gui_text}");
                 }
             }
             write_ipc_and_clipboard_status(ipc_probe, endpoint, out);
@@ -2174,15 +2434,18 @@ mod tests {
         );
 
         let calls = runner.recorded();
-        assert_eq!(calls.len(), 6);
-        assert_eq!(calls[0].1, vec!["/End", "/TN", "Omniput Clipboard"]);
-        assert_eq!(calls[1].1, vec!["/End", "/TN", "Omniput"]);
-        assert_eq!(calls[2].1[0], "/Create");
-        assert!(calls[2].1.contains(&"Omniput".to_string()));
-        assert_eq!(calls[3].1[0], "/Create");
-        assert!(calls[3].1.contains(&"Omniput Clipboard".to_string()));
-        assert_eq!(calls[4].1, vec!["/Run", "/TN", "Omniput"]);
-        assert_eq!(calls[5].1, vec!["/Run", "/TN", "Omniput Clipboard"]);
+        assert_eq!(calls.len(), 9);
+        assert_eq!(calls[0].1, vec!["/End", "/TN", "Omniput GUI"]);
+        assert_eq!(calls[1].1, vec!["/End", "/TN", "Omniput Clipboard"]);
+        assert_eq!(calls[2].1, vec!["/End", "/TN", "Omniput"]);
+        assert_eq!(calls[3].1, vec!["/Query", "/TN", "Omniput GUI"]);
+        assert_eq!(calls[4].1, vec!["/Delete", "/TN", "Omniput GUI", "/F"]);
+        assert_eq!(calls[5].1[0], "/Create");
+        assert!(calls[5].1.contains(&"Omniput".to_string()));
+        assert_eq!(calls[6].1[0], "/Create");
+        assert!(calls[6].1.contains(&"Omniput Clipboard".to_string()));
+        assert_eq!(calls[7].1, vec!["/Run", "/TN", "Omniput"]);
+        assert_eq!(calls[8].1, vec!["/Run", "/TN", "Omniput Clipboard"]);
 
         // Start / Stop / Restart cover both tasks when registered
         let runner_ctl = MockRunner::new(Vec::new());

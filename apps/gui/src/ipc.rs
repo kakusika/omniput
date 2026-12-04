@@ -1,0 +1,236 @@
+//! Background IPC client worker with automatic reconnect and event streaming.
+
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use omniput_ipc::{IpcClient, IpcClientWriter, IpcError, default_ipc_endpoint};
+use omniput_proto::ipc_wire::ipc::IpcEvent;
+
+use crate::state::{GuiCommand, GuiNotification, GuiState};
+use crate::{gui_info, gui_warn};
+
+const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+const MAX_BACKOFF: Duration = Duration::from_secs(5);
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const PERIODIC_REFRESH: Duration = Duration::from_secs(3);
+const PAIRING_ACCEPT_SECS: u32 = 120;
+
+pub trait IpcObserver: Send + 'static {
+    fn on_state_changed(&mut self, state: &GuiState);
+    fn on_notification(&mut self, notification: GuiNotification);
+}
+
+pub fn spawn_ipc_worker<O: IpcObserver>(
+    cmd_rx: Receiver<GuiCommand>,
+    mut observer: O,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("omniput-gui-ipc".into())
+        .spawn(move || {
+            let mut state = GuiState::default();
+            observer.on_state_changed(&state);
+            let mut backoff = INITIAL_BACKOFF;
+
+            loop {
+                if drain_offline_commands(&cmd_rx) {
+                    return;
+                }
+
+                let endpoint = match default_ipc_endpoint() {
+                    Ok(ep) => ep,
+                    Err(err) => {
+                        gui_warn!("IPC endpoint unavailable ({err}); retrying in {backoff:?}");
+                        if sleep_with_commands(&cmd_rx, backoff) {
+                            return;
+                        }
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                        continue;
+                    }
+                };
+                let sub = match IpcClient::connect(&endpoint).and_then(|c| c.subscribe()) {
+                    Ok(sub) => {
+                        backoff = INITIAL_BACKOFF;
+                        gui_info!("connected to daemon IPC at {}", endpoint.as_path().display());
+                        sub
+                    }
+                    Err(err) => {
+                        gui_warn!("IPC connect failed ({err}); retrying in {backoff:?}");
+                        if sleep_with_commands(&cmd_rx, backoff) {
+                            return;
+                        }
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                        continue;
+                    }
+                };
+
+                let (writer, events) = sub.split();
+                if refresh_full_state(&writer, &mut state) {
+                    observer.on_state_changed(&state);
+                } else {
+                    state.mark_disconnected();
+                    observer.on_state_changed(&state);
+                    continue;
+                }
+
+                let should_quit =
+                    run_connected_loop(&writer, &events, &cmd_rx, &mut state, &mut observer);
+                if should_quit {
+                    return;
+                }
+
+                state.mark_disconnected();
+                observer.on_state_changed(&state);
+            }
+        })
+        .expect("failed to spawn IPC worker thread")
+}
+
+fn refresh_full_state(writer: &IpcClientWriter, state: &mut GuiState) -> bool {
+    match writer.status() {
+        Ok(status) => {
+            state.apply_status(status);
+            if let Ok(peers) = writer.list_peers() {
+                state.apply_peers(peers);
+            }
+            true
+        }
+        Err(err) => {
+            gui_warn!("IPC status failed: {err}");
+            false
+        }
+    }
+}
+
+fn run_connected_loop<O: IpcObserver>(
+    writer: &IpcClientWriter,
+    events: &omniput_ipc::IpcEventReceiver,
+    cmd_rx: &Receiver<GuiCommand>,
+    state: &mut GuiState,
+    observer: &mut O,
+) -> bool {
+    let mut last_refresh = Instant::now();
+
+    loop {
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(cmd, GuiCommand::Quit) {
+                return true;
+            }
+            handle_command(writer, cmd, state, observer);
+        }
+
+        match events.recv_timeout(POLL_INTERVAL) {
+            Ok(Some(ev)) => {
+                let was_stopping = matches!(
+                    ev.kind,
+                    Some(omniput_proto::ipc_wire::ipc::ipc_event::Kind::DaemonStopping(_))
+                );
+                apply_and_refresh(writer, &ev, state, observer);
+                if was_stopping {
+                    gui_info!("daemon stopping; will reconnect");
+                    return false;
+                }
+            }
+            Ok(None) => {
+                if last_refresh.elapsed() >= PERIODIC_REFRESH {
+                    last_refresh = Instant::now();
+                    if refresh_full_state(writer, state) {
+                        observer.on_state_changed(state);
+                    }
+                }
+            }
+            Err(err) => {
+                gui_warn!("IPC event stream disconnected: {err}");
+                return false;
+            }
+        }
+    }
+}
+
+fn apply_and_refresh<O: IpcObserver>(
+    writer: &IpcClientWriter,
+    ev: &IpcEvent,
+    state: &mut GuiState,
+    observer: &mut O,
+) {
+    let maybe_note = state.apply_event(ev);
+    let needs_full_refresh = matches!(
+        ev.kind,
+        Some(
+            omniput_proto::ipc_wire::ipc::ipc_event::Kind::PeerChanged(_)
+                | omniput_proto::ipc_wire::ipc::ipc_event::Kind::PairingSucceeded(_)
+                | omniput_proto::ipc_wire::ipc::ipc_event::Kind::GroupMemberJoined(_)
+                | omniput_proto::ipc_wire::ipc::ipc_event::Kind::GroupMemberRemoved(_)
+                | omniput_proto::ipc_wire::ipc::ipc_event::Kind::ModulePresenceChanged(_)
+                | omniput_proto::ipc_wire::ipc::ipc_event::Kind::ConfigReloaded(_)
+        )
+    );
+    if needs_full_refresh {
+        let _ = refresh_full_state(writer, state);
+    }
+    observer.on_state_changed(state);
+    if let Some(note) = maybe_note {
+        observer.on_notification(note);
+    }
+}
+
+fn handle_command<O: IpcObserver>(
+    writer: &IpcClientWriter,
+    cmd: GuiCommand,
+    state: &mut GuiState,
+    observer: &mut O,
+) {
+    let res: Result<(), IpcError> = match cmd {
+        GuiCommand::ReturnHome => writer.go_home(),
+        GuiCommand::GoPeer(target) => writer.go_peer(target),
+        GuiCommand::AcceptPairing => writer.accept_pairing(PAIRING_ACCEPT_SECS).map(|_| ()),
+        GuiCommand::StartPairing(target) => writer.start_pairing(target).map(|_| ()),
+        GuiCommand::RespondPairing { pairing_id, accept } => {
+            writer.respond_pairing(pairing_id, accept)
+        }
+        GuiCommand::RemovePeer(target) => writer.remove_peer(target),
+        GuiCommand::SetLayout {
+            subject,
+            relation,
+            anchor,
+        } => writer.set_layout(subject, relation, anchor).map(|_| ()),
+        GuiCommand::Refresh => {
+            if refresh_full_state(writer, state) {
+                observer.on_state_changed(state);
+            }
+            return;
+        }
+        GuiCommand::ShowWindow | GuiCommand::Quit => return,
+    };
+
+    if let Err(err) = res {
+        gui_warn!("IPC command failed: {err}");
+        state.push_notice(err.to_string());
+        observer.on_state_changed(state);
+        observer.on_notification(GuiNotification {
+            title: "omniput: Action Failed".to_string(),
+            body: err.to_string(),
+            urgent: false,
+        });
+    } else if refresh_full_state(writer, state) {
+        observer.on_state_changed(state);
+    }
+}
+
+fn drain_offline_commands(cmd_rx: &Receiver<GuiCommand>) -> bool {
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        if matches!(cmd, GuiCommand::Quit) {
+            return true;
+        }
+    }
+    false
+}
+
+fn sleep_with_commands(cmd_rx: &Receiver<GuiCommand>, duration: Duration) -> bool {
+    match cmd_rx.recv_timeout(duration) {
+        Ok(GuiCommand::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => true,
+        Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => false,
+    }
+}
+
+pub type CommandSender = Sender<GuiCommand>;

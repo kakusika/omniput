@@ -381,6 +381,15 @@ CLI の形（案）：
 
 MVP の間、グループに PC が加わったことの知らせは、core のログと `omniput status` で出す。デスクトップの通知は GUI と一緒に作る。
 
+===[ GUI（`omniput-gui`）の進め方 ]
+
+GUI は `apps/gui`（`omniput-gui`）として作り、段階を分けて進める。
+
+- `origiri-frameworks` はローカルの相対パスではなく、必ず git 依存で参照する。
+- 最初の段階では、Slint の使用は最小限のウィンドウ作成と描画確認のみに留め、Linux と Windows ビルドの両方でウィンドウが正しく描画されることを先に確かめる。
+- 並行して、Slint に依存しない GUI の常駐基盤（`omniput-ipc` への自動再接続とイベント購読、システムトレイ、デスクトップ通知、多重起動防止、Windows での非コンソール実行とログ出力）を先に整備する。
+- Hyprland 向けの layer-shell オーバーレイ（`shlo-platform` / `hajime-ui`）や各操作画面（レイアウト配置、ペアリング確認、ポインタ設定など）は、その土台と Windows 描画を確認した上で載せていく。
+
 ==[ crate の構成（案） ]
 
 ```

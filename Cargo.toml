@@ -15,6 +15,13 @@ members = [
   "apps/cli",
   "apps/daemon",
   "apps/clipboard",
+  "apps/gui",
+]
+default-members = [
+  "apps/cli",
+  "apps/clipboard",
+  "apps/daemon",
+  "apps/gui",
 ]
 
 [workspace.package]
@@ -36,10 +43,27 @@ omniput-net            = { path = "crates/net" }
 omniput-proto          = { path = "crates/proto" }
 omniput-remap-engine   = { path = "crates/remap-engine" }
 # --- Crates.io ---
-clap        = { version = "4.6", features = ["derive"] }
-cotomet     = { git = "https://github.com/tomet-lang/tomet.git", package = "cotomet" }
-image       = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "pnm", "tga"] }
-prost       = "0.14"
+clap = { version = "4.6", features = ["derive"] }
+cotomet = { git = "https://github.com/tomet-lang/tomet.git", package = "cotomet" }
+image = { version = "0.25.10", default-features = false, features = [
+  "png",
+  "jpeg",
+  "gif",
+  "webp",
+  "bmp",
+  "ico",
+  "pnm",
+  "tga",
+] }
+prost = "0.14"
 prost-build = "0.14"
-serde       = { version = "1.0", features = ["derive"] }
-thiserror   = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+slint = { version = "1.19", default-features = false, features = ["compat-1-2", "renderer-software"] }
+slint-build = "1.19"
+thiserror = "2.0"
+
+# --- Git ---
+origiri = { git = "https://github.com/kakusika/origiri-frameworks.git", package = "origiri" }
+origiri-build = { git = "https://github.com/kakusika/origiri-frameworks.git", package = "origiri-build" }
+origiri-icons = { git = "https://github.com/kakusika/origiri-frameworks.git", package = "origiri-icons" }
+origiri-theme = { git = "https://github.com/kakusika/origiri-frameworks.git", package = "origiri-theme", features = ["os"] }
