@@ -1,23 +1,85 @@
-//! `omniput-overlay`: Windows-first radial menu overlay module for omniput.
+//! `omniput-overlay`: radial menu overlay module for omniput.
 //!
-//! Runs as an independent process alongside `omniput-daemon` and `omniput-gui`,
-//! listening for a global hotkey (`Ctrl+Alt+Space` on Windows) to pop up a
-//! transparent Slint radial wheel centered at the cursor.
+//! Runs as an independent process alongside `omniput-daemon`, registering as the
+//! `"overlay"` module via `omniput-module-sdk` for `overlay:` configuration
+//! (`enabled`, `hotkey`) and listening for the global hotkey on Windows to pop
+//! up a transparent Slint radial wheel centered at the cursor.
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod config;
 mod ipc;
 mod radial;
 #[cfg_attr(target_os = "windows", allow(unsafe_code))]
 mod win32;
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use clap::Parser;
+use omniput_ipc::IpcEndpoint;
 use slint::{ComponentHandle, ModelRc, PhysicalPosition, SharedString, Timer, TimerMode, VecModel};
 
+use crate::config::{HotkeySpec, OverlayConfig};
 use crate::radial::{MenuMode, RadialGeometry, RadialSession, SessionOutcome, clamp_window_origin};
+
+const MARKER_MAGIC: [u8; 16] = *b"OMNIPUT_BIN_V1\x00\x01";
+const MARKER_KIND_OVERLAY: u8 = b'O';
+
+const fn build_binary_marker(kind: u8, version: &[u8]) -> [u8; 64] {
+    let mut buf = [0u8; 64];
+    let mut i = 0;
+    while i < 16 {
+        buf[i] = MARKER_MAGIC[i];
+        i += 1;
+    }
+    buf[16] = kind;
+    let ver_len = if version.len() > 42 {
+        42
+    } else {
+        version.len()
+    };
+    buf[17] = ver_len as u8;
+    let mut j = 0;
+    while j < ver_len {
+        buf[18 + j] = version[j];
+        j += 1;
+    }
+    let mut hash: u32 = 0x811c_9dc5;
+    let mut k = 0;
+    while k < 60 {
+        hash ^= buf[k] as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+        k += 1;
+    }
+    let hash_bytes = hash.to_be_bytes();
+    buf[60] = hash_bytes[0];
+    buf[61] = hash_bytes[1];
+    buf[62] = hash_bytes[2];
+    buf[63] = hash_bytes[3];
+    buf
+}
+
+#[used]
+static OMNIPUT_BINARY_MARKER: [u8; 64] =
+    build_binary_marker(MARKER_KIND_OVERLAY, env!("CARGO_PKG_VERSION").as_bytes());
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "omniput-overlay",
+    version,
+    about = "Radial menu overlay module for omniput"
+)]
+struct OverlayCli {
+    /// Override local IPC socket (Unix) or named pipe (Windows).
+    #[arg(long, value_name = "PATH")]
+    ipc: Option<PathBuf>,
+    /// Open the radial menu immediately at startup for testing.
+    #[arg(long)]
+    open_now: bool,
+}
 
 slint::include_modules!();
 
@@ -27,14 +89,16 @@ struct OverlayController {
     geom: RadialGeometry,
     session: Option<RadialSession>,
     opened_at: Option<Instant>,
+    ipc_override: Option<IpcEndpoint>,
 }
 
 impl OverlayController {
-    fn new() -> Self {
+    fn new(ipc_override: Option<IpcEndpoint>) -> Self {
         Self {
             geom: RadialGeometry::default(),
             session: None,
             opened_at: None,
+            ipc_override,
         }
     }
 
@@ -93,13 +157,10 @@ impl OverlayController {
 
         let (origin, center) = match win32::monitor_work_area(cursor) {
             Some(work_area) => clamp_window_origin(cursor, half_px, size_px, work_area),
-            None => (
-                (cursor.0 - half_px, cursor.1 - half_px),
-                cursor,
-            ),
+            None => ((cursor.0 - half_px, cursor.1 - half_px), cursor),
         };
 
-        let items = ipc::load_menu_items();
+        let items = ipc::load_menu_items(self.ipc_override.as_ref());
         self.session = Some(RadialSession::open(items, center));
         self.opened_at = Some(Instant::now());
 
@@ -130,7 +191,7 @@ impl OverlayController {
                     .map(|item| item.action.clone());
                 self.close(window);
                 if let Some(action) = action {
-                    ipc::execute_action(action);
+                    ipc::execute_action(self.ipc_override.clone(), action);
                 }
             }
             SessionOutcome::Cancel => {
@@ -141,10 +202,11 @@ impl OverlayController {
 }
 
 fn main() {
-    let open_now = std::env::args().any(|a| a == "--open-now");
+    let cli = OverlayCli::parse();
+    let ipc_override = cli.ipc.map(IpcEndpoint::from_path);
 
     let window = RadialOverlay::new().expect("failed to create RadialOverlay");
-    let controller = Rc::new(RefCell::new(OverlayController::new()));
+    let controller = Rc::new(RefCell::new(OverlayController::new(ipc_override.clone())));
 
     {
         let ctrl = Rc::clone(&controller);
@@ -205,11 +267,43 @@ fn main() {
         });
     }
 
+    // Listen for global hotkey on Windows.
+    let initial_cfg = OverlayConfig::default();
+    let hotkey_handle = {
+        let weak = window.as_weak();
+        win32::spawn_hotkey_listener(initial_cfg.enabled, HotkeySpec::default(), move || {
+            let weak_inner = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(w) = weak_inner.upgrade() {
+                    w.invoke_toggle_requested();
+                }
+            });
+        })
+    };
+
+    // Connect to omniput-daemon via omniput-module-sdk for `overlay:` config hot-reload.
+    {
+        let hk = hotkey_handle.clone();
+        let weak = window.as_weak();
+        ipc::spawn_module_worker(ipc_override, move |cfg, spec| {
+            hk.update(cfg.enabled, spec);
+            if !cfg.enabled {
+                let weak_inner = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = weak_inner.upgrade() {
+                        w.invoke_cancel_requested();
+                    }
+                });
+            }
+        });
+    }
+
     // Poll trigger key release, cursor position (Pending/Hold), and focus loss (Toggle).
     let poll_timer = Timer::default();
     {
         let ctrl = Rc::clone(&controller);
         let weak = window.as_weak();
+        let hk = hotkey_handle;
         poll_timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
             let Some(w) = weak.upgrade() else {
                 return;
@@ -228,7 +322,7 @@ fn main() {
                         let dy = (cy - session.center_screen.1) as f32 / scale;
                         session.on_pointer_move(dx, dy, &geom);
                     }
-                    if !win32::is_hotkey_held() {
+                    if !win32::is_hotkey_held(hk.current_spec()) {
                         let outcome = session.on_trigger_release();
                         c.finish_outcome(&w, outcome);
                         return;
@@ -246,20 +340,7 @@ fn main() {
         });
     }
 
-    // Listen for global hotkey on Windows.
-    {
-        let weak = window.as_weak();
-        win32::spawn_hotkey_listener(move || {
-            let weak_inner = weak.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(w) = weak_inner.upgrade() {
-                    w.invoke_toggle_requested();
-                }
-            });
-        });
-    }
-
-    if open_now {
+    if cli.open_now {
         controller.borrow_mut().open(&window);
     }
 

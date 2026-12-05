@@ -57,8 +57,8 @@ use omniput_proto::ipc_wire::ipc::{
     GroupMemberJoinedEvent, GroupMemberRemovedEvent, GroupNotice, IpcEvent, LayoutChangedEvent,
     ListPeersResponse, ModuleInfo, ModulePeerInfo, OkResponse, PairingFailedEvent,
     PairingRequestedEvent, PairingSucceededEvent, PeerChangedEvent, PeerStatus, SetLayoutResponse,
-    SetPointerSpeedResponse, StartPairingResponse, StatusResponse, SubscribeResponse,
-    TargetCandidate, client_message, daemon_response, ipc_event,
+    SetModuleConfigResponse, SetPointerSpeedResponse, StartPairingResponse, StatusResponse,
+    SubscribeResponse, TargetCandidate, client_message, daemon_response, ipc_event,
 };
 use omniput_proto::net_wire::net::{GroupStateSync, NetPointerSettings, PointerMeasureResult};
 use omniput_proto::{Event, KeyCode, KeyState};
@@ -2935,6 +2935,148 @@ impl ControlLoop {
                     }
                 }
             }
+            client_message::Kind::SetModuleConfig(msg) => {
+                if let Err(err) = ModuleRegistry::validate_name(&msg.module_name) {
+                    client.send_response(module_err_resp(req_id, err));
+                    return;
+                }
+                let Some(config_path) = self.config_path.clone() else {
+                    client.send_error_response(
+                        req_id,
+                        ErrorResponse {
+                            message: "cannot save config: daemon was started without a resolvable config.ctmt path".to_string(),
+                            code: ErrorCode::ConfigPathUnavailable as i32,
+                            ..Default::default()
+                        },
+                    );
+                    return;
+                };
+                let path_str = config_path.display().to_string();
+                let mut next_top = match PartialUserConfig::load_optional(&config_path) {
+                    Ok(maybe) => maybe.unwrap_or_default(),
+                    Err(err) => {
+                        let code = match err {
+                            ConfigError::Io { .. } => ErrorCode::ConfigWriteFailed,
+                            _ => ErrorCode::ConfigInvalid,
+                        };
+                        client.send_error_response(
+                            req_id,
+                            ErrorResponse {
+                                message: format!("cannot save config: {err}"),
+                                code: code as i32,
+                                path: path_str,
+                                ..Default::default()
+                            },
+                        );
+                        return;
+                    }
+                };
+                if let Err(err) = next_top.set_module_section(&msg.module_name, &msg.raw_cotomet) {
+                    client.send_error_response(
+                        req_id,
+                        ErrorResponse {
+                            message: format!("cannot save config: {err}"),
+                            code: ErrorCode::ConfigInvalid as i32,
+                            path: path_str,
+                            ..Default::default()
+                        },
+                    );
+                    return;
+                }
+                let mut loaded_bases = Vec::with_capacity(self.base_config_paths.len());
+                for base_path in &self.base_config_paths {
+                    match PartialUserConfig::load_required(base_path) {
+                        Ok(partial) => loaded_bases.push(partial),
+                        Err(err) => {
+                            let code = match err {
+                                ConfigError::Io { .. } => ErrorCode::ConfigWriteFailed,
+                                _ => ErrorCode::ConfigInvalid,
+                            };
+                            client.send_error_response(
+                                req_id,
+                                ErrorResponse {
+                                    message: format!("cannot save config: {err}"),
+                                    code: code as i32,
+                                    path: base_path.display().to_string(),
+                                    ..Default::default()
+                                },
+                            );
+                            return;
+                        }
+                    }
+                }
+                let mut layer_inputs: Vec<ConfigLayerInput<'_>> = self
+                    .base_config_paths
+                    .iter()
+                    .zip(loaded_bases.iter())
+                    .map(|(path, partial)| ConfigLayerInput {
+                        partial: partial.clone(),
+                        kind: LayerKind::Base,
+                        path: Some(path.as_path()),
+                    })
+                    .collect();
+                layer_inputs.push(ConfigLayerInput {
+                    partial: next_top.clone(),
+                    kind: LayerKind::Top,
+                    path: Some(config_path.as_path()),
+                });
+                let merged = match merge_user_config_layers(&layer_inputs) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        let err_path = err
+                            .file_path()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| path_str.clone());
+                        client.send_error_response(
+                            req_id,
+                            ErrorResponse {
+                                message: format!("cannot save config: {err}"),
+                                code: ErrorCode::ConfigInvalid as i32,
+                                path: err_path,
+                                ..Default::default()
+                            },
+                        );
+                        return;
+                    }
+                };
+
+                self.config_write_seq.fetch_add(1, Ordering::AcqRel);
+                let save_res = next_top.save_atomic(&config_path);
+                self.config_write_seq.fetch_add(1, Ordering::AcqRel);
+                if let Err(err) = save_res {
+                    let code = match err {
+                        ConfigError::Io { .. } => ErrorCode::ConfigWriteFailed,
+                        _ => ErrorCode::ConfigInvalid,
+                    };
+                    client.send_error_response(
+                        req_id,
+                        ErrorResponse {
+                            message: format!("failed to write config: {err}"),
+                            code: code as i32,
+                            path: path_str,
+                            ..Default::default()
+                        },
+                    );
+                    return;
+                }
+
+                self.restart_required = self.compute_restart_required(&merged.config);
+                self.active_user_config = merged.config;
+                self.active_provenance = merged.provenance;
+                self.config_file_exists = true;
+                self.base_files_exist =
+                    self.base_config_paths.iter().map(|p| p.exists()).collect();
+                self.config_error = None;
+                self.deliver_module_configs();
+                client.send_response(DaemonResponse {
+                    request_id: req_id,
+                    result: Some(daemon_response::Result::SetModuleConfig(
+                        SetModuleConfigResponse {
+                            saved_path: path_str,
+                        },
+                    )),
+                });
+            }
         }
     }
 
@@ -3806,7 +3948,9 @@ impl ControlLoop {
             local_pointer_settings: Some(pointer_env_to_ipc(&self.local_env)),
             duplicate_warnings: self.collect_duplicate_warnings(),
             config: Some(self.build_config_status()),
-            local_modules: self.module_registry.status_infos(),
+            local_modules: self
+                .module_registry
+                .status_infos(&self.active_user_config, &self.active_provenance),
         }
     }
 

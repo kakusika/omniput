@@ -159,13 +159,18 @@ impl ModuleRegistry {
     }
 
     /// Returns local modules and their current config validation errors for `StatusResponse`.
-    pub(crate) fn status_infos(&self) -> Vec<ModuleStatusInfo> {
+    pub(crate) fn status_infos(
+        &self,
+        cfg: &UserConfig,
+        provenance: &UserConfigProvenance,
+    ) -> Vec<ModuleStatusInfo> {
         self.modules
             .values()
             .map(|m| ModuleStatusInfo {
                 name: m.name.clone(),
                 protocol_version: m.protocol_version,
                 config_errors: m.config_errors.clone(),
+                config: Some(build_module_config_section(&m.name, cfg, provenance)),
             })
             .collect()
     }

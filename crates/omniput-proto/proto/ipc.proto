@@ -89,6 +89,7 @@ message ModuleStatusInfo {
   string name = 1;
   uint32 protocol_version = 2;
   repeated ModuleConfigError config_errors = 3;
+  ModuleConfigSection config = 4;
 }
 
 message ModulePeerInfo {
@@ -288,7 +289,17 @@ message ClientMessage {
     ModuleSendBlobChunkRequest module_send_blob_chunk = 20;
     ModuleCancelBlobRequest module_cancel_blob = 21;
     ModuleEmitNoticeRequest module_emit_notice = 22;
+    SetModuleConfigRequest set_module_config = 23;
   }
+}
+
+message SetModuleConfigRequest {
+  string module_name = 1;
+  string raw_cotomet = 2;
+}
+
+message SetModuleConfigResponse {
+  string saved_path = 1;
 }
 
 enum ErrorCode {
@@ -502,6 +513,7 @@ message DaemonResponse {
     RegisterModuleResponse register_module = 12;
     CheckModuleConfigsResponse check_module_configs = 13;
     ModuleStartBlobResponse module_start_blob = 14;
+    SetModuleConfigResponse set_module_config = 15;
   }
 }
 

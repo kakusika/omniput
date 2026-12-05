@@ -16,9 +16,9 @@ use omniput_proto::ipc_wire::ipc::{
     ModuleSendMessageRequest, ModuleStartBlobRequest, ModuleStartBlobResponse,
     RegisterModuleRequest, RegisterModuleResponse, RemovePeerRequest,
     ReplyModuleConfigValidationRequest, ReportModuleConfigErrorsRequest, RespondPairingRequest,
-    SetLayoutRequest, SetLayoutResponse, SetPointerSpeedRequest, SetPointerSpeedResponse,
-    StartPairingRequest, StartPairingResponse, StatusResponse, client_message, daemon_message,
-    daemon_response,
+    SetLayoutRequest, SetLayoutResponse, SetModuleConfigRequest, SetModuleConfigResponse,
+    SetPointerSpeedRequest, SetPointerSpeedResponse, StartPairingRequest, StartPairingResponse,
+    StatusResponse, client_message, daemon_message, daemon_response,
 };
 
 use crate::endpoint::{AmbiguousTargetCandidate, IpcEndpoint, IpcError};
@@ -322,6 +322,22 @@ mod ops {
         }
     }
 
+    pub(super) fn set_module_config(
+        send: impl FnOnce(client_message::Kind) -> Result<daemon_response::Result, IpcError>,
+        module_name: impl Into<String>,
+        raw_cotomet: impl Into<String>,
+    ) -> Result<SetModuleConfigResponse, IpcError> {
+        match send(client_message::Kind::SetModuleConfig(
+            SetModuleConfigRequest {
+                module_name: module_name.into(),
+                raw_cotomet: raw_cotomet.into(),
+            },
+        ))? {
+            daemon_response::Result::SetModuleConfig(resp) => Ok(resp),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
     pub(super) fn module_send_message(
         send: impl FnOnce(client_message::Kind) -> Result<daemon_response::Result, IpcError>,
         peer_fingerprint: impl Into<String>,
@@ -560,6 +576,15 @@ impl IpcClient {
         ops::check_module_configs(|k| self.request(k), sections)
     }
 
+    /// Updates a top-level module section in `config.ctmt` and triggers reload.
+    pub fn set_module_config(
+        &mut self,
+        module_name: impl Into<String>,
+        raw_cotomet: impl Into<String>,
+    ) -> Result<SetModuleConfigResponse, IpcError> {
+        ops::set_module_config(|k| self.request(k), module_name, raw_cotomet)
+    }
+
     /// Subscribes to daemon [`IpcEvent`] notifications, spawning a background
     /// reader that separates responses and events onto dedicated channels.
     pub fn subscribe(mut self) -> Result<IpcSubscription, IpcError> {
@@ -732,6 +757,15 @@ impl IpcClientWriter {
         anchor: impl Into<String>,
     ) -> Result<SetLayoutResponse, IpcError> {
         ops::set_layout(|k| self.request(k), subject, relation, anchor)
+    }
+
+    /// Updates a top-level module section in `config.ctmt` and triggers reload.
+    pub fn set_module_config(
+        &self,
+        module_name: impl Into<String>,
+        raw_cotomet: impl Into<String>,
+    ) -> Result<SetModuleConfigResponse, IpcError> {
+        ops::set_module_config(|k| self.request(k), module_name, raw_cotomet)
     }
 
     /// Removes `target` from the trust store and layout.
@@ -991,6 +1025,15 @@ impl IpcSubscription {
         sections: Vec<ModuleConfigSection>,
     ) -> Result<CheckModuleConfigsResponse, IpcError> {
         ops::check_module_configs(|k| self.request(k), sections)
+    }
+
+    /// Updates a top-level module section in `config.ctmt` and triggers reload.
+    pub fn set_module_config(
+        &self,
+        module_name: impl Into<String>,
+        raw_cotomet: impl Into<String>,
+    ) -> Result<SetModuleConfigResponse, IpcError> {
+        ops::set_module_config(|k| self.request(k), module_name, raw_cotomet)
     }
 
     /// Blocks until the next [`IpcEvent`] arrives or the daemon disconnects.

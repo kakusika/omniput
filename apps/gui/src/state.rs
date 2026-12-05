@@ -83,6 +83,41 @@ pub struct ConfigSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayConfigSummary {
+    pub registered: bool,
+    pub enabled: bool,
+    pub hotkey: String,
+    pub error_text: String,
+}
+
+impl Default for OverlayConfigSummary {
+    fn default() -> Self {
+        Self {
+            registered: false,
+            enabled: true,
+            hotkey: "ctrl+alt+space".to_string(),
+            error_text: String::new(),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct OverlaySectionRaw {
+    #[serde(default = "default_overlay_enabled")]
+    enabled: bool,
+    #[serde(default = "default_overlay_hotkey")]
+    hotkey: String,
+}
+
+const fn default_overlay_enabled() -> bool {
+    true
+}
+
+fn default_overlay_hotkey() -> String {
+    "ctrl+alt+space".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingPairing {
     pub pairing_id: u64,
     pub peer_name: String,
@@ -111,6 +146,10 @@ pub enum GuiCommand {
         subject: String,
         relation: LayoutRelation,
         anchor: String,
+    },
+    SetModuleConfig {
+        module_name: String,
+        raw_cotomet: String,
     },
     Refresh,
     StartDaemon,
@@ -141,6 +180,7 @@ pub struct GuiState {
     pub local_modules: Vec<LocalModuleSummary>,
     pub unclaimed_modules: Vec<String>,
     pub config: ConfigSummary,
+    pub overlay_config: OverlayConfigSummary,
     pub pending_pairing: Option<PendingPairing>,
     pub pending_disconnects: HashMap<String, PendingDisconnect>,
     pub notices: Vec<String>,
@@ -166,6 +206,7 @@ impl GuiState {
         self.local_modules.clear();
         self.unclaimed_modules.clear();
         self.config = ConfigSummary::default();
+        self.overlay_config = OverlayConfigSummary::default();
         self.pending_pairing = None;
         self.pending_disconnects.clear();
     }
@@ -214,10 +255,33 @@ impl GuiState {
         }
         self.adjacencies = edges_from_proto(status.adjacencies);
         let mut module_errors = Vec::new();
+        let mut overlay_summary = OverlayConfigSummary::default();
         self.local_modules = status
             .local_modules
             .into_iter()
             .map(|m| {
+                if m.name == "overlay" {
+                    overlay_summary.registered = true;
+                    if let Some(sec) = &m.config
+                        && sec.present
+                        && let Ok(mut map) =
+                            cotomet::from_str::<std::collections::BTreeMap<String, OverlaySectionRaw>>(
+                                &sec.merged_ctmt,
+                            )
+                        && let Some(ov) = map.remove("overlay")
+                    {
+                        overlay_summary.enabled = ov.enabled;
+                        overlay_summary.hotkey = ov.hotkey;
+                    }
+                    if !m.config_errors.is_empty() {
+                        overlay_summary.error_text = m
+                            .config_errors
+                            .iter()
+                            .map(|e| e.message.as_str())
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                    }
+                }
                 for err in &m.config_errors {
                     module_errors.push(ModuleConfigErrorSummary {
                         module_name: m.name.clone(),
@@ -233,6 +297,7 @@ impl GuiState {
                 }
             })
             .collect();
+        self.overlay_config = overlay_summary;
         if let Some(cfg) = status.config {
             self.unclaimed_modules = cfg.unclaimed_modules;
             let is_error =
@@ -877,6 +942,7 @@ mod tests {
                     key_path: "clipboard.max_bytes".into(),
                     message: "must be > 0".into(),
                 }],
+                config: None,
             }],
             ..Default::default()
         });

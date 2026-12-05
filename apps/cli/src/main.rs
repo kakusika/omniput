@@ -358,6 +358,9 @@ fn build_elevated_child_args(
             if opts.gui {
                 args.push("--gui".to_string());
             }
+            if opts.overlay {
+                args.push("--overlay".to_string());
+            }
         }
         Command::Service {
             command: ServiceCommand::Uninstall,

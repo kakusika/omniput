@@ -173,6 +173,10 @@ fn apply_state_to_window(
     window.set_config_restart_required(SharedString::from(
         state.config.restart_required.join(", "),
     ));
+    window.set_overlay_registered(state.overlay_config.registered);
+    window.set_overlay_enabled_input(state.overlay_config.enabled);
+    window.set_overlay_hotkey_input(SharedString::from(&state.overlay_config.hotkey));
+    window.set_overlay_error_text(SharedString::from(&state.overlay_config.error_text));
 
     let base_layers: Vec<ConfigLayerRow> = state
         .config
@@ -462,6 +466,17 @@ fn main() -> Result<(), slint::PlatformError> {
                     anchor: a,
                 });
             }
+        });
+    }
+    {
+        let tx = router_tx.clone();
+        window.on_save_overlay_config(move |enabled, hotkey| {
+            let hk = hotkey.trim();
+            let raw_cotomet = format!("(enabled: {enabled}, hotkey: {hk:?})");
+            let _ = tx.send(GuiCommand::SetModuleConfig {
+                module_name: "overlay".to_string(),
+                raw_cotomet,
+            });
         });
     }
 

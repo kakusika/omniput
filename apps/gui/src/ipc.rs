@@ -203,6 +203,10 @@ fn handle_command<O: IpcObserver>(
             relation,
             anchor,
         } => writer.set_layout(subject, relation, anchor).map(|_| ()),
+        GuiCommand::SetModuleConfig {
+            module_name,
+            raw_cotomet,
+        } => writer.set_module_config(module_name, raw_cotomet).map(|_| ()),
         GuiCommand::Refresh => {
             if refresh_full_state(writer, state) {
                 observer.on_state_changed(state);

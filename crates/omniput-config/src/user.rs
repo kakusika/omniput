@@ -689,6 +689,49 @@ impl PartialUserConfig {
         removed
     }
 
+    /// Sets or removes an opaque top-level module section (`<module_name>: <raw_cotomet>`).
+    ///
+    /// Passing an empty/whitespace-only `raw_cotomet` removes the section from
+    /// this layer.
+    pub fn set_module_section(
+        &mut self,
+        module_name: &str,
+        raw_cotomet: &str,
+    ) -> Result<(), ConfigError> {
+        if let Err(err) = validate_module_name(module_name) {
+            return Err(ConfigError::Validation {
+                file: None,
+                rule: "module".to_string(),
+                message: err.to_string(),
+            });
+        }
+        if is_core_config_key(module_name) {
+            return Err(ConfigError::Validation {
+                file: None,
+                rule: "module".to_string(),
+                message: format!("'{module_name}' is a reserved core config key"),
+            });
+        }
+        let trimmed = raw_cotomet.trim();
+        if trimmed.is_empty() {
+            self.modules.remove(module_name);
+            return Ok(());
+        }
+        let snippet = format!("{module_name}: {trimmed}\n");
+        let mut parsed = parse_partial_user_config(None, &snippet)?;
+        match parsed.modules.remove(module_name) {
+            Some(val) => {
+                self.modules.insert(module_name.to_string(), val);
+                Ok(())
+            }
+            None => Err(ConfigError::Validation {
+                file: None,
+                rule: "module".to_string(),
+                message: format!("failed to parse section for module '{module_name}'"),
+            }),
+        }
+    }
+
     /// Loads `path` as a partial layer if it exists, returning `Ok(None)` when absent.
     pub fn load_optional(path: &Path) -> Result<Option<Self>, ConfigError> {
         match fs::read_to_string(path) {

@@ -101,6 +101,10 @@ export component MainWindow inherits Window {
     in property <bool> config-is-error: false;
     in property <string> config-error-text: "";
     in property <string> config-restart-required: "";
+    in property <bool> overlay-registered: false;
+    in-out property <bool> overlay-enabled-input: true;
+    in-out property <string> overlay-hotkey-input: "ctrl+alt+space";
+    in property <string> overlay-error-text: "";
 
     // Models
     in property <[PeerRow]> peers: [];
@@ -137,6 +141,7 @@ export component MainWindow inherits Window {
     callback layout-drag-moved(int, length, length);
     callback layout-drag-dropped(int, length, length);
     callback set-layout-relation(string, string, string);
+    callback save-overlay-config(bool, string);
     callback refresh();
 
     VerticalLayout {
@@ -758,6 +763,60 @@ export component MainWindow inherits Window {
                     if root.unclaimed-text != "": Text {
                         text: "Unclaimed module sections: " + root.unclaimed-text;
                         color: Tokens.warning;
+                        font-size: Tokens.font-size-small;
+                        wrap: word-wrap;
+                    }
+                }
+
+                Card {
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: Tokens.spacing-medium;
+
+                        Text {
+                            text: "Overlay Settings";
+                            color: Tokens.text-primary;
+                            font-size: Tokens.font-size-normal;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+
+                        Badge {
+                            text: root.overlay-registered ? "Connected" : "Not Running";
+                            variant: root.overlay-registered ? "success" : "neutral";
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: Tokens.spacing-small;
+
+                        AppButton {
+                            text: root.overlay-enabled-input ? "Enabled" : "Disabled";
+                            primary: root.overlay-enabled-input;
+                            clicked => {
+                                root.overlay-enabled-input = !root.overlay-enabled-input;
+                            }
+                        }
+
+                        AppTextField {
+                            text <=> root.overlay-hotkey-input;
+                            placeholder-text: "ctrl+alt+space";
+                            horizontal-stretch: 1;
+                        }
+
+                        AppButton {
+                            text: "Save";
+                            primary: true;
+                            enabled: root.daemon-connected;
+                            clicked => {
+                                root.save-overlay-config(root.overlay-enabled-input, root.overlay-hotkey-input);
+                            }
+                        }
+                    }
+
+                    if root.overlay-error-text != "": Text {
+                        text: "Overlay error: " + root.overlay-error-text;
+                        color: Tokens.destructive;
                         font-size: Tokens.font-size-small;
                         wrap: word-wrap;
                     }

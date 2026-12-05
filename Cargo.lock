@@ -4139,6 +4139,7 @@ dependencies = [
 name = "omniput-gui"
 version = "0.1.0"
 dependencies = [
+ "cotomet",
  "ksni",
  "notify-rust",
  "omniput-ipc",
@@ -4149,6 +4150,7 @@ dependencies = [
  "origiri-theme",
  "prost",
  "rustix 1.1.6",
+ "serde",
  "slint",
  "slint-build",
  "thiserror 2.0.21",
@@ -4199,9 +4201,12 @@ dependencies = [
 name = "omniput-overlay"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "omniput-ipc",
+ "omniput-module-sdk",
  "omniput-proto",
  "raw-window-handle",
+ "serde",
  "slint",
  "slint-build",
  "windows-sys 0.101.0",

@@ -22,13 +22,16 @@ use omniput_ipc::{IpcClient, IpcEndpoint};
 pub(crate) const WINDOWS_TASK_NAME: &str = "Omniput";
 pub(crate) const WINDOWS_CLIPBOARD_TASK_NAME: &str = "Omniput Clipboard";
 pub(crate) const WINDOWS_GUI_TASK_NAME: &str = "Omniput GUI";
+pub(crate) const WINDOWS_OVERLAY_TASK_NAME: &str = "Omniput Overlay";
 pub(crate) const SYSTEMD_UNIT_NAME: &str = "omniput.service";
 pub(crate) const CLIPBOARD_SYSTEMD_UNIT_NAME: &str = "omniput-clipboard.service";
 pub(crate) const GUI_SYSTEMD_UNIT_NAME: &str = "omniput-gui.service";
+pub(crate) const OVERLAY_SYSTEMD_UNIT_NAME: &str = "omniput-overlay.service";
 pub(crate) const CLI_BINARY_BASE: &str = "omniput";
 pub(crate) const DAEMON_BINARY_BASE: &str = "omniput-daemon";
 pub(crate) const CLIPBOARD_BINARY_BASE: &str = "omniput-clipboard";
 pub(crate) const GUI_BINARY_BASE: &str = "omniput-gui";
+pub(crate) const OVERLAY_BINARY_BASE: &str = "omniput-overlay";
 
 const PROCESS_EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -102,6 +105,9 @@ pub(crate) struct ServiceInstallArgs {
     /// Also install and autostart `omniput-gui` (minimized to tray).
     #[arg(long)]
     pub(crate) gui: bool,
+    /// Also install and autostart `omniput-overlay` (radial menu overlay).
+    #[arg(long)]
+    pub(crate) overlay: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -117,6 +123,7 @@ pub(crate) struct DaemonInstallOptions {
     pub(crate) no_mdns: bool,
     pub(crate) no_clipboard: bool,
     pub(crate) gui: bool,
+    pub(crate) overlay: bool,
 }
 
 impl DaemonInstallOptions {
@@ -133,6 +140,7 @@ impl DaemonInstallOptions {
             no_mdns: args.no_mdns,
             no_clipboard: args.no_clipboard,
             gui: args.gui,
+            overlay: args.overlay,
         }
     }
 
@@ -466,6 +474,10 @@ pub(crate) fn linux_gui_systemd_unit_path(env: &dyn EnvLookup) -> Result<PathBuf
     linux_systemd_unit_path_for(GUI_SYSTEMD_UNIT_NAME, env)
 }
 
+pub(crate) fn linux_overlay_systemd_unit_path(env: &dyn EnvLookup) -> Result<PathBuf, String> {
+    linux_systemd_unit_path_for(OVERLAY_SYSTEMD_UNIT_NAME, env)
+}
+
 pub(crate) fn sibling_binary_path(
     current_exe: &Path,
     binary_name: &str,
@@ -553,6 +565,27 @@ impl WindowsTaskSpec {
             run_level: TaskRunLevel::LeastPrivilege,
             command: gui_exe,
             arguments: Some("--minimized".to_string()),
+            restart_interval: "PT1M".to_string(),
+            restart_count: 3,
+        }
+    }
+
+    pub(crate) fn for_overlay(
+        user_id: String,
+        overlay_exe: PathBuf,
+        overlay_args: &[String],
+    ) -> Self {
+        let arguments = if overlay_args.is_empty() {
+            None
+        } else {
+            Some(format_windows_command_line(overlay_args))
+        };
+        Self {
+            description: "omniput radial menu overlay".to_string(),
+            user_id,
+            run_level: TaskRunLevel::LeastPrivilege,
+            command: overlay_exe,
+            arguments,
             restart_interval: "PT1M".to_string(),
             restart_count: 3,
         }
@@ -744,6 +777,23 @@ impl SystemdUnitSpec {
             wanted_by: vec!["graphical-session.target".to_string()],
             exec_start: gui_bin,
             args: vec!["--minimized".to_string()],
+            restart_sec: 2,
+            start_limit_interval_sec: 120,
+            start_limit_burst: 25,
+        }
+    }
+
+    pub(crate) fn for_overlay(overlay_bin: PathBuf, args: Vec<String>) -> Self {
+        Self {
+            description: "omniput radial menu overlay".to_string(),
+            part_of: vec!["graphical-session.target".to_string()],
+            after: vec![
+                "graphical-session.target".to_string(),
+                SYSTEMD_UNIT_NAME.to_string(),
+            ],
+            wanted_by: vec!["graphical-session.target".to_string()],
+            exec_start: overlay_bin,
+            args,
             restart_sec: 2,
             start_limit_interval_sec: 120,
             start_limit_burst: 25,
@@ -1011,13 +1061,29 @@ pub(crate) fn install_windows_service(
     } else {
         None
     };
+    let src_overlay = if opts.overlay {
+        let path = sibling_binary_path(current_exe, "omniput-overlay.exe")?;
+        if !path.is_file() {
+            return Err(format!(
+                "cannot find `{}` next to running `{}`; keep omniput-overlay.exe next to omniput.exe when installing with --overlay",
+                path.display(),
+                current_exe.display()
+            ));
+        }
+        Some(path)
+    } else {
+        None
+    };
 
     let dst_cli = install_dir.join("omniput.exe");
     let dst_daemon = install_dir.join("omniput-daemon.exe");
     let dst_clipboard = install_dir.join("omniput-clipboard.exe");
     let dst_gui = install_dir.join("omniput-gui.exe");
+    let dst_overlay = install_dir.join("omniput-overlay.exe");
 
-    // Stop any existing scheduled GUI, clipboard, and daemon tasks before replacing binaries.
+    // Stop any existing scheduled overlay, GUI, clipboard, and daemon tasks before replacing binaries.
+    let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_OVERLAY_TASK_NAME]);
+    wait_if_exe_exists(ctx.waiter, &dst_overlay, "omniput-overlay.exe", "install")?;
     let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_GUI_TASK_NAME]);
     wait_if_exe_exists(ctx.waiter, &dst_gui, "omniput-gui.exe", "install")?;
     let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_CLIPBOARD_TASK_NAME]);
@@ -1090,10 +1156,29 @@ pub(crate) fn install_windows_service(
             }
         }
     }
+    if let Some(src_ov) = &src_overlay {
+        if !paths_refer_to_same_windows_file(src_ov, &dst_overlay) {
+            fs::copy(src_ov, &dst_overlay).map_err(|e| {
+                format!(
+                    "failed to copy `{}` to `{}`: {e}",
+                    src_ov.display(),
+                    dst_overlay.display()
+                )
+            })?;
+        }
+    } else {
+        let _ = delete_windows_task_if_present(ctx.runner, WINDOWS_OVERLAY_TASK_NAME);
+        for obsolete in [&dst_overlay, &install_dir.join("omniput-overlay.exe.old")] {
+            if obsolete.exists() {
+                let _ = fs::remove_file(obsolete);
+            }
+        }
+    }
     if !dst_cli.is_file()
         || !dst_daemon.is_file()
         || (src_clipboard.is_some() && !dst_clipboard.is_file())
         || (src_gui.is_some() && !dst_gui.is_file())
+        || (src_overlay.is_some() && !dst_overlay.is_file())
     {
         return Err(format!(
             "installed binaries missing in `{}`",
@@ -1126,13 +1211,25 @@ pub(crate) fn install_windows_service(
         )?;
     }
     if src_gui.is_some() {
-        let gui_spec = WindowsTaskSpec::for_gui(user_id, dst_gui.clone());
+        let gui_spec = WindowsTaskSpec::for_gui(user_id.clone(), dst_gui.clone());
         register_windows_task(
             ctx.runner,
             WINDOWS_GUI_TASK_NAME,
             &gui_spec,
             temp_dir,
             "gui-task",
+        )?;
+    }
+    if src_overlay.is_some() {
+        let overlay_args = opts.to_clipboard_args();
+        let overlay_spec =
+            WindowsTaskSpec::for_overlay(user_id, dst_overlay.clone(), &overlay_args);
+        register_windows_task(
+            ctx.runner,
+            WINDOWS_OVERLAY_TASK_NAME,
+            &overlay_spec,
+            temp_dir,
+            "overlay-task",
         )?;
     }
 
@@ -1161,6 +1258,15 @@ pub(crate) fn install_windows_service(
             ));
         }
     }
+    if src_overlay.is_some() {
+        let ov_run_out = schtasks_run(ctx.runner, &["/Run", "/TN", WINDOWS_OVERLAY_TASK_NAME])?;
+        if !ov_run_out.success() {
+            return Err(format!(
+                "schtasks /Run ({WINDOWS_OVERLAY_TASK_NAME}) failed: {}",
+                ov_run_out.combined_detail()
+            ));
+        }
+    }
 
     let _ = writeln!(
         out,
@@ -1183,6 +1289,12 @@ pub(crate) fn install_windows_service(
             "Registered and started Task Scheduler task `{WINDOWS_GUI_TASK_NAME}` (LeastPrivilege)."
         );
     }
+    if src_overlay.is_some() {
+        let _ = writeln!(
+            out,
+            "Registered and started Task Scheduler task `{WINDOWS_OVERLAY_TASK_NAME}` (LeastPrivilege)."
+        );
+    }
     if !daemon_args.is_empty() {
         let _ = writeln!(
             out,
@@ -1203,7 +1315,10 @@ pub(crate) fn uninstall_windows_service(
     let dst_daemon = install_dir.join("omniput-daemon.exe");
     let dst_clipboard = install_dir.join("omniput-clipboard.exe");
     let dst_gui = install_dir.join("omniput-gui.exe");
+    let dst_overlay = install_dir.join("omniput-overlay.exe");
 
+    let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_OVERLAY_TASK_NAME]);
+    wait_if_exe_exists(ctx.waiter, &dst_overlay, "omniput-overlay.exe", "uninstall")?;
     let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_GUI_TASK_NAME]);
     wait_if_exe_exists(ctx.waiter, &dst_gui, "omniput-gui.exe", "uninstall")?;
     let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_CLIPBOARD_TASK_NAME]);
@@ -1216,6 +1331,14 @@ pub(crate) fn uninstall_windows_service(
     let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_TASK_NAME]);
     wait_if_exe_exists(ctx.waiter, &dst_daemon, "omniput-daemon.exe", "uninstall")?;
 
+    let overlay_task_existed =
+        delete_windows_task_if_present(ctx.runner, WINDOWS_OVERLAY_TASK_NAME)?;
+    if overlay_task_existed {
+        let _ = writeln!(
+            out,
+            "Removed Task Scheduler task `{WINDOWS_OVERLAY_TASK_NAME}`."
+        );
+    }
     let gui_task_existed = delete_windows_task_if_present(ctx.runner, WINDOWS_GUI_TASK_NAME)?;
     if gui_task_existed {
         let _ = writeln!(out, "Removed Task Scheduler task `{WINDOWS_GUI_TASK_NAME}`.");
@@ -1235,6 +1358,7 @@ pub(crate) fn uninstall_windows_service(
 
     let mut removed_any = false;
     for extra in [
+        "omniput-overlay.exe.old",
         "omniput-gui.exe.old",
         "omniput-clipboard.exe.old",
         "omniput-daemon.exe.old",
@@ -1314,6 +1438,7 @@ pub(crate) fn control_windows_service(
     let dst_daemon = install_dir.join("omniput-daemon.exe");
     let dst_clipboard = install_dir.join("omniput-clipboard.exe");
     let dst_gui = install_dir.join("omniput-gui.exe");
+    let dst_overlay = install_dir.join("omniput-overlay.exe");
 
     match action {
         ServiceCommand::Start => {
@@ -1346,9 +1471,39 @@ pub(crate) fn control_windows_service(
                 }
                 let _ = writeln!(out, "Started Task Scheduler task `{WINDOWS_GUI_TASK_NAME}`.");
             }
+            if is_windows_task_registered(ctx.runner, WINDOWS_OVERLAY_TASK_NAME)? {
+                let ov_res =
+                    schtasks_run(ctx.runner, &["/Run", "/TN", WINDOWS_OVERLAY_TASK_NAME])?;
+                if !ov_res.success() {
+                    return Err(format!(
+                        "schtasks /Run ({WINDOWS_OVERLAY_TASK_NAME}) failed: {}",
+                        ov_res.combined_detail()
+                    ));
+                }
+                let _ = writeln!(
+                    out,
+                    "Started Task Scheduler task `{WINDOWS_OVERLAY_TASK_NAME}`."
+                );
+            }
             Ok(())
         }
         ServiceCommand::Stop => {
+            let has_overlay = is_windows_task_registered(ctx.runner, WINDOWS_OVERLAY_TASK_NAME)?;
+            if has_overlay {
+                let ov_res =
+                    schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_OVERLAY_TASK_NAME])?;
+                if !ov_res.success() {
+                    return Err(format!(
+                        "schtasks /End ({WINDOWS_OVERLAY_TASK_NAME}) failed: {}",
+                        ov_res.combined_detail()
+                    ));
+                }
+                wait_if_exe_exists(ctx.waiter, &dst_overlay, "omniput-overlay.exe", "stop")?;
+                let _ = writeln!(
+                    out,
+                    "Stopped Task Scheduler task `{WINDOWS_OVERLAY_TASK_NAME}`."
+                );
+            }
             let has_gui = is_windows_task_registered(ctx.runner, WINDOWS_GUI_TASK_NAME)?;
             if has_gui {
                 let gui_res = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_GUI_TASK_NAME])?;
@@ -1396,6 +1551,11 @@ pub(crate) fn control_windows_service(
             Ok(())
         }
         ServiceCommand::Restart => {
+            let has_overlay = is_windows_task_registered(ctx.runner, WINDOWS_OVERLAY_TASK_NAME)?;
+            if has_overlay {
+                let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_OVERLAY_TASK_NAME]);
+                wait_if_exe_exists(ctx.waiter, &dst_overlay, "omniput-overlay.exe", "restart")?;
+            }
             let has_gui = is_windows_task_registered(ctx.runner, WINDOWS_GUI_TASK_NAME)?;
             if has_gui {
                 let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_GUI_TASK_NAME]);
@@ -1455,6 +1615,20 @@ pub(crate) fn control_windows_service(
                     "Restarted Task Scheduler task `{WINDOWS_GUI_TASK_NAME}`."
                 );
             }
+            if has_overlay {
+                let ov_res =
+                    schtasks_run(ctx.runner, &["/Run", "/TN", WINDOWS_OVERLAY_TASK_NAME])?;
+                if !ov_res.success() {
+                    return Err(format!(
+                        "schtasks /Run ({WINDOWS_OVERLAY_TASK_NAME}) failed: {}",
+                        ov_res.combined_detail()
+                    ));
+                }
+                let _ = writeln!(
+                    out,
+                    "Restarted Task Scheduler task `{WINDOWS_OVERLAY_TASK_NAME}`."
+                );
+            }
             Ok(())
         }
         ServiceCommand::Status => {
@@ -1462,6 +1636,9 @@ pub(crate) fn control_windows_service(
             print_windows_task_status(ctx.runner, WINDOWS_CLIPBOARD_TASK_NAME, out)?;
             if is_windows_task_registered(ctx.runner, WINDOWS_GUI_TASK_NAME)? {
                 print_windows_task_status(ctx.runner, WINDOWS_GUI_TASK_NAME, out)?;
+            }
+            if is_windows_task_registered(ctx.runner, WINDOWS_OVERLAY_TASK_NAME)? {
+                print_windows_task_status(ctx.runner, WINDOWS_OVERLAY_TASK_NAME, out)?;
             }
             write_ipc_and_clipboard_status(ctx.ipc_probe, endpoint, out);
             Ok(())
@@ -1526,10 +1703,29 @@ pub(crate) fn install_linux_service(
         None
     };
 
+    let overlay_abs = if opts.overlay {
+        let overlay_path = sibling_binary_path(current_exe, OVERLAY_BINARY_BASE)?;
+        if !overlay_path.is_file() {
+            return Err(format!(
+                "cannot find `{}` next to running `{}`; keep omniput-overlay next to omniput when installing with --overlay",
+                overlay_path.display(),
+                current_exe.display()
+            ));
+        }
+        Some(
+            fs::canonicalize(&overlay_path)
+                .unwrap_or_else(|_| absolutize_cli_path(&overlay_path, None, false)),
+        )
+    } else {
+        None
+    };
+
     let gui_unit_path = linux_gui_systemd_unit_path(env)?;
+    let overlay_unit_path = linux_overlay_systemd_unit_path(env)?;
     let was_installed = unit_path.exists();
     let was_clipboard_installed = clipboard_unit_path.exists();
     let was_gui_installed = gui_unit_path.exists();
+    let was_overlay_installed = overlay_unit_path.exists();
     if let Some(parent) = unit_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
@@ -1564,6 +1760,18 @@ pub(crate) fn install_linux_service(
         let _ = systemctl_user_run(runner, &["disable", "--now", GUI_SYSTEMD_UNIT_NAME]);
         fs::remove_file(&gui_unit_path)
             .map_err(|e| format!("failed to remove `{}`: {e}", gui_unit_path.display()))?;
+    }
+    if let Some(overlay_bin) = &overlay_abs {
+        let overlay_text = render_systemd_unit(&SystemdUnitSpec::for_overlay(
+            overlay_bin.clone(),
+            clipboard_args.clone(),
+        ));
+        fs::write(&overlay_unit_path, overlay_text.as_bytes())
+            .map_err(|e| format!("failed to write `{}`: {e}", overlay_unit_path.display()))?;
+    } else if was_overlay_installed {
+        let _ = systemctl_user_run(runner, &["disable", "--now", OVERLAY_SYSTEMD_UNIT_NAME]);
+        fs::remove_file(&overlay_unit_path)
+            .map_err(|e| format!("failed to remove `{}`: {e}", overlay_unit_path.display()))?;
     }
 
     let reload_out = systemctl_user_run(runner, &["daemon-reload"])?;
@@ -1602,6 +1810,16 @@ pub(crate) fn install_linux_service(
             ));
         }
     }
+    if overlay_abs.is_some() {
+        let ov_enable_out =
+            systemctl_user_run(runner, &["enable", "--now", OVERLAY_SYSTEMD_UNIT_NAME])?;
+        if !ov_enable_out.success() {
+            return Err(format!(
+                "systemctl --user enable --now {OVERLAY_SYSTEMD_UNIT_NAME} failed: {}",
+                ov_enable_out.combined_detail()
+            ));
+        }
+    }
 
     if was_installed {
         let restart_out = systemctl_user_run(runner, &["restart", SYSTEMD_UNIT_NAME])?;
@@ -1630,6 +1848,15 @@ pub(crate) fn install_linux_service(
             ));
         }
     }
+    if overlay_abs.is_some() && was_overlay_installed {
+        let restart_out = systemctl_user_run(runner, &["restart", OVERLAY_SYSTEMD_UNIT_NAME])?;
+        if !restart_out.success() {
+            return Err(format!(
+                "systemctl --user restart {OVERLAY_SYSTEMD_UNIT_NAME} failed: {}",
+                restart_out.combined_detail()
+            ));
+        }
+    }
 
     let _ = writeln!(out, "Wrote systemd user unit `{}`.", unit_path.display());
     let _ = writeln!(out, "Enabled and started `{SYSTEMD_UNIT_NAME}`.");
@@ -1649,6 +1876,14 @@ pub(crate) fn install_linux_service(
         );
         let _ = writeln!(out, "Enabled and started `{GUI_SYSTEMD_UNIT_NAME}`.");
     }
+    if overlay_abs.is_some() {
+        let _ = writeln!(
+            out,
+            "Wrote systemd user unit `{}`.",
+            overlay_unit_path.display()
+        );
+        let _ = writeln!(out, "Enabled and started `{OVERLAY_SYSTEMD_UNIT_NAME}`.");
+    }
     if !daemon_args.is_empty() {
         let _ = writeln!(
             out,
@@ -1667,6 +1902,13 @@ pub(crate) fn uninstall_linux_service(
     let unit_path = linux_systemd_unit_path(env)?;
     let clipboard_unit_path = linux_clipboard_systemd_unit_path(env)?;
     let gui_unit_path = linux_gui_systemd_unit_path(env)?;
+    let overlay_unit_path = linux_overlay_systemd_unit_path(env)?;
+    let overlay_existed = overlay_unit_path.exists();
+    if overlay_existed {
+        let _ = systemctl_user_run(runner, &["disable", "--now", OVERLAY_SYSTEMD_UNIT_NAME]);
+        fs::remove_file(&overlay_unit_path)
+            .map_err(|e| format!("failed to remove `{}`: {e}", overlay_unit_path.display()))?;
+    }
     let gui_existed = gui_unit_path.exists();
     if gui_existed {
         let _ = systemctl_user_run(runner, &["disable", "--now", GUI_SYSTEMD_UNIT_NAME]);
@@ -1734,6 +1976,9 @@ pub(crate) fn control_linux_service(
     let has_gui = linux_gui_systemd_unit_path(env)
         .map(|p| p.exists())
         .unwrap_or(false);
+    let has_overlay = linux_overlay_systemd_unit_path(env)
+        .map(|p| p.exists())
+        .unwrap_or(false);
     match action {
         ServiceCommand::Start => {
             let res = systemctl_user_run(runner, &["start", SYSTEMD_UNIT_NAME])?;
@@ -1760,9 +2005,29 @@ pub(crate) fn control_linux_service(
                 }
                 let _ = writeln!(out, "Started `{GUI_SYSTEMD_UNIT_NAME}`.");
             }
+            if has_overlay {
+                let ov_res = systemctl_user_run(runner, &["start", OVERLAY_SYSTEMD_UNIT_NAME])?;
+                if !ov_res.success() {
+                    return Err(format!(
+                        "systemctl --user start {OVERLAY_SYSTEMD_UNIT_NAME} failed: {}",
+                        ov_res.combined_detail()
+                    ));
+                }
+                let _ = writeln!(out, "Started `{OVERLAY_SYSTEMD_UNIT_NAME}`.");
+            }
             Ok(())
         }
         ServiceCommand::Stop => {
+            if has_overlay {
+                let ov_res = systemctl_user_run(runner, &["stop", OVERLAY_SYSTEMD_UNIT_NAME])?;
+                if !ov_res.success() {
+                    return Err(format!(
+                        "systemctl --user stop {OVERLAY_SYSTEMD_UNIT_NAME} failed: {}",
+                        ov_res.combined_detail()
+                    ));
+                }
+                let _ = writeln!(out, "Stopped `{OVERLAY_SYSTEMD_UNIT_NAME}`.");
+            }
             if has_gui {
                 let gui_res = systemctl_user_run(runner, &["stop", GUI_SYSTEMD_UNIT_NAME])?;
                 if !gui_res.success() {
@@ -1802,6 +2067,17 @@ pub(crate) fn control_linux_service(
                 }
                 let _ = writeln!(out, "Restarted `{GUI_SYSTEMD_UNIT_NAME}`.");
             }
+            if has_overlay {
+                let ov_res =
+                    systemctl_user_run(runner, &["restart", OVERLAY_SYSTEMD_UNIT_NAME])?;
+                if !ov_res.success() {
+                    return Err(format!(
+                        "systemctl --user restart {OVERLAY_SYSTEMD_UNIT_NAME} failed: {}",
+                        ov_res.combined_detail()
+                    ));
+                }
+                let _ = writeln!(out, "Restarted `{OVERLAY_SYSTEMD_UNIT_NAME}`.");
+            }
             Ok(())
         }
         ServiceCommand::Status => {
@@ -1826,6 +2102,16 @@ pub(crate) fn control_linux_service(
                 let gui_text = gui_res.combined_detail();
                 if !gui_text.is_empty() {
                     let _ = writeln!(out, "{gui_text}");
+                }
+            }
+            if has_overlay {
+                let ov_res = systemctl_user_run(
+                    runner,
+                    &["status", OVERLAY_SYSTEMD_UNIT_NAME, "--no-pager"],
+                )?;
+                let ov_text = ov_res.combined_detail();
+                if !ov_text.is_empty() {
+                    let _ = writeln!(out, "{ov_text}");
                 }
             }
             write_ipc_and_clipboard_status(ipc_probe, endpoint, out);
@@ -2434,18 +2720,21 @@ mod tests {
         );
 
         let calls = runner.recorded();
-        assert_eq!(calls.len(), 9);
-        assert_eq!(calls[0].1, vec!["/End", "/TN", "Omniput GUI"]);
-        assert_eq!(calls[1].1, vec!["/End", "/TN", "Omniput Clipboard"]);
-        assert_eq!(calls[2].1, vec!["/End", "/TN", "Omniput"]);
-        assert_eq!(calls[3].1, vec!["/Query", "/TN", "Omniput GUI"]);
-        assert_eq!(calls[4].1, vec!["/Delete", "/TN", "Omniput GUI", "/F"]);
-        assert_eq!(calls[5].1[0], "/Create");
-        assert!(calls[5].1.contains(&"Omniput".to_string()));
-        assert_eq!(calls[6].1[0], "/Create");
-        assert!(calls[6].1.contains(&"Omniput Clipboard".to_string()));
-        assert_eq!(calls[7].1, vec!["/Run", "/TN", "Omniput"]);
-        assert_eq!(calls[8].1, vec!["/Run", "/TN", "Omniput Clipboard"]);
+        assert_eq!(calls.len(), 12);
+        assert_eq!(calls[0].1, vec!["/End", "/TN", "Omniput Overlay"]);
+        assert_eq!(calls[1].1, vec!["/End", "/TN", "Omniput GUI"]);
+        assert_eq!(calls[2].1, vec!["/End", "/TN", "Omniput Clipboard"]);
+        assert_eq!(calls[3].1, vec!["/End", "/TN", "Omniput"]);
+        assert_eq!(calls[4].1, vec!["/Query", "/TN", "Omniput GUI"]);
+        assert_eq!(calls[5].1, vec!["/Delete", "/TN", "Omniput GUI", "/F"]);
+        assert_eq!(calls[6].1, vec!["/Query", "/TN", "Omniput Overlay"]);
+        assert_eq!(calls[7].1, vec!["/Delete", "/TN", "Omniput Overlay", "/F"]);
+        assert_eq!(calls[8].1[0], "/Create");
+        assert!(calls[8].1.contains(&"Omniput".to_string()));
+        assert_eq!(calls[9].1[0], "/Create");
+        assert!(calls[9].1.contains(&"Omniput Clipboard".to_string()));
+        assert_eq!(calls[10].1, vec!["/Run", "/TN", "Omniput"]);
+        assert_eq!(calls[11].1, vec!["/Run", "/TN", "Omniput Clipboard"]);
 
         // Start / Stop / Restart cover both tasks when registered
         let runner_ctl = MockRunner::new(Vec::new());

@@ -1,30 +1,105 @@
 //! Platform hotkey, cursor position, monitor bounds, and overlay window styling.
 //!
-//! On Windows, registers `Ctrl+Alt+Space` globally via `RegisterHotKey` on a
-//! dedicated message thread, reads cursor coordinates with `GetCursorPos`,
-//! queries monitor work area for edge clamping, applies `WS_EX_TOOLWINDOW` to
-//! hide from taskbar/Alt+Tab, and polls `GetAsyncKeyState` / `GetForegroundWindow`.
+//! On Windows, registers the configured global hotkey via `RegisterHotKey` on a
+//! dedicated message thread, supports dynamic re-registration when `overlay:`
+//! config changes, reads cursor coordinates with `GetCursorPos`, queries monitor
+//! work area for edge clamping, applies `WS_EX_TOOLWINDOW` to hide from
+//! taskbar/Alt+Tab, and polls `GetAsyncKeyState` / `GetForegroundWindow`.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::config::HotkeySpec;
 
 #[cfg(target_os = "windows")]
 mod platform {
     use std::ptr::null_mut;
+    use std::sync::mpsc;
 
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     };
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, VK_CONTROL,
-        VK_MENU, VK_SPACE,
+        GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
+        UnregisterHotKey, VK_CONTROL, VK_ESCAPE, VK_F1, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN,
+        VK_SHIFT, VK_SPACE, VK_TAB,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
-        HWND_TOPMOST, MSG, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowPos, WM_HOTKEY, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        HWND_TOPMOST, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SWP_FRAMECHANGED,
+        SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WM_APP,
+        WM_HOTKEY, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     };
 
+    use super::*;
+    use crate::config::HotkeyKey;
+
     const HOTKEY_ID: i32 = 1;
+    const WM_APP_RELOAD_HOTKEY: u32 = WM_APP + 1;
+
+    #[derive(Clone)]
+    pub struct HotkeyHandle {
+        thread_id: u32,
+        spec: Arc<Mutex<HotkeySpec>>,
+        enabled: Arc<AtomicBool>,
+    }
+
+    impl HotkeyHandle {
+        pub fn update(&self, enabled: bool, spec: HotkeySpec) {
+            self.enabled.store(enabled, Ordering::Release);
+            if let Ok(mut guard) = self.spec.lock() {
+                *guard = spec;
+            }
+            if self.thread_id != 0 {
+                // SAFETY: `self.thread_id` is the dedicated hotkey message thread ID.
+                unsafe {
+                    PostThreadMessageW(self.thread_id, WM_APP_RELOAD_HOTKEY, 0, 0);
+                }
+            }
+        }
+
+        pub fn current_spec(&self) -> HotkeySpec {
+            self.spec.lock().map(|g| *g).unwrap_or_default()
+        }
+    }
+
+    fn key_to_vk(key: HotkeyKey) -> u32 {
+        match key {
+            HotkeyKey::Space => VK_SPACE as u32,
+            HotkeyKey::Tab => VK_TAB as u32,
+            HotkeyKey::Escape => VK_ESCAPE as u32,
+            HotkeyKey::Enter => VK_RETURN as u32,
+            HotkeyKey::Letter(b) => b as u32,
+            HotkeyKey::Digit(b) => b as u32,
+            HotkeyKey::Function(n) => (VK_F1 as u32) + u32::from(n.saturating_sub(1)),
+        }
+    }
+
+    fn register_spec(spec: HotkeySpec) {
+        let mut mods = MOD_NOREPEAT;
+        if spec.ctrl {
+            mods |= MOD_CONTROL;
+        }
+        if spec.alt {
+            mods |= MOD_ALT;
+        }
+        if spec.shift {
+            mods |= MOD_SHIFT;
+        }
+        if spec.win {
+            mods |= MOD_WIN;
+        }
+        let vk = key_to_vk(spec.key);
+        // SAFETY: `RegisterHotKey` with null HWND associates the hotkey with the
+        // calling thread's message queue.
+        let ok = unsafe { RegisterHotKey(null_mut(), HOTKEY_ID, mods, vk) };
+        if ok == 0 {
+            eprintln!("omniput-overlay: failed to register hotkey ({spec:?})");
+        }
+    }
 
     fn hwnd_from_slint(window: &slint::Window) -> Option<HWND> {
         let handle = window.window_handle();
@@ -35,36 +110,66 @@ mod platform {
         }
     }
 
-    pub fn spawn_hotkey_listener<F>(on_trigger: F)
+    pub fn spawn_hotkey_listener<F>(
+        initial_enabled: bool,
+        initial_spec: HotkeySpec,
+        on_trigger: F,
+    ) -> HotkeyHandle
     where
         F: Fn() + Send + 'static,
     {
+        let spec_arc = Arc::new(Mutex::new(initial_spec));
+        let enabled_arc = Arc::new(AtomicBool::new(initial_enabled));
+        let spec_thread = Arc::clone(&spec_arc);
+        let enabled_thread = Arc::clone(&enabled_arc);
+        let (tid_tx, tid_rx) = mpsc::sync_channel(1);
+
         std::thread::Builder::new()
             .name("overlay-hotkey".into())
             .spawn(move || {
-                // SAFETY: `RegisterHotKey` with null HWND associates the hotkey
-                // with the current thread's message queue, which we pump below.
-                let ok = unsafe {
-                    RegisterHotKey(
-                        null_mut(),
-                        HOTKEY_ID,
-                        MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                        VK_SPACE as u32,
-                    )
+                // SAFETY: `GetCurrentThreadId` returns the OS thread ID; `PeekMessageW`
+                // forces creation of the thread message queue before `PostThreadMessageW`.
+                let tid = unsafe {
+                    let mut msg: MSG = std::mem::zeroed();
+                    PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+                    GetCurrentThreadId()
                 };
-                if ok == 0 {
-                    eprintln!("omniput-overlay: failed to register Ctrl+Alt+Space hotkey");
-                    return;
+                let _ = tid_tx.send(tid);
+
+                if enabled_thread.load(Ordering::Acquire) {
+                    if let Ok(guard) = spec_thread.lock() {
+                        register_spec(*guard);
+                    }
                 }
+
                 let mut msg: MSG = unsafe { std::mem::zeroed() };
                 // SAFETY: `GetMessageW` writes into a valid stack `MSG` for this thread's queue.
                 while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
                     if msg.message == WM_HOTKEY && msg.wParam as i32 == HOTKEY_ID {
-                        on_trigger();
+                        if enabled_thread.load(Ordering::Acquire) {
+                            on_trigger();
+                        }
+                    } else if msg.message == WM_APP_RELOAD_HOTKEY {
+                        // SAFETY: Unregisters hotkey owned by this thread before re-registering.
+                        unsafe {
+                            UnregisterHotKey(null_mut(), HOTKEY_ID);
+                        }
+                        if enabled_thread.load(Ordering::Acquire) {
+                            if let Ok(guard) = spec_thread.lock() {
+                                register_spec(*guard);
+                            }
+                        }
                     }
                 }
             })
             .expect("failed to spawn hotkey thread");
+
+        let thread_id = tid_rx.recv().unwrap_or(0);
+        HotkeyHandle {
+            thread_id,
+            spec: spec_arc,
+            enabled: enabled_arc,
+        }
     }
 
     pub fn cursor_pos() -> Option<(i32, i32)> {
@@ -144,21 +249,65 @@ mod platform {
         unsafe { GetForegroundWindow() == hwnd }
     }
 
-    pub fn is_hotkey_held() -> bool {
-        fn down(vk: u16) -> bool {
+    pub fn is_hotkey_held(spec: HotkeySpec) -> bool {
+        fn down(vk: u32) -> bool {
             // SAFETY: `GetAsyncKeyState` takes a virtual-key code and has no pointer args.
             (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
         }
-        down(VK_SPACE) && down(VK_CONTROL) && down(VK_MENU)
+        if !down(key_to_vk(spec.key)) {
+            return false;
+        }
+        if spec.ctrl && !down(VK_CONTROL as u32) {
+            return false;
+        }
+        if spec.alt && !down(VK_MENU as u32) {
+            return false;
+        }
+        if spec.shift && !down(VK_SHIFT as u32) {
+            return false;
+        }
+        if spec.win && !(down(VK_LWIN as u32) || down(VK_RWIN as u32)) {
+            return false;
+        }
+        true
     }
 }
 
 #[cfg(not(target_os = "windows"))]
 mod platform {
-    pub fn spawn_hotkey_listener<F>(_on_trigger: F)
+    use super::*;
+
+    #[derive(Clone)]
+    pub struct HotkeyHandle {
+        spec: Arc<Mutex<HotkeySpec>>,
+        enabled: Arc<AtomicBool>,
+    }
+
+    impl HotkeyHandle {
+        pub fn update(&self, enabled: bool, spec: HotkeySpec) {
+            self.enabled.store(enabled, Ordering::Release);
+            if let Ok(mut guard) = self.spec.lock() {
+                *guard = spec;
+            }
+        }
+
+        pub fn current_spec(&self) -> HotkeySpec {
+            self.spec.lock().map(|g| *g).unwrap_or_default()
+        }
+    }
+
+    pub fn spawn_hotkey_listener<F>(
+        initial_enabled: bool,
+        initial_spec: HotkeySpec,
+        _on_trigger: F,
+    ) -> HotkeyHandle
     where
         F: Fn() + Send + 'static,
     {
+        HotkeyHandle {
+            spec: Arc::new(Mutex::new(initial_spec)),
+            enabled: Arc::new(AtomicBool::new(initial_enabled)),
+        }
     }
 
     pub fn cursor_pos() -> Option<(i32, i32)> {
@@ -175,7 +324,7 @@ mod platform {
         true
     }
 
-    pub fn is_hotkey_held() -> bool {
+    pub fn is_hotkey_held(_spec: HotkeySpec) -> bool {
         false
     }
 }
