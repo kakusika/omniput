@@ -333,9 +333,9 @@ Hyprland は layer-shell に対応しているので、画面の端の検出と�
 
 ===[ 実行ファイルは3つに分ける ]
 
-- `omniput`：CLI（`apps/cli`）。
-- `omniput-daemon`：デーモン（`apps/daemon`）。Windows ではコンソールの窓を出さない形で作り、ログはファイル（`%LOCALAPPDATA%\omniput\logs\`）に出す。Linux では systemd のユーザーサービスが起動し、ログは journald に出る。
-- `omniput-gui`：GUI（`apps/gui`、後で作る）。
+- `omniput`：CLI（`omniput-cli`）。
+- `omniput-daemon`：デーモン。Windows ではコンソールの窓を出さない形で作り、ログはファイル（`%LOCALAPPDATA%\omniput\logs\`）に出す。Linux では systemd のユーザーサービスが起動し、ログは journald に出る。
+- `omniput-gui`：GUI（後で作る）。
 
 CLI と GUI は、どちらもデーモンの IPC につなぐクライアント。名前は、どの OS の人が見ても何のプログラムか分かるように、`omniput-` に役割を続ける。
 
@@ -387,7 +387,7 @@ MVP の間、グループに PC が加わったことの知らせは、core の�
 
 ===[ GUI（`omniput-gui`）の進め方 ]
 
-GUI は `apps/gui`（`omniput-gui`）として作り、段階を分けて進める。
+GUI は `omniput-gui` として作り、段階を分けて進める。
 
 - `origiri-frameworks` はローカルの相対パスではなく、必ず git 依存で参照する。
 - 最初の段階では、Slint の使用は最小限のウィンドウ作成と描画確認のみに留め、Linux と Windows ビルドの両方でウィンドウが正しく描画されることを先に確かめる。
@@ -397,16 +397,15 @@ GUI は `apps/gui`（`omniput-gui`）として作り、段階を分けて進め�
 ==[ crate の構成（案） ]
 
 ```
-`` crates/
-``   proto        # 通信の型（evdev 準拠）と、ローカル IPC の形。全員が依存する唯一の共有物
-``   config       # 宣言的な設定の型・検証・マージ。GUI と core が共有する
-``   backend-*    # 入力の取得・注入。OS とコンポジタごとに feature で選ぶ
-``   remap-engine # Stage の実装群。OS に依存しない、テストしやすい純粋な Rust
-``   core         # デーモン本体
-``   module-sdk   # モジュール用: IPC への接続、鍵の取得、チャネル
-``   gui          # Slint
-``   audio        # 別プロセス
-``   inputd       # Linux の下層ホスト
+`` omniput-proto        # 通信の型（evdev 準拠）と、ローカル IPC の形。全員が依存する唯一の共有物
+`` omniput-config       # 宣言的な設定の型・検証・マージ。GUI と core が共有する
+`` omniput-backend-*    # 入力の取得・注入。OS とコンポジタごとに feature で選ぶ
+`` omniput-remap-engine # Stage の実装群。OS に依存しない、テストしやすい純粋な Rust
+`` omniput-core         # デーモン本体
+`` omniput-module-sdk   # モジュール用: IPC への接続、鍵の取得、チャネル
+`` omniput-gui          # Slint
+`` omniput-audio        # 別プロセス
+`` omniput-inputd       # Linux の下層ホスト
 ```
 
 `proto` と `module-sdk` が安定していることが、モジュール性の要になる。

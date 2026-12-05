@@ -17,7 +17,7 @@ omniput-remap-engine.workspace = true
 thiserror.workspace            = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-omniput-backend-wayland = { path = "../backend-wayland" }
+omniput-backend-wayland = { path = "../omniput-backend-wayland" }
 rustix = { version = "1.1.6", features = [
   "event",
   "fs",
@@ -27,7 +27,7 @@ rustix = { version = "1.1.6", features = [
 ] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-omniput-backend-windows = { path = "../backend-windows" }
+omniput-backend-windows = { path = "../omniput-backend-windows" }
 
 [dev-dependencies]
 omniput-module-sdk.workspace = true

@@ -3,13 +3,13 @@
 //!
 //! # Architecture & Design Decisions
 //!
-//! - **Library crate separation (`crates/clipboard`) vs binary (`apps/clipboard`):**
+//! - **Library crate separation (`omniput-clipboard-core`) vs binary (`omniput-clipboard`):**
 //!   Keeping the protocol, config validation, PNG normalization, and sync state
-//!   machine in `crates/clipboard` enforces OS-independence at the Cargo
+//!   machine in `omniput-clipboard-core` enforces OS-independence at the Cargo
 //!   dependency boundary (no `wayland-client`, `rustix`, or `windows-sys`
 //!   dependencies here) and lets integration tests exercise two full in-process
 //!   `omniput-core` daemons and [`FakeClipboardBackend`] without spawning
-//!   subprocesses or touching the host clipboard. `apps/clipboard` adds only
+//!   subprocesses or touching the host clipboard. `omniput-clipboard` adds only
 //!   process startup and platform backends (`wayland` now, `windows` in P9c).
 //! - **Versioned protobuf wire protocol (`omniput.clipboard.v1`):**
 //!   Matches the workspace's `prost` convention (`omniput-proto`). Every

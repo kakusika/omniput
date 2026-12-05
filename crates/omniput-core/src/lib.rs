@@ -76,7 +76,7 @@
 //!   - *Rule chain limitation:* Remap chains are built from whatever parses via
 //!     `omniput_config::check_str`; rule files written with cotomet call syntax
 //!     cannot be deserialized until upstream `tomet` supports `Value::Call` serde
-//!     mapping (`crates/config`), and are skipped with a warning rather than
+//!     mapping (`omniput-config`), and are skipped with a warning rather than
 //!     worked around.
 
 mod config_watch;

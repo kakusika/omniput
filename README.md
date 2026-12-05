@@ -6,24 +6,24 @@ Share keyboard, mouse and sound between Linux and Windows PCs, and remap any inp
 
 ## Status
 
-Early workspace: shared protocol (`omniput.input.v1`, `omniput.net.v1`, `omniput.ipc.v1`), declarative configuration and core-managed state, Noise-encrypted UDP networking and pairing, remap engine, backend traits, Wayland/wlroots and Windows capture & emit backends, local IPC (`crates/ipc`), the core daemon (`crates/core`), the `omniput-daemon` daemon binary (`apps/daemon`), and the `omniput` CLI (`apps/cli`). The architecture design lives in `tmtroot/architecture.tmt`.
+Early workspace: shared protocol (`omniput.input.v1`, `omniput.net.v1`, `omniput.ipc.v1`), declarative configuration and core-managed state, Noise-encrypted UDP networking and pairing, remap engine, backend traits, Wayland/wlroots and Windows capture & emit backends, local IPC (`crates/omniput-ipc`), the core daemon (`crates/omniput-core`), the `omniput-daemon` daemon binary (`apps/daemon`), and the `omniput` CLI (`apps/cli`). The architecture design lives in `tmtroot/architecture.tmt`.
 
 ## Repository layout
 
-- **`crates/proto`**: Shared hot-path input events, Linux evdev key/button names, and protobuf wire encoding (`prost`) for `omniput.input.v1`, `omniput.net.v1`, and `omniput.ipc.v1`.
-- **`crates/config`**: Declarative `.ctmt` user config (`config.ctmt`), core-managed group & layout state (`state.ctmt`), trust-store schema, and validation via `cotomet` (`serde_cotomet`).
-- **`crates/net`**: Noise-encrypted UDP transport (`snow`), reliable key/button delivery, XX/KK pairing, cotomet trust store, and mDNS/DNS-SD peer discovery.
-- **`crates/remap-engine`**: Pure `Stage` trait, panic-isolating `StageChain` runner, and `remap`/`swap`/`map`/`PointerSpeedStage` stages.
-- **`crates/backend`**: Synchronous edge-monitor, capture, and emit traits with RAII grab release and pre-stage `RawGuard`.
-- **`crates/backend-wayland`**: Wayland / wlroots (Hyprland) synchronous capture and virtual-input emit backend.
-- **`crates/backend-windows`**: Windows low-level hook / Raw Input capture and `SendInput` emit backend.
-- **`crates/ipc`**: Local IPC (`omniput.ipc.v1`) framing, server, and client over user-restricted Unix domain sockets and current-user-DACL Windows named pipes.
-- **`crates/module-sdk`**: Client SDK for external OS-managed modules: capped-backoff startup wait and auto-reconnect across core restarts, unique per-name registration, declarative config section delivery and validation error reporting, peer/module presence tracking, focus-change events (`from`, `to`, `reason`), small ordered messages, and chunked SACK-windowed blobs with strict input priority.
-- **`crates/core`**: Core daemon library wiring capture/emit threads, pre-stage Guard (mouse left+right 2 s hold and configurable rapid key presses, default `Esc` x3 within 600 ms), focus/layout state machine, group trust and state sync, named module channels/presence relay, and hosting the local IPC server (`omniput-ipc`).
-- **`crates/clipboard`**: OS-independent clipboard module core: versioned protobuf wire protocol (`omniput.clipboard.v1`), sync state machine, PNG normalization (`image` with decoded limit), secret propagation, `clipboard` config validation, `ClipboardBackend` trait, and `FakeClipboardBackend`.
+- **`crates/omniput-proto`**: Shared hot-path input events, Linux evdev key/button names, and protobuf wire encoding (`prost`) for `omniput.input.v1`, `omniput.net.v1`, and `omniput.ipc.v1`.
+- **`crates/omniput-config`**: Declarative `.ctmt` user config (`config.ctmt`), core-managed group & layout state (`state.ctmt`), trust-store schema, and validation via `cotomet` (`serde_cotomet`).
+- **`crates/omniput-net`**: Noise-encrypted UDP transport (`snow`), reliable key/button delivery, XX/KK pairing, cotomet trust store, and mDNS/DNS-SD peer discovery.
+- **`crates/omniput-remap-engine`**: Pure `Stage` trait, panic-isolating `StageChain` runner, and `remap`/`swap`/`map`/`PointerSpeedStage` stages.
+- **`crates/omniput-backend`**: Synchronous edge-monitor, capture, and emit traits with RAII grab release and pre-stage `RawGuard`.
+- **`crates/omniput-backend-wayland`**: Wayland / wlroots (Hyprland) synchronous capture and virtual-input emit backend.
+- **`crates/omniput-backend-windows`**: Windows low-level hook / Raw Input capture and `SendInput` emit backend.
+- **`crates/omniput-ipc`**: Local IPC (`omniput.ipc.v1`) framing, server, and client over user-restricted Unix domain sockets and current-user-DACL Windows named pipes.
+- **`crates/omniput-module-sdk`**: Client SDK for external OS-managed modules: capped-backoff startup wait and auto-reconnect across core restarts, unique per-name registration, declarative config section delivery and validation error reporting, peer/module presence tracking, focus-change events (`from`, `to`, `reason`), small ordered messages, and chunked SACK-windowed blobs with strict input priority.
+- **`crates/omniput-core`**: Core daemon library wiring capture/emit threads, pre-stage Guard (mouse left+right 2 s hold and configurable rapid key presses, default `Esc` x3 within 600 ms), focus/layout state machine, group trust and state sync, named module channels/presence relay, and hosting the local IPC server (`omniput-ipc`).
+- **`modules/clipboard-core`**: OS-independent clipboard module core: versioned protobuf wire protocol (`omniput.clipboard.v1`), sync state machine, PNG normalization (`image` with decoded limit), secret propagation, `clipboard` config validation, `ClipboardBackend` trait, and `FakeClipboardBackend`.
+- **`modules/clipboard`**: Clipboard module binary `omniput-clipboard` (Linux Wayland `ext-data-control-v1` / `zwlr-data-control-unstable-v1` and Windows message-only delayed-rendering backends).
 - **`apps/cli`**: CLI binary `omniput` (`service`, `update`, `status`, `peers`, `pair`, `go`, `home`, `layout`, `remove`, `pointer measure`, `pointer speed`, `config check`).
 - **`apps/daemon`**: Core daemon binary `omniput-daemon` (launched directly or via `omniput service`, taking `--name`, `--ipc`, `--base-config`, `--config`, `--state`, `--trust-store`, `--listen`, `--no-mdns`, `--max-grab`).
-- **`apps/clipboard`**: Clipboard module binary `omniput-clipboard` (Linux Wayland `ext-data-control-v1` / `zwlr-data-control-unstable-v1` and Windows message-only delayed-rendering backends).
 - **`apps/gui`**: Tray, desktop notification, and Slint UI binary `omniput-gui` (software renderer; connects to `omniput-daemon` over local IPC).
 - **`tmtroot`**: Documentation sources exported to Markdown via `just docs`.
 

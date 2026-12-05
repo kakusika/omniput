@@ -409,7 +409,7 @@ mod ops {
     }
 }
 
-/// Synchronous local IPC client used by `apps/cli`, future GUIs, and modules.
+/// Synchronous local IPC client used by `omniput-cli`, future GUIs, and modules.
 pub struct IpcClient {
     reader: PlatformClientReader,
     writer: PlatformClientWriter,
