@@ -13,6 +13,7 @@ members = [
   "crates/omniput-core",
   "modules/clipboard-core",
   "modules/clipboard",
+  "modules/overlay",
   "apps/cli",
   "apps/daemon",
   "apps/gui",
@@ -22,6 +23,7 @@ default-members = [
   "apps/daemon",
   "apps/gui",
   "modules/clipboard",
+  "modules/overlay",
 ]
 
 [workspace.package]

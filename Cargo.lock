@@ -4196,6 +4196,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "omniput-overlay"
+version = "0.1.0"
+dependencies = [
+ "omniput-ipc",
+ "omniput-proto",
+ "raw-window-handle",
+ "slint",
+ "slint-build",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "omniput-proto"
 version = "0.1.0"
 dependencies = [
@@ -5629,6 +5641,7 @@ dependencies = [
  "i-slint-renderer-software",
  "once_cell",
  "pin-weak",
+ "raw-window-handle",
  "slint-macros",
  "vtable",
 ]

@@ -1,0 +1,145 @@
+export struct RadialItemData {
+    label: string,
+    subtitle: string,
+    cx: length,
+    cy: length,
+    wedge-path: string,
+    selected: bool,
+}
+
+export component RadialOverlay inherits Window {
+    width: 360px;
+    height: 360px;
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    title: "omniput-overlay";
+
+    in property <[RadialItemData]> items: [];
+    in property <string> center-title: "OMNIPUT";
+    in property <string> center-hint: "Move or release";
+    in property <bool> has-selection: false;
+
+    callback pointer-moved(length, length);
+    callback pointer-clicked(length, length);
+    callback cancel-requested();
+    callback toggle-requested();
+
+    FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.cancel-requested();
+                return accept;
+            }
+            reject
+        }
+
+        // Subtle outer backing halo for contrast over bright backgrounds.
+        Rectangle {
+            x: 6px;
+            y: 6px;
+            width: 348px;
+            height: 348px;
+            border-radius: 174px;
+            background: #02061744;
+        }
+
+        // Sector wedges drawn with SVG annular paths.
+        for item in root.items: Path {
+            x: 0px;
+            y: 0px;
+            width: 360px;
+            height: 360px;
+            viewbox-x: 0;
+            viewbox-y: 0;
+            viewbox-width: 360;
+            viewbox-height: 360;
+            commands: item.wedge-path;
+            fill: item.selected ? #0284c7b8 : #0f172ad4;
+            stroke: item.selected ? #7dd3fc : #ffffff26;
+            stroke-width: item.selected ? 2px : 1px;
+        }
+
+        // Labels positioned at each sector's center.
+        for item in root.items: Rectangle {
+            x: item.cx - 46px;
+            y: item.cy - 20px;
+            width: 92px;
+            height: 40px;
+            background: transparent;
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 1px;
+
+                Text {
+                    text: item.label;
+                    color: item.selected ? #ffffff : #e2e8f0;
+                    font-size: 13px;
+                    font-weight: item.selected ? 700 : 500;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+
+                if item.subtitle != "": Text {
+                    text: item.subtitle;
+                    color: item.selected ? #bae6fd : #94a3b8;
+                    font-size: 10px;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // Center dead-zone circle.
+        Rectangle {
+            x: 136px;
+            y: 136px;
+            width: 88px;
+            height: 88px;
+            border-radius: 44px;
+            background: root.has-selection ? #0c4a6ef5 : #0f172af5;
+            border-width: 2px;
+            border-color: root.has-selection ? #38bdf8 : #ffffff48;
+
+            VerticalLayout {
+                alignment: center;
+                padding: 6px;
+                spacing: 2px;
+
+                Text {
+                    text: root.center-title;
+                    color: #f8fafc;
+                    font-size: 12px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: root.center-hint;
+                    color: #cbd5e1;
+                    font-size: 9px;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+
+            moved => {
+                root.pointer-moved(self.mouse-x - 180px, self.mouse-y - 180px);
+            }
+
+            clicked => {
+                root.pointer-clicked(self.mouse-x - 180px, self.mouse-y - 180px);
+            }
+        }
+    }
+}
