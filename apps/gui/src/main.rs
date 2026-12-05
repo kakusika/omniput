@@ -4,6 +4,7 @@ mod ipc;
 mod layout;
 mod log;
 mod notify;
+mod service_ctl;
 mod single_instance;
 mod state;
 mod theme;
@@ -279,16 +280,18 @@ fn main() -> Result<(), slint::PlatformError> {
     let pending_pairing_id: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
     let layout_nodes_cache: Arc<Mutex<Vec<PositionedNode>>> = Arc::new(Mutex::new(Vec::new()));
 
-    let window_weak_wake = window_weak.clone();
-    let dispatch_wake: Box<dyn Fn() + Send + Sync> = Box::new(move || {
-        let weak = window_weak_wake.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            let _ = &weak;
-        });
-    });
+    let _instance_guard = match single_instance::acquire(router_tx.clone(), Box::new(|| {})) {
+        Some(guard) => guard,
+        None => {
+            gui_info!("another omniput-gui instance is already running; exiting");
+            return Ok(());
+        }
+    };
 
+    let tray = tray::spawn_tray(router_tx.clone(), Box::new(|| {}));
     let router_ipc = ipc_tx.clone();
     let router_weak = window_weak.clone();
+    let router_tray = tray.clone();
     std::thread::Builder::new()
         .name("omniput-gui-cmd-router".into())
         .spawn(move || {
@@ -302,6 +305,29 @@ fn main() -> Result<(), slint::PlatformError> {
                                 let _ = w.show();
                             }
                         });
+                    }
+                    GuiCommand::StartDaemon | GuiCommand::StopDaemon => {
+                        let action = if matches!(cmd, GuiCommand::StartDaemon) {
+                            service_ctl::DaemonAction::Start
+                        } else {
+                            service_ctl::DaemonAction::Stop
+                        };
+                        let tray_for_err = router_tray.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("omniput-gui-svc-ctl".into())
+                            .spawn(move || {
+                                if let Err(err) = service_ctl::run_daemon_action(action) {
+                                    gui_warn!("service action failed: {err}");
+                                    notify::dispatch(
+                                        &GuiNotification {
+                                            title: "omniput: Service Action Failed".to_string(),
+                                            body: err,
+                                            urgent: false,
+                                        },
+                                        &tray_for_err,
+                                    );
+                                }
+                            });
                     }
                     GuiCommand::Quit => {
                         let _ = router_ipc.send(GuiCommand::Quit);
@@ -317,14 +343,6 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         })
         .expect("failed to spawn command router thread");
-
-    let _instance_guard = match single_instance::acquire(router_tx.clone(), dispatch_wake) {
-        Some(guard) => guard,
-        None => {
-            gui_info!("another omniput-gui instance is already running; exiting");
-            return Ok(());
-        }
-    };
 
     // Wire UI callbacks
     {
@@ -447,7 +465,6 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    let tray = tray::spawn_tray(router_tx, Box::new(|| {}));
     let observer = GuiObserver {
         window_weak: window.as_weak(),
         tray: tray.clone(),

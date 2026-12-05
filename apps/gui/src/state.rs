@@ -1,5 +1,8 @@
 //! Pure GUI state model, commands, and IPC event-to-notification mapping.
 
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
 use omniput_proto::ipc_wire::ipc::{
     ConfigLoadState, ConfigValueSource, FocusChangeReason, FocusKind, FocusReturnReason,
     FocusState, IpcEvent, LayoutAdjacency, LayoutAxis, LayoutRelation, ListPeersResponse,
@@ -110,8 +113,16 @@ pub enum GuiCommand {
         anchor: String,
     },
     Refresh,
+    StartDaemon,
+    StopDaemon,
     ShowWindow,
     Quit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingDisconnect {
+    pub peer_name: String,
+    pub disconnected_at: Instant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -131,6 +142,7 @@ pub struct GuiState {
     pub unclaimed_modules: Vec<String>,
     pub config: ConfigSummary,
     pub pending_pairing: Option<PendingPairing>,
+    pub pending_disconnects: HashMap<String, PendingDisconnect>,
     pub notices: Vec<String>,
     pub last_notice: Option<String>,
 }
@@ -155,6 +167,7 @@ impl GuiState {
         self.unclaimed_modules.clear();
         self.config = ConfigSummary::default();
         self.pending_pairing = None;
+        self.pending_disconnects.clear();
     }
 
     pub fn push_notice(&mut self, msg: String) {
@@ -194,6 +207,11 @@ impl GuiState {
                     .unwrap_or_default(),
             })
             .collect();
+        for peer in &self.peers {
+            if peer.connected {
+                self.pending_disconnects.remove(&peer.fingerprint);
+            }
+        }
         self.adjacencies = edges_from_proto(status.adjacencies);
         let mut module_errors = Vec::new();
         self.local_modules = status
@@ -293,6 +311,10 @@ impl GuiState {
     }
 
     pub fn apply_event(&mut self, event: &IpcEvent) -> Option<GuiNotification> {
+        self.apply_event_at(event, Instant::now())
+    }
+
+    pub fn apply_event_at(&mut self, event: &IpcEvent, now: Instant) -> Option<GuiNotification> {
         let kind = event.kind.as_ref()?;
         match kind {
             ipc_event::Kind::FocusChanged(ev) => {
@@ -334,15 +356,52 @@ impl GuiState {
                 })
             }
             ipc_event::Kind::PeerChanged(ev) => {
+                let mut was_connected = None;
                 if let Some(peer) = self
                     .peers
                     .iter_mut()
                     .find(|p| p.fingerprint == ev.peer_fingerprint)
                 {
+                    was_connected = Some(peer.connected);
                     peer.name = ev.peer_name.clone();
                     peer.connected = ev.connected;
                 }
-                None
+                match (was_connected, ev.connected) {
+                    (Some(true), false) => {
+                        self.pending_disconnects.insert(
+                            ev.peer_fingerprint.clone(),
+                            PendingDisconnect {
+                                peer_name: ev.peer_name.clone(),
+                                disconnected_at: now,
+                            },
+                        );
+                        None
+                    }
+                    (Some(false), true) => {
+                        let reconnected = self
+                            .pending_disconnects
+                            .remove(&ev.peer_fingerprint)
+                            .is_some();
+                        let (title, body) = if reconnected {
+                            (
+                                "omniput: Peer Reconnected".to_string(),
+                                format!("{} reconnected", ev.peer_name),
+                            )
+                        } else {
+                            (
+                                "omniput: Peer Connected".to_string(),
+                                format!("{} connected", ev.peer_name),
+                            )
+                        };
+                        self.push_notice(body.clone());
+                        Some(GuiNotification {
+                            title,
+                            body,
+                            urgent: false,
+                        })
+                    }
+                    _ => None,
+                }
             }
             ipc_event::Kind::LayoutChanged(ev) => {
                 self.adjacencies = edges_from_proto(ev.adjacencies.clone());
@@ -467,6 +526,41 @@ impl GuiState {
             }
             _ => None,
         }
+    }
+
+    pub fn flush_pending_disconnects(
+        &mut self,
+        now: Instant,
+        debounce: Duration,
+    ) -> Vec<GuiNotification> {
+        let expired: Vec<String> = self
+            .pending_disconnects
+            .iter()
+            .filter(|(_, p)| now.duration_since(p.disconnected_at) >= debounce)
+            .map(|(fp, _)| fp.clone())
+            .collect();
+
+        let mut notes = Vec::new();
+        for fp in expired {
+            let Some(pending) = self.pending_disconnects.remove(&fp) else {
+                continue;
+            };
+            let still_disconnected = self
+                .peers
+                .iter()
+                .find(|p| p.fingerprint == fp)
+                .is_some_and(|p| !p.connected);
+            if still_disconnected {
+                let body = format!("{} disconnected", pending.peer_name);
+                self.push_notice(body.clone());
+                notes.push(GuiNotification {
+                    title: "omniput: Peer Disconnected".to_string(),
+                    body,
+                    urgent: false,
+                });
+            }
+        }
+        notes
     }
 
     pub fn layout_node_inputs(&self) -> Vec<NodeInput> {
@@ -794,5 +888,66 @@ mod tests {
         assert_eq!(state.config.effective_values[0].source_label, "config");
         assert_eq!(state.config.module_errors.len(), 1);
         assert_eq!(state.config.module_errors[0].module_name, "clipboard");
+    }
+
+    #[test]
+    fn peer_changed_debounces_disconnect_and_collapses_reconnect() {
+        use omniput_proto::ipc_wire::ipc::PeerChangedEvent;
+
+        let mut state = GuiState::default();
+        state.apply_status(StatusResponse {
+            local_name: "hypr".into(),
+            peers: vec![PeerStatus {
+                name: "win".into(),
+                fingerprint: "bbbb".into(),
+                trusted: true,
+                connected: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let t0 = Instant::now();
+        let down = IpcEvent {
+            kind: Some(ipc_event::Kind::PeerChanged(PeerChangedEvent {
+                peer_name: "win".into(),
+                peer_fingerprint: "bbbb".into(),
+                connected: false,
+                reason: "replaced".into(),
+            })),
+        };
+        assert!(state.apply_event_at(&down, t0).is_none());
+        assert!(state.flush_pending_disconnects(t0 + Duration::from_millis(500), Duration::from_secs(2)).is_empty());
+
+        let up = IpcEvent {
+            kind: Some(ipc_event::Kind::PeerChanged(PeerChangedEvent {
+                peer_name: "win".into(),
+                peer_fingerprint: "bbbb".into(),
+                connected: true,
+                reason: "connected".into(),
+            })),
+        };
+        let note = state
+            .apply_event_at(&up, t0 + Duration::from_millis(800))
+            .expect("should notify reconnect");
+        assert_eq!(note.title, "omniput: Peer Reconnected");
+        assert!(note.body.contains("win reconnected"));
+        assert!(state.flush_pending_disconnects(t0 + Duration::from_secs(5), Duration::from_secs(2)).is_empty());
+
+        // Real disconnect (no reconnect within 2s)
+        assert!(state.apply_event_at(&down, t0 + Duration::from_secs(10)).is_none());
+        let notes = state.flush_pending_disconnects(
+            t0 + Duration::from_secs(12),
+            Duration::from_secs(2),
+        );
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].title, "omniput: Peer Disconnected");
+        assert!(notes[0].body.contains("win disconnected"));
+
+        // Subsequent connect after full disconnect notifies Peer Connected
+        let note2 = state
+            .apply_event_at(&up, t0 + Duration::from_secs(20))
+            .expect("should notify connect");
+        assert_eq!(note2.title, "omniput: Peer Connected");
     }
 }

@@ -36,6 +36,8 @@ const CMD_RETURN_HOME: u32 = 1001;
 const CMD_ACCEPT_PAIRING: u32 = 1002;
 const CMD_SHOW_WINDOW: u32 = 1003;
 const CMD_QUIT: u32 = 1004;
+const CMD_START_DAEMON: u32 = 1005;
+const CMD_STOP_DAEMON: u32 = 1006;
 const CMD_PEER_BASE: u32 = 2000;
 
 struct TrayShared {
@@ -335,6 +337,24 @@ unsafe fn show_context_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         let show_w = to_wide_null("Show Window");
         let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW_WINDOW as usize, show_w.as_ptr());
+
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        let start_flags = if !snapshot.connected {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
+        let start_w = to_wide_null("Start Daemon");
+        let _ = AppendMenuW(menu, start_flags, CMD_START_DAEMON as usize, start_w.as_ptr());
+        let stop_flags = if snapshot.connected {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
+        let stop_w = to_wide_null("Stop Daemon");
+        let _ = AppendMenuW(menu, stop_flags, CMD_STOP_DAEMON as usize, stop_w.as_ptr());
+
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         let quit_w = to_wide_null("Quit");
         let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, quit_w.as_ptr());
 
@@ -356,6 +376,8 @@ unsafe fn show_context_menu(hwnd: HWND) {
             CMD_RETURN_HOME => Some(GuiCommand::ReturnHome),
             CMD_ACCEPT_PAIRING => Some(GuiCommand::AcceptPairing),
             CMD_SHOW_WINDOW => Some(GuiCommand::ShowWindow),
+            CMD_START_DAEMON => Some(GuiCommand::StartDaemon),
+            CMD_STOP_DAEMON => Some(GuiCommand::StopDaemon),
             CMD_QUIT => Some(GuiCommand::Quit),
             id if id >= CMD_PEER_BASE => {
                 let idx = (id - CMD_PEER_BASE) as usize;

@@ -14,6 +14,7 @@ const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const PERIODIC_REFRESH: Duration = Duration::from_secs(3);
+const PEER_DISCONNECT_DEBOUNCE: Duration = Duration::from_secs(2);
 const PAIRING_ACCEPT_SECS: u32 = 120;
 
 pub trait IpcObserver: Send + 'static {
@@ -132,6 +133,14 @@ fn run_connected_loop<O: IpcObserver>(
                 }
             }
             Ok(None) => {
+                let flushed =
+                    state.flush_pending_disconnects(Instant::now(), PEER_DISCONNECT_DEBOUNCE);
+                if !flushed.is_empty() {
+                    observer.on_state_changed(state);
+                    for note in flushed {
+                        observer.on_notification(note);
+                    }
+                }
                 if last_refresh.elapsed() >= PERIODIC_REFRESH {
                     last_refresh = Instant::now();
                     if refresh_full_state(writer, state) {
@@ -200,7 +209,7 @@ fn handle_command<O: IpcObserver>(
             }
             return;
         }
-        GuiCommand::ShowWindow | GuiCommand::Quit => return,
+        GuiCommand::StartDaemon | GuiCommand::StopDaemon | GuiCommand::ShowWindow | GuiCommand::Quit => return,
     };
 
     if let Err(err) = res {

@@ -141,6 +141,24 @@ impl Tray for OmniputTray {
                 }),
                 ..Default::default()
             }),
+            MenuItem::Separator,
+            MenuItem::Standard(StandardItem {
+                label: "Start Daemon".to_string(),
+                enabled: !snapshot.connected,
+                activate: Box::new(|tray: &mut Self| {
+                    tray.send(GuiCommand::StartDaemon);
+                }),
+                ..Default::default()
+            }),
+            MenuItem::Standard(StandardItem {
+                label: "Stop Daemon".to_string(),
+                enabled: snapshot.connected,
+                activate: Box::new(|tray: &mut Self| {
+                    tray.send(GuiCommand::StopDaemon);
+                }),
+                ..Default::default()
+            }),
+            MenuItem::Separator,
             MenuItem::Standard(StandardItem {
                 label: "Quit".to_string(),
                 activate: Box::new(|tray: &mut Self| {
