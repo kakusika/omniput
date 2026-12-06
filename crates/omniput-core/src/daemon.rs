@@ -1791,8 +1791,13 @@ impl ControlLoop {
                     })),
                 });
                 let peer_mods = self.net_node.peer_modules(&peer);
-                self.module_registry
-                    .broadcast_presence_changed(name, peer, true, peer_mods);
+                self.module_registry.broadcast_presence_changed(
+                    name,
+                    peer,
+                    true,
+                    peer_mods,
+                    |mod_name| self.module_transport_for_peer(&peer, mod_name),
+                );
             }
             NetEvent::PeerAddrChanged { peer, addr } => {
                 if !addr.ip().is_unspecified() {
@@ -1844,8 +1849,13 @@ impl ControlLoop {
                         reason: "liveness lost".to_string(),
                     })),
                 });
-                self.module_registry
-                    .broadcast_presence_changed(name, peer, false, Vec::new());
+                self.module_registry.broadcast_presence_changed(
+                    name,
+                    peer,
+                    false,
+                    Vec::new(),
+                    |_| (Vec::new(), Vec::new()),
+                );
             }
             NetEvent::PeerDisconnected { peer, kind, reason } => {
                 self.last_ended_focus_seq.remove(&peer);
@@ -1900,8 +1910,13 @@ impl ControlLoop {
                         reason: label,
                     })),
                 });
-                self.module_registry
-                    .broadcast_presence_changed(name, peer, false, Vec::new());
+                self.module_registry.broadcast_presence_changed(
+                    name,
+                    peer,
+                    false,
+                    Vec::new(),
+                    |_| (Vec::new(), Vec::new()),
+                );
             }
             NetEvent::PairingRequested {
                 id,
@@ -2114,6 +2129,7 @@ impl ControlLoop {
                     peer,
                     self.net_node.is_peer_connected(&peer),
                     modules,
+                    |mod_name| self.module_transport_for_peer(&peer, mod_name),
                 );
             }
             NetEvent::ModuleMessageReceived {
@@ -2781,7 +2797,7 @@ impl ControlLoop {
                 });
             }
             client_message::Kind::RegisterModule(msg) => {
-                let peers = self.collect_module_peers();
+                let peers = self.collect_module_peers(&msg.name);
                 let focus = focus_to_proto(&self.current_focus);
                 match self.module_registry.register(
                     &client,
@@ -5074,7 +5090,21 @@ impl ControlLoop {
         });
     }
 
-    fn collect_module_peers(&self) -> Vec<ModulePeerInfo> {
+    fn module_transport_for_peer(
+        &self,
+        fp: &Fingerprint,
+        module_name: &str,
+    ) -> (Vec<String>, Vec<u8>) {
+        match self.net_node.peer_module_transport(fp, module_name) {
+            Some((addrs, key)) => (
+                addrs.into_iter().map(|a| a.to_string()).collect(),
+                key.to_vec(),
+            ),
+            None => (Vec::new(), Vec::new()),
+        }
+    }
+
+    fn collect_module_peers(&self, module_name: &str) -> Vec<ModulePeerInfo> {
         self.net_node
             .trusted_peers()
             .into_iter()
@@ -5093,11 +5123,18 @@ impl ControlLoop {
                 } else {
                     Vec::new()
                 };
+                let (peer_addrs, module_key) = if connected {
+                    self.module_transport_for_peer(&p.fingerprint, module_name)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
                 ModulePeerInfo {
                     name: p.name,
                     fingerprint: p.fingerprint.to_hex(),
                     connected,
                     modules,
+                    peer_addrs,
+                    module_key,
                 }
             })
             .collect()

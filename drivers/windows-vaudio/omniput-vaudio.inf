@@ -1,0 +1,89 @@
+; omniput-vaudio.inf
+; Windows Virtual Audio Driver (PortCls / WaveRT) for omniput.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = MEDIA
+ClassGUID   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/06/2026,0.1.0.0
+CatalogFile = omniput-vaudio.cat
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+omniput-vaudio.sys = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[Manufacturer]
+%MfgName% = Standard,NTamd64
+
+[Standard.NTamd64]
+%DeviceDesc% = OmniputVaudio_Device, ROOT\OmniputVaudio
+
+[OmniputVaudio_Device.NT]
+Include   = ks.inf, wdmaudio.inf
+Needs     = KS.Registration, WDMAUDIO.Registration
+CopyFiles = OmniputVaudio_CopyFiles
+AddReg    = OmniputVaudio_AddReg
+
+[OmniputVaudio_CopyFiles]
+omniput-vaudio.sys
+
+[OmniputVaudio_AddReg]
+HKR,,AssociatedFilters,,"wdmaudio,swmidi,redbook"
+HKR,,Driver,,omniput-vaudio.sys
+HKR,Drivers,SubClasses,,"wave,mixer"
+HKR,Drivers\wave\wdmaudio.drv,Driver,,wdmaudio.drv
+HKR,Drivers\mixer\wdmaudio.drv,Driver,,wdmaudio.drv
+HKR,Drivers\wave\wdmaudio.drv,Description,,%DeviceDesc%
+HKR,Drivers\mixer\wdmaudio.drv,Description,,%DeviceDesc%
+
+[OmniputVaudio_Device.NT.Interfaces]
+AddInterface = %KSCATEGORY_AUDIO%,%KSNAME_Wave%,OmniputVaudio.Interface.Wave
+AddInterface = %KSCATEGORY_RENDER%,%KSNAME_Wave%,OmniputVaudio.Interface.Wave
+AddInterface = %KSCATEGORY_CAPTURE%,%KSNAME_Wave%,OmniputVaudio.Interface.Wave
+AddInterface = %KSCATEGORY_AUDIO%,%KSNAME_Topology%,OmniputVaudio.Interface.Topology
+
+[OmniputVaudio.Interface.Wave]
+AddReg = OmniputVaudio.Interface.Wave.AddReg
+
+[OmniputVaudio.Interface.Wave.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%WaveFriendlyName%
+
+[OmniputVaudio.Interface.Topology]
+AddReg = OmniputVaudio.Interface.Topology.AddReg
+
+[OmniputVaudio.Interface.Topology.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%TopologyFriendlyName%
+
+[OmniputVaudio_Device.NT.Services]
+AddService = omniput_vaudio, 0x00000002, OmniputVaudio_Service_Inst
+
+[OmniputVaudio_Service_Inst]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1               ; SERVICE_KERNEL_DRIVER
+StartType     = 3               ; SERVICE_DEMAND_START
+ErrorControl  = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\omniput-vaudio.sys
+
+[Strings]
+ProviderName         = "omniput"
+MfgName              = "omniput"
+DiskName             = "omniput Virtual Audio Installation Disk"
+DeviceDesc           = "omniput Virtual Audio Device"
+ServiceDesc          = "omniput Virtual Audio Driver"
+WaveFriendlyName     = "omniput Virtual Audio"
+TopologyFriendlyName = "omniput Virtual Audio Mixer"
+Proxy.CLSID          = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_AUDIO     = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_RENDER    = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_CAPTURE   = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+KSNAME_Wave          = "Wave"
+KSNAME_Topology      = "Topology"

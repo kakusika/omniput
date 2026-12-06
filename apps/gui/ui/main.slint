@@ -105,6 +105,11 @@ export component MainWindow inherits Window {
     in-out property <bool> overlay-enabled-input: true;
     in-out property <string> overlay-hotkey-input: "ctrl+alt+space";
     in property <string> overlay-error-text: "";
+    in property <bool> audio-registered: false;
+    in-out property <bool> audio-enabled-input: true;
+    in-out property <bool> audio-listen-input: true;
+    in-out property <bool> audio-send-input: false;
+    in property <string> audio-error-text: "";
 
     // Models
     in property <[PeerRow]> peers: [];
@@ -142,6 +147,7 @@ export component MainWindow inherits Window {
     callback layout-drag-dropped(int, length, length);
     callback set-layout-relation(string, string, string);
     callback save-overlay-config(bool, string);
+    callback save-audio-config(bool, bool, bool);
     callback refresh();
 
     VerticalLayout {
@@ -816,6 +822,70 @@ export component MainWindow inherits Window {
 
                     if root.overlay-error-text != "": Text {
                         text: "Overlay error: " + root.overlay-error-text;
+                        color: Tokens.destructive;
+                        font-size: Tokens.font-size-small;
+                        wrap: word-wrap;
+                    }
+                }
+
+                Card {
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: Tokens.spacing-medium;
+
+                        Text {
+                            text: "Audio Settings";
+                            color: Tokens.text-primary;
+                            font-size: Tokens.font-size-normal;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+
+                        Badge {
+                            text: root.audio-registered ? "Connected" : "Not Running";
+                            variant: root.audio-registered ? "success" : "neutral";
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: Tokens.spacing-small;
+
+                        AppButton {
+                            text: root.audio-enabled-input ? "Enabled" : "Disabled";
+                            primary: root.audio-enabled-input;
+                            clicked => {
+                                root.audio-enabled-input = !root.audio-enabled-input;
+                            }
+                        }
+
+                        AppButton {
+                            text: root.audio-listen-input ? "Listen: ON" : "Listen: OFF";
+                            primary: root.audio-listen-input;
+                            clicked => {
+                                root.audio-listen-input = !root.audio-listen-input;
+                            }
+                        }
+
+                        AppButton {
+                            text: root.audio-send-input ? "Send: ON" : "Send: OFF";
+                            primary: root.audio-send-input;
+                            clicked => {
+                                root.audio-send-input = !root.audio-send-input;
+                            }
+                        }
+
+                        AppButton {
+                            text: "Save";
+                            primary: true;
+                            enabled: root.daemon-connected;
+                            clicked => {
+                                root.save-audio-config(root.audio-enabled-input, root.audio-listen-input, root.audio-send-input);
+                            }
+                        }
+                    }
+
+                    if root.audio-error-text != "": Text {
+                        text: "Audio error: " + root.audio-error-text;
                         color: Tokens.destructive;
                         font-size: Tokens.font-size-small;
                         wrap: word-wrap;

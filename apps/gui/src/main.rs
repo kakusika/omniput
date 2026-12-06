@@ -177,6 +177,11 @@ fn apply_state_to_window(
     window.set_overlay_enabled_input(state.overlay_config.enabled);
     window.set_overlay_hotkey_input(SharedString::from(&state.overlay_config.hotkey));
     window.set_overlay_error_text(SharedString::from(&state.overlay_config.error_text));
+    window.set_audio_registered(state.audio_config.registered);
+    window.set_audio_enabled_input(state.audio_config.enabled);
+    window.set_audio_listen_input(state.audio_config.listen);
+    window.set_audio_send_input(state.audio_config.send);
+    window.set_audio_error_text(SharedString::from(&state.audio_config.error_text));
 
     let base_layers: Vec<ConfigLayerRow> = state
         .config
@@ -475,6 +480,16 @@ fn main() -> Result<(), slint::PlatformError> {
             let raw_cotomet = format!("(enabled: {enabled}, hotkey: {hk:?})");
             let _ = tx.send(GuiCommand::SetModuleConfig {
                 module_name: "overlay".to_string(),
+                raw_cotomet,
+            });
+        });
+    }
+    {
+        let tx = router_tx.clone();
+        window.on_save_audio_config(move |enabled, listen, send| {
+            let raw_cotomet = format!("(enabled: {enabled}, listen: {listen}, send: {send})");
+            let _ = tx.send(GuiCommand::SetModuleConfig {
+                module_name: "audio".to_string(),
                 raw_cotomet,
             });
         });

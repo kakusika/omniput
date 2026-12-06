@@ -118,6 +118,37 @@ fn default_overlay_hotkey() -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioConfigSummary {
+    pub registered: bool,
+    pub enabled: bool,
+    pub listen: bool,
+    pub send: bool,
+    pub error_text: String,
+}
+
+impl Default for AudioConfigSummary {
+    fn default() -> Self {
+        Self {
+            registered: false,
+            enabled: true,
+            listen: true,
+            send: false,
+            error_text: String::new(),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct AudioSectionRaw {
+    #[serde(default = "default_overlay_enabled")]
+    enabled: bool,
+    #[serde(default = "default_overlay_enabled")]
+    listen: bool,
+    #[serde(default)]
+    send: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingPairing {
     pub pairing_id: u64,
     pub peer_name: String,
@@ -181,6 +212,7 @@ pub struct GuiState {
     pub unclaimed_modules: Vec<String>,
     pub config: ConfigSummary,
     pub overlay_config: OverlayConfigSummary,
+    pub audio_config: AudioConfigSummary,
     pub pending_pairing: Option<PendingPairing>,
     pub pending_disconnects: HashMap<String, PendingDisconnect>,
     pub notices: Vec<String>,
@@ -207,6 +239,7 @@ impl GuiState {
         self.unclaimed_modules.clear();
         self.config = ConfigSummary::default();
         self.overlay_config = OverlayConfigSummary::default();
+        self.audio_config = AudioConfigSummary::default();
         self.pending_pairing = None;
         self.pending_disconnects.clear();
     }
@@ -256,6 +289,7 @@ impl GuiState {
         self.adjacencies = edges_from_proto(status.adjacencies);
         let mut module_errors = Vec::new();
         let mut overlay_summary = OverlayConfigSummary::default();
+        let mut audio_summary = AudioConfigSummary::default();
         self.local_modules = status
             .local_modules
             .into_iter()
@@ -281,6 +315,28 @@ impl GuiState {
                             .collect::<Vec<_>>()
                             .join("; ");
                     }
+                } else if m.name == "audio" {
+                    audio_summary.registered = true;
+                    if let Some(sec) = &m.config
+                        && sec.present
+                        && let Ok(mut map) =
+                            cotomet::from_str::<std::collections::BTreeMap<String, AudioSectionRaw>>(
+                                &sec.merged_ctmt,
+                            )
+                        && let Some(au) = map.remove("audio")
+                    {
+                        audio_summary.enabled = au.enabled;
+                        audio_summary.listen = au.listen;
+                        audio_summary.send = au.send;
+                    }
+                    if !m.config_errors.is_empty() {
+                        audio_summary.error_text = m
+                            .config_errors
+                            .iter()
+                            .map(|e| e.message.as_str())
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                    }
                 }
                 for err in &m.config_errors {
                     module_errors.push(ModuleConfigErrorSummary {
@@ -298,6 +354,7 @@ impl GuiState {
             })
             .collect();
         self.overlay_config = overlay_summary;
+        self.audio_config = audio_summary;
         if let Some(cfg) = status.config {
             self.unclaimed_modules = cfg.unclaimed_modules;
             let is_error =

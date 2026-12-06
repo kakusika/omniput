@@ -46,7 +46,9 @@ use snow::{HandshakeState, StatelessTransportState};
 use crate::clock::{BootTime, Clock, ResumeDetector, system_clock};
 
 use crate::module::{ModuleDropReason, ModuleNetState, NetBlobOutcome};
-use crate::pairing::{Fingerprint, PairingWindow, derive_pairing_code, fingerprint_from_pubkey};
+use crate::pairing::{
+    Fingerprint, PairingWindow, derive_module_key, derive_pairing_code, fingerprint_from_pubkey,
+};
 use crate::reliable::ReliableReceiver;
 use crate::reliable::ReliableSender;
 use crate::replay::{ReplayError, ReplayWindow};
@@ -405,6 +407,7 @@ pub(crate) struct TxSession {
     pub(crate) peer_sid: u32,
     pub(crate) peer_addr: Mutex<SocketAddr>,
     pub(crate) cipher: Arc<StatelessTransportState>,
+    pub(crate) handshake_hash: Vec<u8>,
     pub(crate) tx_counter: AtomicU64,
     active_focus_seq: AtomicU64,
     reliable: Mutex<ReliableSender>,
@@ -548,6 +551,7 @@ struct StagedSession {
     local_sid: u32,
     peer_sid: u32,
     cipher: Arc<StatelessTransportState>,
+    handshake_hash: Vec<u8>,
     replay: ReplayWindow,
     created_at: BootTime,
 }
@@ -570,6 +574,7 @@ enum XxPhase {
         remote_group: Option<GroupInfo>,
         code: String,
         cipher: Arc<StatelessTransportState>,
+        handshake_hash: Vec<u8>,
         replay: Box<ReplayWindow>,
         tx_counter: u64,
         local_refused: Option<String>,
@@ -585,6 +590,7 @@ enum XxPhase {
         peer_name: String,
         remote_group: Option<GroupInfo>,
         cipher: Arc<StatelessTransportState>,
+        handshake_hash: Vec<u8>,
         replay: Box<ReplayWindow>,
         tx_counter: u64,
         local_prepare_wire: Vec<u8>,
@@ -1513,6 +1519,37 @@ impl NetNode {
     pub fn peer_addr(&self, fp: &Fingerprint) -> Option<SocketAddr> {
         let table = self.inner.sessions.lock().unwrap();
         table.peers.get(fp).map(|slot| slot.addr)
+    }
+
+    /// Returns reachable address candidates and a 32-byte module-specific
+    /// derived key for `fp` if an active encrypted session exists.
+    #[must_use]
+    pub fn peer_module_transport(
+        &self,
+        fp: &Fingerprint,
+        module_name: &str,
+    ) -> Option<(Vec<SocketAddr>, [u8; 32])> {
+        let (active_addr, handshake_hash) = {
+            let table = self.inner.sessions.lock().unwrap();
+            let slot = table.peers.get(fp)?;
+            let tx = slot.tx.as_ref()?;
+            let addr = *tx.peer_addr.lock().unwrap();
+            (addr, tx.handshake_hash.clone())
+        };
+        let (local_priv, peer_pub, mut addrs) = {
+            let trust = self.inner.trust.lock().unwrap();
+            let peer = trust.get_peer(fp)?;
+            let mut addrs = vec![active_addr];
+            if let Some(last) = peer.last_addr
+                && !addrs.contains(&last)
+            {
+                addrs.push(last);
+            }
+            (*trust.local_private_key(), peer.public_key, addrs)
+        };
+        addrs.dedup();
+        let key = derive_module_key(&local_priv, &peer_pub, &handshake_hash, module_name);
+        Some((addrs, key))
     }
 
     /// Sends `Disconnect(Shutdown)` to all connected peers before OS suspend
@@ -2602,6 +2639,7 @@ fn handle_xx_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
                         remote_group,
                         code,
                         cipher,
+                        handshake_hash,
                         replay: Box::new(ReplayWindow::new()),
                         tx_counter: 1,
                         local_refused,
@@ -2698,6 +2736,7 @@ fn handle_xx_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
                         remote_group,
                         code,
                         cipher,
+                        handshake_hash,
                         replay: Box::new(ReplayWindow::new()),
                         tx_counter: 1,
                         local_refused,
@@ -2822,6 +2861,7 @@ fn handle_kk_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
                 return;
             }
 
+            let handshake_hash = hs.get_handshake_hash().to_vec();
             let mut noise_out = [0u8; 256];
             let Ok(n) = hs.write_message(&[], &mut noise_out) else {
                 return;
@@ -2924,6 +2964,7 @@ fn handle_kk_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
                     local_sid,
                     peer_sid: pkt.sender_session_id,
                     cipher: Arc::new(stateless),
+                    handshake_hash,
                     replay: ReplayWindow::new(),
                     created_at: now,
                 },
@@ -2949,6 +2990,7 @@ fn handle_kk_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
                 table.kk_handshakes.insert(pkt.target_session_id, kk);
                 return;
             }
+            let handshake_hash = kk.hs.get_handshake_hash().to_vec();
             let Ok(stateless) = kk.hs.into_stateless_transport_mode() else {
                 return;
             };
@@ -2966,6 +3008,7 @@ fn handle_kk_handshake(inner: &NodeInner, pkt: HandshakePacket, src_addr: Socket
                 kk.local_sid,
                 pkt.sender_session_id,
                 Arc::new(stateless),
+                handshake_hash,
                 ReplayWindow::new(),
                 0,
                 now,
@@ -3065,6 +3108,7 @@ fn install_active_session(
     local_sid: u32,
     peer_sid: u32,
     cipher: Arc<StatelessTransportState>,
+    handshake_hash: Vec<u8>,
     replay: ReplayWindow,
     tx_counter: u64,
     now: BootTime,
@@ -3084,6 +3128,7 @@ fn install_active_session(
         peer_sid,
         peer_addr: Mutex::new(addr),
         cipher: Arc::clone(&cipher),
+        handshake_hash,
         tx_counter: AtomicU64::new(tx_counter),
         reliable: Mutex::new(ReliableSender::new()),
         active_focus_seq: AtomicU64::new(0),
@@ -3360,6 +3405,7 @@ fn promote_confirmed_pairing(
         peer_name,
         remote_group,
         cipher,
+        handshake_hash,
         replay,
         tx_counter,
         ..
@@ -3428,6 +3474,7 @@ fn promote_confirmed_pairing(
         pending.local_sid,
         pending.remote_sid,
         cipher,
+        handshake_hash,
         *replay,
         tx_counter,
         now,
@@ -4199,6 +4246,7 @@ fn handle_transport(
             staged.local_sid,
             staged.peer_sid,
             staged.cipher,
+            staged.handshake_hash,
             staged.replay,
             0,
             now,
@@ -4319,6 +4367,7 @@ fn handle_transport(
                 remote_acked_prepare,
                 started_at,
                 last_prepare_sent,
+                handshake_hash: _,
             } => {
                 if hdr.kind != PacketKind::Control {
                     return;
@@ -4423,7 +4472,12 @@ fn handle_transport(
                         let last_prepare_sent = *last_prepare_sent;
 
                         let taken = table.xx_pairings.remove(&pairing_id).unwrap();
-                        let XxPhase::PreConfirm { replay, .. } = taken.phase else {
+                        let XxPhase::PreConfirm {
+                            replay,
+                            handshake_hash,
+                            ..
+                        } = taken.phase
+                        else {
                             unreachable!();
                         };
                         table.xx_pairings.insert(
@@ -4439,6 +4493,7 @@ fn handle_transport(
                                     peer_name: peer_name.clone(),
                                     remote_group,
                                     cipher,
+                                    handshake_hash,
                                     replay,
                                     tx_counter,
                                     local_prepare_wire,

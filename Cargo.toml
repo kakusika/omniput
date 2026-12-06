@@ -14,6 +14,8 @@ members = [
   "modules/clipboard-core",
   "modules/clipboard",
   "modules/overlay",
+  "modules/audio-core",
+  "modules/audio",
   "apps/cli",
   "apps/daemon",
   "apps/gui",
@@ -24,6 +26,7 @@ default-members = [
   "apps/gui",
   "modules/clipboard",
   "modules/overlay",
+  "modules/audio",
 ]
 
 [workspace.package]
@@ -35,6 +38,7 @@ license = "GPL-3.0-or-later"
 unsafe_code = "forbid"
 
 [workspace.dependencies]
+omniput-audio-core     = { path = "modules/audio-core" }
 omniput-backend        = { path = "crates/omniput-backend" }
 omniput-clipboard-core = { path = "modules/clipboard-core" }
 omniput-config         = { path = "crates/omniput-config" }

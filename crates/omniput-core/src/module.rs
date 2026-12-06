@@ -870,35 +870,45 @@ impl ModuleRegistry {
         ))
     }
 
-    /// Notifies all currently registered modules when a peer's module list or
-    /// connectivity changes.
+    /// Notifies all currently registered modules when a peer's module list,
+    /// connectivity, or transport key/address changes.
     pub(crate) fn broadcast_presence_changed(
         &self,
         peer_name: String,
         peer_fp: Fingerprint,
         connected: bool,
         modules: Vec<NetModuleInfo>,
+        transport_for_module: impl Fn(&str) -> (Vec<String>, Vec<u8>),
     ) {
         if self.modules.is_empty() {
             return;
         }
-        let event = IpcEvent {
-            kind: Some(ipc_event::Kind::ModulePresenceChanged(
-                ModulePresenceChangedEvent {
-                    peer_name,
-                    peer_fingerprint: peer_fp.to_hex(),
-                    connected,
-                    modules: modules
-                        .into_iter()
-                        .map(|m| ModuleInfo {
-                            name: m.name,
-                            protocol_version: m.protocol_version,
-                        })
-                        .collect(),
-                },
-            )),
-        };
+        let fp_hex = peer_fp.to_hex();
+        let proto_modules: Vec<ModuleInfo> = modules
+            .into_iter()
+            .map(|m| ModuleInfo {
+                name: m.name,
+                protocol_version: m.protocol_version,
+            })
+            .collect();
         for reg in self.modules.values() {
+            let (peer_addrs, module_key) = if connected {
+                transport_for_module(&reg.name)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let event = IpcEvent {
+                kind: Some(ipc_event::Kind::ModulePresenceChanged(
+                    ModulePresenceChangedEvent {
+                        peer_name: peer_name.clone(),
+                        peer_fingerprint: fp_hex.clone(),
+                        connected,
+                        modules: proto_modules.clone(),
+                        peer_addrs,
+                        module_key,
+                    },
+                )),
+            };
             reg.client.send_event(&event);
         }
     }

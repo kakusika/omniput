@@ -246,6 +246,10 @@ pub struct PeerState {
     pub fingerprint: String,
     pub connected: bool,
     pub modules: Vec<ModuleInfo>,
+    /// Reachable socket addresses for this peer (active address first).
+    pub peer_addrs: Vec<String>,
+    /// 32-byte module-specific symmetric key derived from the peer Noise session.
+    pub module_key: Option<[u8; 32]>,
 }
 
 impl PeerState {
@@ -802,6 +806,8 @@ impl ModuleClient {
                             protocol_version: m.protocol_version,
                         })
                         .collect(),
+                    peer_addrs: p.peer_addrs.clone(),
+                    module_key: p.module_key.as_slice().try_into().ok(),
                 };
                 (p.fingerprint.clone(), ps)
             })
@@ -1083,6 +1089,8 @@ fn emit_initial_registration(
                     protocol_version: m.protocol_version,
                 })
                 .collect(),
+            peer_addrs: p.peer_addrs.clone(),
+            module_key: p.module_key.as_slice().try_into().ok(),
         };
         let same_module_present = peer.connected && peer.has_module(&options.name).is_some();
         let _ = ev_tx.send(ModuleEvent::PeerPresence {
@@ -1170,6 +1178,8 @@ fn supervisor_loop(
                                 protocol_version: m.protocol_version,
                             })
                             .collect(),
+                        peer_addrs: p.peer_addrs.clone(),
+                        module_key: p.module_key.as_slice().try_into().ok(),
                     },
                 );
             }
@@ -1240,6 +1250,8 @@ fn handle_ipc_event(
                         protocol_version: m.protocol_version,
                     })
                     .collect(),
+                peer_addrs: pres.peer_addrs,
+                module_key: pres.module_key.as_slice().try_into().ok(),
             };
             let same_module_present = peer.connected && peer.has_module(&options.name).is_some();
             shared
@@ -1389,6 +1401,7 @@ fn handle_ipc_event(
                 entry.connected = pc.connected;
                 if !pc.connected {
                     entry.modules.clear();
+                    entry.module_key = None;
                 }
             }
         }

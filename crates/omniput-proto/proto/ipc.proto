@@ -97,6 +97,8 @@ message ModulePeerInfo {
   string fingerprint = 2;
   bool connected = 3;
   repeated ModuleInfo modules = 4;
+  repeated string peer_addrs = 5;
+  bytes module_key = 6;
 }
 
 message ModuleValidationReport {
@@ -667,6 +669,8 @@ message ModulePresenceChangedEvent {
   string peer_fingerprint = 2;
   bool connected = 3;
   repeated ModuleInfo modules = 4;
+  repeated string peer_addrs = 5;
+  bytes module_key = 6;
 }
 
 message ModuleMessageReceivedEvent {

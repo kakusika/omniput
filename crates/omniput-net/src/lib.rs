@@ -300,7 +300,9 @@ pub use node::{
 pub use omniput_config::{GroupInfo, TrustMode, TrustScope};
 pub use omniput_proto::net_wire::net::NetModuleInfo;
 pub use omniput_proto::net_wire::net::{FocusReturnReason as NetFocusReturnReason, NetEdge};
-pub use pairing::{Fingerprint, derive_group_id, derive_pairing_code, fingerprint_from_pubkey};
+pub use pairing::{
+    Fingerprint, derive_group_id, derive_module_key, derive_pairing_code, fingerprint_from_pubkey,
+};
 pub use reliable::{EvdevBitset, ReliableReceiver, ReliableSender};
 pub use replay::{REPLAY_WINDOW_BITS, ReplayError, ReplayWindow};
 pub use trust::{TrustStore, TrustedPeer, default_trust_store_path};

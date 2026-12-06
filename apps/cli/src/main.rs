@@ -3036,6 +3036,7 @@ mod tests {
                                         key_path: "max_bytes".into(),
                                         message: "must be positive".into(),
                                     }],
+                                    ..Default::default()
                                 }],
                                 peers: vec![PeerStatus {
                                     name: "bob".into(),

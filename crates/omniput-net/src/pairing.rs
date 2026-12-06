@@ -140,6 +140,34 @@ pub fn derive_pairing_code(handshake_hash: &[u8]) -> String {
     }
 }
 
+/// Derives a 32-byte module-specific symmetric key bound to both peers' static
+/// Curve25519 keys, the Noise `handshake_hash`, and `module_name`.
+#[must_use]
+pub fn derive_module_key(
+    local_priv: &[u8; 32],
+    peer_pub: &[u8; 32],
+    handshake_hash: &[u8],
+    module_name: &str,
+) -> [u8; 32] {
+    use snow::params::DHChoice;
+    use snow::resolvers::{CryptoResolver, DefaultResolver};
+
+    let mut dh = DefaultResolver
+        .resolve_dh(&DHChoice::Curve25519)
+        .expect("Curve25519 DH must be available");
+    dh.set(local_priv);
+    let mut shared = [0u8; 32];
+    let _ = dh.dh(peer_pub, &mut shared);
+
+    let mut hasher = Blake2s256::new();
+    hasher.update(b"omniput-module-key-v1\0");
+    hasher.update(shared);
+    hasher.update((handshake_hash.len() as u32).to_le_bytes());
+    hasher.update(handshake_hash);
+    hasher.update(module_name.as_bytes());
+    hasher.finalize().into()
+}
+
 /// Time-limited acceptance window for incoming Noise XX pairing requests.
 #[derive(Debug, Default)]
 pub struct PairingWindow {
@@ -229,6 +257,31 @@ mod tests {
         assert_eq!(c1.len(), 6);
         assert!(c1.bytes().all(|b| b.is_ascii_digit()));
         assert_ne!(c1, c2);
+    }
+
+    #[test]
+    fn derive_module_key_matches_across_peers_and_separates_modules() {
+        use snow::Builder;
+        let params = "Noise_XX_25519_ChaChaPoly_BLAKE2s".parse().unwrap();
+        let kp_a = Builder::new(params).generate_keypair().unwrap();
+        let kp_b = Builder::new("Noise_XX_25519_ChaChaPoly_BLAKE2s".parse().unwrap())
+            .generate_keypair()
+            .unwrap();
+        let priv_a: [u8; 32] = kp_a.private.try_into().unwrap();
+        let pub_a: [u8; 32] = kp_a.public.try_into().unwrap();
+        let priv_b: [u8; 32] = kp_b.private.try_into().unwrap();
+        let pub_b: [u8; 32] = kp_b.public.try_into().unwrap();
+        let hh = [0x42u8; 32];
+
+        let k_ab = derive_module_key(&priv_a, &pub_b, &hh, "audio");
+        let k_ba = derive_module_key(&priv_b, &pub_a, &hh, "audio");
+        assert_eq!(k_ab, k_ba);
+
+        let k_other_mod = derive_module_key(&priv_a, &pub_b, &hh, "clipboard");
+        assert_ne!(k_ab, k_other_mod);
+
+        let hh2 = [0x99u8; 32];
+        assert_ne!(k_ab, derive_module_key(&priv_a, &pub_b, &hh2, "audio"));
     }
 
     #[test]
