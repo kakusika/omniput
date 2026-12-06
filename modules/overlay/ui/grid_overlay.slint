@@ -41,6 +41,9 @@ export component GridOverlay inherits Window {
     callback tile-clicked(int);
     callback cancel-requested();
     callback refresh-requested();
+    callback drag-started(float, float);
+    callback drag-moved(float, float);
+    callback drag-ended();
 
     FocusScope {
         width: 100%;
@@ -66,6 +69,42 @@ export component GridOverlay inherits Window {
             border-width: 1px;
             border-color: #ffffff20;
             clip: true;
+
+            // Background drag surface for pinned HUD (sits behind interactive tiles).
+            bg-drag := TouchArea {
+                enabled: root.pinned;
+                width: 100%;
+                height: 100%;
+                mouse-cursor: self.pressed ? grabbing : grab;
+
+                pointer-event(event) => {
+                    if (event.button == PointerEventButton.left) {
+                        if (event.kind == PointerEventKind.down) {
+                            root.drag-started(self.mouse-x / 1px, self.mouse-y / 1px);
+                        } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                            root.drag-ended();
+                        }
+                    }
+                }
+
+                moved => {
+                    if (self.pressed) {
+                        root.drag-moved(self.mouse-x / 1px, self.mouse-y / 1px);
+                    }
+                }
+            }
+
+            // Subtle top drag-handle grip pill shown only on the persistent pinned HUD.
+            if root.pinned: Rectangle {
+                x: (root.panel-width - 36px) / 2;
+                y: 7px;
+                width: 36px;
+                height: 4px;
+                border-radius: 2px;
+                background: bg-drag.pressed
+                    ? #7dd3fc
+                    : (bg-drag.has-hover ? #ffffff70 : #ffffff38);
+            }
 
             // Section headers (sectioned_grid only).
             for hdr in root.headers: Text {

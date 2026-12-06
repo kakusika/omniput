@@ -36,18 +36,27 @@ use slint::platform::software_renderer::{
 use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, PhysicalSize};
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-    wl_surface,
+    wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm,
+    wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::wp::cursor_shape::v1::client::{
+    wp_cursor_shape_device_v1::{self, Shape as CursorShape},
+    wp_cursor_shape_manager_v1,
+};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{self, Layer},
     zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity},
 };
 
 use crate::config::{OverlayConfig, OverlayStyle, PinnedAnchor};
-use crate::grid::{GridLayout, clamp_rect_origin, compute_grid_layout};
+use crate::grid::{
+    GridLayout, clamp_rect_origin, clamp_top_left_origin, compute_grid_layout,
+    compute_pinned_grid_layout, compute_pinned_origin,
+};
 use crate::radial::{RadialGeometry, RadialSession, SessionOutcome};
+use crate::state::{self, PinnedPosition};
 use crate::{GridOverlay, OverlayController, RadialOverlay, ipc, sync_grid_ui};
 
 const HYPRLAND_IPC_TIMEOUT: Duration = Duration::from_millis(200);
@@ -57,6 +66,8 @@ const PINNED_LAYER_NAMESPACE: &str = "omniput-overlay-pinned";
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const KEY_ESC: u32 = 1;
+const DRAG_THRESHOLD_PX: f32 = 4.0;
+const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
 
 // ---------------------------------------------------------------------------
 // Hyprland IPC & Monitor Margin Calculation
@@ -143,6 +154,22 @@ pub fn parse_hyprland_monitors(raw: &str) -> Option<Vec<HyprlandMonitor>> {
     serde_json::from_str(trimmed).ok()
 }
 
+/// Returns the monitor's usable work area `(left, top, right, bottom)` in
+/// monitor-local logical pixels, accounting for `reserved` bar insets.
+fn monitor_work_area_local(mon: &HyprlandMonitor) -> (i32, i32, i32, i32) {
+    let (lw, lh) = mon.logical_size();
+    let left_res = mon.reserved[0].max(0);
+    let top_res = mon.reserved[1].max(0);
+    let right_res = mon.reserved[2].max(0);
+    let bottom_res = mon.reserved[3].max(0);
+    (
+        left_res,
+        top_res,
+        (lw - right_res).max(left_res),
+        (lh - bottom_res).max(top_res),
+    )
+}
+
 /// Computes `(left_margin, top_margin)` in monitor-local logical pixels for a
 /// rectangular `width x height` layer surface anchored to `TOP | LEFT`,
 /// centered on `cursor` and clamped inside the monitor's usable work area.
@@ -158,18 +185,8 @@ pub fn compute_layer_margins_rect(
         .or_else(|| monitors.iter().find(|m| m.focused))
         .or_else(|| monitors.first())?;
 
-    let (lw, lh) = mon.logical_size();
     let local_cursor = (cursor.0 - mon.x, cursor.1 - mon.y);
-    let left_res = mon.reserved[0].max(0);
-    let top_res = mon.reserved[1].max(0);
-    let right_res = mon.reserved[2].max(0);
-    let bottom_res = mon.reserved[3].max(0);
-    let work_area = (
-        left_res,
-        top_res,
-        (lw - right_res).max(left_res),
-        (lh - bottom_res).max(top_res),
-    );
+    let work_area = monitor_work_area_local(mon);
     Some(clamp_rect_origin(local_cursor, width, height, work_area))
 }
 
@@ -185,6 +202,7 @@ pub fn compute_layer_margins(
 
 /// Maps a [`PinnedAnchor`] and logical margin to `(Anchor, (top, right, bottom, left))`
 /// for `zwlr_layer_surface_v1`.
+#[cfg(test)]
 pub fn pinned_layer_anchor_and_margins(
     anchor: PinnedAnchor,
     margin: u32,
@@ -235,6 +253,19 @@ fn query_hyprland_margins(width: i32, height: i32) -> Option<(i32, i32)> {
     let monitors_raw = hyprland_request(&socket, "j/monitors")?;
     let monitors = parse_hyprland_monitors(&monitors_raw)?;
     compute_layer_margins_rect(cursor, &monitors, width, height)
+}
+
+/// Queries Hyprland for the focused monitor's usable work area in
+/// monitor-local logical pixels `(left, top, right, bottom)`.
+fn query_hyprland_focused_work_area() -> Option<(i32, i32, i32, i32)> {
+    let socket = hyprland_socket_path()?;
+    let monitors_raw = hyprland_request(&socket, "j/monitors")?;
+    let monitors = parse_hyprland_monitors(&monitors_raw)?;
+    let mon = monitors
+        .iter()
+        .find(|m| m.focused)
+        .or_else(|| monitors.first())?;
+    Some(monitor_work_area_local(mon))
 }
 
 // ---------------------------------------------------------------------------
@@ -595,15 +626,202 @@ impl ActiveSurface {
     }
 }
 
+/// Tracks an active drag of the Wayland pinned HUD `wl_subsurface` inside its
+/// fixed fullscreen parent layer surface.
+///
+/// Because the parent surface never moves, `wl_pointer::Motion` coordinates
+/// `(sx, sy)` are fixed monitor-local coordinates — yielding exact 1:1 tracking
+/// with zero coordinate feedback, zero IPC, and zero slipping.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PinnedDragSession {
+    start_origin: (i32, i32),
+    current_origin: (i32, i32),
+    start_parent_cursor: (f32, f32),
+    work_area: (i32, i32, i32, i32),
+    surface_size: (i32, i32),
+    moved_past_threshold: bool,
+}
+
+impl PinnedDragSession {
+    fn new(
+        start_parent_cursor: (f32, f32),
+        start_origin: (i32, i32),
+        work_area: (i32, i32, i32, i32),
+        surface_size: (i32, i32),
+    ) -> Self {
+        Self {
+            start_origin,
+            current_origin: start_origin,
+            start_parent_cursor,
+            work_area,
+            surface_size,
+            moved_past_threshold: false,
+        }
+    }
+
+    fn step_parent_motion(&mut self, parent_x: f32, parent_y: f32) -> Option<(i32, i32)> {
+        let dx = parent_x - self.start_parent_cursor.0;
+        let dy = parent_y - self.start_parent_cursor.1;
+        if !self.moved_past_threshold {
+            if dx.abs() < DRAG_THRESHOLD_PX && dy.abs() < DRAG_THRESHOLD_PX {
+                return None;
+            }
+            self.moved_past_threshold = true;
+        }
+        let raw = (
+            self.start_origin.0 + dx.round() as i32,
+            self.start_origin.1 + dy.round() as i32,
+        );
+        let clamped =
+            clamp_top_left_origin(raw, self.surface_size.0, self.surface_size.1, self.work_area);
+        if clamped != self.current_origin {
+            self.current_origin = clamped;
+            Some(clamped)
+        } else {
+            None
+        }
+    }
+}
+
+/// Persistent pinned HUD hosted as a `wl_subsurface` inside a fixed fullscreen
+/// transparent `zwlr_layer_surface_v1` (1x1 transparent `wl_shm` buffer scaled
+/// via `wp_viewporter`).
+///
+/// The parent surface's `input_region` is restricted to the HUD rectangle so
+/// clicks outside the HUD pass straight through, while the child subsurface has
+/// an empty `input_region`. Because the parent surface never moves, pointer
+/// coordinates remain fixed monitor-local coordinates during drag.
+struct PinnedSubsurfaceHost {
+    parent_surface: wl_surface::WlSurface,
+    layer_surface: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+    parent_viewport: wp_viewport::WpViewport,
+    _parent_memfd: Memfd,
+    parent_buffer: wl_buffer::WlBuffer,
+    child_surface: wl_surface::WlSurface,
+    subsurface: wl_subsurface::WlSubsurface,
+    shm: ShmRing,
+    configured: bool,
+    output_width: u32,
+    output_height: u32,
+    hud_width: u32,
+    hud_height: u32,
+    hud_x: i32,
+    hud_y: i32,
+    anchor: PinnedAnchor,
+    margin: u32,
+    saved_pos: Option<PinnedPosition>,
+    pointer_inside: bool,
+    /// Pointer position in fixed parent (monitor-local) coordinates.
+    parent_pointer_pos: (f32, f32),
+    /// Pointer position in HUD-local coordinates for Slint.
+    hud_pointer_pos: (f32, f32),
+    pixel_buf: Vec<PremultipliedRgbaColor>,
+    argb_bytes: Vec<u8>,
+}
+
+impl PinnedSubsurfaceHost {
+    fn work_area(&self) -> (i32, i32, i32, i32) {
+        query_hyprland_focused_work_area()
+            .unwrap_or((0, 0, self.output_width as i32, self.output_height as i32))
+    }
+
+    fn resolve_origin(&self) -> (i32, i32) {
+        let wa = self.work_area();
+        let w = self.hud_width as i32;
+        let h = self.hud_height as i32;
+        if let Some(pos) = self.saved_pos {
+            clamp_top_left_origin((pos.x, pos.y), w, h, wa)
+        } else {
+            compute_pinned_origin(wa, w, h, self.anchor, self.margin as i32)
+        }
+    }
+
+    fn apply_input_region(
+        &self,
+        compositor: &wl_compositor::WlCompositor,
+        qh: &QueueHandle<WaylandState>,
+    ) {
+        let region = compositor.create_region(qh, ());
+        region.add(
+            self.hud_x,
+            self.hud_y,
+            self.hud_width as i32,
+            self.hud_height as i32,
+        );
+        self.parent_surface.set_input_region(Some(&region));
+        region.destroy();
+    }
+
+    fn ensure_hud_buffer_size(
+        &mut self,
+        shm: &wl_shm::WlShm,
+        qh: &QueueHandle<WaylandState>,
+        width: u32,
+        height: u32,
+    ) {
+        let w = width.max(1);
+        let h = height.max(1);
+        self.hud_width = w;
+        self.hud_height = h;
+        let expected_len = (w * h) as usize;
+        if self.pixel_buf.len() != expected_len {
+            self.pixel_buf
+                .resize(expected_len, PremultipliedRgbaColor::default());
+            self.argb_bytes.resize(expected_len * 4, 0);
+            if let Ok(new_ring) = ShmRing::new(shm, qh, SurfaceKind::Pinned, w, h) {
+                let old_ring = std::mem::replace(&mut self.shm, new_ring);
+                old_ring.destroy();
+            }
+        }
+    }
+
+    fn render_and_present(&mut self, sw_window: &Rc<MinimalSoftwareWindow>) {
+        if !self.configured {
+            return;
+        }
+        let stride_px = self.hud_width as usize;
+        let mut rendered = false;
+        sw_window.draw_if_needed(|renderer| {
+            renderer.render(&mut self.pixel_buf, stride_px);
+            rendered = true;
+        });
+        if rendered {
+            premultiplied_to_argb8888_bytes(&self.pixel_buf, &mut self.argb_bytes);
+            if let Err(err) = self.shm.present(&self.child_surface, &self.argb_bytes) {
+                eprintln!("omniput-overlay: failed to present pinned wl_shm frame: {err}");
+            } else {
+                self.parent_surface.commit();
+            }
+        }
+    }
+
+    fn destroy(self) {
+        self.subsurface.destroy();
+        self.child_surface.destroy();
+        self.shm.destroy();
+        self.parent_viewport.destroy();
+        self.layer_surface.destroy();
+        self.parent_surface.destroy();
+        self.parent_buffer.destroy();
+    }
+}
+
 struct WaylandState {
     compositor: Option<wl_compositor::WlCompositor>,
+    subcompositor: Option<wl_subcompositor::WlSubcompositor>,
+    viewporter: Option<wp_viewporter::WpViewporter>,
     shm: Option<wl_shm::WlShm>,
     seat: Option<wl_seat::WlSeat>,
     layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
+    cursor_shape_mgr: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     pointer: Option<wl_pointer::WlPointer>,
+    cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
+    pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<CursorShape>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     popup: Option<ActiveSurface>,
-    pinned: Option<ActiveSurface>,
+    pinned: Option<PinnedSubsurfaceHost>,
+    pinned_drag: Option<PinnedDragSession>,
     pending: Vec<PendingEvent>,
 }
 
@@ -611,28 +829,44 @@ impl WaylandState {
     fn new() -> Self {
         Self {
             compositor: None,
+            subcompositor: None,
+            viewporter: None,
             shm: None,
             seat: None,
             layer_shell: None,
+            cursor_shape_mgr: None,
             pointer: None,
+            cursor_shape_device: None,
+            pointer_enter_serial: None,
+            last_cursor_shape: None,
             keyboard: None,
             popup: None,
             pinned: None,
+            pinned_drag: None,
             pending: Vec::new(),
         }
     }
 
-    fn surface_mut(&mut self, kind: SurfaceKind) -> Option<&mut ActiveSurface> {
-        match kind {
-            SurfaceKind::Popup => self.popup.as_mut(),
-            SurfaceKind::Pinned => self.pinned.as_mut(),
+    fn ensure_pointer_extensions(&mut self, qh: &QueueHandle<Self>) {
+        let Some(ptr) = self.pointer.as_ref() else {
+            return;
+        };
+        if self.cursor_shape_device.is_none()
+            && let Some(mgr) = self.cursor_shape_mgr.as_ref()
+        {
+            self.cursor_shape_device = Some(mgr.get_pointer(ptr, qh, ()));
         }
     }
 
-    fn surface_ref(&self, kind: SurfaceKind) -> Option<&ActiveSurface> {
-        match kind {
-            SurfaceKind::Popup => self.popup.as_ref(),
-            SurfaceKind::Pinned => self.pinned.as_ref(),
+    fn set_cursor_shape(&mut self, shape: CursorShape) {
+        if self.last_cursor_shape == Some(shape) {
+            return;
+        }
+        if let (Some(dev), Some(serial)) =
+            (self.cursor_shape_device.as_ref(), self.pointer_enter_serial)
+        {
+            dev.set_shape(serial, shape);
+            self.last_cursor_shape = Some(shape);
         }
     }
 
@@ -711,8 +945,8 @@ impl WaylandState {
         }
     }
 
-    /// Opens a persistent pinned HUD layer surface on `Layer::Top` with
-    /// `KeyboardInteractivity::None` so it NEVER steals keyboard focus.
+    /// Opens a persistent pinned HUD hosted as a `wl_subsurface` inside a fixed
+    /// fullscreen transparent `Layer::Top` surface (`KeyboardInteractivity::None`).
     fn open_pinned_surface(
         &mut self,
         qh: &QueueHandle<Self>,
@@ -720,12 +954,21 @@ impl WaylandState {
         height: u32,
         anchor: PinnedAnchor,
         margin: u32,
+        saved_pos: Option<PinnedPosition>,
     ) -> Result<(), String> {
         self.close_pinned_surface();
         let compositor = self
             .compositor
             .as_ref()
             .ok_or("missing Wayland wl_compositor global")?;
+        let subcompositor = self
+            .subcompositor
+            .as_ref()
+            .ok_or("missing Wayland wl_subcompositor global")?;
+        let viewporter = self
+            .viewporter
+            .as_ref()
+            .ok_or("missing Wayland wp_viewporter global")?;
         let shm = self
             .shm
             .as_ref()
@@ -737,9 +980,36 @@ impl WaylandState {
 
         let w = width.max(1);
         let h = height.max(1);
-        let wl_surface = compositor.create_surface(qh, ());
+
+        // 1x1 fully transparent ARGB8888 buffer (4 bytes) scaled via wp_viewporter.
+        let parent_memfd = MemfdOptions::new()
+            .create("omniput-overlay-pinned-parent")
+            .map_err(|err| format!("failed to allocate parent memfd: {err}"))?;
+        parent_memfd
+            .as_file()
+            .set_len(4)
+            .map_err(|err| format!("failed to size parent memfd: {err}"))?;
+        {
+            let mut f = parent_memfd.as_file();
+            f.write_all(&[0u8; 4])
+                .map_err(|err| format!("failed to zero parent memfd: {err}"))?;
+        }
+        let parent_pool = shm.create_pool(parent_memfd.as_file().as_fd(), 4, qh, ());
+        let parent_buffer = parent_pool.create_buffer(
+            0,
+            1,
+            1,
+            4,
+            wl_shm::Format::Argb8888,
+            qh,
+            (SurfaceKind::Pinned, usize::MAX),
+        );
+        parent_pool.destroy();
+
+        let parent_surface = compositor.create_surface(qh, ());
+        let parent_viewport = viewporter.get_viewport(&parent_surface, qh, ());
         let layer_surface = layer_shell.get_layer_surface(
-            &wl_surface,
+            &parent_surface,
             None,
             Layer::Top,
             PINNED_LAYER_NAMESPACE.to_string(),
@@ -747,37 +1017,70 @@ impl WaylandState {
             SurfaceKind::Pinned,
         );
 
-        let (wl_anchor, (top, right, bottom, left)) =
-            pinned_layer_anchor_and_margins(anchor, margin);
-        layer_surface.set_size(w, h);
-        layer_surface.set_exclusive_zone(0);
+        layer_surface.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
+        layer_surface.set_size(0, 0);
+        layer_surface.set_exclusive_zone(-1);
         // Critical: pinned HUD must never steal keyboard focus.
         layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
-        layer_surface.set_anchor(wl_anchor);
-        layer_surface.set_margin(top, right, bottom, left);
+        layer_surface.set_margin(0, 0, 0, 0);
 
-        wl_surface.commit();
+        let child_surface = compositor.create_surface(qh, ());
+        // Empty input region on child so all pointer events stay on the fixed parent.
+        let empty_region = compositor.create_region(qh, ());
+        child_surface.set_input_region(Some(&empty_region));
+        empty_region.destroy();
+
+        let subsurface = subcompositor.get_subsurface(&child_surface, &parent_surface, qh, ());
+        subsurface.set_sync();
+
+        parent_surface.commit();
 
         let ring = ShmRing::new(shm, qh, SurfaceKind::Pinned, w, h)
             .map_err(|err| format!("failed to allocate pinned wl_shm ring: {err}"))?;
         let pixel_len = (w * h) as usize;
 
-        self.pinned = Some(ActiveSurface {
-            wl_surface,
+        self.pinned = Some(PinnedSubsurfaceHost {
+            parent_surface,
             layer_surface,
+            parent_viewport,
+            _parent_memfd: parent_memfd,
+            parent_buffer,
+            child_surface,
+            subsurface,
             shm: ring,
             configured: false,
-            width: w,
-            height: h,
+            output_width: 1920,
+            output_height: 1080,
+            hud_width: w,
+            hud_height: h,
+            hud_x: 0,
+            hud_y: 0,
+            anchor,
+            margin,
+            saved_pos,
             pointer_inside: false,
-            pointer_pos: (w as f32 * 0.5, h as f32 * 0.5),
+            parent_pointer_pos: (0.0, 0.0),
+            hud_pointer_pos: (w as f32 * 0.5, h as f32 * 0.5),
             pixel_buf: vec![PremultipliedRgbaColor::default(); pixel_len],
             argb_bytes: vec![0u8; pixel_len * 4],
         });
         Ok(())
     }
 
+    fn begin_pinned_drag(&mut self, session: PinnedDragSession) {
+        self.pinned_drag = Some(session);
+        self.set_cursor_shape(CursorShape::Grabbing);
+    }
+
+    fn finish_pinned_input_region(&self, qh: &QueueHandle<Self>) {
+        if let (Some(compositor), Some(pinned)) = (self.compositor.as_ref(), self.pinned.as_ref()) {
+            pinned.apply_input_region(compositor, qh);
+            pinned.parent_surface.commit();
+        }
+    }
+
     fn close_pinned_surface(&mut self) {
+        self.pinned_drag = None;
         if let Some(active) = self.pinned.take() {
             active.destroy();
         }
@@ -808,6 +1111,23 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                         (),
                     ));
                 }
+                "wl_subcompositor" if state.subcompositor.is_none() => {
+                    state.subcompositor =
+                        Some(registry.bind::<wl_subcompositor::WlSubcompositor, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
+                }
+                "wp_viewporter" if state.viewporter.is_none() => {
+                    state.viewporter = Some(registry.bind::<wp_viewporter::WpViewporter, _, _>(
+                        name,
+                        version.min(1),
+                        qh,
+                        (),
+                    ));
+                }
                 "wl_shm" if state.shm.is_none() => {
                     state.shm = Some(registry.bind::<wl_shm::WlShm, _, _>(
                         name,
@@ -833,6 +1153,17 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                             (),
                         ));
                 }
+                "wp_cursor_shape_manager_v1" if state.cursor_shape_mgr.is_none() => {
+                    state.cursor_shape_mgr = Some(
+                        registry.bind::<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ),
+                    );
+                    state.ensure_pointer_extensions(qh);
+                }
                 _ => {}
             }
         }
@@ -855,9 +1186,17 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandState {
             if caps.contains(wl_seat::Capability::Pointer) {
                 if state.pointer.is_none() {
                     state.pointer = Some(seat.get_pointer(qh, ()));
+                    state.ensure_pointer_extensions(qh);
                 }
-            } else if let Some(ptr) = state.pointer.take() {
-                ptr.release();
+            } else {
+                if let Some(dev) = state.cursor_shape_device.take() {
+                    dev.destroy();
+                }
+                if let Some(ptr) = state.pointer.take() {
+                    ptr.release();
+                }
+                state.pointer_enter_serial = None;
+                state.last_cursor_shape = None;
             }
 
             if caps.contains(wl_seat::Capability::Keyboard) {
@@ -882,11 +1221,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
     ) {
         match event {
             wl_pointer::Event::Enter {
+                serial,
                 surface,
                 surface_x,
                 surface_y,
-                ..
             } => {
+                state.pointer_enter_serial = Some(serial);
+                state.last_cursor_shape = None;
                 let x = surface_x as f32;
                 let y = surface_y as f32;
                 if let Some(popup) = state.popup.as_mut()
@@ -903,17 +1244,20 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                         y,
                     });
                 } else if let Some(pinned) = state.pinned.as_mut()
-                    && pinned.wl_surface == surface
+                    && pinned.parent_surface == surface
                 {
                     pinned.pointer_inside = true;
-                    pinned.pointer_pos = (x, y);
+                    pinned.parent_pointer_pos = (x, y);
+                    let lx = x - pinned.hud_x as f32;
+                    let ly = y - pinned.hud_y as f32;
+                    pinned.hud_pointer_pos = (lx, ly);
                     if let Some(popup) = state.popup.as_mut() {
                         popup.pointer_inside = false;
                     }
                     state.pending.push(PendingEvent::PointerMoved {
                         kind: SurfaceKind::Pinned,
-                        x,
-                        y,
+                        x: lx,
+                        y: ly,
                     });
                 }
             }
@@ -936,15 +1280,30 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                 } else if let Some(pinned) = state.pinned.as_mut()
                     && pinned.pointer_inside
                 {
-                    pinned.pointer_pos = (x, y);
-                    state.pending.push(PendingEvent::PointerMoved {
-                        kind: SurfaceKind::Pinned,
-                        x,
-                        y,
-                    });
+                    pinned.parent_pointer_pos = (x, y);
+                    if let Some(drag) = state.pinned_drag.as_mut() {
+                        if let Some((new_left, new_top)) = drag.step_parent_motion(x, y) {
+                            pinned.hud_x = new_left;
+                            pinned.hud_y = new_top;
+                            pinned.subsurface.set_position(new_left, new_top);
+                            pinned.parent_surface.commit();
+                        }
+                        pinned.hud_pointer_pos = (x - pinned.hud_x as f32, y - pinned.hud_y as f32);
+                    } else {
+                        let lx = x - pinned.hud_x as f32;
+                        let ly = y - pinned.hud_y as f32;
+                        pinned.hud_pointer_pos = (lx, ly);
+                        state.pending.push(PendingEvent::PointerMoved {
+                            kind: SurfaceKind::Pinned,
+                            x: lx,
+                            y: ly,
+                        });
+                    }
                 }
             }
             wl_pointer::Event::Leave { surface, .. } => {
+                state.pointer_enter_serial = None;
+                state.last_cursor_shape = None;
                 if let Some(popup) = state.popup.as_mut()
                     && popup.wl_surface == surface
                 {
@@ -953,7 +1312,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                         .pending
                         .push(PendingEvent::PointerExited(SurfaceKind::Popup));
                 } else if let Some(pinned) = state.pinned.as_mut()
-                    && pinned.wl_surface == surface
+                    && pinned.parent_surface == surface
                 {
                     pinned.pointer_inside = false;
                     state
@@ -1025,7 +1384,7 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, SurfaceKind> for Waylan
         event: zwlr_layer_surface_v1::Event,
         kind: &SurfaceKind,
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         match event {
             zwlr_layer_surface_v1::Event::Configure {
@@ -1034,22 +1393,58 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, SurfaceKind> for Waylan
                 height,
             } => {
                 layer_surface.ack_configure(serial);
-                let configured_size = state.surface_mut(*kind).map(|active| {
-                    active.configured = true;
-                    if width > 0 {
-                        active.width = width;
+                match *kind {
+                    SurfaceKind::Popup => {
+                        let configured_size = state.popup.as_mut().map(|active| {
+                            active.configured = true;
+                            if width > 0 {
+                                active.width = width;
+                            }
+                            if height > 0 {
+                                active.height = height;
+                            }
+                            (active.width, active.height)
+                        });
+                        if let Some((w, h)) = configured_size {
+                            state.pending.push(PendingEvent::Configured {
+                                kind: SurfaceKind::Popup,
+                                width: w,
+                                height: h,
+                            });
+                        }
                     }
-                    if height > 0 {
-                        active.height = height;
+                    SurfaceKind::Pinned => {
+                        let compositor = state.compositor.clone();
+                        if let Some(pinned) = state.pinned.as_mut() {
+                            pinned.configured = true;
+                            if width > 0 {
+                                pinned.output_width = width;
+                            }
+                            if height > 0 {
+                                pinned.output_height = height;
+                            }
+                            let (hx, hy) = pinned.resolve_origin();
+                            pinned.hud_x = hx;
+                            pinned.hud_y = hy;
+                            pinned.parent_viewport.set_destination(
+                                pinned.output_width as i32,
+                                pinned.output_height as i32,
+                            );
+                            pinned
+                                .parent_surface
+                                .attach(Some(&pinned.parent_buffer), 0, 0);
+                            pinned.subsurface.set_position(hx, hy);
+                            if let Some(comp) = compositor.as_ref() {
+                                pinned.apply_input_region(comp, qh);
+                            }
+                            pinned.parent_surface.commit();
+                            state.pending.push(PendingEvent::Configured {
+                                kind: SurfaceKind::Pinned,
+                                width: pinned.hud_width,
+                                height: pinned.hud_height,
+                            });
+                        }
                     }
-                    (active.width, active.height)
-                });
-                if let Some((w, h)) = configured_size {
-                    state.pending.push(PendingEvent::Configured {
-                        kind: *kind,
-                        width: w,
-                        height: h,
-                    });
                 }
             }
             zwlr_layer_surface_v1::Event::Closed => {
@@ -1069,19 +1464,37 @@ impl Dispatch<wl_buffer::WlBuffer, (SurfaceKind, usize)> for WaylandState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let wl_buffer::Event::Release = event
-            && let Some(active) = state.surface_mut(data.0)
-        {
-            active.shm.mark_released(data.1);
+        if let wl_buffer::Event::Release = event {
+            match data.0 {
+                SurfaceKind::Popup => {
+                    if let Some(active) = state.popup.as_mut() {
+                        active.shm.mark_released(data.1);
+                    }
+                }
+                SurfaceKind::Pinned => {
+                    if data.1 != usize::MAX
+                        && let Some(pinned) = state.pinned.as_mut()
+                    {
+                        pinned.shm.mark_released(data.1);
+                    }
+                }
+            }
         }
     }
 }
 
 delegate_noop!(WaylandState: ignore wl_compositor::WlCompositor);
+delegate_noop!(WaylandState: ignore wl_subcompositor::WlSubcompositor);
+delegate_noop!(WaylandState: ignore wl_subsurface::WlSubsurface);
+delegate_noop!(WaylandState: ignore wl_region::WlRegion);
+delegate_noop!(WaylandState: ignore wp_viewporter::WpViewporter);
+delegate_noop!(WaylandState: ignore wp_viewport::WpViewport);
 delegate_noop!(WaylandState: ignore wl_surface::WlSurface);
 delegate_noop!(WaylandState: ignore wl_shm::WlShm);
 delegate_noop!(WaylandState: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(WaylandState: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
+delegate_noop!(WaylandState: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
+delegate_noop!(WaylandState: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
 
 // ---------------------------------------------------------------------------
 // Main Linux Wayland Event Loop
@@ -1102,8 +1515,23 @@ struct PinnedSurfaceSpec {
     style: OverlayStyle,
     anchor: PinnedAnchor,
     margin: u32,
+    saved_pos: Option<PinnedPosition>,
     width: u32,
     height: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PinnedDragAction {
+    Start,
+    End,
+}
+
+fn is_point_on_tile(layout: &Option<GridLayout>, x: f32, y: f32) -> bool {
+    layout.as_ref().is_some_and(|l| {
+        l.tiles
+            .iter()
+            .any(|t| x >= t.x && x <= t.x + t.width && y >= t.y && y <= t.y + t.height)
+    })
 }
 
 /// Runs the native Linux Wayland `zwlr_layer_surface_v1` overlay loop supporting
@@ -1307,9 +1735,26 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool, pin_now: bool) {
         });
     }
 
+    // Pinned HUD drag callbacks (grip bar and non-tile background).
+    let pinned_drag_actions: Rc<RefCell<Vec<PinnedDragAction>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let actions = Rc::clone(&pinned_drag_actions);
+        pinned_grid_ui.on_drag_started(move |_x, _y| {
+            actions.borrow_mut().push(PinnedDragAction::Start);
+        });
+    }
+    {
+        let actions = Rc::clone(&pinned_drag_actions);
+        pinned_grid_ui.on_drag_ended(move || {
+            actions.borrow_mut().push(PinnedDragAction::End);
+        });
+    }
+
     let mut current_cfg = OverlayConfig::default();
     let mut popup_active_style: Option<OverlayStyle> = None;
     let mut pinned_spec: Option<PinnedSurfaceSpec> = None;
+    let mut saved_pinned_pos: Option<PinnedPosition> = state::load_pinned_position();
+    let mut last_grip_click: Option<Instant> = None;
     let mut pinned_needs_refresh = true;
 
     loop {
@@ -1418,7 +1863,7 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool, pin_now: bool) {
             radial_size,
         );
 
-        if pinned_needs_refresh {
+        if pinned_needs_refresh && state.pinned_drag.is_none() {
             pinned_needs_refresh = false;
             reconcile_pinned_surface(
                 &mut state,
@@ -1428,6 +1873,7 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool, pin_now: bool) {
                 &pinned_grid_layout,
                 &mut pinned_spec,
                 &current_cfg,
+                saved_pinned_pos,
                 pin_now,
                 ipc_override.as_ref(),
             );
@@ -1444,24 +1890,31 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool, pin_now: bool) {
                 } => {
                     let w = width.max(1);
                     let h = height.max(1);
-                    if let Some(shm) = state.shm.clone()
-                        && let Some(active) = state.surface_mut(kind)
-                    {
-                        active.ensure_buffer_size(&shm, &qh, kind, w, h);
-                    }
                     match kind {
-                        SurfaceKind::Popup => match popup_active_style {
-                            Some(OverlayStyle::Radial) => {
-                                popup_radial_sw.set_size(PhysicalSize::new(w, h));
-                                popup_radial_sw.request_redraw();
+                        SurfaceKind::Popup => {
+                            if let Some(shm) = state.shm.clone()
+                                && let Some(active) = state.popup.as_mut()
+                            {
+                                active.ensure_buffer_size(&shm, &qh, SurfaceKind::Popup, w, h);
                             }
-                            Some(OverlayStyle::Grid | OverlayStyle::SectionedGrid) => {
-                                popup_grid_sw.set_size(PhysicalSize::new(w, h));
-                                popup_grid_sw.request_redraw();
+                            match popup_active_style {
+                                Some(OverlayStyle::Radial) => {
+                                    popup_radial_sw.set_size(PhysicalSize::new(w, h));
+                                    popup_radial_sw.request_redraw();
+                                }
+                                Some(OverlayStyle::Grid | OverlayStyle::SectionedGrid) => {
+                                    popup_grid_sw.set_size(PhysicalSize::new(w, h));
+                                    popup_grid_sw.request_redraw();
+                                }
+                                None => {}
                             }
-                            None => {}
-                        },
+                        }
                         SurfaceKind::Pinned => {
+                            if let Some(shm) = state.shm.clone()
+                                && let Some(pinned) = state.pinned.as_mut()
+                            {
+                                pinned.ensure_hud_buffer_size(&shm, &qh, w, h);
+                            }
                             pinned_grid_sw.set_size(PhysicalSize::new(w, h));
                             pinned_grid_sw.request_redraw();
                         }
@@ -1481,26 +1934,37 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool, pin_now: bool) {
                     pinned_spec = None;
                 }
                 PendingEvent::PointerMoved { kind, x, y } => match kind {
-                    SurfaceKind::Popup => match popup_active_style {
-                        Some(OverlayStyle::Radial) => {
-                            {
-                                let mut c = controller.borrow_mut();
-                                let half = c.geom.half();
-                                c.on_pointer_moved(x - half, y - half);
-                                c.sync_ui(&popup_radial_ui);
+                    SurfaceKind::Popup => {
+                        state.set_cursor_shape(CursorShape::Pointer);
+                        match popup_active_style {
+                            Some(OverlayStyle::Radial) => {
+                                {
+                                    let mut c = controller.borrow_mut();
+                                    let half = c.geom.half();
+                                    c.on_pointer_moved(x - half, y - half);
+                                    c.sync_ui(&popup_radial_ui);
+                                }
+                                popup_radial_sw.dispatch_event(WindowEvent::PointerMoved {
+                                    position: LogicalPosition::new(x, y),
+                                });
                             }
-                            popup_radial_sw.dispatch_event(WindowEvent::PointerMoved {
-                                position: LogicalPosition::new(x, y),
-                            });
+                            Some(OverlayStyle::Grid | OverlayStyle::SectionedGrid) => {
+                                popup_grid_sw.dispatch_event(WindowEvent::PointerMoved {
+                                    position: LogicalPosition::new(x, y),
+                                });
+                            }
+                            None => {}
                         }
-                        Some(OverlayStyle::Grid | OverlayStyle::SectionedGrid) => {
-                            popup_grid_sw.dispatch_event(WindowEvent::PointerMoved {
-                                position: LogicalPosition::new(x, y),
-                            });
-                        }
-                        None => {}
-                    },
+                    }
                     SurfaceKind::Pinned => {
+                        let shape = if state.pinned_drag.is_some() {
+                            CursorShape::Grabbing
+                        } else if is_point_on_tile(&pinned_grid_layout.borrow(), x, y) {
+                            CursorShape::Pointer
+                        } else {
+                            CursorShape::Grab
+                        };
+                        state.set_cursor_shape(shape);
                         pinned_grid_sw.dispatch_event(WindowEvent::PointerMoved {
                             position: LogicalPosition::new(x, y),
                         });
@@ -1532,7 +1996,7 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool, pin_now: bool) {
                             c.opened_at = None;
                             *popup_grid_layout.borrow_mut() = None;
                             *desired_open.borrow_mut() = DesiredOpen::Closed;
-                        } else if let Some(active) = state.surface_ref(SurfaceKind::Popup) {
+                        } else if let Some(active) = state.popup.as_ref() {
                             let pos =
                                 LogicalPosition::new(active.pointer_pos.0, active.pointer_pos.1);
                             let event = if pressed {
@@ -1559,10 +2023,12 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool, pin_now: bool) {
                     }
                     SurfaceKind::Pinned => {
                         if !right_click
-                            && let Some(active) = state.surface_ref(SurfaceKind::Pinned)
+                            && let Some(pinned) = state.pinned.as_ref()
                         {
-                            let pos =
-                                LogicalPosition::new(active.pointer_pos.0, active.pointer_pos.1);
+                            let pos = LogicalPosition::new(
+                                pinned.hud_pointer_pos.0,
+                                pinned.hud_pointer_pos.1,
+                            );
                             let event = if pressed {
                                 WindowEvent::PointerPressed {
                                     position: pos,
@@ -1578,6 +2044,66 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool, pin_now: bool) {
                         }
                     }
                 },
+            }
+
+            // Drain Slint TouchArea drag callbacks immediately.
+            let drag_actions: Vec<PinnedDragAction> =
+                std::mem::take(&mut *pinned_drag_actions.borrow_mut());
+            for action in drag_actions {
+                match action {
+                    PinnedDragAction::Start => {
+                        if let Some(pinned) = state.pinned.as_ref() {
+                            let session = PinnedDragSession::new(
+                                pinned.parent_pointer_pos,
+                                (pinned.hud_x, pinned.hud_y),
+                                pinned.work_area(),
+                                (pinned.hud_width as i32, pinned.hud_height as i32),
+                            );
+                            state.begin_pinned_drag(session);
+                        }
+                    }
+                    PinnedDragAction::End => {
+                        if let Some(drag) = state.pinned_drag.take() {
+                            if drag.moved_past_threshold {
+                                let pos = PinnedPosition {
+                                    x: drag.current_origin.0,
+                                    y: drag.current_origin.1,
+                                };
+                                saved_pinned_pos = Some(pos);
+                                if let Some(pinned) = state.pinned.as_mut() {
+                                    pinned.saved_pos = Some(pos);
+                                }
+                                state::save_pinned_position(Some(pos));
+                                if let Some(spec) = pinned_spec.as_mut() {
+                                    spec.saved_pos = Some(pos);
+                                }
+                                state.finish_pinned_input_region(&qh);
+                                last_grip_click = None;
+                            } else if last_grip_click
+                                .is_some_and(|t| t.elapsed() <= DOUBLE_CLICK_WINDOW)
+                            {
+                                last_grip_click = None;
+                                if saved_pinned_pos.is_some() {
+                                    saved_pinned_pos = None;
+                                    state::save_pinned_position(None);
+                                    pinned_needs_refresh = true;
+                                }
+                            } else {
+                                last_grip_click = Some(Instant::now());
+                            }
+                            if let Some(pinned) = state.pinned.as_ref() {
+                                let (px, py) = pinned.hud_pointer_pos;
+                                let shape = if is_point_on_tile(&pinned_grid_layout.borrow(), px, py)
+                                {
+                                    CursorShape::Pointer
+                                } else {
+                                    CursorShape::Grab
+                                };
+                                state.set_cursor_shape(shape);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1721,6 +2247,7 @@ fn reconcile_pinned_surface(
     pinned_grid_layout: &Rc<RefCell<Option<GridLayout>>>,
     pinned_spec: &mut Option<PinnedSurfaceSpec>,
     cfg: &OverlayConfig,
+    saved_pos: Option<PinnedPosition>,
     pin_now: bool,
     ipc_override: Option<&IpcEndpoint>,
 ) {
@@ -1740,12 +2267,13 @@ fn reconcile_pinned_surface(
         other => other,
     };
     let sections = ipc::load_overlay_sections(ipc_override, cfg);
-    let layout = compute_grid_layout(&sections, style, cfg.pinned.columns);
+    let layout = compute_pinned_grid_layout(&sections, style, cfg.pinned.columns);
     let (w, h) = layout.size_u32();
     let desired_spec = PinnedSurfaceSpec {
         style,
         anchor: cfg.pinned.anchor,
         margin: cfg.pinned.margin,
+        saved_pos,
         width: w,
         height: h,
     };
@@ -1754,9 +2282,14 @@ fn reconcile_pinned_surface(
     *pinned_grid_layout.borrow_mut() = Some(layout);
 
     if state.pinned.is_none() || *pinned_spec != Some(desired_spec) {
-        if let Err(err) =
-            state.open_pinned_surface(qh, w, h, cfg.pinned.anchor, cfg.pinned.margin)
-        {
+        if let Err(err) = state.open_pinned_surface(
+            qh,
+            w,
+            h,
+            cfg.pinned.anchor,
+            cfg.pinned.margin,
+            saved_pos,
+        ) {
             eprintln!("omniput-overlay: failed to open Wayland pinned HUD surface: {err}");
             *pinned_grid_layout.borrow_mut() = None;
             *pinned_spec = None;
@@ -2086,5 +2619,32 @@ mod tests {
         let res3 = ctrl3.on_hotkey_released();
         assert_eq!(res3, Some((SessionOutcome::Cancel, None)));
         assert!(ctrl3.session.is_none());
+    }
+
+    #[test]
+    fn pinned_drag_session_applies_threshold_and_clamps_to_work_area() {
+        let mut drag = PinnedDragSession::new(
+            (150.0, 110.0),
+            (100, 100),
+            (45, 0, 1920, 1080),
+            (240, 160),
+        );
+
+        // Motion within 4px threshold does not initiate dragging.
+        assert_eq!(drag.step_parent_motion(152.0, 112.0), None);
+        assert!(!drag.moved_past_threshold);
+
+        // Crossing 4px moves 1:1 from start_origin in fixed parent coordinates.
+        assert_eq!(drag.step_parent_motion(160.0, 115.0), Some((110, 105)));
+        assert!(drag.moved_past_threshold);
+
+        // Further motion tracks exact cursor delta with zero feedback.
+        assert_eq!(drag.step_parent_motion(200.0, 140.0), Some((150, 130)));
+
+        // Moving far off top-left clamps to work area (45, 0).
+        assert_eq!(drag.step_parent_motion(-500.0, -500.0), Some((45, 0)));
+
+        // Moving far off bottom-right clamps to (1920 - 240, 1080 - 160).
+        assert_eq!(drag.step_parent_motion(5000.0, 5000.0), Some((1680, 920)));
     }
 }

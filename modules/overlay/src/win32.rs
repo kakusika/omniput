@@ -24,13 +24,13 @@ mod platform {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
-        UnregisterHotKey, VK_CONTROL, VK_ESCAPE, VK_F1, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN,
-        VK_SHIFT, VK_SPACE, VK_TAB,
+        UnregisterHotKey, VK_CONTROL, VK_ESCAPE, VK_F1, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RETURN,
+        VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
         HWND_TOPMOST, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
         SetWindowLongPtrW, SetWindowPos, WM_APP, WM_HOTKEY, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     };
@@ -137,10 +137,10 @@ mod platform {
                 };
                 let _ = tid_tx.send(tid);
 
-                if enabled_thread.load(Ordering::Acquire) {
-                    if let Ok(guard) = spec_thread.lock() {
-                        register_spec(*guard);
-                    }
+                if enabled_thread.load(Ordering::Acquire)
+                    && let Ok(guard) = spec_thread.lock()
+                {
+                    register_spec(*guard);
                 }
 
                 let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -155,10 +155,10 @@ mod platform {
                         unsafe {
                             UnregisterHotKey(null_mut(), HOTKEY_ID);
                         }
-                        if enabled_thread.load(Ordering::Acquire) {
-                            if let Ok(guard) = spec_thread.lock() {
-                                register_spec(*guard);
-                            }
+                        if enabled_thread.load(Ordering::Acquire)
+                            && let Ok(guard) = spec_thread.lock()
+                        {
+                            register_spec(*guard);
                         }
                     }
                 }
@@ -276,6 +276,32 @@ mod platform {
         }
     }
 
+    /// Moves a persistent pinned HUD window without stealing keyboard focus or
+    /// disturbing its z-order.
+    pub fn move_pinned_overlay_window(window: &slint::Window, x: i32, y: i32) {
+        let Some(hwnd) = hwnd_from_slint(window) else {
+            return;
+        };
+        // SAFETY: `hwnd` is a valid Win32 window handle owned by this thread.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+            );
+        }
+    }
+
+    /// Returns whether the primary (left) mouse button is currently held down.
+    pub fn is_left_mouse_button_down() -> bool {
+        // SAFETY: `GetAsyncKeyState` takes a virtual-key code and has no pointer args.
+        (unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } as u16 & 0x8000) != 0
+    }
+
     pub fn is_overlay_foreground(window: &slint::Window) -> bool {
         let Some(hwnd) = hwnd_from_slint(window) else {
             return true;
@@ -361,6 +387,12 @@ mod platform {
 
     pub fn configure_pinned_overlay_window(_window: &slint::Window, _x: i32, _y: i32) {}
 
+    pub fn move_pinned_overlay_window(_window: &slint::Window, _x: i32, _y: i32) {}
+
+    pub fn is_left_mouse_button_down() -> bool {
+        false
+    }
+
     pub fn is_overlay_foreground(_window: &slint::Window) -> bool {
         true
     }
@@ -372,5 +404,6 @@ mod platform {
 
 pub use platform::{
     configure_overlay_window, configure_pinned_overlay_window, cursor_pos, is_hotkey_held,
-    is_overlay_foreground, monitor_work_area, primary_monitor_work_area, spawn_hotkey_listener,
+    is_left_mouse_button_down, is_overlay_foreground, monitor_work_area,
+    move_pinned_overlay_window, primary_monitor_work_area, spawn_hotkey_listener,
 };

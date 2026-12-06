@@ -4448,6 +4448,7 @@ name = "omniput-overlay"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "cotomet",
  "memfd",
  "omniput-ipc",
  "omniput-module-sdk",
@@ -4459,6 +4460,7 @@ dependencies = [
  "slint",
  "slint-build",
  "wayland-client",
+ "wayland-protocols",
  "wayland-protocols-wlr",
  "windows-sys 0.101.0",
 ]

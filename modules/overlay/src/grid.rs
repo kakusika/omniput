@@ -5,6 +5,10 @@ use crate::config::{OverlayAction, OverlayStyle, PinnedAnchor};
 
 /// Outer padding around grid content in logical pixels.
 pub const OUTER_PADDING: f32 = 12.0;
+/// Top drag-handle grip height reserved on persistent pinned HUDs.
+pub const PINNED_GRIP_HEIGHT: f32 = 18.0;
+/// Gap between the pinned drag-handle grip and the first content row.
+pub const PINNED_GRIP_GAP: f32 = 4.0;
 /// Individual tile width in logical pixels.
 pub const TILE_WIDTH: f32 = 108.0;
 /// Individual tile height in logical pixels.
@@ -106,13 +110,36 @@ pub fn compute_grid_layout(
     style: OverlayStyle,
     columns: u32,
 ) -> GridLayout {
+    compute_grid_layout_with_top_padding(sections, style, columns, OUTER_PADDING)
+}
+
+/// Computes a pinned HUD layout with top space reserved for the drag grip bar.
+pub fn compute_pinned_grid_layout(
+    sections: &[OverlaySection],
+    style: OverlayStyle,
+    columns: u32,
+) -> GridLayout {
+    compute_grid_layout_with_top_padding(
+        sections,
+        style,
+        columns,
+        PINNED_GRIP_HEIGHT + PINNED_GRIP_GAP,
+    )
+}
+
+fn compute_grid_layout_with_top_padding(
+    sections: &[OverlaySection],
+    style: OverlayStyle,
+    columns: u32,
+    top_padding: f32,
+) -> GridLayout {
     let cols = columns.clamp(1, 6) as usize;
     let non_empty: Vec<&OverlaySection> =
         sections.iter().filter(|s| !s.items.is_empty()).collect();
 
     if non_empty.is_empty() {
         let min_w = OUTER_PADDING * 2.0 + TILE_WIDTH;
-        let min_h = OUTER_PADDING * 2.0 + TILE_HEIGHT;
+        let min_h = top_padding + OUTER_PADDING + TILE_HEIGHT;
         return GridLayout {
             width: min_w,
             height: min_h,
@@ -138,7 +165,7 @@ pub fn compute_grid_layout(
     let mut headers = Vec::new();
     let mut separators = Vec::new();
     let mut tiles = Vec::new();
-    let mut cursor_y = OUTER_PADDING;
+    let mut cursor_y = top_padding;
 
     match style {
         OverlayStyle::Grid => {
@@ -244,10 +271,23 @@ pub fn clamp_rect_origin(
     (origin_x, origin_y)
 }
 
+/// Clamps a top-left window origin `(x, y)` of `(width, height)` inside
+/// `work_area = (left, top, right, bottom)`.
+pub fn clamp_top_left_origin(
+    origin: (i32, i32),
+    width: i32,
+    height: i32,
+    work_area: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let (left, top, right, bottom) = work_area;
+    let max_x = (right - width).max(left);
+    let max_y = (bottom - height).max(top);
+    (origin.0.clamp(left, max_x), origin.1.clamp(top, max_y))
+}
+
 /// Computes the `(x, y)` top-left origin for a persistent pinned overlay of
 /// `(width, height)` anchored to `anchor` with `margin` inside
 /// `work_area = (left, top, right, bottom)`.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub fn compute_pinned_origin(
     work_area: (i32, i32, i32, i32),
     width: i32,
@@ -432,6 +472,32 @@ mod tests {
         assert_eq!(
             clamp_rect_origin((960, 540), 240, 160, (0, 32, 1920, 1080)),
             (840, 460)
+        );
+    }
+
+    #[test]
+    fn pinned_grid_layout_reserves_top_grip_bar_and_clamps_origin() {
+        let sections = sample_sections();
+        let popup = compute_grid_layout(&sections, OverlayStyle::SectionedGrid, 2);
+        let pinned = compute_pinned_grid_layout(&sections, OverlayStyle::SectionedGrid, 2);
+
+        let expected_shift = (PINNED_GRIP_HEIGHT + PINNED_GRIP_GAP) - OUTER_PADDING;
+        assert_eq!(pinned.width, popup.width);
+        assert_eq!(pinned.height, popup.height + expected_shift);
+        assert_eq!(pinned.headers[0].y, PINNED_GRIP_HEIGHT + PINNED_GRIP_GAP);
+        assert_eq!(pinned.tiles[0].y, popup.tiles[0].y + expected_shift);
+
+        assert_eq!(
+            clamp_top_left_origin((-50, -10), 240, 160, (0, 32, 1920, 1080)),
+            (0, 32)
+        );
+        assert_eq!(
+            clamp_top_left_origin((1800, 1000), 240, 160, (0, 32, 1920, 1080)),
+            (1680, 920)
+        );
+        assert_eq!(
+            clamp_top_left_origin((500, 300), 240, 160, (0, 32, 1920, 1080)),
+            (500, 300)
         );
     }
 }

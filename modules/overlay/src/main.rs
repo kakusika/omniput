@@ -17,6 +17,7 @@ mod config;
 mod grid;
 mod ipc;
 mod radial;
+mod state;
 #[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(not(target_os = "linux"))]
@@ -247,12 +248,24 @@ mod winit_app {
 
     use crate::config::{HotkeySpec, OverlayConfig, OverlayStyle};
     use crate::grid::{
-        GridLayout, clamp_rect_origin, compute_grid_layout, compute_pinned_origin,
+        GridLayout, clamp_rect_origin, clamp_top_left_origin, compute_grid_layout,
+        compute_pinned_grid_layout, compute_pinned_origin,
     };
     use crate::radial::{MenuMode, RadialSession, SessionOutcome, clamp_window_origin};
+    use crate::state::{self, PinnedPosition};
     use crate::{GridOverlay, OverlayController, RadialOverlay, ipc, sync_grid_ui, win32};
 
     const FOCUS_GRACE_PERIOD: Duration = Duration::from_millis(150);
+    const DRAG_THRESHOLD_PX: i32 = 4;
+    const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
+
+    #[derive(Debug, Clone, Copy)]
+    struct Win32PinnedDrag {
+        start_cursor: (i32, i32),
+        start_origin: (i32, i32),
+        current_origin: (i32, i32),
+        moved_past_threshold: bool,
+    }
 
     fn trigger_pinned_refresh(pinned_weak: slint::Weak<GridOverlay>) {
         let _ = slint::invoke_from_event_loop(move || {
@@ -270,6 +283,10 @@ mod winit_app {
         grid_popup_opened_at: Option<Instant>,
         pinned_layout: Option<GridLayout>,
         pinned_visible: bool,
+        saved_pinned_pos: Option<PinnedPosition>,
+        pinned_origin: (i32, i32),
+        pinned_drag: Option<Win32PinnedDrag>,
+        last_grip_click: Option<Instant>,
     }
 
     impl WinitOverlayState {
@@ -282,6 +299,10 @@ mod winit_app {
                 grid_popup_opened_at: None,
                 pinned_layout: None,
                 pinned_visible: false,
+                saved_pinned_pos: state::load_pinned_position(),
+                pinned_origin: (0, 0),
+                pinned_drag: None,
+                last_grip_click: None,
             }
         }
 
@@ -364,6 +385,10 @@ mod winit_app {
                     self.pinned_visible = false;
                 }
                 self.pinned_layout = None;
+                self.pinned_drag = None;
+                return;
+            }
+            if self.pinned_drag.is_some() {
                 return;
             }
 
@@ -373,22 +398,30 @@ mod winit_app {
                 OverlayStyle::Radial => OverlayStyle::SectionedGrid,
                 other => other,
             };
-            let layout = compute_grid_layout(&sections, style, self.config.pinned.columns);
+            let layout = compute_pinned_grid_layout(&sections, style, self.config.pinned.columns);
             sync_grid_ui(pinned_win, &layout, true);
 
             let scale = pinned_win.window().scale_factor().max(1.0);
             let width_px = (layout.width * scale).round() as i32;
             let height_px = (layout.height * scale).round() as i32;
-            let margin_px = (self.config.pinned.margin as f32 * scale).round() as i32;
-            let work_area = win32::primary_monitor_work_area().unwrap_or((0, 0, 1920, 1080));
-            let origin = compute_pinned_origin(
-                work_area,
-                width_px,
-                height_px,
-                self.config.pinned.anchor,
-                margin_px,
-            );
+            let origin = if let Some(saved) = self.saved_pinned_pos {
+                let work_area = win32::monitor_work_area((saved.x, saved.y))
+                    .or_else(win32::primary_monitor_work_area)
+                    .unwrap_or((0, 0, 1920, 1080));
+                clamp_top_left_origin((saved.x, saved.y), width_px, height_px, work_area)
+            } else {
+                let margin_px = (self.config.pinned.margin as f32 * scale).round() as i32;
+                let work_area = win32::primary_monitor_work_area().unwrap_or((0, 0, 1920, 1080));
+                compute_pinned_origin(
+                    work_area,
+                    width_px,
+                    height_px,
+                    self.config.pinned.anchor,
+                    margin_px,
+                )
+            };
 
+            self.pinned_origin = origin;
             pinned_win
                 .window()
                 .set_position(PhysicalPosition::new(origin.0, origin.1));
@@ -399,6 +432,68 @@ mod winit_app {
             // Non-focus-stealing topmost tool window; never calls SetForegroundWindow.
             win32::configure_pinned_overlay_window(pinned_win.window(), origin.0, origin.1);
             self.pinned_layout = Some(layout);
+        }
+
+        fn start_pinned_drag(&mut self) {
+            let Some(cursor) = win32::cursor_pos() else {
+                return;
+            };
+            self.pinned_drag = Some(Win32PinnedDrag {
+                start_cursor: cursor,
+                start_origin: self.pinned_origin,
+                current_origin: self.pinned_origin,
+                moved_past_threshold: false,
+            });
+        }
+
+        fn update_pinned_drag(&mut self, pinned_win: &GridOverlay) {
+            let Some(drag) = self.pinned_drag.as_mut() else {
+                return;
+            };
+            let Some(cursor) = win32::cursor_pos() else {
+                return;
+            };
+            let dx = cursor.0 - drag.start_cursor.0;
+            let dy = cursor.1 - drag.start_cursor.1;
+            if !drag.moved_past_threshold {
+                if dx.abs() < DRAG_THRESHOLD_PX && dy.abs() < DRAG_THRESHOLD_PX {
+                    return;
+                }
+                drag.moved_past_threshold = true;
+            }
+            let next = (drag.start_origin.0 + dx, drag.start_origin.1 + dy);
+            if next != drag.current_origin {
+                drag.current_origin = next;
+                self.pinned_origin = next;
+                win32::move_pinned_overlay_window(pinned_win.window(), next.0, next.1);
+            }
+        }
+
+        fn finish_pinned_drag(&mut self, pinned_win: &GridOverlay) {
+            let Some(drag) = self.pinned_drag.take() else {
+                return;
+            };
+            if drag.moved_past_threshold {
+                let pos = PinnedPosition {
+                    x: drag.current_origin.0,
+                    y: drag.current_origin.1,
+                };
+                self.saved_pinned_pos = Some(pos);
+                state::save_pinned_position(Some(pos));
+                self.last_grip_click = None;
+            } else if self
+                .last_grip_click
+                .is_some_and(|t| t.elapsed() <= DOUBLE_CLICK_WINDOW)
+            {
+                self.last_grip_click = None;
+                if self.saved_pinned_pos.is_some() {
+                    self.saved_pinned_pos = None;
+                    state::save_pinned_position(None);
+                    self.sync_pinned(pinned_win);
+                }
+            } else {
+                self.last_grip_click = Some(Instant::now());
+            }
         }
 
         fn finish_radial_outcome(
@@ -599,6 +694,32 @@ mod winit_app {
             });
         }
 
+        // Pinned HUD drag callbacks (grip bar and non-tile background).
+        {
+            let st = Rc::clone(&state);
+            pinned_window.on_drag_started(move |_x, _y| {
+                st.borrow_mut().start_pinned_drag();
+            });
+        }
+        {
+            let st = Rc::clone(&state);
+            let pinned_weak = pinned_window.as_weak();
+            pinned_window.on_drag_moved(move |_x, _y| {
+                if let Some(pw) = pinned_weak.upgrade() {
+                    st.borrow_mut().update_pinned_drag(&pw);
+                }
+            });
+        }
+        {
+            let st = Rc::clone(&state);
+            let pinned_weak = pinned_window.as_weak();
+            pinned_window.on_drag_ended(move || {
+                if let Some(pw) = pinned_weak.upgrade() {
+                    st.borrow_mut().finish_pinned_drag(&pw);
+                }
+            });
+        }
+
         // Listen for global hotkey on Windows.
         let initial_cfg = OverlayConfig::default();
         let hotkey_handle = {
@@ -640,6 +761,17 @@ mod winit_app {
                     return;
                 };
                 let mut s = st.borrow_mut();
+
+                if s.pinned_drag.is_some()
+                    && let Some(pw) = pinned_weak.upgrade()
+                {
+                    if win32::is_left_mouse_button_down() {
+                        s.update_pinned_drag(&pw);
+                    } else {
+                        s.finish_pinned_drag(&pw);
+                    }
+                }
+
                 if !s.is_popup_open() {
                     return;
                 }
