@@ -23,7 +23,8 @@ use crate::hyprland::{
 };
 use crate::keymap::{XkbTracker, create_keymap_memfd, read_keymap_fd};
 use crate::math::{
-    EvdevBitset, OutputGeometry, ScrollEmitAccumulator, virtual_pointer_edge_coords,
+    EvdevBitset, OutputGeometry, ScrollEmitAccumulator, virtual_pointer_center_coords,
+    virtual_pointer_edge_coords,
 };
 use crate::wayland_util::{OutputEntry, dispatch_nonblocking};
 
@@ -241,6 +242,20 @@ impl EmitBackend for WaylandEmitBackend {
         EmitState::wait_for_outputs_ready(&mut self.queue, &mut self.state)?;
         let geometries = self.state.ready_geometries();
         let (x, y, x_extent, y_extent) = virtual_pointer_edge_coords(&geometries, edge, position);
+        let time = self.timestamp_ms();
+        self.virtual_pointer
+            .motion_absolute(time, x, y, x_extent, y_extent);
+        self.virtual_pointer.frame();
+        self.queue.flush()?;
+        Ok(())
+    }
+
+    fn center_cursor(&mut self) -> Result<(), Self::Error> {
+        self.motion_tap.record_place_reset();
+        self.sync_pending_events()?;
+        EmitState::wait_for_outputs_ready(&mut self.queue, &mut self.state)?;
+        let geometries = self.state.ready_geometries();
+        let (x, y, x_extent, y_extent) = virtual_pointer_center_coords(&geometries);
         let time = self.timestamp_ms();
         self.virtual_pointer
             .motion_absolute(time, x, y, x_extent, y_extent);

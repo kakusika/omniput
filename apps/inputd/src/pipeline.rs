@@ -24,12 +24,29 @@ use omniput_core::pipeline::build_all_stage_chains;
 use omniput_proto::{Event, KeyCode, KeyState};
 use omniput_remap_engine::{FocusChange, Stage, StageChain, StageCx};
 
-/// Pure local remap engine wrapping the pre-stage raw emergency guard and the
-/// active local [`StageChain`].
+use crate::hotkey::{
+    OverlayHotkeyDetector, OverlayHotkeyEvent, OverlayHotkeyOutcome, OverlayHotkeySpec,
+};
+
+/// Outcome of processing a single raw physical key transition in [`InputdEngine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KeyProcessOutcome {
+    /// `true` if the pre-stage emergency escape guard tripped on this event.
+    pub emergency_tripped: bool,
+    /// `Some(event)` if the configured `omniput-overlay` global hotkey pressed
+    /// or released on this event.
+    pub overlay_event: Option<OverlayHotkeyEvent>,
+}
+
+/// Pure local remap engine wrapping the pre-stage raw emergency guard, the
+/// pre-stage `omniput-overlay` hotkey detector, and the active local
+/// [`StageChain`].
 pub struct InputdEngine {
     guard: EmergencyHomeGuard,
+    overlay_hotkey: OverlayHotkeyDetector,
     local_chain: StageChain,
     cx: StageCx,
+    focus_is_local: bool,
     paused: bool,
     emergency_tripped: bool,
 }
@@ -42,16 +59,56 @@ impl Default for InputdEngine {
 
 impl InputdEngine {
     /// Creates an empty engine with the default pre-stage emergency guard
-    /// (`Esc` x3 within 600 ms) and an identity (pass-through) stage chain.
+    /// (`Esc` x3 within 600 ms), disabled overlay hotkey detector, and an
+    /// identity (pass-through) stage chain.
     #[must_use]
     pub fn new() -> Self {
         Self {
             guard: EmergencyHomeGuard::new(),
+            overlay_hotkey: OverlayHotkeyDetector::new(),
             local_chain: StageChain::new(),
             cx: StageCx::new(),
+            focus_is_local: true,
             paused: false,
             emergency_tripped: false,
         }
+    }
+
+    const fn is_local_chain_active(&self) -> bool {
+        self.focus_is_local && !self.paused && !self.emergency_tripped
+    }
+
+    /// Updates whether `omniput-daemon` focus is currently local (`true`) or
+    /// controlling a remote peer (`false`).
+    ///
+    /// On a `true -> false` transition, flushes `FocusChange::Lost` on
+    /// `local_chain` so held local output keys never stick down and resets
+    /// `OverlayHotkeyDetector`. While remote, physical key events pass straight
+    /// through raw to `uinput` so the remote peer receives unmodified KVM input
+    /// (including overlay hotkeys) without double-remapping.
+    pub fn set_focus_local(&mut self, is_local: bool, mut emit: impl FnMut(Event)) {
+        if self.focus_is_local == is_local {
+            return;
+        }
+        if !is_local {
+            if !self.paused && !self.emergency_tripped {
+                self.flush_local_chain(FocusChange::Lost, &mut emit);
+            }
+            self.overlay_hotkey.reset();
+            self.focus_is_local = false;
+        } else {
+            self.focus_is_local = true;
+            if !self.paused && !self.emergency_tripped {
+                self.flush_local_chain(FocusChange::Gained, &mut emit);
+            }
+        }
+    }
+
+    /// Updates the active `omniput-overlay` global hotkey specification.
+    ///
+    /// Pass `None` when `omniput-overlay` is not registered or is disabled.
+    pub fn set_overlay_hotkey(&mut self, spec: Option<OverlayHotkeySpec>) {
+        self.overlay_hotkey.set_spec(spec);
     }
 
     /// Returns whether remapping is currently paused (either explicitly via IPC
@@ -73,16 +130,27 @@ impl InputdEngine {
     /// Processes a single raw physical key transition at timestamp `now`,
     /// emitting transformed (or raw passthrough) events via `emit`.
     ///
-    /// Returns `true` if the pre-stage emergency guard tripped on this event
-    /// (so the caller can notify `omniput-daemon` off the hot path).
+    /// Evaluation order on raw physical input:
+    /// 1. Pre-stage emergency escape guard (`Esc` x3 within 600 ms).
+    /// 2. `omniput-overlay` global hotkey detector (works even while remapping
+    ///    is paused, suppressing the trigger key so no stray keystroke leaks).
+    /// 3. Active local [`StageChain`] (or raw passthrough when paused).
     pub fn on_raw_key(
         &mut self,
         code: KeyCode,
         state: KeyState,
         now: Instant,
         mut emit: impl FnMut(Event),
-    ) -> bool {
+    ) -> KeyProcessOutcome {
         let raw_ev = Event::Key { code, state };
+
+        // While controlling a remote peer over KVM, pass physical keys straight
+        // through raw to `uinput` (skipping local emergency pause, local
+        // overlay hotkey interception, and `local_chain`).
+        if !self.focus_is_local {
+            emit(raw_ev);
+            return KeyProcessOutcome::default();
+        }
 
         // Evaluate the emergency escape strictly on raw input before any remap
         // stage runs, even if the emergency key itself is remapped.
@@ -96,12 +164,44 @@ impl InputdEngine {
             // Forward the raw event through so the subsequent physical release
             // pairs cleanly in passthrough mode.
             emit(raw_ev);
-            return newly_tripped;
+            return KeyProcessOutcome {
+                emergency_tripped: newly_tripped,
+                overlay_event: None,
+            };
+        }
+
+        // Evaluate the overlay hotkey after the raw emergency guard and before
+        // `local_chain` so the radial switcher remains usable even when key
+        // remapping is paused, without leaking the trigger key to apps.
+        let mut overlay_event = None;
+        match self.overlay_hotkey.on_key(code, state) {
+            OverlayHotkeyOutcome::FirePressAndSuppress => {
+                return KeyProcessOutcome {
+                    emergency_tripped: false,
+                    overlay_event: Some(OverlayHotkeyEvent::Press),
+                };
+            }
+            OverlayHotkeyOutcome::FireReleaseAndSuppress => {
+                return KeyProcessOutcome {
+                    emergency_tripped: false,
+                    overlay_event: Some(OverlayHotkeyEvent::Release),
+                };
+            }
+            OverlayHotkeyOutcome::FireReleaseAndPass => {
+                overlay_event = Some(OverlayHotkeyEvent::Release);
+            }
+            OverlayHotkeyOutcome::SuppressRelease => {
+                return KeyProcessOutcome::default();
+            }
+            OverlayHotkeyOutcome::Pass => {}
         }
 
         if self.paused || self.emergency_tripped {
             emit(raw_ev);
-            return false;
+            return KeyProcessOutcome {
+                emergency_tripped: false,
+                overlay_event,
+            };
         }
 
         self.cx.clear();
@@ -109,12 +209,15 @@ impl InputdEngine {
         for &ev in self.cx.as_slice() {
             emit(ev);
         }
-        false
+        KeyProcessOutcome {
+            emergency_tripped: false,
+            overlay_event,
+        }
     }
 
     /// Fires timer callbacks (such as `tap_hold` timeouts) at timestamp `now`.
     pub fn on_tick(&mut self, now: Instant, mut emit: impl FnMut(Event)) {
-        if self.paused || self.emergency_tripped {
+        if !self.is_local_chain_active() {
             return;
         }
         self.cx.clear();
@@ -127,7 +230,7 @@ impl InputdEngine {
     /// Returns the next timer deadline required by active remap stages, if any.
     #[must_use]
     pub fn next_deadline(&self) -> Option<Instant> {
-        if self.paused || self.emergency_tripped {
+        if !self.is_local_chain_active() {
             return None;
         }
         self.local_chain.next_deadline()
@@ -141,7 +244,7 @@ impl InputdEngine {
         ruleset: &RuleSet,
         mut emit: impl FnMut(Event),
     ) {
-        let was_active = !self.paused && !self.emergency_tripped;
+        let was_active = self.is_local_chain_active();
         if was_active {
             self.flush_local_chain(FocusChange::Lost, &mut emit);
         }
@@ -156,7 +259,7 @@ impl InputdEngine {
     /// clearing any prior emergency trip when explicitly resumed.
     pub fn set_paused(&mut self, paused: bool, mut emit: impl FnMut(Event)) {
         if paused {
-            if !self.paused && !self.emergency_tripped {
+            if self.is_local_chain_active() {
                 self.flush_local_chain(FocusChange::Lost, &mut emit);
             }
             self.paused = true;
@@ -165,7 +268,7 @@ impl InputdEngine {
             self.paused = false;
             self.emergency_tripped = false;
             self.guard.reset();
-            if was_inactive {
+            if was_inactive && self.focus_is_local {
                 self.flush_local_chain(FocusChange::Gained, &mut emit);
             }
         }
@@ -249,13 +352,21 @@ mod tests {
         });
         assert!(out.is_empty());
 
-        assert!(!engine.on_raw_key(KeyCode::A, KeyState::Press, t0, |e| out.push(e)));
-        assert!(!engine.on_raw_key(
-            KeyCode::A,
-            KeyState::Release,
-            t0 + Duration::from_millis(20),
-            |e| out.push(e),
-        ));
+        assert!(
+            !engine
+                .on_raw_key(KeyCode::A, KeyState::Press, t0, |e| out.push(e))
+                .emergency_tripped
+        );
+        assert!(
+            !engine
+                .on_raw_key(
+                    KeyCode::A,
+                    KeyState::Release,
+                    t0 + Duration::from_millis(20),
+                    |e| out.push(e),
+                )
+                .emergency_tripped
+        );
 
         assert_eq!(
             out,
@@ -426,7 +537,7 @@ mod tests {
         out.clear();
 
         // Tap Esc 3 times rapidly within 600ms.
-        let tripped1 = engine.on_raw_key(
+        let outcome1 = engine.on_raw_key(
             KeyCode::ESC,
             KeyState::Press,
             t0 + Duration::from_millis(50),
@@ -438,7 +549,7 @@ mod tests {
             t0 + Duration::from_millis(80),
             |e| out.push(e),
         );
-        let tripped2 = engine.on_raw_key(
+        let outcome2 = engine.on_raw_key(
             KeyCode::ESC,
             KeyState::Press,
             t0 + Duration::from_millis(150),
@@ -450,20 +561,21 @@ mod tests {
             t0 + Duration::from_millis(180),
             |e| out.push(e),
         );
-        assert!(!tripped1);
-        assert!(!tripped2);
+        assert!(!outcome1.emergency_tripped);
+        assert!(!outcome2.emergency_tripped);
         assert!(!engine.is_emergency_tripped());
         out.clear();
 
         // 3rd Esc press within 600ms trips emergency guard: flushes held B Release,
         // enters passthrough, and emits raw Esc Press.
-        let tripped3 = engine.on_raw_key(
+        let outcome3 = engine.on_raw_key(
             KeyCode::ESC,
             KeyState::Press,
             t0 + Duration::from_millis(250),
             |e| out.push(e),
         );
-        assert!(tripped3);
+        assert!(outcome3.emergency_tripped);
+        assert_eq!(outcome3.overlay_event, None);
         assert!(engine.is_emergency_tripped());
         assert!(engine.is_paused());
         assert_eq!(
@@ -496,5 +608,299 @@ mod tests {
             |e| out.push(e),
         );
         assert_eq!(out, vec![key_ev(KeyCode::B, KeyState::Press)]);
+    }
+
+    #[test]
+    fn overlay_hotkey_fires_and_suppresses_space_without_blocking_emergency_guard() {
+        let mut engine = InputdEngine::new();
+        let mut out = Vec::new();
+        let t0 = Instant::now();
+
+        engine.set_overlay_hotkey(Some(OverlayHotkeySpec::default()));
+
+        // Press Ctrl+Alt+Space: modifiers pass through, Space press & release are suppressed,
+        // emitting Press on trigger press and Release on trigger release.
+        let o_ctrl = engine.on_raw_key(KeyCode::LEFT_CTRL, KeyState::Press, t0, |e| out.push(e));
+        assert_eq!(o_ctrl.overlay_event, None);
+        let o_alt = engine.on_raw_key(
+            KeyCode::LEFT_ALT,
+            KeyState::Press,
+            t0 + Duration::from_millis(10),
+            |e| out.push(e),
+        );
+        assert_eq!(o_alt.overlay_event, None);
+        let o_space_press = engine.on_raw_key(
+            KeyCode::SPACE,
+            KeyState::Press,
+            t0 + Duration::from_millis(20),
+            |e| out.push(e),
+        );
+        assert_eq!(o_space_press.overlay_event, Some(OverlayHotkeyEvent::Press));
+        assert!(!o_space_press.emergency_tripped);
+
+        let o_space_rel = engine.on_raw_key(
+            KeyCode::SPACE,
+            KeyState::Release,
+            t0 + Duration::from_millis(30),
+            |e| out.push(e),
+        );
+        assert_eq!(o_space_rel.overlay_event, Some(OverlayHotkeyEvent::Release));
+
+        let o_alt_rel = engine.on_raw_key(
+            KeyCode::LEFT_ALT,
+            KeyState::Release,
+            t0 + Duration::from_millis(40),
+            |e| out.push(e),
+        );
+        assert_eq!(o_alt_rel.overlay_event, None);
+        let o_ctrl_rel = engine.on_raw_key(
+            KeyCode::LEFT_CTRL,
+            KeyState::Release,
+            t0 + Duration::from_millis(50),
+            |e| out.push(e),
+        );
+        assert_eq!(o_ctrl_rel.overlay_event, None);
+
+        assert_eq!(
+            out,
+            vec![
+                key_ev(KeyCode::LEFT_CTRL, KeyState::Press),
+                key_ev(KeyCode::LEFT_ALT, KeyState::Press),
+                key_ev(KeyCode::LEFT_ALT, KeyState::Release),
+                key_ev(KeyCode::LEFT_CTRL, KeyState::Release),
+            ],
+            "Space press and release must not leak to uinput"
+        );
+        out.clear();
+
+        // Modifier released before trigger: emits Release immediately (passing the
+        // modifier release through so it does not stick), and still suppresses the
+        // eventual Space release without emitting a duplicate Release.
+        engine.on_raw_key(
+            KeyCode::LEFT_CTRL,
+            KeyState::Press,
+            t0 + Duration::from_millis(60),
+            |e| out.push(e),
+        );
+        engine.on_raw_key(
+            KeyCode::LEFT_ALT,
+            KeyState::Press,
+            t0 + Duration::from_millis(65),
+            |e| out.push(e),
+        );
+        let o_press2 = engine.on_raw_key(
+            KeyCode::SPACE,
+            KeyState::Press,
+            t0 + Duration::from_millis(70),
+            |e| out.push(e),
+        );
+        assert_eq!(o_press2.overlay_event, Some(OverlayHotkeyEvent::Press));
+        let o_mod_rel = engine.on_raw_key(
+            KeyCode::LEFT_ALT,
+            KeyState::Release,
+            t0 + Duration::from_millis(75),
+            |e| out.push(e),
+        );
+        assert_eq!(o_mod_rel.overlay_event, Some(OverlayHotkeyEvent::Release));
+        let o_space_rel2 = engine.on_raw_key(
+            KeyCode::SPACE,
+            KeyState::Release,
+            t0 + Duration::from_millis(80),
+            |e| out.push(e),
+        );
+        assert_eq!(o_space_rel2.overlay_event, None);
+        let o_ctrl_rel2 = engine.on_raw_key(
+            KeyCode::LEFT_CTRL,
+            KeyState::Release,
+            t0 + Duration::from_millis(85),
+            |e| out.push(e),
+        );
+        assert_eq!(o_ctrl_rel2.overlay_event, None);
+        assert_eq!(
+            out,
+            vec![
+                key_ev(KeyCode::LEFT_CTRL, KeyState::Press),
+                key_ev(KeyCode::LEFT_ALT, KeyState::Press),
+                key_ev(KeyCode::LEFT_ALT, KeyState::Release),
+                key_ev(KeyCode::LEFT_CTRL, KeyState::Release),
+            ],
+            "Modifier releases must pass through while Space stays suppressed"
+        );
+        out.clear();
+
+        // Works even while remapping is paused.
+        engine.set_paused(true, |e| out.push(e));
+        engine.on_raw_key(
+            KeyCode::LEFT_CTRL,
+            KeyState::Press,
+            t0 + Duration::from_millis(100),
+            |e| out.push(e),
+        );
+        engine.on_raw_key(
+            KeyCode::LEFT_ALT,
+            KeyState::Press,
+            t0 + Duration::from_millis(110),
+            |e| out.push(e),
+        );
+        let o_paused = engine.on_raw_key(
+            KeyCode::SPACE,
+            KeyState::Press,
+            t0 + Duration::from_millis(120),
+            |e| out.push(e),
+        );
+        assert_eq!(o_paused.overlay_event, Some(OverlayHotkeyEvent::Press));
+        assert!(!out.contains(&key_ev(KeyCode::SPACE, KeyState::Press)));
+        let o_paused_rel = engine.on_raw_key(
+            KeyCode::SPACE,
+            KeyState::Release,
+            t0 + Duration::from_millis(130),
+            |e| out.push(e),
+        );
+        assert_eq!(o_paused_rel.overlay_event, Some(OverlayHotkeyEvent::Release));
+        engine.on_raw_key(
+            KeyCode::LEFT_ALT,
+            KeyState::Release,
+            t0 + Duration::from_millis(140),
+            |e| out.push(e),
+        );
+        engine.on_raw_key(
+            KeyCode::LEFT_CTRL,
+            KeyState::Release,
+            t0 + Duration::from_millis(150),
+            |e| out.push(e),
+        );
+        engine.set_paused(false, |e| out.push(e));
+        out.clear();
+
+        // Esc x3 pre-stage emergency guard still trips cleanly while overlay hotkey is enabled.
+        let t_esc = t0 + Duration::from_millis(300);
+        for i in 0..3u64 {
+            let outcome = engine.on_raw_key(
+                KeyCode::ESC,
+                KeyState::Press,
+                t_esc + Duration::from_millis(i * 80),
+                |e| out.push(e),
+            );
+            if i < 2 {
+                assert!(!outcome.emergency_tripped);
+            } else {
+                assert!(outcome.emergency_tripped);
+                assert_eq!(outcome.overlay_event, None);
+            }
+            engine.on_raw_key(
+                KeyCode::ESC,
+                KeyState::Release,
+                t_esc + Duration::from_millis(i * 80 + 20),
+                |e| out.push(e),
+            );
+        }
+        assert!(engine.is_emergency_tripped());
+    }
+
+    #[test]
+    fn remote_focus_passes_overlay_hotkey_and_remapped_keys_raw_without_intercept() {
+        let mut engine = InputdEngine::new();
+        let mut out = Vec::new();
+        let t0 = Instant::now();
+
+        engine.set_overlay_hotkey(Some(OverlayHotkeySpec::default()));
+        engine.update_rules("linux-pc", &simple_remap_ruleset(KeyCode::A, KeyCode::B), |e| {
+            out.push(e);
+        });
+        engine.set_focus_local(false, |e| out.push(e));
+        assert!(out.is_empty());
+
+        // Ctrl+Alt+Space must pass straight through raw without firing OverlayHotkeyEvent.
+        for (idx, (code, state)) in [
+            (KeyCode::LEFT_CTRL, KeyState::Press),
+            (KeyCode::LEFT_ALT, KeyState::Press),
+            (KeyCode::SPACE, KeyState::Press),
+            (KeyCode::SPACE, KeyState::Release),
+            (KeyCode::LEFT_ALT, KeyState::Release),
+            (KeyCode::LEFT_CTRL, KeyState::Release),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let outcome = engine.on_raw_key(
+                code,
+                state,
+                t0 + Duration::from_millis((idx as u64) * 10),
+                |e| out.push(e),
+            );
+            assert_eq!(outcome.overlay_event, None);
+            assert!(!outcome.emergency_tripped);
+        }
+
+        assert_eq!(
+            out,
+            vec![
+                key_ev(KeyCode::LEFT_CTRL, KeyState::Press),
+                key_ev(KeyCode::LEFT_ALT, KeyState::Press),
+                key_ev(KeyCode::SPACE, KeyState::Press),
+                key_ev(KeyCode::SPACE, KeyState::Release),
+                key_ev(KeyCode::LEFT_ALT, KeyState::Release),
+                key_ev(KeyCode::LEFT_CTRL, KeyState::Release),
+            ]
+        );
+        out.clear();
+
+        // A -> B local rule must not apply while focus is remote: A passes through raw.
+        engine.on_raw_key(
+            KeyCode::A,
+            KeyState::Press,
+            t0 + Duration::from_millis(100),
+            |e| out.push(e),
+        );
+        engine.on_raw_key(
+            KeyCode::A,
+            KeyState::Release,
+            t0 + Duration::from_millis(120),
+            |e| out.push(e),
+        );
+        assert_eq!(
+            out,
+            vec![
+                key_ev(KeyCode::A, KeyState::Press),
+                key_ev(KeyCode::A, KeyState::Release),
+            ]
+        );
+        out.clear();
+
+        // Returning focus to local restores both A -> B and Ctrl+Alt+Space detection.
+        engine.set_focus_local(true, |e| out.push(e));
+        engine.on_raw_key(
+            KeyCode::A,
+            KeyState::Press,
+            t0 + Duration::from_millis(200),
+            |e| out.push(e),
+        );
+        assert_eq!(out, vec![key_ev(KeyCode::B, KeyState::Press)]);
+    }
+
+    #[test]
+    fn switching_focus_local_to_remote_releases_held_remapped_output_key() {
+        let mut engine = InputdEngine::new();
+        let mut out = Vec::new();
+        let t0 = Instant::now();
+
+        engine.set_overlay_hotkey(Some(OverlayHotkeySpec::default()));
+        engine.update_rules("linux-pc", &simple_remap_ruleset(KeyCode::A, KeyCode::B), |e| {
+            out.push(e);
+        });
+
+        // Hold A locally -> emits B Press.
+        engine.on_raw_key(KeyCode::A, KeyState::Press, t0, |e| out.push(e));
+        assert_eq!(out, vec![key_ev(KeyCode::B, KeyState::Press)]);
+        out.clear();
+
+        // Transitioning focus from local -> remote must flush held B Release.
+        engine.set_focus_local(false, |e| out.push(e));
+        assert_eq!(out, vec![key_ev(KeyCode::B, KeyState::Release)]);
+        out.clear();
+
+        // Repeated set_focus_local(false) is a no-op.
+        engine.set_focus_local(false, |e| out.push(e));
+        assert!(out.is_empty());
     }
 }

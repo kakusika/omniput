@@ -15,6 +15,7 @@
 
 #[cfg(target_os = "linux")]
 mod evdev_host;
+mod hotkey;
 mod ipc;
 mod pipeline;
 

@@ -395,6 +395,13 @@ pub trait EmitBackend {
     /// `[0.0, 1.0]` when remote control begins via a screen-edge crossing.
     fn place_cursor(&mut self, edge: Edge, position: f64) -> Result<(), Self::Error>;
 
+    /// Places the local cursor at the center of the current or primary monitor
+    /// when remote control begins without a screen-edge crossing (for example
+    /// via `omniput go`, the radial overlay, or a focus-switch hotkey).
+    fn center_cursor(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     /// Injects a single [`Event`] synchronously without per-event allocation.
     fn emit(&mut self, event: Event) -> Result<(), Self::Error>;
 

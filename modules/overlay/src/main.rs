@@ -28,7 +28,7 @@ use clap::Parser;
 use omniput_ipc::IpcEndpoint;
 use slint::{ModelRc, SharedString, VecModel};
 
-use crate::radial::{MenuMode, RadialGeometry, RadialSession};
+use crate::radial::{MenuMode, RadialAction, RadialGeometry, RadialSession, SessionOutcome};
 
 const MARKER_MAGIC: [u8; 16] = *b"OMNIPUT_BIN_V1\x00\x01";
 const MARKER_KIND_OVERLAY: u8 = b'O';
@@ -106,6 +106,31 @@ impl OverlayController {
             opened_at: None,
             ipc_override,
         }
+    }
+
+    pub(crate) fn on_pointer_moved(&mut self, dx: f32, dy: f32) {
+        let geom = self.geom;
+        if let Some(session) = self.session.as_mut() {
+            session.on_pointer_move(dx, dy, &geom);
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn on_hotkey_released(&mut self) -> Option<(SessionOutcome, Option<RadialAction>)> {
+        let outcome = self.session.as_mut()?.on_trigger_release();
+        let action = match outcome {
+            SessionOutcome::Confirm(idx) => self
+                .session
+                .as_ref()
+                .and_then(|s| s.items.get(idx))
+                .map(|item| item.action.clone()),
+            SessionOutcome::StayOpen | SessionOutcome::Cancel => None,
+        };
+        if matches!(outcome, SessionOutcome::Confirm(_) | SessionOutcome::Cancel) {
+            self.session = None;
+            self.opened_at = None;
+        }
+        Some((outcome, action))
     }
 
     pub(crate) fn sync_ui(&self, window: &RadialOverlay) {
@@ -236,10 +261,7 @@ mod winit_app {
                     return;
                 };
                 let mut c = ctrl.borrow_mut();
-                let geom = c.geom;
-                if let Some(session) = c.session.as_mut() {
-                    session.on_pointer_move(dx, dy, &geom);
-                }
+                c.on_pointer_moved(dx, dy);
                 c.sync_ui(&w);
             });
         }

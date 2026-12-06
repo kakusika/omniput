@@ -4399,6 +4399,7 @@ dependencies = [
  "omniput-proto",
  "omniput-remap-engine",
  "rustix 1.1.6",
+ "serde",
  "signal-hook",
 ]
 

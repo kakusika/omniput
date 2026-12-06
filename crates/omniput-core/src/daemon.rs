@@ -455,9 +455,16 @@ pub(crate) enum CoreMsg {
     Shutdown,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum PendingControlledPlace {
+    Edge { edge: Edge, position: f64 },
+    Center,
+}
+
 pub(crate) enum EmitCmd {
     SetControlled(bool),
     PlaceCursor { edge: Edge, position: f64 },
+    CenterCursor,
     Input(Event),
     LocalInject(Event),
     ReleaseAll,
@@ -1522,7 +1529,7 @@ struct ControlLoop {
     controlled_focus_seq: u64,
     last_ended_focus_seq: HashMap<Fingerprint, u64>,
     pre_enter_inputs: VecDeque<PreEnterInput>,
-    pending_controlled_place: Option<(u64, Edge, f64)>,
+    pending_controlled_place: Option<(u64, PendingControlledPlace)>,
     pending_controlled_inputs: Vec<Event>,
     subscribers: Vec<ClientHandle>,
     module_registry: ModuleRegistry,
@@ -1670,15 +1677,7 @@ impl ControlLoop {
                     }
                 }
                 CoreMsg::CaptureControlledReady { seq } => {
-                    if let Some((expected_seq, edge, position)) = self.pending_controlled_place
-                        && seq == expected_seq
-                    {
-                        self.pending_controlled_place = None;
-                        let _ = self.emit_tx.send(EmitCmd::PlaceCursor { edge, position });
-                        for ev in self.pending_controlled_inputs.drain(..) {
-                            let _ = self.emit_tx.send(EmitCmd::Input(ev));
-                        }
-                    }
+                    self.handle_capture_controlled_ready(seq);
                 }
                 CoreMsg::ControlledEdgeHit { edge, position } => {
                     if let Some(controller_fp) = self.controlled_by {
@@ -3428,6 +3427,24 @@ impl ControlLoop {
         let _ = self.emit_tx.send(EmitCmd::Shutdown);
     }
 
+    fn handle_capture_controlled_ready(&mut self, seq: u64) {
+        if let Some((expected_seq, placement)) = self.pending_controlled_place
+            && seq == expected_seq
+        {
+            self.pending_controlled_place = None;
+            let cmd = match placement {
+                PendingControlledPlace::Edge { edge, position } => {
+                    EmitCmd::PlaceCursor { edge, position }
+                }
+                PendingControlledPlace::Center => EmitCmd::CenterCursor,
+            };
+            let _ = self.emit_tx.send(cmd);
+            for ev in self.pending_controlled_inputs.drain(..) {
+                let _ = self.emit_tx.send(EmitCmd::Input(ev));
+            }
+        }
+    }
+
     fn enter_controlled_mode(
         &mut self,
         peer: Fingerprint,
@@ -3477,8 +3494,11 @@ impl ControlLoop {
         }
         self.capture_ctrl.dirty.store(true, Ordering::Release);
 
-        self.pending_controlled_place =
-            entry_edge.map(|edge| (self.controlled_seq, edge, position));
+        let placement = match entry_edge {
+            Some(edge) => PendingControlledPlace::Edge { edge, position },
+            None => PendingControlledPlace::Center,
+        };
+        self.pending_controlled_place = Some((self.controlled_seq, placement));
 
         // Deliver or queue any early UDP input events that arrived immediately
         // ahead of this FocusEnter for the same `(peer, focus_seq)`.
@@ -7126,6 +7146,22 @@ fn run_emit_thread<E, EF>(
                     });
                 }
             }
+            EmitCmd::CenterCursor => {
+                measure_tap.push_emit_reset();
+                if let Err(err) = emit.center_cursor() {
+                    let _ = emit.release_all();
+                    key_repeat.stop();
+                    if err.is_fatal() {
+                        worker_guard.disarm();
+                        fatal.trigger("omniput-core-emit", &err.to_string());
+                        return;
+                    }
+                    let _ = core_tx.send(CoreMsg::ControlledCannotInject {
+                        reason: CannotInjectReason::EmitFailed,
+                        detail: err.to_string(),
+                    });
+                }
+            }
             EmitCmd::Input(ev) => {
                 stage_cx.clear();
                 if remap_paused {
@@ -7900,14 +7936,20 @@ mod tests {
             "early input must be buffered, never injected before FocusEnter"
         );
 
-        // FocusEnter(seq=1) arrives (no edge placement) -> buffered key A is immediately injected.
+        // FocusEnter(seq=1) arrives (no edge placement) -> once capture confirms
+        // controlled readiness, CenterCursor is sent followed by buffered key A.
         ctl.handle_net_event(NetEvent::FocusEnterReceived {
             peer: peer_a,
             seq: 1,
             exit_edge: None,
             position: 0.5,
         });
+        ctl.handle_capture_controlled_ready(ctl.controlled_seq);
         let cmds: Vec<EmitCmd> = std::iter::from_fn(|| emit_rx.try_recv().ok()).collect();
+        assert!(
+            cmds.iter().any(|c| matches!(c, EmitCmd::CenterCursor)),
+            "explicit FocusEnter without entry_edge must center the cursor"
+        );
         assert!(
             cmds.iter().any(|c| matches!(
                 c,
@@ -7985,6 +8027,7 @@ mod tests {
             exit_edge: None,
             position: 0.5,
         });
+        ctl.handle_capture_controlled_ready(ctl.controlled_seq);
         ctl.handle_net_event(NetEvent::InputReceived {
             peer: peer_a,
             focus_seq: 1,

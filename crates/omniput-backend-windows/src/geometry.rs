@@ -156,6 +156,29 @@ pub fn monitor_center_for_point(
     Some((m.id, m.clamp_point(cx, cy)))
 }
 
+/// Computes the center pixel `(monitor_id, (x, y))` of the monitor containing
+/// `cursor_pos` when available, falling back to the primary (or first valid)
+/// monitor.
+#[must_use]
+pub fn center_placement_point(
+    monitors: &[MonitorRect],
+    cursor_pos: Option<(i32, i32)>,
+) -> Option<(u32, (i32, i32))> {
+    if let Some((cx, cy)) = cursor_pos
+        && let Some(pt) = monitor_center_for_point(monitors, cx, cy)
+    {
+        return Some(pt);
+    }
+    let m = monitors
+        .iter()
+        .copied()
+        .find(|m| m.is_valid() && m.is_primary)
+        .or_else(|| monitors.iter().copied().find(|m| m.is_valid()))?;
+    let cx = m.left + m.width() / 2;
+    let cy = m.top + m.height() / 2;
+    Some((m.id, m.clamp_point(cx, cy)))
+}
+
 /// Computes an inward cursor position nudged `nudge_px` pixels away from the
 /// triggered `hit.edge` inside the monitor matching `hit.output_id`.
 #[must_use]
@@ -886,5 +909,22 @@ mod tests {
             exposed,
             vec![(staggered[1], 0, 200), (staggered[1], 1080, 1440)]
         );
+    }
+
+    #[test]
+    fn center_placement_prefers_current_monitor_and_falls_back_to_primary() {
+        let mons = dual_monitors();
+        // Cursor on secondary monitor -> centers on secondary monitor.
+        assert_eq!(
+            center_placement_point(&mons, Some((2500, 100))),
+            Some((2, (3200, 720)))
+        );
+        // No cursor position -> centers on primary monitor.
+        assert_eq!(
+            center_placement_point(&mons, None),
+            Some((1, (960, 540)))
+        );
+        // Empty monitor list -> None.
+        assert_eq!(center_placement_point(&[], None), None);
     }
 }

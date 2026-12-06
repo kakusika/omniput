@@ -36,7 +36,7 @@ use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 use rustix::io::{Errno, read, write};
 use rustix::pipe::{PipeFlags, pipe_with};
 
-use crate::ipc::{IpcRulesSnapshot, IpcSupervisorConfig, IpcSupervisorHandle};
+use crate::ipc::{IpcSupervisorConfig, IpcSupervisorHandle, IpcUpdate};
 use crate::pipeline::InputdEngine;
 
 /// Device name advertised by our `uinput` virtual keyboard.
@@ -276,7 +276,7 @@ pub fn run(options: HostOptions) -> Result<(), String> {
         let _ = write(&wake_tx_ipc, &[1u8]);
     });
 
-    let (mut ipc_handle, ipc_rx): (IpcSupervisorHandle, Receiver<IpcRulesSnapshot>) =
+    let (mut ipc_handle, ipc_rx): (IpcSupervisorHandle, Receiver<IpcUpdate>) =
         IpcSupervisorHandle::spawn(
             IpcSupervisorConfig {
                 endpoint: options.ipc_endpoint,
@@ -343,11 +343,21 @@ pub fn run(options: HostOptions) -> Result<(), String> {
 
         if wake_ready {
             drain_pipe(&wake_rx, &mut wake_buf);
-            while let Ok(snapshot) = ipc_rx.try_recv() {
-                engine.update_rules(&snapshot.local_name, &snapshot.ruleset, |ev| {
-                    vkbd.emit_event(ev);
-                });
-                engine.set_paused(snapshot.paused, |ev| vkbd.emit_event(ev));
+            while let Ok(update) = ipc_rx.try_recv() {
+                match update {
+                    IpcUpdate::Rules(snapshot) => {
+                        engine.update_rules(&snapshot.local_name, &snapshot.ruleset, |ev| {
+                            vkbd.emit_event(ev);
+                        });
+                        engine.set_paused(snapshot.paused, |ev| vkbd.emit_event(ev));
+                    }
+                    IpcUpdate::OverlayHotkey(spec) => {
+                        engine.set_overlay_hotkey(spec);
+                    }
+                    IpcUpdate::FocusLocal(is_local) => {
+                        engine.set_focus_local(is_local, |ev| vkbd.emit_event(ev));
+                    }
+                }
             }
         }
 
@@ -383,15 +393,18 @@ pub fn run(options: HostOptions) -> Result<(), String> {
                             _ => continue,
                         };
                         let code = KeyCode::from_raw(ev.code());
-                        let tripped = engine.on_raw_key(code, state, now, |out_ev| {
+                        let outcome = engine.on_raw_key(code, state, now, |out_ev| {
                             vkbd.emit_event(out_ev);
                         });
-                        if tripped {
+                        if outcome.emergency_tripped {
                             vkbd.release_all_held();
                             ipc_handle.report_emergency_pause();
                             eprintln!(
                                 "omniput-inputd: emergency escape triggered; remapping paused"
                             );
+                        }
+                        if let Some(event) = outcome.overlay_event {
+                            ipc_handle.trigger_overlay_event(event);
                         }
                     }
                 }

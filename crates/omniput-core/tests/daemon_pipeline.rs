@@ -717,6 +717,30 @@ impl EmitBackend for FakeEmitBackend {
         Ok(())
     }
 
+    fn center_cursor(&mut self) -> Result<(), Self::Error> {
+        let (x, y) = (self.screen.width / 2, self.screen.height / 2);
+        *self.screen.cursor.lock().unwrap() = (x, y);
+        self.screen
+            .placements
+            .lock()
+            .unwrap()
+            .push(PlacementRecord {
+                edge: Edge::Left,
+                position: 0.5,
+                x,
+                y,
+                is_release: false,
+                centered: true,
+            });
+        if let Some(tap) = &self.measure_tap
+            && tap.is_active()
+        {
+            tap.push_emit_anchor(x, y);
+        }
+        self.shared.wake.notify_all();
+        Ok(())
+    }
+
     fn emit(&mut self, event: Event) -> Result<(), Self::Error> {
         if self.shared.next_fatal.swap(false, Ordering::AcqRel) {
             return Err(FakeError("fatal: simulated fatal emit failure".to_string()));
@@ -6480,4 +6504,67 @@ fn local_remap_tap_hold_quick_tap_and_timeout_via_capture_tick() {
     );
 
     daemon.shutdown();
+}
+
+#[test]
+fn go_peer_centers_target_cursor_while_edge_crossing_places_at_edge() {
+    let dir = TempDir::new("go-peer-center-cursor");
+    let (mut daemon_ctrl, cap_ctrl, _emit_ctrl, _screen_ctrl) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "laptop"), 1920, 1080);
+    let (mut daemon_target, cap_target, _emit_target, screen_target) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "desktop"), 2560, 1440);
+
+    pair_daemons_via_ipc(
+        daemon_ctrl.ipc_endpoint(),
+        daemon_target.ipc_endpoint(),
+        daemon_target.local_addr(),
+        None,
+        true,
+    );
+
+    let mut client_ctrl = IpcClient::connect(daemon_ctrl.ipc_endpoint()).unwrap();
+    client_ctrl
+        .set_layout("desktop", LayoutRelation::RightOf, "laptop")
+        .unwrap();
+    cap_ctrl.wait_monitored_edge(Edge::Right, Duration::from_secs(2));
+
+    // Park target's cursor on the far left edge so centering is clearly observable.
+    *screen_target.cursor.lock().unwrap() = (0, 120);
+
+    // 1. Explicit focus switch via `go_peer` (entry_edge == None) must call `center_cursor`.
+    client_ctrl.go_peer("desktop").unwrap();
+    cap_ctrl.wait_grabbed(true, Duration::from_secs(2));
+    cap_target.wait_controlled(true, Duration::from_secs(2));
+
+    let centered_rec = screen_target.wait_placement_count(1, Duration::from_secs(2));
+    assert!(
+        centered_rec.centered && !centered_rec.is_release,
+        "go_peer must center cursor on target (got {centered_rec:?})"
+    );
+    assert_eq!(screen_target.cursor(), (1280, 720));
+
+    // Return focus to laptop.
+    client_ctrl.go_home().unwrap();
+    cap_ctrl.wait_grabbed(false, Duration::from_secs(2));
+    cap_target.wait_controlled(false, Duration::from_secs(2));
+
+    // 2. Crossing the right edge of laptop must call `place_cursor` on target's left edge.
+    cap_ctrl.push_idle(IdleEvent::EdgeHit(EdgeHit {
+        edge: Edge::Right,
+        position: 0.25,
+        output_id: 1,
+    }));
+    cap_ctrl.wait_grabbed(true, Duration::from_secs(2));
+    cap_target.wait_controlled(true, Duration::from_secs(2));
+
+    let edge_rec = screen_target.wait_placement_count(2, Duration::from_secs(2));
+    assert!(
+        !edge_rec.centered && !edge_rec.is_release,
+        "edge crossing must call place_cursor rather than center_cursor (got {edge_rec:?})"
+    );
+    assert_eq!(edge_rec.edge, Edge::Left);
+    assert!((edge_rec.position - 0.25).abs() < 1e-6);
+
+    daemon_ctrl.shutdown();
+    daemon_target.shutdown();
 }

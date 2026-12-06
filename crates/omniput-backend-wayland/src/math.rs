@@ -546,6 +546,74 @@ pub fn virtual_pointer_edge_coords(
     (x, y, x_extent, y_extent)
 }
 
+/// Computes `(x, y, x_extent, y_extent)` for `zwlr_virtual_pointer_v1::motion_absolute`
+/// to place the virtual pointer at the center (`0.5, 0.5`) of the primary/first
+/// output across the multi-output logical bounding box.
+#[must_use]
+pub fn virtual_pointer_center_coords(outputs: &[OutputGeometry]) -> (u32, u32, u32, u32) {
+    const EXTENT_SCALE: u32 = 256;
+
+    let valid: Vec<OutputGeometry> = outputs
+        .iter()
+        .copied()
+        .filter(|o| o.width > 0 && o.height > 0)
+        .collect();
+    if valid.is_empty() {
+        return (5_000, 5_000, 10_000, 10_000);
+    }
+
+    let normalized_outputs: Vec<OutputGeometry> = if valid.iter().any(|o| o.position_known) {
+        valid.into_iter().filter(|o| o.position_known).collect()
+    } else {
+        let mut first = valid[0];
+        first.x = 0;
+        first.y = 0;
+        first.position_known = true;
+        vec![first]
+    };
+
+    let min_x = normalized_outputs.iter().map(|o| o.x).min().unwrap_or(0);
+    let min_y = normalized_outputs.iter().map(|o| o.y).min().unwrap_or(0);
+    let max_x = normalized_outputs
+        .iter()
+        .map(|o| o.x + o.width)
+        .max()
+        .unwrap_or(1);
+    let max_y = normalized_outputs
+        .iter()
+        .map(|o| o.y + o.height)
+        .max()
+        .unwrap_or(1);
+    let total_w = (max_x - min_x).max(1);
+    let total_h = (max_y - min_y).max(1);
+
+    let target = normalized_outputs
+        .iter()
+        .copied()
+        .find(|o| o.x == 0 && o.y == 0)
+        .unwrap_or(normalized_outputs[0]);
+    let lx = f64::from(target.x) + f64::from(target.width) * 0.5;
+    let ly = f64::from(target.y) + f64::from(target.height) * 0.5;
+
+    let x_extent = (total_w as u32)
+        .saturating_mul(EXTENT_SCALE)
+        .max(EXTENT_SCALE);
+    let y_extent = (total_h as u32)
+        .saturating_mul(EXTENT_SCALE)
+        .max(EXTENT_SCALE);
+
+    let u = ((lx - f64::from(min_x)) / f64::from(total_w)).clamp(0.0, 1.0);
+    let v = ((ly - f64::from(min_y)) / f64::from(total_h)).clamp(0.0, 1.0);
+    let x = (u * f64::from(x_extent))
+        .round()
+        .clamp(0.0, f64::from(x_extent)) as u32;
+    let y = (v * f64::from(y_extent))
+        .round()
+        .clamp(0.0, f64::from(y_extent)) as u32;
+
+    (x, y, x_extent, y_extent)
+}
+
 fn edge_clearance_margin(span: f64) -> f64 {
     if span >= 5.0 { 2.0 } else { span * 0.5 }
 }
@@ -1102,5 +1170,47 @@ mod tests {
         assert_eq!(center_cursor_hint(2560, 1440), (1280.0, 720.0));
         assert_eq!(center_cursor_hint(1366, 768), (683.0, 384.0));
         assert_eq!(center_cursor_hint(0, 0), (0.5, 0.5));
+    }
+
+    #[test]
+    fn virtual_pointer_center_coords_targets_primary_or_first_output_center() {
+        // Empty outputs -> normalized (0.5, 0.5).
+        assert_eq!(virtual_pointer_center_coords(&[]), (5_000, 5_000, 10_000, 10_000));
+
+        // Single output -> exact midpoint.
+        let single = [OutputGeometry {
+            id: 1,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            position_known: true,
+        }];
+        let (x, y, xe, ye) = virtual_pointer_center_coords(&single);
+        assert_eq!((xe, ye), (1920 * 256, 1080 * 256));
+        assert_eq!((x, y), (960 * 256, 540 * 256));
+
+        // Dual outputs -> centers on output at (0, 0), mapped into combined bounding box.
+        let dual = [
+            OutputGeometry {
+                id: 1,
+                x: 1920,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                position_known: true,
+            },
+            OutputGeometry {
+                id: 2,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                position_known: true,
+            },
+        ];
+        let (x2, y2, xe2, ye2) = virtual_pointer_center_coords(&dual);
+        assert_eq!((xe2, ye2), (4480 * 256, 1440 * 256));
+        assert_eq!((x2, y2), (960 * 256, 540 * 256));
     }
 }

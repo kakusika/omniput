@@ -233,6 +233,8 @@ pub enum ToggleCommand {
     Toggle,
     Open,
     Close,
+    Press,
+    Release,
 }
 
 /// Resolves the per-user Unix socket path for `--toggle` control.
@@ -246,7 +248,8 @@ pub fn toggle_socket_path() -> PathBuf {
     PathBuf::from(format!("/tmp/omniput-overlay-{uid}.sock"))
 }
 
-/// Sends a control command (`"toggle"`, `"open"`, or `"close"`) to `socket_path`.
+/// Sends a control command (`"toggle"`, `"open"`, `"close"`, `"press"`, or
+/// `"release"`) to `socket_path`.
 pub fn send_control_command(socket_path: &Path, command: &str) -> io::Result<()> {
     let mut stream = UnixStream::connect(socket_path)?;
     let _ = stream.set_write_timeout(Some(TOGGLE_IO_TIMEOUT));
@@ -312,6 +315,8 @@ impl ToggleServer {
                             "toggle" => cmds.push(ToggleCommand::Toggle),
                             "open" => cmds.push(ToggleCommand::Open),
                             "close" => cmds.push(ToggleCommand::Close),
+                            "press" => cmds.push(ToggleCommand::Press),
+                            "release" => cmds.push(ToggleCommand::Release),
                             _ => {}
                         }
                     }
@@ -809,6 +814,16 @@ delegate_noop!(WaylandState: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
 // Main Linux Wayland Event Loop
 // ---------------------------------------------------------------------------
 
+/// Desired visibility and initial session mode for the layer surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesiredOpen {
+    Closed,
+    /// Summoned via `--toggle` / `"toggle"` / `"open"` / `--open-now` (`MenuMode::Toggle`).
+    Toggle,
+    /// Summoned via `"press"` from `omniput-inputd` (`MenuMode::Pending` hybrid hold/toggle).
+    Hybrid,
+}
+
 /// Runs the native Linux Wayland `zwlr_layer_surface_v1` overlay loop.
 pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
     let conn = Connection::connect_to_env().expect("failed to connect to Wayland display");
@@ -841,8 +856,13 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
     let ui = RadialOverlay::new().expect("failed to create RadialOverlay");
     let controller = Rc::new(RefCell::new(OverlayController::new(ipc_override.clone())));
 
-    // Track whether the Slint callbacks want the layer surface open or closed.
-    let desired_open = Rc::new(RefCell::new(open_now));
+    // Track whether the Slint callbacks or control socket want the layer surface
+    // open (and in which initial mode) or closed.
+    let desired_open = Rc::new(RefCell::new(if open_now {
+        DesiredOpen::Toggle
+    } else {
+        DesiredOpen::Closed
+    }));
 
     {
         let ctrl = Rc::clone(&controller);
@@ -852,10 +872,7 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
                 return;
             };
             let mut c = ctrl.borrow_mut();
-            let geom = c.geom;
-            if let Some(session) = c.session.as_mut() {
-                session.on_pointer_move(dx, dy, &geom);
-            }
+            c.on_pointer_moved(dx, dy);
             c.sync_ui(&w);
         });
     }
@@ -885,7 +902,7 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
                         .map(|item| item.action.clone());
                     c.session = None;
                     c.opened_at = None;
-                    *desired.borrow_mut() = false;
+                    *desired.borrow_mut() = DesiredOpen::Closed;
                     if let Some(action) = action {
                         ipc::execute_action(c.ipc_override.clone(), action);
                     }
@@ -893,7 +910,7 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
                 SessionOutcome::Cancel => {
                     c.session = None;
                     c.opened_at = None;
-                    *desired.borrow_mut() = false;
+                    *desired.borrow_mut() = DesiredOpen::Closed;
                 }
             }
         });
@@ -906,7 +923,7 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
             let mut c = ctrl.borrow_mut();
             c.session = None;
             c.opened_at = None;
-            *desired.borrow_mut() = false;
+            *desired.borrow_mut() = DesiredOpen::Closed;
         });
     }
 
@@ -914,7 +931,11 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
         let desired = Rc::clone(&desired_open);
         ui.on_toggle_requested(move || {
             let mut d = desired.borrow_mut();
-            *d = !*d;
+            *d = if *d == DesiredOpen::Closed {
+                DesiredOpen::Toggle
+            } else {
+                DesiredOpen::Closed
+            };
         });
     }
 
@@ -945,24 +966,72 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
     loop {
         slint::platform::update_timers_and_animations();
 
-        // 1. Handle toggle commands received over the local Unix socket.
+        // 1. Handle control commands received over the local Unix socket.
         for cmd in toggle_server.try_accept_commands() {
             match cmd {
                 ToggleCommand::Toggle => {
                     if enabled_flag.load(Ordering::Acquire) || state.active.is_some() {
                         let mut d = desired_open.borrow_mut();
-                        *d = !*d;
+                        *d = if *d == DesiredOpen::Closed {
+                            DesiredOpen::Toggle
+                        } else {
+                            DesiredOpen::Closed
+                        };
                     }
                 }
                 ToggleCommand::Open => {
-                    if enabled_flag.load(Ordering::Acquire) {
-                        *desired_open.borrow_mut() = true;
+                    if enabled_flag.load(Ordering::Acquire)
+                        && *desired_open.borrow() == DesiredOpen::Closed
+                    {
+                        *desired_open.borrow_mut() = DesiredOpen::Toggle;
                     }
                 }
                 ToggleCommand::Close => {
-                    *desired_open.borrow_mut() = false;
+                    *desired_open.borrow_mut() = DesiredOpen::Closed;
+                }
+                ToggleCommand::Press => {
+                    if *desired_open.borrow() != DesiredOpen::Closed || state.active.is_some() {
+                        *desired_open.borrow_mut() = DesiredOpen::Closed;
+                    } else if enabled_flag.load(Ordering::Acquire) {
+                        *desired_open.borrow_mut() = DesiredOpen::Hybrid;
+                    }
+                }
+                ToggleCommand::Release => {
+                    let result = controller.borrow_mut().on_hotkey_released();
+                    if let Some((outcome, action)) = result {
+                        match outcome {
+                            SessionOutcome::StayOpen => {
+                                controller.borrow().sync_ui(&ui);
+                                sw_window.request_redraw();
+                            }
+                            SessionOutcome::Confirm(_) => {
+                                *desired_open.borrow_mut() = DesiredOpen::Closed;
+                                if let Some(action) = action {
+                                    let ipc_ov = controller.borrow().ipc_override.clone();
+                                    ipc::execute_action(ipc_ov, action);
+                                }
+                            }
+                            SessionOutcome::Cancel => {
+                                *desired_open.borrow_mut() = DesiredOpen::Closed;
+                            }
+                        }
+                    }
                 }
             }
+
+            // Reconcile immediately after each command so a rapid Press+Release
+            // pair arriving in the same poll batch initializes the Pending
+            // session before Release transitions it to Toggle.
+            reconcile_surface_state(
+                &mut state,
+                &qh,
+                &sw_window,
+                &ui,
+                &controller,
+                *desired_open.borrow(),
+                surface_size,
+                &mut pixel_buf,
+            );
         }
 
         // 2. Apply open/close transitions requested by CLI, socket, or Slint callbacks.
@@ -1002,9 +1071,18 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
                     let mut c = controller.borrow_mut();
                     c.session = None;
                     c.opened_at = None;
-                    *desired_open.borrow_mut() = false;
+                    *desired_open.borrow_mut() = DesiredOpen::Closed;
                 }
                 PendingEvent::PointerMoved(x, y) => {
+                    // Directly update the radial session on both wl_pointer::Enter
+                    // and wl_pointer::Motion so Pending -> Hold transitions occur
+                    // reliably even before the first Slint frame renders.
+                    {
+                        let mut c = controller.borrow_mut();
+                        let half = c.geom.half();
+                        c.on_pointer_moved(x - half, y - half);
+                        c.sync_ui(&ui);
+                    }
                     sw_window.dispatch_event(WindowEvent::PointerMoved {
                         position: LogicalPosition::new(x, y),
                     });
@@ -1020,7 +1098,7 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
                         let mut c = controller.borrow_mut();
                         c.session = None;
                         c.opened_at = None;
-                        *desired_open.borrow_mut() = false;
+                        *desired_open.borrow_mut() = DesiredOpen::Closed;
                     } else if let Some(active) = state.active.as_ref() {
                         let pos = LogicalPosition::new(active.pointer_pos.0, active.pointer_pos.1);
                         let event = if pressed {
@@ -1094,15 +1172,22 @@ fn reconcile_surface_state(
     sw_window: &Rc<MinimalSoftwareWindow>,
     ui: &RadialOverlay,
     controller: &Rc<RefCell<OverlayController>>,
-    want_open: bool,
+    desired: DesiredOpen,
     surface_size: u32,
     pixel_buf: &mut [PremultipliedRgbaColor],
 ) {
+    let want_open = desired != DesiredOpen::Closed;
     if want_open && state.active.is_none() {
         let mut c = controller.borrow_mut();
         let items = ipc::load_menu_items(c.ipc_override.as_ref());
         let half = (surface_size / 2) as i32;
-        c.session = Some(RadialSession::open_toggle(items, (half, half)));
+        let session = match desired {
+            DesiredOpen::Hybrid => RadialSession::open(items, (half, half)),
+            DesiredOpen::Toggle | DesiredOpen::Closed => {
+                RadialSession::open_toggle(items, (half, half))
+            }
+        };
+        c.session = Some(session);
         c.opened_at = Some(Instant::now());
         c.sync_ui(ui);
         drop(c);
@@ -1314,12 +1399,93 @@ mod tests {
 
         let server = ToggleServer::bind(path.clone()).expect("bind temp toggle socket");
         send_control_command(&path, "toggle").expect("send toggle command");
+        send_control_command(&path, "press").expect("send press command");
+        send_control_command(&path, "release").expect("send release command");
         send_control_command(&path, "close").expect("send close command");
 
         let cmds = server.try_accept_commands();
-        assert_eq!(cmds, vec![ToggleCommand::Toggle, ToggleCommand::Close]);
+        assert_eq!(
+            cmds,
+            vec![
+                ToggleCommand::Toggle,
+                ToggleCommand::Press,
+                ToggleCommand::Release,
+                ToggleCommand::Close,
+            ]
+        );
 
         drop(server);
         assert!(!path.exists(), "socket file should be removed on drop");
+    }
+
+    #[test]
+    fn hybrid_session_flow_confirms_wedge_or_transitions_to_toggle() {
+        use crate::radial::{MenuItem, MenuMode, RadialAction};
+
+        let sample_items = || {
+            vec![
+                MenuItem {
+                    label: "Home".to_string(),
+                    subtitle: String::new(),
+                    action: RadialAction::ReturnHome,
+                },
+                MenuItem {
+                    label: "Peer A".to_string(),
+                    subtitle: String::new(),
+                    action: RadialAction::GoToPeer("peer-a".to_string()),
+                },
+                MenuItem {
+                    label: "Peer B".to_string(),
+                    subtitle: String::new(),
+                    action: RadialAction::GoToPeer("peer-b".to_string()),
+                },
+                MenuItem {
+                    label: "Peer C".to_string(),
+                    subtitle: String::new(),
+                    action: RadialAction::GoToPeer("peer-c".to_string()),
+                },
+            ]
+        };
+
+        // 1. Hold-to-select: open() -> move onto right wedge (index 1) -> release confirms index 1.
+        let mut ctrl = OverlayController::new(None);
+        ctrl.session = Some(RadialSession::open(sample_items(), (180, 180)));
+        assert_eq!(ctrl.session.as_ref().unwrap().mode, MenuMode::Pending);
+
+        ctrl.on_pointer_moved(100.0, 0.0);
+        assert_eq!(ctrl.session.as_ref().unwrap().mode, MenuMode::Hold);
+        assert_eq!(ctrl.session.as_ref().unwrap().selected, Some(1));
+
+        let res = ctrl.on_hotkey_released();
+        assert_eq!(
+            res,
+            Some((
+                SessionOutcome::Confirm(1),
+                Some(RadialAction::GoToPeer("peer-a".to_string()))
+            ))
+        );
+        assert!(ctrl.session.is_none());
+
+        // 2. Tap-to-toggle: open() -> release inside center transitions to Toggle and stays open.
+        let mut ctrl2 = OverlayController::new(None);
+        ctrl2.session = Some(RadialSession::open(sample_items(), (180, 180)));
+        ctrl2.on_pointer_moved(10.0, -5.0);
+        assert_eq!(ctrl2.session.as_ref().unwrap().mode, MenuMode::Pending);
+
+        let res2 = ctrl2.on_hotkey_released();
+        assert_eq!(res2, Some((SessionOutcome::StayOpen, None)));
+        assert_eq!(ctrl2.session.as_ref().unwrap().mode, MenuMode::Toggle);
+
+        // 3. Hold then return to center: open() -> move onto wedge -> move back to center -> release cancels.
+        let mut ctrl3 = OverlayController::new(None);
+        ctrl3.session = Some(RadialSession::open(sample_items(), (180, 180)));
+        ctrl3.on_pointer_moved(0.0, -100.0);
+        assert_eq!(ctrl3.session.as_ref().unwrap().mode, MenuMode::Hold);
+        ctrl3.on_pointer_moved(0.0, 0.0);
+        assert_eq!(ctrl3.session.as_ref().unwrap().selected, None);
+
+        let res3 = ctrl3.on_hotkey_released();
+        assert_eq!(res3, Some((SessionOutcome::Cancel, None)));
+        assert!(ctrl3.session.is_none());
     }
 }
