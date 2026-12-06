@@ -5,7 +5,6 @@ mod keymap;
 mod layout;
 mod log;
 mod notify;
-mod qmk_info;
 mod service_ctl;
 mod single_instance;
 mod state;

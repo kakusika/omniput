@@ -7,7 +7,7 @@ import {
     Card,
     Divider,
 } from "@origiri/widgets.slint";
-import { KeyboardKey, KeyboardView } from "./keyboard_view.slint";
+import { KeyboardKey, KeyboardView } from "@origiri-keyboard/keyboard_view.slint";
 
 export { KeyboardKey }
 
@@ -37,7 +37,7 @@ export component KeymapTab inherits ScrollView {
 
     // Preset & scope models
     in property <[KeymapPresetRow]> presets: [];
-    in property <string> active-preset-id: "corne-6col";
+    in property <string> active-preset-id: "corne_6col";
     in property <string> active-preset-name: "Corne (6-col, 42 keys)";
     in property <float> preset-width-u: 14.5;
     in property <float> preset-height-u: 4.75;

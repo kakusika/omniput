@@ -1,7 +1,7 @@
 //! Data-driven keyboard geometry, QMK preset loading, and remap rule helpers.
 //!
 //! All built-in and user-supplied keyboard layouts are loaded from standard QMK
-//! `info.json` (and optional `keymap.json`) files via [`crate::qmk_info`], so
+//! `info.json` (and optional `keymap.json`) files via [`origiri_keyboard`], so
 //! the Slint UI renders any physical layout with a single unified canvas.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -14,8 +14,7 @@ use omniput_proto::ipc_wire::ipc::{
     RemapActionTapHold, RemapCondition, RemapRule, remap_action, remap_action_tap_hold,
     remap_condition,
 };
-
-use crate::qmk_info::{
+use origiri_keyboard::{
     KeyboardLayout, QmkKeymapJson, parse_info_json, parse_keymap_json,
 };
 
@@ -136,20 +135,13 @@ impl RemapScope {
     }
 }
 
-pub const DEFAULT_PRESET_ID: &str = "corne-6col";
+pub const DEFAULT_PRESET_ID: &str = "corne_6col";
 
 /// File name for persisted user-learned base-key overrides inside `keyboards/`.
 pub const BASE_KEYS_FILENAME: &str = "base-keys.json";
 
 /// Persisted base-key overrides: `preset_id -> (slot_index -> canonical KeyCode name)`.
 pub type BaseKeyOverrides = BTreeMap<String, BTreeMap<usize, String>>;
-
-const CORNE_6COL_INFO_JSON: &str = include_str!("../assets/keyboards/corne_6col.info.json");
-const CORNE_6COL_KEYMAP_JSON: &str = include_str!("../assets/keyboards/corne_6col.keymap.json");
-const US_ANSI_INFO_JSON: &str = include_str!("../assets/keyboards/us_ansi.info.json");
-const US_ANSI_KEYMAP_JSON: &str = include_str!("../assets/keyboards/us_ansi.keymap.json");
-const JIS_INFO_JSON: &str = include_str!("../assets/keyboards/jis.info.json");
-const JIS_KEYMAP_JSON: &str = include_str!("../assets/keyboards/jis.keymap.json");
 
 /// Maps a standard QMK `KC_*` keycode name (case-insensitive) to a canonical
 /// `omniput_proto::KeyCode` name.
@@ -367,28 +359,30 @@ fn preset_from_qmk_layout(
     }
 }
 
-fn load_builtin_preset(id: &str, info_json: &str, keymap_json: &str) -> KeyboardPreset {
-    let mut layouts = parse_info_json(info_json).expect("built-in info.json must be valid");
-    let layout = layouts
-        .drain(..)
-        .next()
-        .expect("built-in info.json must contain a layout");
-    let keymap = parse_keymap_json(keymap_json).expect("built-in keymap.json must be valid");
-    let name = layout
-        .keyboard_name
-        .clone()
-        .unwrap_or_else(|| id.to_string());
-    preset_from_qmk_layout(id.to_string(), name, layout, Some(&keymap))
-}
-
-/// Loads the built-in keyboard presets from embedded QMK `info.json` and
-/// `keymap.json` assets. Corne 6-col is first so it is selected by default.
+/// Loads the built-in keyboard presets from `origiri_keyboard::builtin_presets()`.
+/// Corne 6-col is first so it is selected by default.
 pub fn builtin_presets() -> Vec<KeyboardPreset> {
-    vec![
-        load_builtin_preset("corne-6col", CORNE_6COL_INFO_JSON, CORNE_6COL_KEYMAP_JSON),
-        load_builtin_preset("us-ansi", US_ANSI_INFO_JSON, US_ANSI_KEYMAP_JSON),
-        load_builtin_preset("jis", JIS_INFO_JSON, JIS_KEYMAP_JSON),
-    ]
+    origiri_keyboard::builtin_presets()
+        .iter()
+        .map(|preset| {
+            let mut layouts = preset
+                .parse_layouts()
+                .expect("built-in info.json must be valid");
+            let layout = layouts
+                .drain(..)
+                .next()
+                .expect("built-in info.json must contain a layout");
+            let keymap = preset
+                .parse_keymap()
+                .expect("built-in keymap.json must be valid");
+            preset_from_qmk_layout(
+                preset.id.to_string(),
+                preset.display_name.to_string(),
+                layout,
+                Some(&keymap),
+            )
+        })
+        .collect()
 }
 
 /// Resolves the user `keyboards/` directory from the daemon's `rules_path`
@@ -1512,7 +1506,7 @@ mod tests {
     fn builtin_json_presets_have_valid_keycodes_positive_bounds_and_zero_overlaps() {
         let presets = builtin_presets();
         assert_eq!(presets.len(), 3);
-        assert_eq!(presets[0].id, "corne-6col");
+        assert_eq!(presets[0].id, "corne_6col");
         assert_eq!(presets[0].keys.len(), 42);
 
         for preset in &presets {
@@ -1943,10 +1937,10 @@ mod tests {
         let dir = make_temp_dir("base-keys-roundtrip");
 
         let mut overrides = BaseKeyOverrides::new();
-        assert!(set_base_key_override(&mut overrides, "corne-6col", 0, "Esc"));
-        assert!(set_base_key_override(&mut overrides, "corne-6col", 12, "LeftCtrl"));
+        assert!(set_base_key_override(&mut overrides, "corne_6col", 0, "Esc"));
+        assert!(set_base_key_override(&mut overrides, "corne_6col", 12, "LeftCtrl"));
         assert!(set_base_key_override(&mut overrides, "user:custom:layout", 3, "Space"));
-        assert!(!set_base_key_override(&mut overrides, "corne-6col", 5, "NotARealKeyCode"));
+        assert!(!set_base_key_override(&mut overrides, "corne_6col", 5, "NotARealKeyCode"));
 
         save_base_key_overrides(&dir, &overrides).expect("save base-keys.json");
 
@@ -1960,7 +1954,7 @@ mod tests {
         fs::write(
             dir.join(BASE_KEYS_FILENAME),
             r#"{
-                "corne-6col": {
+                "corne_6col": {
                     "0": "Esc",
                     "not-a-number": "A",
                     "2": "BogusKey"
@@ -1973,7 +1967,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
 
         assert_eq!(filtered.len(), 1);
-        let slots = filtered.get("corne-6col").expect("corne-6col overrides");
+        let slots = filtered.get("corne_6col").expect("corne_6col overrides");
         assert_eq!(slots.len(), 1);
         assert_eq!(slots.get(&0).map(String::as_str), Some("Esc"));
     }
