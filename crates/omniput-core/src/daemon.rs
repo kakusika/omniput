@@ -2083,6 +2083,10 @@ impl ControlLoop {
                             FocusReturnReason::TargetEmitFailed,
                             "target emit backend failed to inject input".to_string(),
                         ),
+                        NetFocusReturnReason::TargetRequested => (
+                            FocusReturnReason::CliOrIpc,
+                            "target PC requested focus return".to_string(),
+                        ),
                         NetFocusReturnReason::Unspecified => (
                             FocusReturnReason::TargetDisconnected,
                             "target requested return".to_string(),
@@ -2370,13 +2374,6 @@ impl ControlLoop {
                 }
             }
             client_message::Kind::GoPeer(msg) => {
-                if self.controlled_by.is_some() {
-                    client.send_response(error_resp(
-                        req_id,
-                        "cannot start remote focus while controlled by another PC",
-                    ));
-                    return;
-                }
                 let peer = match self.resolve_member(&msg.target) {
                     Ok(m) => m,
                     Err(err) => {
@@ -2384,6 +2381,26 @@ impl ControlLoop {
                         return;
                     }
                 };
+                if let Some(controller_fp) = self.controlled_by {
+                    if peer.fingerprint == controller_fp {
+                        // Target requested focus return to its current controller.
+                        let _ = self.net_node.send_focus_return(
+                            &controller_fp,
+                            NetFocusReturnReason::TargetRequested,
+                        );
+                        self.exit_controlled_mode();
+                        client.send_response(ok_resp(req_id));
+                    } else if peer.is_local {
+                        // Focus is already on this PC.
+                        client.send_response(ok_resp(req_id));
+                    } else {
+                        client.send_response(error_resp(
+                            req_id,
+                            "cannot start remote focus while controlled by another PC",
+                        ));
+                    }
+                    return;
+                }
                 if peer.is_local {
                     self.request_return_to_local(
                         FocusReturnReason::CliOrIpc,

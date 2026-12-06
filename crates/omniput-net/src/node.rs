@@ -3947,7 +3947,8 @@ fn dispatch_authenticated_session_packet(
                         && let Ok(
                             reason @ (FocusReturnReason::HigherIntegrityForeground
                             | FocusReturnReason::EmitFailed
-                            | FocusReturnReason::TargetLocked),
+                            | FocusReturnReason::TargetLocked
+                            | FocusReturnReason::TargetRequested),
                         ) = FocusReturnReason::try_from(ret.reason)
                     {
                         out_net_events.push(NetEvent::FocusReturnReceived {

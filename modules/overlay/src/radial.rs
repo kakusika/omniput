@@ -231,6 +231,18 @@ impl RadialSession {
         }
     }
 
+    /// Returns whether a repeated hotkey trigger while this session is open
+    /// should close the menu.
+    ///
+    /// In [`MenuMode::Pending`] and [`MenuMode::Hold`], the trigger key is still
+    /// held down, so OS or synthetic key repeats (such as `WM_HOTKEY` fired by
+    /// `SendInput` repeats on Windows) must be ignored rather than toggling the
+    /// menu closed.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn should_close_on_hotkey_trigger(&self) -> bool {
+        matches!(self.mode, MenuMode::Toggle)
+    }
+
     /// Handles a primary mouse click at `(dx, dy)` relative to center.
     pub fn on_click(&mut self, dx: f32, dy: f32, geom: &RadialGeometry) -> SessionOutcome {
         match geom.sector_at(dx, dy, self.items.len()) {
@@ -330,5 +342,22 @@ mod tests {
         let (origin2, center2) = clamp_window_origin((1910, 1070), 180, 360, (0, 0, 1920, 1080));
         assert_eq!(origin2, (1560, 720));
         assert_eq!(center2, (1740, 900));
+    }
+
+    #[test]
+    fn hotkey_trigger_closes_only_in_toggle_mode() {
+        let geom = RadialGeometry::default();
+        let mut s = RadialSession::open(sample_items(4), (500, 500));
+        assert_eq!(s.mode, MenuMode::Pending);
+        assert!(!s.should_close_on_hotkey_trigger());
+
+        s.on_pointer_move(100.0, 0.0, &geom);
+        assert_eq!(s.mode, MenuMode::Hold);
+        assert!(!s.should_close_on_hotkey_trigger());
+
+        let mut s_toggle = RadialSession::open(sample_items(4), (500, 500));
+        assert_eq!(s_toggle.on_trigger_release(), SessionOutcome::StayOpen);
+        assert_eq!(s_toggle.mode, MenuMode::Toggle);
+        assert!(s_toggle.should_close_on_hotkey_trigger());
     }
 }

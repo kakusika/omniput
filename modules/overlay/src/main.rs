@@ -300,10 +300,10 @@ mod winit_app {
             window.on_toggle_requested(move || {
                 if let Some(w) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
-                    if c.session.is_none() {
-                        c.open(&w);
-                    } else {
-                        c.close(&w);
+                    match c.session.as_ref() {
+                        None => c.open(&w),
+                        Some(session) if session.should_close_on_hotkey_trigger() => c.close(&w),
+                        Some(_) => {}
                     }
                 }
             });

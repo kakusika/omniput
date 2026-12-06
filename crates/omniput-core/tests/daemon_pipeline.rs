@@ -6521,3 +6521,55 @@ fn go_peer_centers_target_cursor_while_edge_crossing_places_at_edge() {
     daemon_ctrl.shutdown();
     daemon_target.shutdown();
 }
+
+#[test]
+fn controlled_pc_go_peer_returns_focus_to_controller() {
+    let dir = TempDir::new("controlled-go-peer-return");
+    let (mut daemon_ctrl, cap_ctrl, _emit_ctrl, screen_ctrl) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "laptop"), 1920, 1080);
+    let (mut daemon_target, cap_target, _emit_target, _screen_target) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "desktop"), 2560, 1440);
+
+    pair_daemons_via_ipc(
+        daemon_ctrl.ipc_endpoint(),
+        daemon_target.ipc_endpoint(),
+        daemon_target.local_addr(),
+        None,
+        true,
+    );
+
+    let mut client_ctrl = IpcClient::connect(daemon_ctrl.ipc_endpoint()).unwrap();
+    let mut client_target = IpcClient::connect(daemon_target.ipc_endpoint()).unwrap();
+
+    // Move controller's cursor away from center so release centering is observable.
+    *screen_ctrl.cursor.lock().unwrap() = (100, 100);
+
+    // 1. laptop takes control of desktop.
+    client_ctrl.go_peer("desktop").unwrap();
+    cap_ctrl.wait_grabbed(true, Duration::from_secs(2));
+    cap_target.wait_controlled(true, Duration::from_secs(2));
+
+    // 2. desktop targeting itself while controlled is a no-op success.
+    client_target.go_peer("desktop").unwrap();
+    assert!(cap_target.controlled.load(Ordering::Acquire));
+
+    // 3. desktop targeting its current controller ("laptop") exits controlled mode
+    //    and causes laptop to release grab, center its cursor, and return to Local.
+    client_target.go_peer("laptop").unwrap();
+    cap_target.wait_controlled(false, Duration::from_secs(2));
+    cap_ctrl.wait_grabbed(false, Duration::from_secs(2));
+
+    let release_rec = screen_ctrl.wait_placement_count(1, Duration::from_secs(2));
+    assert!(
+        release_rec.is_release && release_rec.centered,
+        "controller must center cursor on controlled PC return (got {release_rec:?})"
+    );
+    assert_eq!(screen_ctrl.cursor(), (960, 540));
+
+    let status_ctrl = client_ctrl.status().unwrap();
+    let focus_ctrl = status_ctrl.focus.expect("controller status should have focus");
+    assert_eq!(focus_ctrl.kind, FocusKind::Local as i32);
+
+    daemon_ctrl.shutdown();
+    daemon_target.shutdown();
+}
