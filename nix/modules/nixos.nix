@@ -14,6 +14,7 @@ let
     literalExpression
     mkEnableOption
     mkIf
+    mkMerge
     mkOption
     optional
     types
@@ -49,12 +50,24 @@ in
       default = 24950;
       description = "UDP port omniput listens on (must match the daemon's listen address).";
     };
+
+    inputd = {
+      enable = mkEnableOption "uinput access for `omniput-inputd` (users in the `input` group)";
+    };
   };
 
-  config = mkIf cfg.enable {
-    environment.systemPackages = [ cfg.package ];
+  config = mkMerge [
+    (mkIf cfg.enable {
+      environment.systemPackages = [ cfg.package ];
 
-    networking.firewall.allowedUDPPorts =
-      optional cfg.openFirewall cfg.port ++ optional cfg.openFirewall 5353;
-  };
+      networking.firewall.allowedUDPPorts =
+        optional cfg.openFirewall cfg.port ++ optional cfg.openFirewall 5353;
+    })
+    (mkIf cfg.inputd.enable {
+      hardware.uinput.enable = true;
+      services.udev.extraRules = ''
+        KERNEL=="uinput", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"
+      '';
+    })
+  ];
 }

@@ -1,7 +1,7 @@
 # Shared build inputs for the omniput Linux packages: the source, the common
 # crane arguments, and the dependency artifacts built once and reused by
-# `omniput-cli` and `omniput-daemon`. Windows binaries are built in the dev
-# shell with cargo, not through Nix.
+# `omniput-cli`, `omniput-daemon`, `omniput-clipboard`, and `omniput-inputd`.
+# Windows binaries are built in the dev shell with cargo, not through Nix.
 {
   lib,
   craneLib,
@@ -35,8 +35,8 @@ let
       libxkbcommon
     ];
 
-    # Both binaries share one dependency build.
-    cargoExtraArgs = "--locked -p omniput-cli -p omniput-daemon -p omniput-clipboard";
+    # Non-Slint binaries share one dependency build.
+    cargoExtraArgs = "--locked -p omniput-cli -p omniput-daemon -p omniput-clipboard -p omniput-inputd";
   };
 
   meta = {

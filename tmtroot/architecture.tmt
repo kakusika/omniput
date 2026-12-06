@@ -76,6 +76,14 @@ core は「信頼の管理者」だけを務め、データの中身は知らな
 - **共有しないもの**：Linux の「選択するだけでコピー、中クリックで貼り付け」（PRIMARY）。Windows に無く、選択のたびに変わるから。Linux 同士で使うときのために、後からオプションで足せる形にしておく。
 - **設定**：`clipboard: (...)` の節。既定は有効、上限 32 MiB、機密も送る。Windows の `omniput service install` は既定でクリップボードも入れ、外す指定もできる。home-manager には `services.omniput.clipboard.enable` を足す。
 
+==[ オーバーレイ（`omniput-overlay`） ]
+
+モジュール `omniput-overlay`。PC の切り替えや将来のラジアルメニューを、画面の上に重ねて出す別プロセス。`omniput-module-sdk` で `overlay` モジュールとして core に登録し、`overlay: (...)` の設定を受け取る。
+
+- **Linux（Wayland / Hyprland）**：`wayland-client` と `zwlr_layer_surface_v1` でオーバーレイの面を直接作り、Slint の `MinimalSoftwareWindow` で `wl_shm` バッファへソフトウェア描画する。Wayland の描画とイベント処理は `unsafe` ゼロで組む。
+- **呼び出し方**：常駐している `omniput-overlay` はユーザー専用のローカル Unix ソケットで待ち受け、`omniput-overlay --toggle` を実行すると即座に開閉を切り替える。Hyprland では `bind` から `--toggle` を呼ぶだけで、起動の待ち時間なく出せる。
+- **Windows**：`RegisterHotKey` でグローバルホットキーを受け、カーソルの位置に透明な Slint ウィンドウを出す。
+
 ==[ 入力パイプラインと、変換の差し込み口 ]
 
 ```
@@ -117,6 +125,14 @@ core は「信頼の管理者」だけを務め、データの中身は知らな
 - **core**：上の ② と ③ で、他の PC に送る入力だけを変換する。
 
 使う人から見ると、設定画面もルールの書き方も1つ。手元に効くか、他の PC に送るときだけ効くかは、ルールに付ける「適用先」で分ける。
+
+===[ inputd（`omniput-inputd`）の仕組み ]
+
+Linux で手元の入力を変換する専用プロセス。core から分離することで、core は `input` グループや特権なしで動かし続けられる。
+
+- **入力パイプライン**：物理キーボードの `/dev/input/event*` を RAII のガード付きで grab し、`evdev` → 変換前 Guard（既定は Esc 3回連打）→ `omniput-remap-engine`（`KeymapStage` / `SwapStage` / `ChordMapStage` と `on_tick` タイマー駆動）→ `uinput` 仮想キーボードの順に流す。Guard が発動したら、押されているキーをすべて放して変換を一時停止する。プロセス終了時は drop で grab を必ず外す。
+- **core との同期**：`omniput-ipc` で `omniput-daemon` につながり、起動時のルール取得と変更イベント（`GetRemapRules` / `RemapRulesChangedEvent`）で最新のルールと一時停止状態をそのまま反映する。
+- **再帰の防止とホットプラグ**：自分が作った `uinput` 仮想デバイスは名前や識別子で除外し、二重に grab しない。USB キーボードの抜き差し（ホットプラグ）も検知して、新しく繋がった物理デバイスを自動で取り込む。
 
 ===[ Linux の入力の取り方は2つから選べる ]
 

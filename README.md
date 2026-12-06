@@ -22,9 +22,11 @@ Early workspace: shared protocol (`omniput.input.v1`, `omniput.net.v1`, `omniput
 - **`crates/omniput-core`**: Core daemon library wiring capture/emit threads, pre-stage Guard (mouse left+right 2 s hold and configurable rapid key presses, default `Esc` x3 within 600 ms), focus/layout state machine, group trust and state sync, named module channels/presence relay, and hosting the local IPC server (`omniput-ipc`).
 - **`modules/clipboard-core`**: OS-independent clipboard module core: versioned protobuf wire protocol (`omniput.clipboard.v1`), sync state machine, PNG normalization (`image` with decoded limit), secret propagation, `clipboard` config validation, `ClipboardBackend` trait, and `FakeClipboardBackend`.
 - **`modules/clipboard`**: Clipboard module binary `omniput-clipboard` (Linux Wayland `ext-data-control-v1` / `zwlr-data-control-unstable-v1` and Windows message-only delayed-rendering backends).
+- **`modules/overlay`**: Radial menu overlay module binary `omniput-overlay` (Linux Wayland `zwlr_layer_surface_v1` + Slint `MinimalSoftwareWindow` over `wl_shm` with `--toggle` control socket, and Windows global-hotkey transparent Slint overlay).
 - **`apps/cli`**: CLI binary `omniput` (`service`, `update`, `status`, `peers`, `pair`, `go`, `home`, `layout`, `remove`, `pointer measure`, `pointer speed`, `config check`).
 - **`apps/daemon`**: Core daemon binary `omniput-daemon` (launched directly or via `omniput service`, taking `--name`, `--ipc`, `--base-config`, `--config`, `--state`, `--trust-store`, `--listen`, `--no-mdns`, `--max-grab`).
 - **`apps/gui`**: Tray, desktop notification, and Slint UI binary `omniput-gui` (software renderer; connects to `omniput-daemon` over local IPC).
+- **`apps/inputd`**: Linux local keyboard remap host binary `omniput-inputd` (`evdev` -> pre-stage Guard -> `omniput-remap-engine` -> `uinput`, synced with `omniput-daemon` over local IPC; requires `input` group access).
 - **`tmtroot`**: Documentation sources exported to Markdown via `just docs`.
 
 ## Autostart, Service & Updating
@@ -67,7 +69,12 @@ Import `inputs.omniput.nixosModules.default` in your NixOS configuration (instal
 
 ```nix
 # NixOS
-programs.omniput = { enable = true; openFirewall = true; };
+programs.omniput = {
+  enable = true;
+  openFirewall = true;
+  # Optional: enable uinput + udev rule for `omniput-inputd` (for users in the `input` group):
+  # inputd.enable = true;
+};
 # home-manager
 services.omniput = {
   enable = true;
@@ -84,6 +91,10 @@ services.omniput = {
   # clipboard.enable = false;
   # Optional tray & status GUI service (minimized to tray):
   # gui.enable = true;
+  # Optional Wayland layer-shell radial menu overlay (`omniput-overlay --toggle`):
+  # overlay.enable = true;
+  # Optional Linux local keyboard remap host (`omniput-inputd`; pair with `programs.omniput.inputd.enable = true`):
+  # inputd.enable = true;
 };
 ```
 
@@ -158,11 +169,12 @@ pointer: (
   - **Mouse-only**: Hold the left and right buttons together for 2 seconds.
   - **Keyboard**: Press `Esc` 3 times quickly (within 600 ms total, presses only; configurable via `emergency: (key: ..., count: ..., window_ms: ...)` in `config.ctmt`).
 - **Automatic & local-takeover return**: Control returns home automatically (centering the local cursor and emitting a typed IPC `FocusReturnedEvent`) when the controlled PC cannot inject (for example, an elevated foreground window on Windows or any emit failure), when a physical input device attached to the controlled PC is used locally, when the target shuts down, or after 2 seconds of peer silence.
-- **Hyprland local switching**: Unprivileged Wayland layer-shell does not observe keystrokes while focus is local, so bind local switching shortcuts in `hyprland.conf` to call `omniput go` / `omniput home`:
+- **Hyprland local switching & radial overlay**: Unprivileged Wayland layer-shell does not observe keystrokes while focus is local, so bind local switching and radial overlay shortcuts in `hyprland.conf` to call `omniput go` / `omniput home` and `omniput-overlay --toggle`:
 
 ```conf
 bind = SUPER ALT, Right, exec, omniput go desktop
 bind = SUPER ALT, Home,  exec, omniput home
+bind = CTRL ALT, Space,  exec, omniput-overlay --toggle
 ```
 
 On Windows, configured hotkeys (default `Super + Alt + Left/Right/Home`) are observed both while grabbed and while ungrabbed without suppressing local keys.

@@ -59,27 +59,27 @@ where
 /// Falls back to demo items if the daemon is not running so the radial menu
 /// can be exercised standalone during UI prototyping.
 pub fn load_menu_items(override_ep: Option<&IpcEndpoint>) -> Vec<MenuItem> {
-    if let Some(mut client) = connect_ipc(override_ep) {
-        if let Ok(status) = client.status() {
-            let mut items = vec![MenuItem {
-                label: if status.local_name.is_empty() {
-                    "Home".to_string()
-                } else {
-                    status.local_name
-                },
-                subtitle: "Local".to_string(),
-                action: RadialAction::ReturnHome,
-            }];
-            for peer in status.peers {
-                items.push(MenuItem {
-                    label: peer.name.clone(),
-                    subtitle: if peer.connected { "Online" } else { "Offline" }.to_string(),
-                    action: RadialAction::GoToPeer(peer.name),
-                });
-            }
-            if items.len() > 1 {
-                return items;
-            }
+    if let Some(mut client) = connect_ipc(override_ep)
+        && let Ok(status) = client.status()
+    {
+        let mut items = vec![MenuItem {
+            label: if status.local_name.is_empty() {
+                "Home".to_string()
+            } else {
+                status.local_name
+            },
+            subtitle: "Local".to_string(),
+            action: RadialAction::ReturnHome,
+        }];
+        for peer in status.peers {
+            items.push(MenuItem {
+                label: peer.name.clone(),
+                subtitle: if peer.connected { "Online" } else { "Offline" }.to_string(),
+                action: RadialAction::GoToPeer(peer.name),
+            });
+        }
+        if items.len() > 1 {
+            return items;
         }
     }
 
@@ -112,17 +112,17 @@ pub fn load_menu_items(override_ep: Option<&IpcEndpoint>) -> Vec<MenuItem> {
 pub fn execute_action(override_ep: Option<IpcEndpoint>, action: RadialAction) {
     std::thread::spawn(move || match action {
         RadialAction::ReturnHome => {
-            if let Some(mut client) = connect_ipc(override_ep.as_ref()) {
-                if let Err(err) = client.go_home() {
-                    eprintln!("omniput-overlay: go_home failed: {err}");
-                }
+            if let Some(mut client) = connect_ipc(override_ep.as_ref())
+                && let Err(err) = client.go_home()
+            {
+                eprintln!("omniput-overlay: go_home failed: {err}");
             }
         }
         RadialAction::GoToPeer(peer) => {
-            if let Some(mut client) = connect_ipc(override_ep.as_ref()) {
-                if let Err(err) = client.go_peer(peer) {
-                    eprintln!("omniput-overlay: go_peer failed: {err}");
-                }
+            if let Some(mut client) = connect_ipc(override_ep.as_ref())
+                && let Err(err) = client.go_peer(peer)
+            {
+                eprintln!("omniput-overlay: go_peer failed: {err}");
             }
         }
         RadialAction::Demo(name) => {

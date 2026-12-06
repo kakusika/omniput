@@ -1,0 +1,22 @@
+[package]
+name              = "omniput-inputd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+clap.workspace                 = true
+omniput-backend.workspace      = true
+omniput-config.workspace       = true
+omniput-core.workspace         = true
+omniput-ipc.workspace          = true
+omniput-proto.workspace        = true
+omniput-remap-engine.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev       = "0.13.2"
+rustix      = { version = "1.1.6", features = ["event", "fs", "pipe"] }
+signal-hook = "0.3"

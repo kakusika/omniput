@@ -25,7 +25,7 @@ dist: dist-linux dist-windows
 
 # Build Linux release binaries into `dist/linux/`.
 dist-linux:
-    cargo build --release
+    cargo build --release --workspace
     mkdir -p dist/linux
     cp -f \
         target/release/omniput \
@@ -34,6 +34,7 @@ dist-linux:
         target/release/omniput-clipboard \
         target/release/omniput-overlay \
         target/release/omniput-audio \
+        target/release/omniput-inputd \
         dist/linux/
 
 # Build Windows release binaries into `dist/windows/`.

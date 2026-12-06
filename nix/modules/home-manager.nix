@@ -191,6 +191,36 @@ in
       };
     };
 
+    overlay = {
+      enable = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Whether to run `omniput-overlay` (Wayland layer-shell radial menu) in the graphical session.";
+      };
+
+      package = mkOption {
+        type = types.package;
+        default = self.packages.${pkgs.stdenv.hostPlatform.system}.omniput-overlay;
+        defaultText = literalExpression "omniput.packages.\${system}.omniput-overlay";
+        description = "The package providing `omniput-overlay`, run by the overlay user service.";
+      };
+    };
+
+    inputd = {
+      enable = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Whether to run `omniput-inputd` (Linux evdev/uinput local keyboard remap host) alongside `omniput-daemon`.";
+      };
+
+      package = mkOption {
+        type = types.package;
+        default = self.packages.${pkgs.stdenv.hostPlatform.system}.omniput-inputd;
+        defaultText = literalExpression "omniput.packages.\${system}.omniput-inputd";
+        description = "The package providing `omniput-inputd`, run by the inputd user service.";
+      };
+    };
+
     name = mkOption {
       type = types.nullOr types.str;
       default = null;
@@ -285,7 +315,7 @@ in
         message = "services.omniput.settings.modules keys must match `[a-z0-9-]{1,32}` and not collide with reserved core keys.";
       }
     ];
-    home.packages = [ cfg.cliPackage ];
+    home.packages = [ cfg.cliPackage ] ++ lib.optional cfg.overlay.enable cfg.overlay.package;
 
     systemd.user.services.omniput = {
       Unit = {
@@ -343,6 +373,43 @@ in
         RestartSec = 2;
       };
       Install.WantedBy = [ "graphical-session.target" ];
+    };
+
+    systemd.user.services.omniput-overlay = mkIf cfg.overlay.enable {
+      Unit = {
+        Description = "omniput radial menu overlay module";
+        PartOf = [ "graphical-session.target" ];
+        After = [
+          "graphical-session.target"
+          "omniput.service"
+        ];
+        StartLimitIntervalSec = 120;
+        StartLimitBurst = 25;
+      };
+      Service = {
+        Type = "simple";
+        ExecStart = "${lib.getExe cfg.overlay.package}";
+        Restart = "on-failure";
+        RestartSec = 2;
+      };
+      Install.WantedBy = [ "graphical-session.target" ];
+    };
+
+    systemd.user.services.omniput-inputd = mkIf cfg.inputd.enable {
+      Unit = {
+        Description = "omniput Linux local keyboard remap host";
+        PartOf = [ "omniput.service" ];
+        After = [ "omniput.service" ];
+        StartLimitIntervalSec = 120;
+        StartLimitBurst = 25;
+      };
+      Service = {
+        Type = "simple";
+        ExecStart = "${lib.getExe cfg.inputd.package}";
+        Restart = "on-failure";
+        RestartSec = 2;
+      };
+      Install.WantedBy = [ "omniput.service" ];
     };
   };
 }

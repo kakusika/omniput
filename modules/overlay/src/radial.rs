@@ -167,6 +167,7 @@ pub fn clamp_window_origin(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionOutcome {
     /// Keep the menu open.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     StayOpen,
     /// User confirmed the item at the given index.
     Confirm(usize),
@@ -180,14 +181,28 @@ pub struct RadialSession {
     pub mode: MenuMode,
     pub items: Vec<MenuItem>,
     pub selected: Option<usize>,
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub center_screen: (i32, i32),
 }
 
 impl RadialSession {
     /// Starts a new radial menu session in [`MenuMode::Pending`].
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub fn open(items: Vec<MenuItem>, center_screen: (i32, i32)) -> Self {
         Self {
             mode: MenuMode::Pending,
+            items,
+            selected: None,
+            center_screen,
+        }
+    }
+
+    /// Starts a new radial menu session directly in [`MenuMode::Toggle`]
+    /// (used when summoned by a one-shot compositor toggle command).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn open_toggle(items: Vec<MenuItem>, center_screen: (i32, i32)) -> Self {
+        Self {
+            mode: MenuMode::Toggle,
             items,
             selected: None,
             center_screen,
@@ -204,6 +219,7 @@ impl RadialSession {
     }
 
     /// Handles release of the trigger key.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub fn on_trigger_release(&mut self) -> SessionOutcome {
         match self.mode {
             MenuMode::Pending => {
