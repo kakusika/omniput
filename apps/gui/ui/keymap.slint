@@ -7,6 +7,9 @@ import {
     Card,
     Divider,
 } from "@origiri/widgets.slint";
+import { KeyboardKey, KeyboardView } from "./keyboard_view.slint";
+
+export { KeyboardKey }
 
 export struct KeymapPresetRow {
     id: string,
@@ -16,18 +19,6 @@ export struct KeymapPresetRow {
 export struct KeymapScopeRow {
     id: string,
     label: string,
-}
-
-export struct KeycapRow {
-    code: string,
-    label: string,
-    x-u: float,
-    y-u: float,
-    w-u: float,
-    h-u: float,
-    mapped-to: string,
-    is-remapped: bool,
-    is-selected: bool,
 }
 
 export struct TargetKeyRow {
@@ -51,15 +42,18 @@ export component KeymapTab inherits ScrollView {
     in property <string> active-scope-label: "Local";
 
     // Keyboard canvas keys & counts
-    in property <[KeycapRow]> keys: [];
+    in property <[KeyboardKey]> keys: [];
     in property <int> remapped-count: 0;
     in property <int> total-rules-count: 0;
     in property <bool> paused: false;
 
     // Selected key inspector
+    in property <bool> has-selected-slot: false;
     in property <string> selected-key-code: "";
     in property <string> selected-key-label: "";
     in property <string> selected-key-mapped-to: "";
+    in property <bool> selected-has-base-override: false;
+    in property <bool> learning-base-key: false;
     in property <bool> capturing: false;
     in-out property <string> target-filter: "";
     in property <[TargetKeyRow]> target-keys: [];
@@ -71,9 +65,12 @@ export component KeymapTab inherits ScrollView {
 
     // Callbacks
     callback select-preset(string);
+    callback reload-keyboards();
     callback select-scope(string);
     callback toggle-paused();
     callback select-key(string);
+    callback toggle-learn-base-key();
+    callback reset-base-key();
     callback assign-target-key(string);
     callback reset-selected-key();
     callback reset-scope();
@@ -87,6 +84,12 @@ export component KeymapTab inherits ScrollView {
         }
     }
 
+    changed learning-base-key => {
+        if (root.learning-base-key) {
+            capture-scope.focus();
+        }
+    }
+
     changed target-filter => {
         root.target-filter-changed(root.target-filter);
     }
@@ -94,9 +97,9 @@ export component KeymapTab inherits ScrollView {
     capture-scope := FocusScope {
         width: 0px;
         height: 0px;
-        enabled: root.capturing;
+        enabled: root.capturing || root.learning-base-key;
         key-pressed(ev) => {
-            if (root.capturing) {
+            if (root.capturing || root.learning-base-key) {
                 root.capture-key-pressed(ev.text);
                 return accept;
             }
@@ -129,6 +132,10 @@ export component KeymapTab inherits ScrollView {
                             text: preset.name;
                             primary: preset.id == root.active-preset-id;
                             clicked => { root.select-preset(preset.id); }
+                        }
+                        AppButton {
+                            text: "Reload Keyboards";
+                            clicked => { root.reload-keyboards(); }
                         }
                     }
 
@@ -207,82 +214,27 @@ export component KeymapTab inherits ScrollView {
                 }
             }
 
-            canvas := Rectangle {
+            KeyboardView {
                 height: 224px;
-                background: Tokens.background;
-                border-radius: Tokens.corner-radius;
-                border-width: Tokens.border-width;
-                border-color: Tokens.border-on-surface;
-                clip: true;
-
-                property <length> pad: 10px;
-                property <length> avail-w: max(self.width - pad * 2, 1px);
-                property <length> avail-h: max(self.height - pad * 2, 1px);
-                property <length> unit: min(
-                    avail-w / max(root.preset-width-u, 1.0),
-                    avail-h / max(root.preset-height-u, 1.0)
-                );
-                property <length> board-w: unit * root.preset-width-u;
-                property <length> board-h: unit * root.preset-height-u;
-                property <length> origin-x: (self.width - board-w) / 2;
-                property <length> origin-y: (self.height - board-h) / 2;
-                property <length> gap: 3px;
-
-                for k in root.keys: Rectangle {
-                    x: canvas.origin-x + k.x-u * canvas.unit + canvas.gap / 2;
-                    y: canvas.origin-y + k.y-u * canvas.unit + canvas.gap / 2;
-                    width: max(k.w-u * canvas.unit - canvas.gap, 4px);
-                    height: max(k.h-u * canvas.unit - canvas.gap, 4px);
-                    border-radius: 5px;
-                    border-width: k.is-selected ? 2px : (k.is-remapped ? 1.5px : 1px);
-                    border-color: k.is-selected ? Tokens.accent :
-                        (k.is-remapped ? Tokens.accent-strong-on-surface : Tokens.border-on-surface);
-                    background: k.is-selected ? Tokens.accent-soft :
-                        (k.is-remapped ? Tokens.accent-soft : Tokens.surface-raised);
-
-                    VerticalLayout {
-                        padding: 2px;
-                        spacing: 1px;
-                        alignment: center;
-
-                        Text {
-                            text: k.label;
-                            color: Tokens.text-primary;
-                            font-size: k.is-remapped ? 10px : 11px;
-                            font-weight: k.is-selected || k.is-remapped ? 700 : 600;
-                            horizontal-alignment: center;
-                            overflow: elide;
-                        }
-
-                        if k.is-remapped: Text {
-                            text: "→ " + k.mapped-to;
-                            color: Tokens.accent;
-                            font-size: 9px;
-                            font-weight: 700;
-                            horizontal-alignment: center;
-                            overflow: elide;
-                        }
-                    }
-
-                    TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { root.select-key(k.code); }
-                    }
-                }
+                keys: root.keys;
+                width-u: root.preset-width-u;
+                height-u: root.preset-height-u;
+                key-clicked(id) => { root.select-key(id); }
             }
         }
 
         // Inspector card
         Card {
-            if root.selected-key-code == "": Text {
+            if !root.has-selected-slot: Text {
                 text: "Select any key on the keyboard above to inspect or remap it.";
                 color: Tokens.text-secondary-on-surface;
                 font-size: Tokens.font-size-small;
             }
 
-            if root.selected-key-code != "": VerticalLayout {
+            if root.has-selected-slot: VerticalLayout {
                 spacing: Tokens.spacing-small;
 
+                // Physical slot & base-key controls
                 HorizontalLayout {
                     alignment: space-between;
                     spacing: Tokens.spacing-medium;
@@ -290,30 +242,98 @@ export component KeymapTab inherits ScrollView {
                     HorizontalLayout {
                         spacing: Tokens.spacing-small;
                         Text {
-                            text: root.selected-key-label + " (" + root.selected-key-code + ")";
+                            text: root.selected-key-code != ""
+                                ? root.selected-key-label + " (" + root.selected-key-code + ")"
+                                : root.selected-key-label + " (Unbound)";
                             color: Tokens.text-primary;
                             font-size: Tokens.font-size-normal;
                             font-weight: 700;
                             vertical-alignment: center;
                         }
-                        Badge {
+                        if root.selected-key-code == "": Badge {
+                            text: "Unbound";
+                            variant: "neutral";
+                        }
+                        if root.selected-key-code != "": Badge {
                             text: root.selected-key-mapped-to != "" ? "→ " + root.selected-key-mapped-to : "Unmapped";
                             variant: root.selected-key-mapped-to != "" ? "accent" : "neutral";
+                        }
+                        if root.selected-has-base-override: Badge {
+                            text: "Learned Base";
+                            variant: "neutral";
                         }
                     }
 
                     HorizontalLayout {
                         spacing: Tokens.spacing-small;
                         AppButton {
-                            text: root.capturing ? "Cancel Capture" : "Capture Key";
+                            text: root.learning-base-key ? "Cancel Learn" : "Learn Base Key";
+                            primary: root.learning-base-key;
+                            clicked => { root.toggle-learn-base-key(); }
+                        }
+                        AppButton {
+                            text: "Reset Base Key";
+                            enabled: root.selected-has-base-override;
+                            clicked => { root.reset-base-key(); }
+                        }
+                    }
+                }
+
+                if root.learning-base-key: Rectangle {
+                    background: Tokens.accent-soft;
+                    border-radius: Tokens.corner-radius;
+                    border-width: 1px;
+                    border-color: Tokens.accent;
+                    height: 36px;
+
+                    Text {
+                        text: "Press the physical key on your keyboard to bind its base key (Esc cancels)...";
+                        color: Tokens.text-primary;
+                        font-size: Tokens.font-size-small;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    TouchArea {
+                        clicked => { capture-scope.focus(); }
+                    }
+                }
+
+                if root.selected-key-code == "": Text {
+                    text: "Unbound physical key — click 'Learn Base Key' and press it on your keyboard to bind its base key.";
+                    color: Tokens.text-secondary-on-surface;
+                    font-size: Tokens.font-size-small;
+                    wrap: word-wrap;
+                }
+
+                Divider {}
+
+                // Target key assignment controls
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: Tokens.spacing-medium;
+
+                    Text {
+                        text: "Target Key Assignment";
+                        color: Tokens.text-secondary-on-surface;
+                        font-size: Tokens.font-size-small;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+
+                    HorizontalLayout {
+                        spacing: Tokens.spacing-small;
+                        AppButton {
+                            text: root.capturing ? "Cancel Capture" : "Capture Target Key";
                             primary: root.capturing;
-                            enabled: root.daemon-connected;
+                            enabled: root.daemon-connected && root.selected-key-code != "";
                             clicked => { root.toggle-capture(); }
                         }
                         AppButton {
-                            text: "Reset Key";
+                            text: "Reset Target";
                             destructive: true;
-                            enabled: root.daemon-connected && root.selected-key-mapped-to != "";
+                            enabled: root.daemon-connected && root.selected-key-code != "" && root.selected-key-mapped-to != "";
                             clicked => { root.reset-selected-key(); }
                         }
                     }
@@ -343,11 +363,12 @@ export component KeymapTab inherits ScrollView {
                 AppTextField {
                     text <=> root.target-filter;
                     placeholder-text: "Filter target key (e.g. LeftCtrl, Esc, Space, Henkan)...";
-                    enabled: root.daemon-connected;
+                    enabled: root.daemon-connected && root.selected-key-code != "";
                 }
 
                 ScrollView {
                     height: 132px;
+                    opacity: root.selected-key-code != "" ? 1.0 : 0.5;
 
                     VerticalLayout {
                         spacing: 2px;
@@ -387,8 +408,8 @@ export component KeymapTab inherits ScrollView {
                             }
 
                             TouchArea {
-                                mouse-cursor: pointer;
-                                enabled: root.daemon-connected;
+                                mouse-cursor: root.selected-key-code != "" ? pointer : default;
+                                enabled: root.daemon-connected && root.selected-key-code != "";
                                 clicked => { root.assign-target-key(target.code); }
                             }
                         }

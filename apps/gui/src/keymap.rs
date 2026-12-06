@@ -1,22 +1,30 @@
-//! Data-driven keyboard geometry, preset definitions, and remap rule helpers.
+//! Data-driven keyboard geometry, QMK preset loading, and remap rule helpers.
 //!
-//! All keyboard layouts are declared in key-unit (`u`) coordinates so the Slint
-//! UI renders any physical layout with a single unified canvas component.
+//! All built-in and user-supplied keyboard layouts are loaded from standard QMK
+//! `info.json` (and optional `keymap.json`) files via [`crate::qmk_info`], so
+//! the Slint UI renders any physical layout with a single unified canvas.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use omniput_proto::KeyCode;
 use omniput_proto::ipc_wire::ipc::{
     RemapAction, RemapActionRemap, RemapCondition, RemapRule, remap_action, remap_condition,
 };
 
+use crate::qmk_info::{
+    KeyboardLayout, QmkKeymapJson, parse_info_json, parse_keymap_json,
+};
+
 /// Single physical keycap positioned in key-unit (`u`) coordinates.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PhysicalKeyDef {
-    /// Canonical `omniput_proto::KeyCode` name (e.g. `"CapsLock"`, `"A"`).
-    pub code: &'static str,
+    /// Canonical `omniput_proto::KeyCode` name (e.g. `"CapsLock"`, `"A"`),
+    /// or `None` if the key has no resolved base keycode yet.
+    pub code: Option<String>,
     /// Primary legend shown on the keycap.
-    pub label: &'static str,
+    pub label: String,
     /// Left edge in key units (`u`).
     pub x: f32,
     /// Top edge in key units (`u`).
@@ -25,16 +33,18 @@ pub struct PhysicalKeyDef {
     pub w: f32,
     /// Height in key units (`u`).
     pub h: f32,
+    /// Clockwise rotation angle in degrees (`0.0` when unrotated).
+    pub r: f32,
 }
 
-/// Declarative keyboard geometry preset.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Runtime keyboard geometry preset loaded from a QMK `info.json` layout.
+#[derive(Debug, Clone, PartialEq)]
 pub struct KeyboardPreset {
-    pub id: &'static str,
-    pub name: &'static str,
+    pub id: String,
+    pub name: String,
     pub width_u: f32,
     pub height_u: f32,
-    pub keys: &'static [PhysicalKeyDef],
+    pub keys: Vec<PhysicalKeyDef>,
 }
 
 /// Entry in the target-key picker catalog.
@@ -91,263 +101,579 @@ impl RemapScope {
     }
 }
 
-const fn key(code: &'static str, label: &'static str, x: f32, y: f32, w: f32, h: f32) -> PhysicalKeyDef {
-    PhysicalKeyDef {
-        code,
-        label,
-        x,
-        y,
-        w,
-        h,
+pub const DEFAULT_PRESET_ID: &str = "corne-6col";
+
+/// File name for persisted user-learned base-key overrides inside `keyboards/`.
+pub const BASE_KEYS_FILENAME: &str = "base-keys.json";
+
+/// Persisted base-key overrides: `preset_id -> (slot_index -> canonical KeyCode name)`.
+pub type BaseKeyOverrides = BTreeMap<String, BTreeMap<usize, String>>;
+
+const CORNE_6COL_INFO_JSON: &str = include_str!("../assets/keyboards/corne_6col.info.json");
+const CORNE_6COL_KEYMAP_JSON: &str = include_str!("../assets/keyboards/corne_6col.keymap.json");
+const US_ANSI_INFO_JSON: &str = include_str!("../assets/keyboards/us_ansi.info.json");
+const US_ANSI_KEYMAP_JSON: &str = include_str!("../assets/keyboards/us_ansi.keymap.json");
+const JIS_INFO_JSON: &str = include_str!("../assets/keyboards/jis.info.json");
+const JIS_KEYMAP_JSON: &str = include_str!("../assets/keyboards/jis.keymap.json");
+
+/// Maps a standard QMK `KC_*` keycode name (case-insensitive) to a canonical
+/// `omniput_proto::KeyCode` name.
+pub fn qmk_keycode_to_omniput(kc: &str) -> Option<&'static str> {
+    let trimmed = kc.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let mapped = match upper.as_str() {
+        // Letters
+        "KC_A" => "A",
+        "KC_B" => "B",
+        "KC_C" => "C",
+        "KC_D" => "D",
+        "KC_E" => "E",
+        "KC_F" => "F",
+        "KC_G" => "G",
+        "KC_H" => "H",
+        "KC_I" => "I",
+        "KC_J" => "J",
+        "KC_K" => "K",
+        "KC_L" => "L",
+        "KC_M" => "M",
+        "KC_N" => "N",
+        "KC_O" => "O",
+        "KC_P" => "P",
+        "KC_Q" => "Q",
+        "KC_R" => "R",
+        "KC_S" => "S",
+        "KC_T" => "T",
+        "KC_U" => "U",
+        "KC_V" => "V",
+        "KC_W" => "W",
+        "KC_X" => "X",
+        "KC_Y" => "Y",
+        "KC_Z" => "Z",
+        // Number row
+        "KC_1" => "Key1",
+        "KC_2" => "Key2",
+        "KC_3" => "Key3",
+        "KC_4" => "Key4",
+        "KC_5" => "Key5",
+        "KC_6" => "Key6",
+        "KC_7" => "Key7",
+        "KC_8" => "Key8",
+        "KC_9" => "Key9",
+        "KC_0" => "Key0",
+        // Function keys
+        "KC_F1" => "F1",
+        "KC_F2" => "F2",
+        "KC_F3" => "F3",
+        "KC_F4" => "F4",
+        "KC_F5" => "F5",
+        "KC_F6" => "F6",
+        "KC_F7" => "F7",
+        "KC_F8" => "F8",
+        "KC_F9" => "F9",
+        "KC_F10" => "F10",
+        "KC_F11" => "F11",
+        "KC_F12" => "F12",
+        "KC_F13" => "F13",
+        "KC_F14" => "F14",
+        "KC_F15" => "F15",
+        "KC_F16" => "F16",
+        "KC_F17" => "F17",
+        "KC_F18" => "F18",
+        "KC_F19" => "F19",
+        "KC_F20" => "F20",
+        "KC_F21" => "F21",
+        "KC_F22" => "F22",
+        "KC_F23" => "F23",
+        "KC_F24" => "F24",
+        // Control & editing
+        "KC_ESC" | "KC_ESCAPE" => "Esc",
+        "KC_TAB" => "Tab",
+        "KC_BSPC" | "KC_BACKSPACE" => "Backspace",
+        "KC_ENT" | "KC_ENTER" => "Enter",
+        "KC_SPC" | "KC_SPACE" => "Space",
+        "KC_CAPS" | "KC_CAPS_LOCK" | "KC_CAPSLOCK" => "CapsLock",
+        "KC_DEL" | "KC_DELETE" => "Delete",
+        "KC_INS" | "KC_INSERT" => "Insert",
+        "KC_HOME" => "Home",
+        "KC_END" => "End",
+        "KC_PGUP" | "KC_PAGE_UP" => "PageUp",
+        "KC_PGDN" | "KC_PAGE_DOWN" => "PageDown",
+        "KC_PSCR" | "KC_PRINT_SCREEN" => "Print",
+        "KC_SCRL" | "KC_SCROLL_LOCK" | "KC_SLCK" => "ScrollLock",
+        "KC_PAUS" | "KC_PAUSE" | "KC_BRK" => "Pause",
+        "KC_APP" | "KC_APPLICATION" | "KC_MENU" => "Menu",
+        "KC_NUM" | "KC_NUM_LOCK" | "KC_NLCK" => "NumLock",
+        // Modifiers
+        "KC_LCTL" | "KC_LEFT_CTRL" | "KC_LCTRL" => "LeftCtrl",
+        "KC_RCTL" | "KC_RIGHT_CTRL" | "KC_RCTRL" => "RightCtrl",
+        "KC_LSFT" | "KC_LEFT_SHIFT" | "KC_LSHIFT" => "LeftShift",
+        "KC_RSFT" | "KC_RIGHT_SHIFT" | "KC_RSHIFT" => "RightShift",
+        "KC_LALT" | "KC_LEFT_ALT" | "KC_LOPT" => "LeftAlt",
+        "KC_RALT" | "KC_RIGHT_ALT" | "KC_ROPT" | "KC_ALGR" => "RightAlt",
+        "KC_LGUI" | "KC_LEFT_GUI" | "KC_LCMD" | "KC_LWIN" => "LeftMeta",
+        "KC_RGUI" | "KC_RIGHT_GUI" | "KC_RCMD" | "KC_RWIN" => "RightMeta",
+        // Navigation arrows
+        "KC_LEFT" => "Left",
+        "KC_RGHT" | "KC_RIGHT" => "Right",
+        "KC_UP" => "Up",
+        "KC_DOWN" => "Down",
+        // Punctuation & symbols
+        "KC_MINS" | "KC_MINUS" => "Minus",
+        "KC_EQL" | "KC_EQUAL" => "Equal",
+        "KC_LBRC" | "KC_LEFT_BRACKET" => "LeftBrace",
+        "KC_RBRC" | "KC_RIGHT_BRACKET" => "RightBrace",
+        "KC_BSLS" | "KC_BACKSLASH" | "KC_NUHS" | "KC_NONUS_HASH" => "Backslash",
+        "KC_NUBS" | "KC_NONUS_BACKSLASH" => "Iso102nd",
+        "KC_SCLN" | "KC_SEMICOLON" => "Semicolon",
+        "KC_QUOT" | "KC_QUOTE" => "Apostrophe",
+        "KC_GRV" | "KC_GRAVE" => "Grave",
+        "KC_COMM" | "KC_COMMA" => "Comma",
+        "KC_DOT" => "Dot",
+        "KC_SLSH" | "KC_SLASH" => "Slash",
+        // International / JIS / IME
+        "KC_INT1" | "KC_INTERNATIONAL_1" | "KC_RO" => "Ro",
+        "KC_INT2" | "KC_INTERNATIONAL_2" | "KC_KANA" => "KatakanaHiragana",
+        "KC_INT3" | "KC_INTERNATIONAL_3" | "KC_JYEN" => "Yen",
+        "KC_INT4" | "KC_INTERNATIONAL_4" | "KC_HENK" => "Henkan",
+        "KC_INT5" | "KC_INTERNATIONAL_5" | "KC_MHEN" => "Muhenkan",
+        "KC_LNG1" | "KC_LANGUAGE_1" | "KC_HAEN" => "Hangeul",
+        "KC_LNG2" | "KC_LANGUAGE_2" | "KC_HANJ" => "Hanja",
+        // Numpad
+        "KC_P0" | "KC_KP_0" => "Kp0",
+        "KC_P1" | "KC_KP_1" => "Kp1",
+        "KC_P2" | "KC_KP_2" => "Kp2",
+        "KC_P3" | "KC_KP_3" => "Kp3",
+        "KC_P4" | "KC_KP_4" => "Kp4",
+        "KC_P5" | "KC_KP_5" => "Kp5",
+        "KC_P6" | "KC_KP_6" => "Kp6",
+        "KC_P7" | "KC_KP_7" => "Kp7",
+        "KC_P8" | "KC_KP_8" => "Kp8",
+        "KC_P9" | "KC_KP_9" => "Kp9",
+        "KC_PSLS" | "KC_KP_SLASH" => "KpSlash",
+        "KC_PAST" | "KC_KP_ASTERISK" => "KpAsterisk",
+        "KC_PMNS" | "KC_KP_MINUS" => "KpMinus",
+        "KC_PPLS" | "KC_KP_PLUS" => "KpPlus",
+        "KC_PENT" | "KC_KP_ENTER" => "KpEnter",
+        "KC_PDOT" | "KC_KP_DOT" => "KpDot",
+        "KC_PEQL" | "KC_KP_EQUAL" => "KpEqual",
+        "KC_PCMM" | "KC_KP_COMMA" => "KpComma",
+        // Media
+        "KC_MUTE" | "KC_AUDIO_MUTE" => "Mute",
+        "KC_VOLD" | "KC_AUDIO_VOL_DOWN" => "VolumeDown",
+        "KC_VOLU" | "KC_AUDIO_VOL_UP" => "VolumeUp",
+        "KC_MPLY" | "KC_MEDIA_PLAY_PAUSE" => "PlayPause",
+        "KC_MNXT" | "KC_MEDIA_NEXT_TRACK" => "NextSong",
+        "KC_MPRV" | "KC_MEDIA_PREV_TRACK" => "PreviousSong",
+        "KC_MSTP" | "KC_MEDIA_STOP" => "StopCd",
+        _ => return None,
+    };
+
+    KeyCode::from_name(mapped).map(|_| mapped)
+}
+
+fn resolve_label_as_keycode(label: &str) -> Option<&'static str> {
+    if let Some(code) = qmk_keycode_to_omniput(label) {
+        return Some(code);
+    }
+    KeyCode::from_name(label.trim()).and_then(KeyCode::name)
+}
+
+fn preset_from_qmk_layout(
+    id: String,
+    name: String,
+    layout: KeyboardLayout,
+    keymap: Option<&QmkKeymapJson>,
+) -> KeyboardPreset {
+    let base_layer = keymap
+        .filter(|km| {
+            km.layout
+                .as_deref()
+                .is_none_or(|layout_name| layout_name == layout.layout_name)
+        })
+        .and_then(QmkKeymapJson::base_layer);
+
+    let keys = layout
+        .keys
+        .into_iter()
+        .enumerate()
+        .map(|(index, key)| {
+            let code = base_layer
+                .and_then(|layer| layer.get(index))
+                .and_then(|kc| qmk_keycode_to_omniput(kc))
+                .or_else(|| key.label.as_deref().and_then(resolve_label_as_keycode))
+                .map(str::to_string);
+
+            let label = match key.label {
+                Some(ref raw) if !raw.trim().is_empty() => raw.clone(),
+                _ => code.clone().unwrap_or_default(),
+            };
+
+            PhysicalKeyDef {
+                code,
+                label,
+                x: key.x,
+                y: key.y,
+                w: key.w,
+                h: key.h,
+                r: key.r,
+            }
+        })
+        .collect();
+
+    KeyboardPreset {
+        id,
+        name,
+        width_u: layout.width_u,
+        height_u: layout.height_u,
+        keys,
     }
 }
 
-/// Corne (CRKBD) 6-column split layout: 42 keys total with authentic columnar
-/// stagger, 3 thumb keys per half, and a visual split gap.
-const CORNE_6COL_KEYS: &[PhysicalKeyDef] = &[
-    // Left half — Row 0
-    key("Tab", "Tab", 0.0, 0.25, 1.0, 1.0),
-    key("Q", "Q", 1.0, 0.25, 1.0, 1.0),
-    key("W", "W", 2.0, 0.12, 1.0, 1.0),
-    key("E", "E", 3.0, 0.00, 1.0, 1.0),
-    key("R", "R", 4.0, 0.12, 1.0, 1.0),
-    key("T", "T", 5.0, 0.22, 1.0, 1.0),
-    // Left half — Row 1
-    key("LeftCtrl", "Ctrl", 0.0, 1.25, 1.0, 1.0),
-    key("A", "A", 1.0, 1.25, 1.0, 1.0),
-    key("S", "S", 2.0, 1.12, 1.0, 1.0),
-    key("D", "D", 3.0, 1.00, 1.0, 1.0),
-    key("F", "F", 4.0, 1.12, 1.0, 1.0),
-    key("G", "G", 5.0, 1.22, 1.0, 1.0),
-    // Left half — Row 2
-    key("LeftShift", "Shift", 0.0, 2.25, 1.0, 1.0),
-    key("Z", "Z", 1.0, 2.25, 1.0, 1.0),
-    key("X", "X", 2.0, 2.12, 1.0, 1.0),
-    key("C", "C", 3.0, 2.00, 1.0, 1.0),
-    key("V", "V", 4.0, 2.12, 1.0, 1.0),
-    key("B", "B", 5.0, 2.22, 1.0, 1.0),
-    // Left half — Thumb cluster
-    key("LeftMeta", "Gui", 3.5, 3.35, 1.0, 1.0),
-    key("LeftAlt", "Alt", 4.5, 3.40, 1.0, 1.0),
-    key("Space", "Space", 5.5, 3.45, 1.0, 1.25),
-    // Right half — Row 0 (split gap of 1.5u between thumb clusters)
-    key("Y", "Y", 8.5, 0.22, 1.0, 1.0),
-    key("U", "U", 9.5, 0.12, 1.0, 1.0),
-    key("I", "I", 10.5, 0.00, 1.0, 1.0),
-    key("O", "O", 11.5, 0.12, 1.0, 1.0),
-    key("P", "P", 12.5, 0.25, 1.0, 1.0),
-    key("Backspace", "Bksp", 13.5, 0.25, 1.0, 1.0),
-    // Right half — Row 1
-    key("H", "H", 8.5, 1.22, 1.0, 1.0),
-    key("J", "J", 9.5, 1.12, 1.0, 1.0),
-    key("K", "K", 10.5, 1.00, 1.0, 1.0),
-    key("L", "L", 11.5, 1.12, 1.0, 1.0),
-    key("Semicolon", ";", 12.5, 1.25, 1.0, 1.0),
-    key("Apostrophe", "'", 13.5, 1.25, 1.0, 1.0),
-    // Right half — Row 2
-    key("N", "N", 8.5, 2.22, 1.0, 1.0),
-    key("M", "M", 9.5, 2.12, 1.0, 1.0),
-    key("Comma", ",", 10.5, 2.00, 1.0, 1.0),
-    key("Dot", ".", 11.5, 2.12, 1.0, 1.0),
-    key("Slash", "/", 12.5, 2.25, 1.0, 1.0),
-    key("Esc", "Esc", 13.5, 2.25, 1.0, 1.0),
-    // Right half — Thumb cluster
-    key("Enter", "Enter", 8.0, 3.45, 1.0, 1.25),
-    key("RightAlt", "RAlt", 9.0, 3.40, 1.0, 1.0),
-    key("RightCtrl", "RCtrl", 10.0, 3.35, 1.0, 1.0),
-];
+fn load_builtin_preset(id: &str, info_json: &str, keymap_json: &str) -> KeyboardPreset {
+    let mut layouts = parse_info_json(info_json).expect("built-in info.json must be valid");
+    let layout = layouts
+        .drain(..)
+        .next()
+        .expect("built-in info.json must contain a layout");
+    let keymap = parse_keymap_json(keymap_json).expect("built-in keymap.json must be valid");
+    let name = layout
+        .keyboard_name
+        .clone()
+        .unwrap_or_else(|| id.to_string());
+    preset_from_qmk_layout(id.to_string(), name, layout, Some(&keymap))
+}
 
-/// Compact 65% US ANSI layout (16u x 5u).
-const US_ANSI_KEYS: &[PhysicalKeyDef] = &[
-    // Row 0
-    key("Esc", "Esc", 0.0, 0.0, 1.0, 1.0),
-    key("Key1", "1", 1.0, 0.0, 1.0, 1.0),
-    key("Key2", "2", 2.0, 0.0, 1.0, 1.0),
-    key("Key3", "3", 3.0, 0.0, 1.0, 1.0),
-    key("Key4", "4", 4.0, 0.0, 1.0, 1.0),
-    key("Key5", "5", 5.0, 0.0, 1.0, 1.0),
-    key("Key6", "6", 6.0, 0.0, 1.0, 1.0),
-    key("Key7", "7", 7.0, 0.0, 1.0, 1.0),
-    key("Key8", "8", 8.0, 0.0, 1.0, 1.0),
-    key("Key9", "9", 9.0, 0.0, 1.0, 1.0),
-    key("Key0", "0", 10.0, 0.0, 1.0, 1.0),
-    key("Minus", "-", 11.0, 0.0, 1.0, 1.0),
-    key("Equal", "=", 12.0, 0.0, 1.0, 1.0),
-    key("Backspace", "Bksp", 13.0, 0.0, 2.0, 1.0),
-    key("Grave", "`", 15.0, 0.0, 1.0, 1.0),
-    // Row 1
-    key("Tab", "Tab", 0.0, 1.0, 1.5, 1.0),
-    key("Q", "Q", 1.5, 1.0, 1.0, 1.0),
-    key("W", "W", 2.5, 1.0, 1.0, 1.0),
-    key("E", "E", 3.5, 1.0, 1.0, 1.0),
-    key("R", "R", 4.5, 1.0, 1.0, 1.0),
-    key("T", "T", 5.5, 1.0, 1.0, 1.0),
-    key("Y", "Y", 6.5, 1.0, 1.0, 1.0),
-    key("U", "U", 7.5, 1.0, 1.0, 1.0),
-    key("I", "I", 8.5, 1.0, 1.0, 1.0),
-    key("O", "O", 9.5, 1.0, 1.0, 1.0),
-    key("P", "P", 10.5, 1.0, 1.0, 1.0),
-    key("LeftBrace", "[", 11.5, 1.0, 1.0, 1.0),
-    key("RightBrace", "]", 12.5, 1.0, 1.0, 1.0),
-    key("Backslash", "\\", 13.5, 1.0, 1.5, 1.0),
-    key("Delete", "Del", 15.0, 1.0, 1.0, 1.0),
-    // Row 2
-    key("CapsLock", "Caps", 0.0, 2.0, 1.75, 1.0),
-    key("A", "A", 1.75, 2.0, 1.0, 1.0),
-    key("S", "S", 2.75, 2.0, 1.0, 1.0),
-    key("D", "D", 3.75, 2.0, 1.0, 1.0),
-    key("F", "F", 4.75, 2.0, 1.0, 1.0),
-    key("G", "G", 5.75, 2.0, 1.0, 1.0),
-    key("H", "H", 6.75, 2.0, 1.0, 1.0),
-    key("J", "J", 7.75, 2.0, 1.0, 1.0),
-    key("K", "K", 8.75, 2.0, 1.0, 1.0),
-    key("L", "L", 9.75, 2.0, 1.0, 1.0),
-    key("Semicolon", ";", 10.75, 2.0, 1.0, 1.0),
-    key("Apostrophe", "'", 11.75, 2.0, 1.0, 1.0),
-    key("Enter", "Enter", 12.75, 2.0, 2.25, 1.0),
-    key("PageUp", "PgUp", 15.0, 2.0, 1.0, 1.0),
-    // Row 3
-    key("LeftShift", "Shift", 0.0, 3.0, 2.25, 1.0),
-    key("Z", "Z", 2.25, 3.0, 1.0, 1.0),
-    key("X", "X", 3.25, 3.0, 1.0, 1.0),
-    key("C", "C", 4.25, 3.0, 1.0, 1.0),
-    key("V", "V", 5.25, 3.0, 1.0, 1.0),
-    key("B", "B", 6.25, 3.0, 1.0, 1.0),
-    key("N", "N", 7.25, 3.0, 1.0, 1.0),
-    key("M", "M", 8.25, 3.0, 1.0, 1.0),
-    key("Comma", ",", 9.25, 3.0, 1.0, 1.0),
-    key("Dot", ".", 10.25, 3.0, 1.0, 1.0),
-    key("Slash", "/", 11.25, 3.0, 1.0, 1.0),
-    key("RightShift", "RShift", 12.25, 3.0, 1.75, 1.0),
-    key("Up", "Up", 14.0, 3.0, 1.0, 1.0),
-    key("PageDown", "PgDn", 15.0, 3.0, 1.0, 1.0),
-    // Row 4
-    key("LeftCtrl", "Ctrl", 0.0, 4.0, 1.25, 1.0),
-    key("LeftMeta", "Super", 1.25, 4.0, 1.25, 1.0),
-    key("LeftAlt", "Alt", 2.5, 4.0, 1.25, 1.0),
-    key("Space", "Space", 3.75, 4.0, 6.25, 1.0),
-    key("RightAlt", "RAlt", 10.0, 4.0, 1.0, 1.0),
-    key("RightMeta", "RSuper", 11.0, 4.0, 1.0, 1.0),
-    key("RightCtrl", "RCtrl", 12.0, 4.0, 1.0, 1.0),
-    key("Left", "Left", 13.0, 4.0, 1.0, 1.0),
-    key("Down", "Down", 14.0, 4.0, 1.0, 1.0),
-    key("Right", "Right", 15.0, 4.0, 1.0, 1.0),
-];
+/// Loads the built-in keyboard presets from embedded QMK `info.json` and
+/// `keymap.json` assets. Corne 6-col is first so it is selected by default.
+pub fn builtin_presets() -> Vec<KeyboardPreset> {
+    vec![
+        load_builtin_preset("corne-6col", CORNE_6COL_INFO_JSON, CORNE_6COL_KEYMAP_JSON),
+        load_builtin_preset("us-ansi", US_ANSI_INFO_JSON, US_ANSI_KEYMAP_JSON),
+        load_builtin_preset("jis", JIS_INFO_JSON, JIS_KEYMAP_JSON),
+    ]
+}
 
-/// Compact JIS (Japanese) layout (16u x 5u) with authentic JIS keys.
-const JIS_KEYS: &[PhysicalKeyDef] = &[
-    // Row 0
-    key("Grave", "Hankaku", 0.0, 0.0, 1.0, 1.0),
-    key("Key1", "1", 1.0, 0.0, 1.0, 1.0),
-    key("Key2", "2", 2.0, 0.0, 1.0, 1.0),
-    key("Key3", "3", 3.0, 0.0, 1.0, 1.0),
-    key("Key4", "4", 4.0, 0.0, 1.0, 1.0),
-    key("Key5", "5", 5.0, 0.0, 1.0, 1.0),
-    key("Key6", "6", 6.0, 0.0, 1.0, 1.0),
-    key("Key7", "7", 7.0, 0.0, 1.0, 1.0),
-    key("Key8", "8", 8.0, 0.0, 1.0, 1.0),
-    key("Key9", "9", 9.0, 0.0, 1.0, 1.0),
-    key("Key0", "0", 10.0, 0.0, 1.0, 1.0),
-    key("Minus", "-", 11.0, 0.0, 1.0, 1.0),
-    key("Equal", "^", 12.0, 0.0, 1.0, 1.0),
-    key("Yen", "Yen", 13.0, 0.0, 1.0, 1.0),
-    key("Backspace", "Bksp", 14.0, 0.0, 1.0, 1.0),
-    key("Esc", "Esc", 15.0, 0.0, 1.0, 1.0),
-    // Row 1
-    key("Tab", "Tab", 0.0, 1.0, 1.5, 1.0),
-    key("Q", "Q", 1.5, 1.0, 1.0, 1.0),
-    key("W", "W", 2.5, 1.0, 1.0, 1.0),
-    key("E", "E", 3.5, 1.0, 1.0, 1.0),
-    key("R", "R", 4.5, 1.0, 1.0, 1.0),
-    key("T", "T", 5.5, 1.0, 1.0, 1.0),
-    key("Y", "Y", 6.5, 1.0, 1.0, 1.0),
-    key("U", "U", 7.5, 1.0, 1.0, 1.0),
-    key("I", "I", 8.5, 1.0, 1.0, 1.0),
-    key("O", "O", 9.5, 1.0, 1.0, 1.0),
-    key("P", "P", 10.5, 1.0, 1.0, 1.0),
-    key("LeftBrace", "@", 11.5, 1.0, 1.0, 1.0),
-    key("RightBrace", "[", 12.5, 1.0, 1.0, 1.0),
-    key("Backslash", "]", 13.5, 1.0, 1.5, 1.0),
-    key("Delete", "Del", 15.0, 1.0, 1.0, 1.0),
-    // Row 2
-    key("CapsLock", "Eisu", 0.0, 2.0, 1.75, 1.0),
-    key("A", "A", 1.75, 2.0, 1.0, 1.0),
-    key("S", "S", 2.75, 2.0, 1.0, 1.0),
-    key("D", "D", 3.75, 2.0, 1.0, 1.0),
-    key("F", "F", 4.75, 2.0, 1.0, 1.0),
-    key("G", "G", 5.75, 2.0, 1.0, 1.0),
-    key("H", "H", 6.75, 2.0, 1.0, 1.0),
-    key("J", "J", 7.75, 2.0, 1.0, 1.0),
-    key("K", "K", 8.75, 2.0, 1.0, 1.0),
-    key("L", "L", 9.75, 2.0, 1.0, 1.0),
-    key("Semicolon", ";", 10.75, 2.0, 1.0, 1.0),
-    key("Apostrophe", ":", 11.75, 2.0, 1.0, 1.0),
-    key("Enter", "Enter", 12.75, 2.0, 2.25, 1.0),
-    key("PageUp", "PgUp", 15.0, 2.0, 1.0, 1.0),
-    // Row 3
-    key("LeftShift", "Shift", 0.0, 3.0, 2.0, 1.0),
-    key("Z", "Z", 2.0, 3.0, 1.0, 1.0),
-    key("X", "X", 3.0, 3.0, 1.0, 1.0),
-    key("C", "C", 4.0, 3.0, 1.0, 1.0),
-    key("V", "V", 5.0, 3.0, 1.0, 1.0),
-    key("B", "B", 6.0, 3.0, 1.0, 1.0),
-    key("N", "N", 7.0, 3.0, 1.0, 1.0),
-    key("M", "M", 8.0, 3.0, 1.0, 1.0),
-    key("Comma", ",", 9.0, 3.0, 1.0, 1.0),
-    key("Dot", ".", 10.0, 3.0, 1.0, 1.0),
-    key("Slash", "/", 11.0, 3.0, 1.0, 1.0),
-    key("Ro", "Ro", 12.0, 3.0, 1.0, 1.0),
-    key("RightShift", "RShift", 13.0, 3.0, 1.0, 1.0),
-    key("Up", "Up", 14.0, 3.0, 1.0, 1.0),
-    key("PageDown", "PgDn", 15.0, 3.0, 1.0, 1.0),
-    // Row 4
-    key("LeftCtrl", "Ctrl", 0.0, 4.0, 1.25, 1.0),
-    key("LeftMeta", "Super", 1.25, 4.0, 1.0, 1.0),
-    key("LeftAlt", "Alt", 2.25, 4.0, 1.0, 1.0),
-    key("Muhenkan", "Muhenkan", 3.25, 4.0, 1.25, 1.0),
-    key("Space", "Space", 4.5, 4.0, 3.5, 1.0),
-    key("Henkan", "Henkan", 8.0, 4.0, 1.25, 1.0),
-    key("KatakanaHiragana", "Kana", 9.25, 4.0, 1.25, 1.0),
-    key("RightAlt", "RAlt", 10.5, 4.0, 1.25, 1.0),
-    key("RightCtrl", "RCtrl", 11.75, 4.0, 1.25, 1.0),
-    key("Left", "Left", 13.0, 4.0, 1.0, 1.0),
-    key("Down", "Down", 14.0, 4.0, 1.0, 1.0),
-    key("Right", "Right", 15.0, 4.0, 1.0, 1.0),
-];
+/// Resolves the user `keyboards/` directory from the daemon's `rules_path`
+/// parent directory, falling back to the default per-user config directory.
+pub fn resolve_keyboards_dir(rules_path: &str) -> Option<PathBuf> {
+    let trimmed = rules_path.trim();
+    if !trimmed.is_empty()
+        && let Some(parent) = Path::new(trimmed).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        return Some(parent.join("keyboards"));
+    }
 
-/// Built-in keyboard presets. Corne 6-col is first so it is selected by default.
-pub const KEYBOARD_PRESETS: &[KeyboardPreset] = &[
-    KeyboardPreset {
-        id: "corne-6col",
-        name: "Corne (6-col, 42 keys)",
-        width_u: 14.5,
-        height_u: 4.75,
-        keys: CORNE_6COL_KEYS,
-    },
-    KeyboardPreset {
-        id: "us-ansi",
-        name: "US (ANSI)",
-        width_u: 16.0,
-        height_u: 5.0,
-        keys: US_ANSI_KEYS,
-    },
-    KeyboardPreset {
-        id: "jis",
-        name: "JIS (Japanese)",
-        width_u: 16.0,
-        height_u: 5.0,
-        keys: JIS_KEYS,
-    },
-];
+    omniput_config::default_user_config_path()
+        .ok()
+        .and_then(|path| path.parent().map(|dir| dir.join("keyboards")))
+}
 
-pub const DEFAULT_PRESET_ID: &str = "corne-6col";
+fn is_keymap_json_filename(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower == "keymap.json"
+        || lower.ends_with(".keymap.json")
+        || lower == BASE_KEYS_FILENAME
+}
 
-/// Looks up a built-in preset by id, falling back to the default preset.
-pub fn find_preset(id: &str) -> &'static KeyboardPreset {
-    KEYBOARD_PRESETS
+fn info_json_stem(path: &Path) -> String {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("keyboard");
+    if let Some(stem) = file_name.strip_suffix(".info.json") {
+        stem.to_string()
+    } else if let Some(stem) = file_name.strip_suffix(".json") {
+        stem.to_string()
+    } else {
+        file_name.to_string()
+    }
+}
+
+fn find_companion_keymap(info_path: &Path) -> Option<QmkKeymapJson> {
+    let parent = info_path.parent()?;
+    let stem = info_json_stem(info_path);
+    let mut candidates = Vec::with_capacity(2);
+    candidates.push(parent.join(format!("{stem}.keymap.json")));
+    if info_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("info.json"))
+    {
+        candidates.push(parent.join("keymap.json"));
+    }
+
+    for candidate in candidates {
+        if let Ok(src) = fs::read_to_string(&candidate)
+            && let Ok(parsed) = parse_keymap_json(&src)
+        {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+fn load_presets_from_info_file(
+    info_path: &Path,
+    stem_override: Option<&str>,
+) -> Vec<KeyboardPreset> {
+    let Ok(src) = fs::read_to_string(info_path) else {
+        return Vec::new();
+    };
+    let Ok(layouts) = parse_info_json(&src) else {
+        return Vec::new();
+    };
+    let companion = find_companion_keymap(info_path);
+    let stem = stem_override
+        .map(str::to_string)
+        .unwrap_or_else(|| info_json_stem(info_path));
+
+    layouts
+        .into_iter()
+        .map(|layout| {
+            let kb_name = layout
+                .keyboard_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&stem);
+            let display_name = format!("{kb_name} ({})", layout.layout_name);
+            let id = format!(
+                "user:{}:{}",
+                sanitize_rule_token(&stem),
+                sanitize_rule_token(&layout.layout_name)
+            );
+            preset_from_qmk_layout(id, display_name, layout, companion.as_ref())
+        })
+        .collect()
+}
+
+/// Scans `dir` for user-supplied QMK `info.json` files (and companion
+/// `keymap.json` files), skipping invalid or unreadable files gracefully.
+///
+/// Supports both:
+/// - `<dir>/*.json` (with optional `<dir>/<stem>.keymap.json`)
+/// - `<dir>/<subdir>/info.json` (with optional `<dir>/<subdir>/keymap.json`)
+pub fn load_user_presets_from_dir(dir: &Path) -> Vec<KeyboardPreset> {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+
+    let mut entries: Vec<PathBuf> = read_dir
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+
+    let mut presets = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    for path in entries {
+        let loaded = if path.is_file() {
+            let is_json = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !is_json || is_keymap_json_filename(file_name) {
+                continue;
+            }
+            load_presets_from_info_file(&path, None)
+        } else if path.is_dir() {
+            let subdir_name = path.file_name().and_then(|n| n.to_str());
+            let info_path = path.join("info.json");
+            if !info_path.is_file() {
+                continue;
+            }
+            load_presets_from_info_file(&info_path, subdir_name)
+        } else {
+            continue;
+        };
+
+        for mut preset in loaded {
+            if !seen_ids.insert(preset.id.clone()) {
+                let mut suffix = 2u32;
+                loop {
+                    let candidate = format!("{}-{suffix}", preset.id);
+                    if seen_ids.insert(candidate.clone()) {
+                        preset.id = candidate;
+                        break;
+                    }
+                    suffix = suffix.saturating_add(1);
+                }
+            }
+            presets.push(preset);
+        }
+    }
+
+    presets
+}
+
+/// Loads all built-in presets followed by any user-supplied presets discovered
+/// in the resolved `keyboards/` directory, without applying base-key overrides.
+pub fn load_raw_presets(rules_path: &str) -> Vec<KeyboardPreset> {
+    let mut presets = builtin_presets();
+    if let Some(dir) = resolve_keyboards_dir(rules_path) {
+        presets.extend(load_user_presets_from_dir(&dir));
+    }
+    presets
+}
+
+/// Loads persisted base-key overrides from `<keyboards_dir>/base-keys.json`.
+///
+/// Missing, unreadable, or malformed files return an empty map. Invalid slot
+/// indices or unrecognized `KeyCode` names are skipped gracefully.
+pub fn load_base_key_overrides(keyboards_dir: &Path) -> BaseKeyOverrides {
+    let path = keyboards_dir.join(BASE_KEYS_FILENAME);
+    let Ok(src) = fs::read_to_string(path) else {
+        return BaseKeyOverrides::new();
+    };
+    let Ok(raw) = serde_json::from_str::<BTreeMap<String, BTreeMap<String, String>>>(&src) else {
+        return BaseKeyOverrides::new();
+    };
+
+    let mut overrides = BaseKeyOverrides::new();
+    for (preset_id, slots) in raw {
+        let mut valid_slots = BTreeMap::new();
+        for (slot_str, code_name) in slots {
+            let Ok(slot_index) = slot_str.parse::<usize>() else {
+                continue;
+            };
+            let Some(canonical) = KeyCode::from_name(code_name.trim()).and_then(KeyCode::name)
+            else {
+                continue;
+            };
+            valid_slots.insert(slot_index, canonical.to_string());
+        }
+        if !valid_slots.is_empty() {
+            overrides.insert(preset_id, valid_slots);
+        }
+    }
+    overrides
+}
+
+/// Persists base-key overrides atomically to `<keyboards_dir>/base-keys.json`.
+///
+/// Only entries whose keycode validates against `omniput_proto::KeyCode::from_name`
+/// are written.
+pub fn save_base_key_overrides(
+    keyboards_dir: &Path,
+    overrides: &BaseKeyOverrides,
+) -> std::io::Result<()> {
+    fs::create_dir_all(keyboards_dir)?;
+
+    let mut serializable: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for (preset_id, slots) in overrides {
+        let mut valid_slots = BTreeMap::new();
+        for (&slot_index, code_name) in slots {
+            if let Some(canonical) = KeyCode::from_name(code_name.trim()).and_then(KeyCode::name) {
+                valid_slots.insert(slot_index.to_string(), canonical.to_string());
+            }
+        }
+        if !valid_slots.is_empty() {
+            serializable.insert(preset_id.clone(), valid_slots);
+        }
+    }
+
+    let json = serde_json::to_string_pretty(&serializable)
+        .map_err(|err| std::io::Error::other(format!("serialize base-keys.json: {err}")))?;
+
+    let target_path = keyboards_dir.join(BASE_KEYS_FILENAME);
+    let tmp_path = keyboards_dir.join(format!(".{BASE_KEYS_FILENAME}.tmp.{}", std::process::id()));
+
+    if let Err(err) = fs::write(&tmp_path, json.as_bytes()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, &target_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Records a validated base-key override for `(preset_id, slot_index)`.
+///
+/// Returns `true` if `code` is a valid `KeyCode` name and was stored.
+pub fn set_base_key_override(
+    overrides: &mut BaseKeyOverrides,
+    preset_id: &str,
+    slot_index: usize,
+    code: &str,
+) -> bool {
+    let Some(canonical) = KeyCode::from_name(code.trim()).and_then(KeyCode::name) else {
+        return false;
+    };
+    overrides
+        .entry(preset_id.to_string())
+        .or_default()
+        .insert(slot_index, canonical.to_string());
+    true
+}
+
+/// Removes a saved base-key override for `(preset_id, slot_index)`.
+///
+/// Returns `true` if an override existed and was removed.
+pub fn clear_base_key_override(
+    overrides: &mut BaseKeyOverrides,
+    preset_id: &str,
+    slot_index: usize,
+) -> bool {
+    let removed = if let Some(slots) = overrides.get_mut(preset_id) {
+        slots.remove(&slot_index).is_some()
+    } else {
+        false
+    };
+    if removed && overrides.get(preset_id).is_some_and(BTreeMap::is_empty) {
+        overrides.remove(preset_id);
+    }
+    removed
+}
+
+/// Returns `true` if `(preset_id, slot_index)` has a saved base-key override.
+pub fn has_base_key_override(
+    overrides: &BaseKeyOverrides,
+    preset_id: &str,
+    slot_index: usize,
+) -> bool {
+    overrides
+        .get(preset_id)
+        .is_some_and(|slots| slots.contains_key(&slot_index))
+}
+
+/// Applies persisted base-key overrides onto a slice of keyboard presets.
+pub fn apply_base_key_overrides(presets: &mut [KeyboardPreset], overrides: &BaseKeyOverrides) {
+    for preset in presets {
+        let Some(slot_map) = overrides.get(&preset.id) else {
+            continue;
+        };
+        for (&slot_index, code_name) in slot_map {
+            let Some(canonical) = KeyCode::from_name(code_name.trim()).and_then(KeyCode::name)
+            else {
+                continue;
+            };
+            let Some(key) = preset.keys.get_mut(slot_index) else {
+                continue;
+            };
+            let should_update_label =
+                key.label.trim().is_empty() || key.code.as_deref() == Some(key.label.as_str());
+            key.code = Some(canonical.to_string());
+            if should_update_label {
+                key.label = canonical.to_string();
+            }
+        }
+    }
+}
+
+/// Looks up a preset by id, falling back to the first preset (default Corne 6-col).
+pub fn find_preset<'a>(presets: &'a [KeyboardPreset], id: &str) -> &'a KeyboardPreset {
+    presets
         .iter()
         .find(|preset| preset.id == id)
-        .unwrap_or(&KEYBOARD_PRESETS[0])
+        .unwrap_or(&presets[0])
 }
 
 /// Curated catalog of assignable target keys for the inspector picker.
@@ -835,23 +1161,25 @@ pub fn slint_key_to_keycode_name(text: &str) -> Option<&'static str> {
     KeyCode::from_name(mapped).map(|_| mapped)
 }
 
-/// Returns a short display label for a key code in the selected preset, falling
-/// back to the canonical code itself.
-pub fn key_display_label<'a>(preset: &KeyboardPreset, code: &'a str) -> &'a str {
-    preset
-        .keys
-        .iter()
-        .find(|k| k.code == code)
-        .map(|k| k.label)
-        .unwrap_or(code)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use omniput_proto::ipc_wire::ipc::{
         RemapActionMap, RemapActionSwap, RemapActionTapHold, remap_action_tap_hold,
     };
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "omniput-gui-test-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
 
     fn rects_overlap(a: &PhysicalKeyDef, b: &PhysicalKeyDef) -> bool {
         const EPS: f32 = 1e-4;
@@ -861,41 +1189,51 @@ mod tests {
     }
 
     #[test]
-    fn presets_have_valid_keycodes_positive_bounds_and_zero_overlaps() {
-        assert_eq!(KEYBOARD_PRESETS.len(), 3);
-        assert_eq!(KEYBOARD_PRESETS[0].id, "corne-6col");
-        assert_eq!(KEYBOARD_PRESETS[0].keys.len(), 42);
+    fn builtin_json_presets_have_valid_keycodes_positive_bounds_and_zero_overlaps() {
+        let presets = builtin_presets();
+        assert_eq!(presets.len(), 3);
+        assert_eq!(presets[0].id, "corne-6col");
+        assert_eq!(presets[0].keys.len(), 42);
 
-        for preset in KEYBOARD_PRESETS {
+        for preset in &presets {
             assert!(preset.width_u > 0.0, "preset {} width_u", preset.id);
             assert!(preset.height_u > 0.0, "preset {} height_u", preset.id);
 
             let mut seen_codes = HashSet::new();
             for (i, key) in preset.keys.iter().enumerate() {
+                let code = key
+                    .code
+                    .as_deref()
+                    .unwrap_or_else(|| panic!("preset {} key #{i} missing code", preset.id));
                 assert!(
-                    KeyCode::from_name(key.code).is_some(),
+                    KeyCode::from_name(code).is_some(),
                     "preset {} has invalid KeyCode: {}",
                     preset.id,
-                    key.code
+                    code
                 );
                 assert!(
-                    seen_codes.insert(key.code),
+                    seen_codes.insert(code),
                     "preset {} has duplicate key code: {}",
                     preset.id,
-                    key.code
+                    code
                 );
-                assert!(key.w > 0.0 && key.h > 0.0, "preset {} key {} dims", preset.id, key.code);
+                assert!(
+                    key.w > 0.0 && key.h > 0.0,
+                    "preset {} key {} dims",
+                    preset.id,
+                    code
+                );
                 assert!(
                     key.x >= 0.0 && key.y >= 0.0,
                     "preset {} key {} negative origin",
                     preset.id,
-                    key.code
+                    code
                 );
                 assert!(
                     key.x + key.w <= preset.width_u + 1e-4,
                     "preset {} key {} exceeds width_u ({} > {})",
                     preset.id,
-                    key.code,
+                    code,
                     key.x + key.w,
                     preset.width_u
                 );
@@ -903,7 +1241,7 @@ mod tests {
                     key.y + key.h <= preset.height_u + 1e-4,
                     "preset {} key {} exceeds height_u ({} > {})",
                     preset.id,
-                    key.code,
+                    code,
                     key.y + key.h,
                     preset.height_u
                 );
@@ -911,7 +1249,7 @@ mod tests {
                 for other in &preset.keys[i + 1..] {
                     assert!(
                         !rects_overlap(key, other),
-                        "preset {} keys {} and {} overlap",
+                        "preset {} keys {:?} and {:?} overlap",
                         preset.id,
                         key.code,
                         other.code
@@ -919,6 +1257,159 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn qmk_keycode_conversion_covers_common_aliases_and_jis_codes() {
+        let cases = [
+            ("KC_A", Some("A")),
+            ("kc_z", Some("Z")),
+            ("KC_1", Some("Key1")),
+            ("KC_0", Some("Key0")),
+            ("KC_F1", Some("F1")),
+            ("KC_F24", Some("F24")),
+            ("KC_ESC", Some("Esc")),
+            ("KC_ESCAPE", Some("Esc")),
+            ("KC_BSPC", Some("Backspace")),
+            ("KC_BACKSPACE", Some("Backspace")),
+            ("KC_ENT", Some("Enter")),
+            ("KC_SPC", Some("Space")),
+            ("KC_LCTL", Some("LeftCtrl")),
+            ("KC_RCTL", Some("RightCtrl")),
+            ("KC_LSFT", Some("LeftShift")),
+            ("KC_RSFT", Some("RightShift")),
+            ("KC_LALT", Some("LeftAlt")),
+            ("KC_RALT", Some("RightAlt")),
+            ("KC_LGUI", Some("LeftMeta")),
+            ("KC_RGUI", Some("RightMeta")),
+            ("KC_LCMD", Some("LeftMeta")),
+            ("KC_CAPS", Some("CapsLock")),
+            ("KC_LEFT", Some("Left")),
+            ("KC_RGHT", Some("Right")),
+            ("KC_RIGHT", Some("Right")),
+            ("KC_UP", Some("Up")),
+            ("KC_DOWN", Some("Down")),
+            ("KC_MINS", Some("Minus")),
+            ("KC_EQL", Some("Equal")),
+            ("KC_LBRC", Some("LeftBrace")),
+            ("KC_RBRC", Some("RightBrace")),
+            ("KC_BSLS", Some("Backslash")),
+            ("KC_SCLN", Some("Semicolon")),
+            ("KC_QUOT", Some("Apostrophe")),
+            ("KC_GRV", Some("Grave")),
+            ("KC_COMM", Some("Comma")),
+            ("KC_DOT", Some("Dot")),
+            ("KC_SLSH", Some("Slash")),
+            ("KC_INT1", Some("Ro")),
+            ("KC_RO", Some("Ro")),
+            ("KC_INT2", Some("KatakanaHiragana")),
+            ("KC_KANA", Some("KatakanaHiragana")),
+            ("KC_INT3", Some("Yen")),
+            ("KC_JYEN", Some("Yen")),
+            ("KC_INT4", Some("Henkan")),
+            ("KC_HENK", Some("Henkan")),
+            ("KC_INT5", Some("Muhenkan")),
+            ("KC_MHEN", Some("Muhenkan")),
+            ("KC_TRNS", None),
+            ("MO(1)", None),
+            ("", None),
+        ];
+
+        for (kc, expected) in cases {
+            assert_eq!(qmk_keycode_to_omniput(kc), expected, "qmk code `{kc}`");
+        }
+    }
+
+    #[test]
+    fn loads_user_presets_with_companion_keymap_and_skips_invalid_files() {
+        let dir = make_temp_dir("user-keyboards");
+
+        // 1. Valid multi-layout info.json + companion keymap.json targeting LAYOUT_a
+        fs::write(
+            dir.join("custom_split.info.json"),
+            r#"{
+                "keyboard_name": "Custom Split",
+                "layouts": {
+                    "LAYOUT_a": {
+                        "layout": [
+                            { "label": "K00", "x": 0.0, "y": 0.0 },
+                            { "label": "K01", "x": 1.0, "y": 0.0 }
+                        ]
+                    },
+                    "LAYOUT_b": {
+                        "layout": [
+                            { "label": "Esc", "x": 0.0, "y": 0.0 },
+                            { "label": "UnknownLegend", "x": 1.0, "y": 0.0 }
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .expect("write info.json");
+        fs::write(
+            dir.join("custom_split.keymap.json"),
+            r#"{
+                "layout": "LAYOUT_a",
+                "layers": [["KC_A", "KC_BSPC"]]
+            }"#,
+        )
+        .expect("write keymap.json");
+
+        // 2. Subfolder info.json + keymap.json
+        let subdir = dir.join("macropad");
+        fs::create_dir_all(&subdir).expect("create subdir");
+        fs::write(
+            subdir.join("info.json"),
+            r#"{
+                "keyboard_name": "Mini Pad",
+                "layouts": {
+                    "LAYOUT": {
+                        "layout": [
+                            { "label": "Play", "x": 0.0, "y": 0.0 }
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .expect("write subdir info.json");
+        fs::write(
+            subdir.join("keymap.json"),
+            r#"{ "layers": [["KC_MPLY"]] }"#,
+        )
+        .expect("write subdir keymap.json");
+
+        // 3. Invalid JSON file that must be skipped gracefully
+        fs::write(dir.join("broken.json"), "{ not valid json").expect("write broken.json");
+
+        let presets = load_user_presets_from_dir(&dir);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(presets.len(), 3);
+
+        let layout_a = presets
+            .iter()
+            .find(|p| p.name == "Custom Split (LAYOUT_a)")
+            .expect("LAYOUT_a preset");
+        assert_eq!(layout_a.keys.len(), 2);
+        assert_eq!(layout_a.keys[0].code.as_deref(), Some("A"));
+        assert_eq!(layout_a.keys[1].code.as_deref(), Some("Backspace"));
+
+        let layout_b = presets
+            .iter()
+            .find(|p| p.name == "Custom Split (LAYOUT_b)")
+            .expect("LAYOUT_b preset");
+        assert_eq!(layout_b.keys.len(), 2);
+        // Falls back to direct KeyCode name in label
+        assert_eq!(layout_b.keys[0].code.as_deref(), Some("Esc"));
+        // Unrecognized legend stays None so Phase 2 can learn its base key
+        assert_eq!(layout_b.keys[1].code, None);
+
+        let pad = presets
+            .iter()
+            .find(|p| p.name == "Mini Pad (LAYOUT)")
+            .expect("Mini Pad preset");
+        assert_eq!(pad.keys.len(), 1);
+        assert_eq!(pad.keys[0].code.as_deref(), Some("PlayPause"));
     }
 
     #[test]
@@ -1009,7 +1500,10 @@ mod tests {
 
         // Preserved rules must remain intact:
         // - mac-swap keeps its Swap action (its old CapsLock remap was replaced)
-        let kept_swap = updated.iter().find(|r| r.name == "mac-swap").expect("mac-swap kept");
+        let kept_swap = updated
+            .iter()
+            .find(|r| r.name == "mac-swap")
+            .expect("mac-swap kept");
         assert_eq!(kept_swap.actions.len(), 1);
         assert!(matches!(
             kept_swap.actions[0].kind,
@@ -1104,5 +1598,101 @@ mod tests {
         );
         assert_eq!(slint_key_to_keycode_name(""), None);
         assert_eq!(slint_key_to_keycode_name("ab"), None);
+    }
+
+    #[test]
+    fn base_key_overrides_save_and_load_round_trip_and_skip_invalid_entries() {
+        let dir = make_temp_dir("base-keys-roundtrip");
+
+        let mut overrides = BaseKeyOverrides::new();
+        assert!(set_base_key_override(&mut overrides, "corne-6col", 0, "Esc"));
+        assert!(set_base_key_override(&mut overrides, "corne-6col", 12, "LeftCtrl"));
+        assert!(set_base_key_override(&mut overrides, "user:custom:layout", 3, "Space"));
+        assert!(!set_base_key_override(&mut overrides, "corne-6col", 5, "NotARealKeyCode"));
+
+        save_base_key_overrides(&dir, &overrides).expect("save base-keys.json");
+
+        // Ensure user preset scanner ignores base-keys.json
+        assert!(load_user_presets_from_dir(&dir).is_empty());
+
+        let loaded = load_base_key_overrides(&dir);
+        assert_eq!(loaded, overrides);
+
+        // Manually inject invalid slot key and invalid keycode to verify graceful filtering
+        fs::write(
+            dir.join(BASE_KEYS_FILENAME),
+            r#"{
+                "corne-6col": {
+                    "0": "Esc",
+                    "not-a-number": "A",
+                    "2": "BogusKey"
+                }
+            }"#,
+        )
+        .expect("write mixed base-keys.json");
+
+        let filtered = load_base_key_overrides(&dir);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(filtered.len(), 1);
+        let slots = filtered.get("corne-6col").expect("corne-6col overrides");
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots.get(&0).map(String::as_str), Some("Esc"));
+    }
+
+    #[test]
+    fn apply_base_key_overrides_binds_unbound_overrides_existing_and_clears_back_to_default() {
+        let raw = vec![KeyboardPreset {
+            id: "user:test:layout".to_string(),
+            name: "Test Layout".to_string(),
+            width_u: 2.0,
+            height_u: 1.0,
+            keys: vec![
+                PhysicalKeyDef {
+                    code: None,
+                    label: String::new(),
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1.0,
+                    h: 1.0,
+                    r: 0.0,
+                },
+                PhysicalKeyDef {
+                    code: Some("Tab".to_string()),
+                    label: "Tab".to_string(),
+                    x: 1.0,
+                    y: 0.0,
+                    w: 1.0,
+                    h: 1.0,
+                    r: 0.0,
+                },
+            ],
+        }];
+
+        let mut overrides = BaseKeyOverrides::new();
+        assert!(set_base_key_override(&mut overrides, "user:test:layout", 0, "A"));
+        assert!(set_base_key_override(&mut overrides, "user:test:layout", 1, "Esc"));
+        assert!(has_base_key_override(&overrides, "user:test:layout", 0));
+        assert!(has_base_key_override(&overrides, "user:test:layout", 1));
+
+        let mut applied = raw.clone();
+        apply_base_key_overrides(&mut applied, &overrides);
+        assert_eq!(applied[0].keys[0].code.as_deref(), Some("A"));
+        assert_eq!(applied[0].keys[0].label, "A");
+        assert_eq!(applied[0].keys[1].code.as_deref(), Some("Esc"));
+        assert_eq!(applied[0].keys[1].label, "Esc");
+
+        // Clearing both overrides and re-applying restores raw defaults
+        assert!(clear_base_key_override(&mut overrides, "user:test:layout", 0));
+        assert!(clear_base_key_override(&mut overrides, "user:test:layout", 1));
+        assert!(!has_base_key_override(&overrides, "user:test:layout", 0));
+        assert!(overrides.is_empty());
+
+        let mut restored = raw;
+        apply_base_key_overrides(&mut restored, &overrides);
+        assert_eq!(restored[0].keys[0].code, None);
+        assert_eq!(restored[0].keys[0].label, "");
+        assert_eq!(restored[0].keys[1].code.as_deref(), Some("Tab"));
+        assert_eq!(restored[0].keys[1].label, "Tab");
     }
 }

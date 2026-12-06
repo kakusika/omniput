@@ -1,0 +1,90 @@
+import { Tokens } from "@origiri/tokens.slint";
+
+/// Pure presentation model for a single physical keycap in key-unit (`u`) coordinates.
+export struct KeyboardKey {
+    id: string,
+    label: string,
+    sub-label: string,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    selected: bool,
+    highlighted: bool,
+    muted: bool,
+}
+
+/// Generic responsive physical keyboard canvas rendered from normalized key-unit geometry.
+export component KeyboardView inherits Rectangle {
+    in property <[KeyboardKey]> keys: [];
+    in property <float> width-u: 14.5;
+    in property <float> height-u: 4.75;
+
+    callback key-clicked(string);
+
+    preferred-height: 224px;
+    background: Tokens.background;
+    border-radius: Tokens.corner-radius;
+    border-width: Tokens.border-width;
+    border-color: Tokens.border-on-surface;
+    clip: true;
+
+    property <length> pad: Tokens.spacing-small + 2px;
+    property <length> avail-w: max(self.width - pad * 2, 1px);
+    property <length> avail-h: max(self.height - pad * 2, 1px);
+    property <length> unit: min(
+        avail-w / max(root.width-u, 1.0),
+        avail-h / max(root.height-u, 1.0)
+    );
+    property <length> board-w: unit * root.width-u;
+    property <length> board-h: unit * root.height-u;
+    property <length> origin-x: (self.width - board-w) / 2;
+    property <length> origin-y: (self.height - board-h) / 2;
+    property <length> gap: clamp(unit * 0.08, 2px, 4px);
+
+    for k in root.keys: Rectangle {
+        x: root.origin-x + k.x * root.unit + root.gap / 2;
+        y: root.origin-y + k.y * root.unit + root.gap / 2;
+        width: max(k.w * root.unit - root.gap, 4px);
+        height: max(k.h * root.unit - root.gap, 4px);
+        opacity: k.muted && !k.selected ? 0.65 : 1.0;
+        border-radius: Tokens.corner-radius;
+        border-width: k.selected ? 2px : (k.highlighted ? 1.5px : Tokens.border-width);
+        border-color: k.selected ? Tokens.accent :
+            (k.highlighted ? Tokens.accent-strong-on-surface :
+                (touch.has-hover ? Tokens.border-hover-on-surface :
+                    (k.muted ? Tokens.border : Tokens.border-on-surface)));
+        background: k.selected ? (k.muted && !k.highlighted ? Tokens.surface-raised : Tokens.accent-soft) :
+            (k.highlighted ? Tokens.accent-soft :
+                (k.muted ? Tokens.surface : Tokens.surface-raised));
+
+        VerticalLayout {
+            padding: 2px;
+            spacing: 1px;
+            alignment: center;
+
+            Text {
+                text: k.label;
+                color: k.muted && !k.highlighted ? Tokens.text-secondary-on-surface : Tokens.text-primary;
+                font-size: k.sub-label != "" ? 10px : 11px;
+                font-weight: k.selected || k.highlighted ? 700 : 600;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+
+            if k.sub-label != "": Text {
+                text: k.sub-label;
+                color: k.highlighted ? Tokens.accent : Tokens.text-secondary-on-surface;
+                font-size: 9px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.key-clicked(k.id); }
+        }
+    }
+}

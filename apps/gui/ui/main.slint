@@ -11,14 +11,14 @@ import {
     TabBar,
 } from "@origiri/widgets.slint";
 import {
+    KeyboardKey,
     KeymapTab,
     KeymapPresetRow,
     KeymapScopeRow,
-    KeycapRow,
     TargetKeyRow,
 } from "./keymap.slint";
 
-export { KeymapPresetRow, KeymapScopeRow, KeycapRow, TargetKeyRow }
+export { KeyboardKey, KeymapPresetRow, KeymapScopeRow, TargetKeyRow }
 
 export struct PeerRow {
     name: string,
@@ -140,13 +140,16 @@ export component MainWindow inherits Window {
     in property <[KeymapScopeRow]> keymap-scopes: [];
     in property <string> keymap-active-scope-id: "local";
     in property <string> keymap-active-scope-label: "Local";
-    in property <[KeycapRow]> keymap-keys: [];
+    in property <[KeyboardKey]> keymap-keys: [];
     in property <int> keymap-remapped-count: 0;
     in property <int> keymap-total-rules-count: 0;
     in property <bool> keymap-paused: false;
+    in property <bool> keymap-has-selected-slot: false;
     in property <string> keymap-selected-key-code: "";
     in property <string> keymap-selected-key-label: "";
     in property <string> keymap-selected-key-mapped-to: "";
+    in property <bool> keymap-selected-has-base-override: false;
+    in property <bool> keymap-learning-base-key: false;
     in property <bool> keymap-capturing: false;
     in-out property <string> keymap-target-filter: "";
     in property <[TargetKeyRow]> keymap-target-keys: [];
@@ -181,9 +184,12 @@ export component MainWindow inherits Window {
     callback save-overlay-config(bool, string);
     callback save-audio-config(bool, bool, bool);
     callback keymap-select-preset(string);
+    callback keymap-reload-keyboards();
     callback keymap-select-scope(string);
     callback keymap-toggle-paused();
     callback keymap-select-key(string);
+    callback keymap-toggle-learn-base-key();
+    callback keymap-reset-base-key();
     callback keymap-assign-target-key(string);
     callback keymap-reset-selected-key();
     callback keymap-reset-scope();
@@ -1057,9 +1063,12 @@ export component MainWindow inherits Window {
             remapped-count: root.keymap-remapped-count;
             total-rules-count: root.keymap-total-rules-count;
             paused: root.keymap-paused;
+            has-selected-slot: root.keymap-has-selected-slot;
             selected-key-code: root.keymap-selected-key-code;
             selected-key-label: root.keymap-selected-key-label;
             selected-key-mapped-to: root.keymap-selected-key-mapped-to;
+            selected-has-base-override: root.keymap-selected-has-base-override;
+            learning-base-key: root.keymap-learning-base-key;
             capturing: root.keymap-capturing;
             target-filter <=> root.keymap-target-filter;
             target-keys: root.keymap-target-keys;
@@ -1068,9 +1077,12 @@ export component MainWindow inherits Window {
             error-text: root.keymap-error-text;
 
             select-preset(id) => { root.keymap-select-preset(id); }
+            reload-keyboards => { root.keymap-reload-keyboards(); }
             select-scope(id) => { root.keymap-select-scope(id); }
             toggle-paused => { root.keymap-toggle-paused(); }
-            select-key(code) => { root.keymap-select-key(code); }
+            select-key(slot-id) => { root.keymap-select-key(slot-id); }
+            toggle-learn-base-key => { root.keymap-toggle-learn-base-key(); }
+            reset-base-key => { root.keymap-reset-base-key(); }
             assign-target-key(code) => { root.keymap-assign-target-key(code); }
             reset-selected-key => { root.keymap-reset-selected-key(); }
             reset-scope => { root.keymap-reset-scope(); }

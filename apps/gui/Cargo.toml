@@ -13,14 +13,16 @@ unsafe_code            = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 
 [dependencies]
-cotomet.workspace       = true
-omniput-ipc.workspace   = true
-omniput-proto.workspace = true
-origiri.workspace       = true
-origiri-icons.workspace = true
-origiri-theme.workspace = true
-prost.workspace         = true
-serde.workspace         = true
+cotomet.workspace        = true
+omniput-config.workspace = true
+omniput-ipc.workspace    = true
+omniput-proto.workspace  = true
+origiri.workspace        = true
+origiri-icons.workspace  = true
+origiri-theme.workspace  = true
+prost.workspace          = true
+serde.workspace          = true
+serde_json.workspace     = true
 slint       = { workspace = true, features = ["backend-winit"] }
 thiserror.workspace     = true
 
