@@ -5839,7 +5839,14 @@ fn run_capture_thread<C, CF>(
             let mut power_suspend = false;
             let mut power_resume = false;
             let mut end_session = false;
-            let idle_res = backend.dispatch_idle(Some(idle_step), &mut |ev| {
+            let mut dispatch_timeout = idle_step;
+            if !last_controlled
+                && !ctrl.remap_paused.load(Ordering::Acquire)
+                && let Some(dl) = local_chain.next_deadline()
+            {
+                dispatch_timeout = dispatch_timeout.min(dl.saturating_duration_since(Instant::now()));
+            }
+            let idle_res = backend.dispatch_idle(Some(dispatch_timeout), &mut |ev| {
                 if ctrl.shutdown.load(Ordering::Acquire) {
                     return ControlFlow::Break(());
                 }
@@ -5914,6 +5921,9 @@ fn run_capture_thread<C, CF>(
                             for &emitted in stage_cx.as_slice() {
                                 let _ = emit_tx.send(EmitCmd::LocalInject(emitted));
                             }
+                            if local_chain.next_deadline().is_some() {
+                                return ControlFlow::Break(());
+                            }
                         }
                     }
                     IdleEvent::LocalTakeover => {
@@ -5960,6 +5970,19 @@ fn run_capture_thread<C, CF>(
                 // Transient error: never busy-loop; wait at least `idle_step`.
                 thread::sleep(idle_step);
                 continue;
+            }
+            if !last_controlled
+                && !ctrl.remap_paused.load(Ordering::Acquire)
+                && let Some(dl) = local_chain.next_deadline()
+            {
+                let now = Instant::now();
+                if now >= dl {
+                    stage_cx.clear();
+                    local_chain.on_tick(now, &mut stage_cx);
+                    for &emitted in stage_cx.as_slice() {
+                        let _ = emit_tx.send(EmitCmd::LocalInject(emitted));
+                    }
+                }
             }
             if end_session {
                 flush_local_chain(&mut local_chain, &mut stage_cx, &emit_tx);
@@ -6977,6 +7000,27 @@ fn run_emit_thread<E, EF>(
         } else {
             target_chain.next_deadline()
         };
+        if let Some(dl) = chain_dl {
+            let now = Instant::now();
+            if now >= dl {
+                stage_cx.clear();
+                target_chain.on_tick(now, &mut stage_cx);
+                if let Some(msg) = emit_stage_slice(
+                    stage_cx.as_slice(),
+                    &mut emit,
+                    &mut target_chain,
+                    &mut key_repeat,
+                    &measure_tap,
+                    &core_tx,
+                    Some(now),
+                ) {
+                    worker_guard.disarm();
+                    fatal.trigger("omniput-core-emit", &msg);
+                    return;
+                }
+                continue;
+            }
+        }
         let repeat_dl = key_repeat.next_deadline();
         let next_dl = match (chain_dl, repeat_dl) {
             (Some(a), Some(b)) => Some(a.min(b)),

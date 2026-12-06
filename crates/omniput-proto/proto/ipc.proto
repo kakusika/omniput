@@ -314,6 +314,7 @@ message RemapCondition {
     string device = 2;
     string to_pc = 3;
     RemapCondition not_cond = 4;
+    string layer = 5;
   }
 }
 
@@ -340,6 +341,17 @@ message RemapActionTapHold {
   }
   uint32 ms = 4;
   bool has_ms = 5;
+  string from_key = 6;
+}
+
+message RemapActionLayerHold {
+  string from_key = 1;
+  string layer = 2;
+}
+
+message RemapActionLayerToggle {
+  string from_key = 1;
+  string layer = 2;
 }
 
 message RemapAction {
@@ -348,6 +360,8 @@ message RemapAction {
     RemapActionSwap swap = 2;
     RemapActionMap map = 3;
     RemapActionTapHold tap_hold = 4;
+    RemapActionLayerHold layer_hold = 5;
+    RemapActionLayerToggle layer_toggle = 6;
   }
 }
 

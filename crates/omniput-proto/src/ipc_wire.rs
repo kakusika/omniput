@@ -309,13 +309,42 @@ mod tests {
                     },
                     ipc::RemapAction {
                         kind: Some(ipc::remap_action::Kind::TapHold(ipc::RemapActionTapHold {
+                            from_key: "Space".into(),
                             tap_key: "Space".into(),
                             hold: Some(ipc::remap_action_tap_hold::Hold::HoldLayer("nav".into())),
                             ms: 200,
                             has_ms: true,
                         })),
                     },
+                    ipc::RemapAction {
+                        kind: Some(ipc::remap_action::Kind::LayerHold(
+                            ipc::RemapActionLayerHold {
+                                from_key: "RightAlt".into(),
+                                layer: "nav".into(),
+                            },
+                        )),
+                    },
+                    ipc::RemapAction {
+                        kind: Some(ipc::remap_action::Kind::LayerToggle(
+                            ipc::RemapActionLayerToggle {
+                                from_key: "ScrollLock".into(),
+                                layer: "num".into(),
+                            },
+                        )),
+                    },
                 ],
+            },
+            ipc::RemapRule {
+                name: "nav-arrows".into(),
+                when: vec![ipc::RemapCondition {
+                    kind: Some(ipc::remap_condition::Kind::Layer("nav".into())),
+                }],
+                actions: vec![ipc::RemapAction {
+                    kind: Some(ipc::remap_action::Kind::Remap(ipc::RemapActionRemap {
+                        from_key: "H".into(),
+                        to_key: "Left".into(),
+                    })),
+                }],
             },
         ];
 

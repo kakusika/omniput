@@ -2,7 +2,7 @@
 //! allocation-free [`HotkeyDetector`], and `StageChain` construction from
 //! `omniput-config` rule sets.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,8 +18,8 @@ use omniput_net::EvdevBitset;
 use omniput_proto::ipc_wire::ipc;
 use omniput_proto::{ButtonCode, Event, KeyCode, KeyState};
 use omniput_remap_engine::{
-    ChordMapStage, FocusChange, PointerFactorHandle, PointerSpeedStage, RemapStage, Stage,
-    StageChain, StageCx, SwapStage,
+    BASE_LAYER, ChordMapStage, FocusChange, HoldAction, KeyBinding, KeymapBuilder, LayerId,
+    MAX_LAYERS, PointerFactorHandle, PointerSpeedStage, Stage, StageChain, StageCx, SwapStage,
 };
 
 /// Required simultaneous hold duration of left and right pointer buttons to
@@ -492,37 +492,48 @@ pub struct BuiltStageChains {
 ///     controls `pc_name`).
 /// - Rules without `to(...)` conditions whose remaining `app`/`device`
 ///   conditions match globally (`*` or absent) are placed in both `source_rules`
-///   and `local_chain`, and their trigger/source keys are recorded in
-///   `local_remap_keys`.
-/// - `tap_hold` actions have no runtime stage in `omniput-remap-engine` yet
-///   and are skipped.
+///   and `local_chain`, and all physical trigger/source keys across all layers
+///   are recorded in `local_remap_keys`.
+/// - Within each scope, `Remap`, `TapHold`, `LayerHold`, and `LayerToggle`
+///   actions compile into a single [`omniput_remap_engine::KeymapStage`] with
+///   deterministic sorted layer IDs (`1..MAX_LAYERS`), followed by any
+///   [`SwapStage`] and [`ChordMapStage`] instances.
 #[must_use]
 pub fn build_all_stage_chains(local_name: &str, rulesets: &[RuleSet]) -> BuiltStageChains {
-    let mut source_rules = StageChain::new();
-    let mut source_per_target: HashMap<String, StageChain> = HashMap::new();
-    let mut target_chain = StageChain::new();
-    let mut local_chain = StageChain::new();
+    let mut global_entries: Vec<(Option<&str>, &[Action])> = Vec::new();
+    let mut target_entries: Vec<(Option<&str>, &[Action])> = Vec::new();
+    let mut per_target_entries: HashMap<String, Vec<(Option<&str>, &[Action])>> = HashMap::new();
     let mut local_remap_keys = EvdevBitset::new();
 
     for ruleset in rulesets {
         for named in &ruleset.rules {
+            let layer_name = extract_layer_condition(&named.rule.when);
             if named.rule.when.iter().any(contains_to_condition) {
                 if eval_when(&named.rule.when, Some(local_name)) {
-                    push_actions(&mut target_chain, &named.rule.r#do);
+                    target_entries.push((layer_name, &named.rule.r#do));
                 }
                 for target_pc in collect_positive_to_pcs(&named.rule.when) {
                     if target_pc != local_name && eval_when(&named.rule.when, Some(target_pc)) {
-                        let chain = source_per_target.entry(target_pc.to_string()).or_default();
-                        push_actions(chain, &named.rule.r#do);
+                        per_target_entries
+                            .entry(target_pc.to_string())
+                            .or_default()
+                            .push((layer_name, &named.rule.r#do));
                     }
                 }
             } else if eval_when(&named.rule.when, None) {
-                push_actions(&mut source_rules, &named.rule.r#do);
-                push_actions(&mut local_chain, &named.rule.r#do);
+                global_entries.push((layer_name, &named.rule.r#do));
                 collect_action_keys(&named.rule.r#do, &mut local_remap_keys);
             }
         }
     }
+
+    let source_rules = compile_scope_chain(&global_entries);
+    let local_chain = compile_scope_chain(&global_entries);
+    let target_chain = compile_scope_chain(&target_entries);
+    let source_per_target = per_target_entries
+        .into_iter()
+        .map(|(pc, entries)| (pc, compile_scope_chain(&entries)))
+        .collect();
 
     BuiltStageChains {
         source_rules,
@@ -539,8 +550,6 @@ pub fn build_all_stage_chains(local_name: &str, rulesets: &[RuleSet]) -> BuiltSt
 ///   placed in `target_chain` when they match this PC as target.
 /// - Rules without `to(...)` conditions whose remaining `app`/`device`
 ///   conditions match globally (`*` or absent) are placed in `source_chain`.
-/// - `tap_hold` actions have no runtime stage in `omniput-remap-engine` yet
-///   and are skipped.
 #[must_use]
 pub fn build_stage_chains(local_name: &str, rulesets: &[RuleSet]) -> (StageChain, StageChain) {
     let built = build_all_stage_chains(local_name, rulesets);
@@ -826,6 +835,7 @@ fn condition_to_proto(cond: &Condition) -> ipc::RemapCondition {
         Condition::App(pattern) => ipc::remap_condition::Kind::App(pattern.clone()),
         Condition::Device(pattern) => ipc::remap_condition::Kind::Device(pattern.clone()),
         Condition::To(Target::Pc(name)) => ipc::remap_condition::Kind::ToPc(name.clone()),
+        Condition::Layer(name) => ipc::remap_condition::Kind::Layer(name.clone()),
         Condition::Not(inner) => {
             ipc::remap_condition::Kind::NotCond(Box::new(condition_to_proto(inner)))
         }
@@ -854,16 +864,34 @@ fn action_to_proto(action: &Action) -> ipc::RemapAction {
             chord: chord.0.iter().copied().map(key_name_str).collect(),
             to_key: key_name_str(*to),
         }),
-        Action::TapHold { tap, hold, ms } => {
+        Action::TapHold {
+            from,
+            tap,
+            hold,
+            ms,
+        } => {
             let hold_field = match hold {
                 HoldTarget::Key(k) => ipc::remap_action_tap_hold::Hold::HoldKey(key_name_str(*k)),
                 HoldTarget::Layer(l) => ipc::remap_action_tap_hold::Hold::HoldLayer(l.clone()),
             };
             ipc::remap_action::Kind::TapHold(ipc::RemapActionTapHold {
+                from_key: key_name_str(*from),
                 tap_key: key_name_str(*tap),
                 hold: Some(hold_field),
                 ms: ms.unwrap_or(0),
                 has_ms: ms.is_some(),
+            })
+        }
+        Action::LayerHold { from, layer } => {
+            ipc::remap_action::Kind::LayerHold(ipc::RemapActionLayerHold {
+                from_key: key_name_str(*from),
+                layer: layer.clone(),
+            })
+        }
+        Action::LayerToggle { from, layer } => {
+            ipc::remap_action::Kind::LayerToggle(ipc::RemapActionLayerToggle {
+                from_key: key_name_str(*from),
+                layer: layer.clone(),
             })
         }
     };
@@ -910,6 +938,7 @@ fn proto_to_condition(rule: &str, cond: &ipc::RemapCondition) -> Result<Conditio
         Some(ipc::remap_condition::Kind::App(p)) => Ok(Condition::App(p.clone())),
         Some(ipc::remap_condition::Kind::Device(p)) => Ok(Condition::Device(p.clone())),
         Some(ipc::remap_condition::Kind::ToPc(pc)) => Ok(Condition::To(Target::Pc(pc.clone()))),
+        Some(ipc::remap_condition::Kind::Layer(name)) => Ok(Condition::Layer(name.clone())),
         Some(ipc::remap_condition::Kind::NotCond(inner)) => {
             Ok(Condition::Not(Box::new(proto_to_condition(rule, inner)?)))
         }
@@ -939,6 +968,7 @@ fn proto_to_action(rule: &str, action: &ipc::RemapAction) -> Result<Action, Conf
             Ok(Action::Map(Chord(chord), parse_key_name(rule, &m.to_key)?))
         }
         Some(ipc::remap_action::Kind::TapHold(th)) => {
+            let from = parse_key_name(rule, &th.from_key)?;
             let tap = parse_key_name(rule, &th.tap_key)?;
             let hold = match &th.hold {
                 Some(ipc::remap_action_tap_hold::Hold::HoldKey(k)) => {
@@ -956,8 +986,21 @@ fn proto_to_action(rule: &str, action: &ipc::RemapAction) -> Result<Action, Conf
                 }
             };
             let ms = th.has_ms.then_some(th.ms);
-            Ok(Action::TapHold { tap, hold, ms })
+            Ok(Action::TapHold {
+                from,
+                tap,
+                hold,
+                ms,
+            })
         }
+        Some(ipc::remap_action::Kind::LayerHold(lh)) => Ok(Action::LayerHold {
+            from: parse_key_name(rule, &lh.from_key)?,
+            layer: lh.layer.clone(),
+        }),
+        Some(ipc::remap_action::Kind::LayerToggle(lt)) => Ok(Action::LayerToggle {
+            from: parse_key_name(rule, &lt.from_key)?,
+            layer: lt.layer.clone(),
+        }),
         None => Err(ConfigError::Validation {
             file: None,
             rule: rule.to_string(),
@@ -976,6 +1019,13 @@ fn collect_positive_to_pcs(when: &[Condition]) -> Vec<&str> {
     out
 }
 
+fn extract_layer_condition(when: &[Condition]) -> Option<&str> {
+    when.iter().find_map(|cond| match cond {
+        Condition::Layer(name) => Some(name.as_str()),
+        _ => None,
+    })
+}
+
 fn collect_action_keys(actions: &[Action], keys: &mut EvdevBitset) {
     for action in actions {
         match action {
@@ -991,8 +1041,10 @@ fn collect_action_keys(actions: &[Action], keys: &mut EvdevBitset) {
                     keys.insert(k.code().raw());
                 }
             }
-            Action::TapHold { tap, .. } => {
-                keys.insert(tap.code().raw());
+            Action::TapHold { from, .. }
+            | Action::LayerHold { from, .. }
+            | Action::LayerToggle { from, .. } => {
+                keys.insert(from.code().raw());
             }
         }
     }
@@ -1002,7 +1054,7 @@ fn contains_to_condition(cond: &Condition) -> bool {
     match cond {
         Condition::To(_) => true,
         Condition::Not(inner) => contains_to_condition(inner),
-        Condition::App(_) | Condition::Device(_) => false,
+        Condition::App(_) | Condition::Device(_) | Condition::Layer(_) => false,
     }
 }
 
@@ -1014,28 +1066,121 @@ fn eval_condition(cond: &Condition, local_target_name: Option<&str>) -> bool {
     match cond {
         Condition::To(Target::Pc(name)) => local_target_name == Some(name.as_str()),
         Condition::App(pattern) | Condition::Device(pattern) => pattern == "*",
+        Condition::Layer(_) => true,
         Condition::Not(inner) => !eval_condition(inner, local_target_name),
     }
 }
 
-fn push_actions(chain: &mut StageChain, actions: &[Action]) {
-    for action in actions {
-        match action {
-            Action::Remap(from, to) => {
-                chain.push(Box::new(RemapStage::new(from.code(), to.code())));
-            }
-            Action::Swap(a, b) => {
-                chain.push(Box::new(SwapStage::new(a.code(), b.code())));
-            }
-            Action::Map(chord, to) => {
-                let codes: Vec<KeyCode> = chord.0.iter().map(|k| k.code()).collect();
-                if let Some(stage) = ChordMapStage::from_chord(&codes, to.code()) {
-                    chain.push(Box::new(stage));
+fn compile_scope_chain(entries: &[(Option<&str>, &[Action])]) -> StageChain {
+    let mut layer_names: BTreeSet<&str> = BTreeSet::new();
+    for (layer_opt, actions) in entries {
+        if let Some(name) = layer_opt {
+            layer_names.insert(name);
+        }
+        for action in *actions {
+            match action {
+                Action::TapHold {
+                    hold: HoldTarget::Layer(name),
+                    ..
                 }
+                | Action::LayerHold { layer: name, .. }
+                | Action::LayerToggle { layer: name, .. } => {
+                    layer_names.insert(name.as_str());
+                }
+                _ => {}
             }
-            Action::TapHold { .. } => {}
         }
     }
+
+    let mut layer_ids: HashMap<&str, LayerId> = HashMap::with_capacity(layer_names.len());
+    for (idx, name) in layer_names.into_iter().enumerate() {
+        let id = idx + 1;
+        if id < MAX_LAYERS {
+            layer_ids.insert(name, id as LayerId);
+        }
+    }
+
+    let mut keymap = KeymapBuilder::new();
+    let mut has_keymap_bindings = false;
+    let mut post_stages: Vec<Box<dyn Stage>> = Vec::new();
+
+    for (layer_opt, actions) in entries {
+        let layer_id = match layer_opt {
+            None => Some(BASE_LAYER),
+            Some(name) => layer_ids.get(name).copied(),
+        };
+
+        for action in *actions {
+            match action {
+                Action::Remap(from, to) => {
+                    if let Some(lid) = layer_id {
+                        keymap.bind(lid, from.code(), KeyBinding::Remap(to.code()));
+                        has_keymap_bindings = true;
+                    }
+                }
+                Action::TapHold {
+                    from,
+                    tap,
+                    hold,
+                    ms,
+                } => {
+                    if let Some(lid) = layer_id {
+                        let hold_action = match hold {
+                            HoldTarget::Key(k) => Some(HoldAction::Key(k.code())),
+                            HoldTarget::Layer(l) => layer_ids
+                                .get(l.as_str())
+                                .copied()
+                                .map(HoldAction::MomentaryLayer),
+                        };
+                        if let Some(hold_action) = hold_action {
+                            keymap.bind(
+                                lid,
+                                from.code(),
+                                KeyBinding::TapHold {
+                                    tap: tap.code(),
+                                    hold: hold_action,
+                                    timeout_ms: ms.unwrap_or(0),
+                                },
+                            );
+                            has_keymap_bindings = true;
+                        }
+                    }
+                }
+                Action::LayerHold { from, layer } => {
+                    if let (Some(lid), Some(&target_lid)) = (layer_id, layer_ids.get(layer.as_str()))
+                    {
+                        keymap.bind(lid, from.code(), KeyBinding::MomentaryLayer(target_lid));
+                        has_keymap_bindings = true;
+                    }
+                }
+                Action::LayerToggle { from, layer } => {
+                    if let (Some(lid), Some(&target_lid)) = (layer_id, layer_ids.get(layer.as_str()))
+                    {
+                        keymap.bind(lid, from.code(), KeyBinding::ToggleLayer(target_lid));
+                        has_keymap_bindings = true;
+                    }
+                }
+                Action::Swap(a, b) => {
+                    post_stages.push(Box::new(SwapStage::new(a.code(), b.code())));
+                }
+                Action::Map(chord, to) => {
+                    let codes: Vec<KeyCode> = chord.0.iter().map(|k| k.code()).collect();
+                    if let Some(stage) = ChordMapStage::from_chord(&codes, to.code()) {
+                        post_stages.push(Box::new(stage));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut chain = StageChain::new();
+    if has_keymap_bindings {
+        chain.push(Box::new(keymap.build()));
+    }
+    for stage in post_stages {
+        chain.push(stage);
+    }
+    chain
 }
 
 #[cfg(test)]
@@ -1611,7 +1756,16 @@ ab: (
             r#"
 local-caps: (
   when: ()
-  do: (remap: (CapsLock, Esc))
+  do: (
+    (remap: (CapsLock, Esc))
+    (tap_hold: (from: Space, tap: Space, hold: (layer: "nav"), ms: 150))
+    (layer_hold: (from: RightAlt, layer: "nav"))
+    (layer_toggle: (from: ScrollLock, layer: "num"))
+  )
+)
+nav-arrows: (
+  when: (layer: "nav")
+  do: (remap: (H, Left))
 )
 win-mods: (
   when: (to: (pc: "winbox"))
@@ -1635,5 +1789,176 @@ win-mods: (
             }],
         }];
         assert!(proto_to_ruleset(&bad).is_err());
+    }
+
+    #[test]
+    fn build_all_stage_chains_compiles_keymap_layers_tap_hold_and_records_inner_keys() {
+        let rs = omniput_config::parse_rules(
+            r#"
+base-keys: (
+  when: ()
+  do: (
+    (tap_hold: (from: Space, tap: Space, hold: (layer: "nav"), ms: 100))
+    (layer_hold: (from: RightAlt, layer: "nav"))
+    (layer_toggle: (from: ScrollLock, layer: "num"))
+  )
+)
+nav-layer: (
+  when: (layer: "nav")
+  do: (
+    (remap: (H, Left))
+    (remap: (J, Down))
+  )
+)
+num-layer: (
+  when: (layer: "num")
+  do: (remap: (U, Key4))
+)
+win-nav-trigger: (
+  when: (to: (pc: "winbox"))
+  do: (tap_hold: (from: CapsLock, tap: Esc, hold: (layer: "nav"), ms: 80))
+)
+win-nav-keys: (
+  when: ((to: (pc: "winbox")), (layer: "nav"))
+  do: (remap: (K, Up))
+)
+"#,
+        )
+        .unwrap();
+
+        let mut built = build_all_stage_chains("laptop", &[rs]);
+
+        // local_remap_keys must include both layer trigger keys and inner-layer keys,
+        // and exclude destination-specific keys for "winbox".
+        for key in [
+            KeyCode::SPACE,
+            KeyCode::RIGHT_ALT,
+            KeyCode::SCROLL_LOCK,
+            KeyCode::H,
+            KeyCode::J,
+            KeyCode::U,
+        ] {
+            assert!(
+                built.local_remap_keys.contains(key.raw()),
+                "expected local_remap_keys to contain {key:?}"
+            );
+        }
+        assert!(!built.local_remap_keys.contains(KeyCode::CAPS_LOCK.raw()));
+        assert!(!built.local_remap_keys.contains(KeyCode::K.raw()));
+
+        // Verify LayerHold (RightAlt -> MO(nav)) activates H -> Left in local_chain.
+        let mut cx = StageCx::new();
+        built.local_chain.on_event(
+            Event::Key {
+                code: KeyCode::RIGHT_ALT,
+                state: KeyState::Press,
+            },
+            &mut cx,
+        );
+        assert!(cx.is_empty());
+
+        built.local_chain.on_event(
+            Event::Key {
+                code: KeyCode::H,
+                state: KeyState::Press,
+            },
+            &mut cx,
+        );
+        assert_eq!(
+            cx.as_slice(),
+            &[Event::Key {
+                code: KeyCode::LEFT,
+                state: KeyState::Press,
+            }]
+        );
+
+        cx.clear();
+        built.local_chain.on_event(
+            Event::Key {
+                code: KeyCode::RIGHT_ALT,
+                state: KeyState::Release,
+            },
+            &mut cx,
+        );
+        built.local_chain.on_event(
+            Event::Key {
+                code: KeyCode::H,
+                state: KeyState::Release,
+            },
+            &mut cx,
+        );
+        assert_eq!(
+            cx.as_slice(),
+            &[Event::Key {
+                code: KeyCode::LEFT,
+                state: KeyState::Release,
+            }]
+        );
+
+        // Verify LayerToggle (ScrollLock -> TG(num)) toggles U -> Key4 on and off.
+        cx.clear();
+        built.local_chain.on_event(
+            Event::Key {
+                code: KeyCode::SCROLL_LOCK,
+                state: KeyState::Press,
+            },
+            &mut cx,
+        );
+        built.local_chain.on_event(
+            Event::Key {
+                code: KeyCode::SCROLL_LOCK,
+                state: KeyState::Release,
+            },
+            &mut cx,
+        );
+        built.local_chain.on_event(
+            Event::Key {
+                code: KeyCode::U,
+                state: KeyState::Press,
+            },
+            &mut cx,
+        );
+        assert_eq!(
+            cx.as_slice(),
+            &[Event::Key {
+                code: KeyCode::KEY_4,
+                state: KeyState::Press,
+            }]
+        );
+
+        // Verify TapHold timeout via next_deadline() + on_tick() on per-target winbox chain.
+        let win_chain = built
+            .source_per_target
+            .get_mut("winbox")
+            .expect("winbox per-target chain");
+        cx.clear();
+        win_chain.on_event(
+            Event::Key {
+                code: KeyCode::CAPS_LOCK,
+                state: KeyState::Press,
+            },
+            &mut cx,
+        );
+        assert!(cx.is_empty());
+        let deadline = win_chain
+            .next_deadline()
+            .expect("tap_hold must schedule a deadline");
+        win_chain.on_tick(deadline, &mut cx);
+        assert!(cx.is_empty(), "holding nav layer emits no key");
+
+        win_chain.on_event(
+            Event::Key {
+                code: KeyCode::K,
+                state: KeyState::Press,
+            },
+            &mut cx,
+        );
+        assert_eq!(
+            cx.as_slice(),
+            &[Event::Key {
+                code: KeyCode::UP,
+                state: KeyState::Press,
+            }]
+        );
     }
 }

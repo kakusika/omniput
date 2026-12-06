@@ -12,19 +12,24 @@ mod state;
 mod theme;
 mod tray;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 
+use omniput_config::MAX_TAP_HOLD_MS;
+use omniput_proto::KeyCode;
 use omniput_proto::ipc_wire::ipc::{LayoutAxis, LayoutRelation};
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::ipc::{IpcObserver, spawn_ipc_worker};
 use crate::keymap::{
-    BaseKeyOverrides, DEFAULT_PRESET_ID, KeyboardPreset, RemapScope, apply_base_key_overrides,
-    apply_single_key_remap, clear_base_key_override, clear_scope_remaps, clear_single_key_remap,
-    filter_target_keys, find_preset, has_base_key_override, load_base_key_overrides,
-    load_raw_presets, resolve_keyboards_dir, save_base_key_overrides, scope_single_key_remaps,
-    set_base_key_override, slint_key_to_keycode_name,
+    BaseKeyOverrides, DEFAULT_PRESET_ID, DEFAULT_TAP_HOLD_MS, GuiKeyAction, KeyboardPreset,
+    RemapScope, apply_base_key_overrides, apply_key_action, clear_base_key_override,
+    clear_key_action, clear_layer_rules, clear_scope_actions, collect_scope_layers,
+    filter_target_keys, find_preset, format_action_badge, format_action_sub_label,
+    has_base_key_override, load_base_key_overrides, load_raw_presets, resolve_keyboards_dir,
+    save_base_key_overrides, scope_layer_actions, set_base_key_override,
+    slint_key_to_keycode_name, validate_layer_name,
 };
 use crate::layout::{
     CANVAS_HEIGHT, CANVAS_WIDTH, PositionedNode, compute_layout_positions, infer_drop_relation,
@@ -75,6 +80,15 @@ static OMNIPUT_BINARY_MARKER: [u8; 64] =
 
 slint::include_modules!();
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureTarget {
+    None,
+    LearnBaseKey,
+    RemapTarget,
+    TapHoldTapKey,
+    TapHoldHoldKey,
+}
+
 #[derive(Clone)]
 struct KeymapUiState {
     raw_presets: Vec<KeyboardPreset>,
@@ -83,10 +97,19 @@ struct KeymapUiState {
     loaded_keyboards_dir: Option<PathBuf>,
     preset_id: String,
     scope_id: String,
+    active_layer: Option<String>,
+    draft_layers: BTreeMap<String, BTreeSet<String>>,
     selected_slot: Option<usize>,
     target_filter: String,
-    learning_base_key: bool,
-    capturing: bool,
+    capture_target: CaptureTarget,
+    action_mode: String,
+    th_tap_key: String,
+    th_hold_kind: String,
+    th_hold_key: String,
+    th_hold_layer: String,
+    th_ms: String,
+    th_picker_field: String,
+    layer_target: String,
     local_status: Option<String>,
     local_error: Option<String>,
     last_state: GuiState,
@@ -112,8 +135,7 @@ impl KeymapUiState {
         let active_len = find_preset(&self.presets, &self.preset_id).keys.len();
         if self.selected_slot.is_some_and(|idx| idx >= active_len) {
             self.selected_slot = None;
-            self.learning_base_key = false;
-            self.capturing = false;
+            self.capture_target = CaptureTarget::None;
         }
     }
 
@@ -124,6 +146,88 @@ impl KeymapUiState {
     fn selected_key_code(&self) -> Option<&str> {
         let idx = self.selected_slot?;
         self.active_preset().keys.get(idx)?.code.as_deref()
+    }
+
+    fn merged_scope_layers(&self, scope_id: &str) -> Vec<String> {
+        let scope = RemapScope::from_id(scope_id);
+        let mut set: BTreeSet<String> = collect_scope_layers(&self.last_state.remap.rules, &scope)
+            .into_iter()
+            .collect();
+        if let Some(drafts) = self.draft_layers.get(scope_id) {
+            for layer in drafts {
+                set.insert(layer.clone());
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    fn populate_draft_from_selected(&mut self) {
+        let Some(code) = self.selected_key_code().map(str::to_string) else {
+            return;
+        };
+        let scope = RemapScope::from_id(&self.scope_id);
+        let actions = scope_layer_actions(
+            &self.last_state.remap.rules,
+            &scope,
+            self.active_layer.as_deref(),
+        );
+        let named_layers = self.merged_scope_layers(&self.scope_id);
+        let default_layer = named_layers.first().cloned().unwrap_or_default();
+
+        match actions.get(&code) {
+            Some(GuiKeyAction::Remap { .. }) | None => {
+                self.action_mode = "remap".to_string();
+                self.th_tap_key = code;
+                self.th_hold_kind = "key".to_string();
+                self.th_hold_key.clear();
+                self.th_hold_layer = default_layer.clone();
+                self.th_ms = DEFAULT_TAP_HOLD_MS.to_string();
+                self.th_picker_field = "hold".to_string();
+                self.layer_target = default_layer;
+            }
+            Some(GuiKeyAction::TapHoldKey {
+                tap_key,
+                hold_key,
+                ms,
+            }) => {
+                self.action_mode = "tap-hold".to_string();
+                self.th_tap_key = tap_key.clone();
+                self.th_hold_kind = "key".to_string();
+                self.th_hold_key = hold_key.clone();
+                self.th_hold_layer = default_layer.clone();
+                self.th_ms = ms.to_string();
+                self.th_picker_field = "hold".to_string();
+                self.layer_target = default_layer;
+            }
+            Some(GuiKeyAction::TapHoldLayer { tap_key, layer, ms }) => {
+                self.action_mode = "tap-hold".to_string();
+                self.th_tap_key = tap_key.clone();
+                self.th_hold_kind = "layer".to_string();
+                self.th_hold_key.clear();
+                self.th_hold_layer = layer.clone();
+                self.th_ms = ms.to_string();
+                self.th_picker_field = "tap".to_string();
+                self.layer_target = layer.clone();
+            }
+            Some(GuiKeyAction::LayerHold { layer }) => {
+                self.action_mode = "layer-hold".to_string();
+                self.th_tap_key = code;
+                self.th_hold_kind = "layer".to_string();
+                self.th_hold_key.clear();
+                self.th_hold_layer = layer.clone();
+                self.th_ms = DEFAULT_TAP_HOLD_MS.to_string();
+                self.layer_target = layer.clone();
+            }
+            Some(GuiKeyAction::LayerToggle { layer }) => {
+                self.action_mode = "layer-toggle".to_string();
+                self.th_tap_key = code;
+                self.th_hold_kind = "layer".to_string();
+                self.th_hold_key.clear();
+                self.th_hold_layer = layer.clone();
+                self.th_ms = DEFAULT_TAP_HOLD_MS.to_string();
+                self.layer_target = layer.clone();
+            }
+        }
     }
 }
 
@@ -136,10 +240,19 @@ impl Default for KeymapUiState {
             loaded_keyboards_dir: None,
             preset_id: DEFAULT_PRESET_ID.to_string(),
             scope_id: "local".to_string(),
+            active_layer: None,
+            draft_layers: BTreeMap::new(),
             selected_slot: None,
             target_filter: String::new(),
-            learning_base_key: false,
-            capturing: false,
+            capture_target: CaptureTarget::None,
+            action_mode: "remap".to_string(),
+            th_tap_key: String::new(),
+            th_hold_kind: "key".to_string(),
+            th_hold_key: String::new(),
+            th_hold_layer: String::new(),
+            th_ms: DEFAULT_TAP_HOLD_MS.to_string(),
+            th_picker_field: "hold".to_string(),
+            layer_target: String::new(),
             local_status: None,
             local_error: None,
             last_state: GuiState::default(),
@@ -374,6 +487,14 @@ fn apply_state_to_window(
     }
 }
 
+fn sync_keymap_draft_fields(window: &MainWindow, ui: &KeymapUiState) {
+    window.set_keymap_th_tap_key(SharedString::from(&ui.th_tap_key));
+    window.set_keymap_th_hold_key(SharedString::from(&ui.th_hold_key));
+    window.set_keymap_th_hold_layer(SharedString::from(&ui.th_hold_layer));
+    window.set_keymap_th_ms(SharedString::from(&ui.th_ms));
+    window.set_keymap_layer_target(SharedString::from(&ui.layer_target));
+}
+
 fn sync_keymap_to_window(window: &MainWindow, ui: &KeymapUiState) {
     let state = &ui.last_state;
     let preset = find_preset(&ui.presets, &ui.preset_id);
@@ -423,11 +544,44 @@ fn sync_keymap_to_window(window: &MainWindow, ui: &KeymapUiState) {
     window.set_keymap_active_scope_id(SharedString::from(&effective_scope_id));
     window.set_keymap_active_scope_label(SharedString::from(&effective_scope_label));
 
-    let remaps = scope_single_key_remaps(&state.remap.rules, &scope);
-    window.set_keymap_remapped_count(remaps.len() as i32);
+    // Layer bar model
+    let named_layers = ui.merged_scope_layers(&effective_scope_id);
+    let effective_layer: Option<&str> = ui
+        .active_layer
+        .as_deref()
+        .filter(|name| named_layers.iter().any(|l| l == name));
+    let mut layer_rows = Vec::with_capacity(1 + named_layers.len());
+    layer_rows.push(KeymapLayerRow {
+        id: SharedString::from(""),
+        label: SharedString::from("Base"),
+    });
+    for layer_name in &named_layers {
+        layer_rows.push(KeymapLayerRow {
+            id: SharedString::from(layer_name.as_str()),
+            label: SharedString::from(layer_name.as_str()),
+        });
+    }
+    let named_layer_strings: Vec<SharedString> = named_layers
+        .iter()
+        .map(|l| SharedString::from(l.as_str()))
+        .collect();
+    window.set_keymap_layers(ModelRc::new(VecModel::from(layer_rows)));
+    window.set_keymap_named_layers(ModelRc::new(VecModel::from(named_layer_strings)));
+    window.set_keymap_active_layer_id(SharedString::from(effective_layer.unwrap_or("")));
+    window.set_keymap_active_layer_label(SharedString::from(effective_layer.unwrap_or("Base")));
+
+    let layer_actions = scope_layer_actions(&state.remap.rules, &scope, effective_layer);
+    let mut scope_actions_count = scope_layer_actions(&state.remap.rules, &scope, None).len();
+    for layer_name in &named_layers {
+        scope_actions_count +=
+            scope_layer_actions(&state.remap.rules, &scope, Some(layer_name.as_str())).len();
+    }
+    window.set_keymap_remapped_count(layer_actions.len() as i32);
+    window.set_keymap_scope_actions_count(scope_actions_count as i32);
     window.set_keymap_total_rules_count(state.remap.rules.len() as i32);
     window.set_keymap_paused(state.remap.paused);
 
+    let is_named_layer = effective_layer.is_some();
     let keys: Vec<KeyboardKey> = preset
         .keys
         .iter()
@@ -435,12 +589,11 @@ fn sync_keymap_to_window(window: &MainWindow, ui: &KeymapUiState) {
         .map(|(idx, k)| {
             let code_str = k.code.as_deref().unwrap_or("");
             let is_unbound = k.code.is_none();
-            let mapped = if code_str.is_empty() {
-                String::new()
+            let action = if code_str.is_empty() {
+                None
             } else {
-                remaps.get(code_str).cloned().unwrap_or_default()
+                layer_actions.get(code_str)
             };
-            let is_remapped = !mapped.is_empty();
             let label = if !k.label.is_empty() {
                 k.label.as_str()
             } else if !code_str.is_empty() {
@@ -448,10 +601,14 @@ fn sync_keymap_to_window(window: &MainWindow, ui: &KeymapUiState) {
             } else {
                 "?"
             };
-            let sub_label = if is_remapped {
-                format!("→ {mapped}")
+            let (sub_label, highlighted, muted) = if is_unbound {
+                (String::new(), false, true)
+            } else if let Some(act) = action {
+                (format_action_sub_label(act), true, false)
+            } else if is_named_layer {
+                ("▽".to_string(), false, true)
             } else {
-                String::new()
+                (String::new(), false, false)
             };
             KeyboardKey {
                 id: SharedString::from(idx.to_string()),
@@ -462,8 +619,8 @@ fn sync_keymap_to_window(window: &MainWindow, ui: &KeymapUiState) {
                 w: k.w,
                 h: k.h,
                 selected: ui.selected_slot == Some(idx),
-                highlighted: is_remapped,
-                muted: is_unbound,
+                highlighted,
+                muted,
             }
         })
         .collect();
@@ -488,28 +645,72 @@ fn sync_keymap_to_window(window: &MainWindow, ui: &KeymapUiState) {
         }
         None => String::new(),
     };
-    let selected_mapped_to = if selected_code.is_empty() {
-        String::new()
+    let selected_action = if selected_code.is_empty() {
+        None
     } else {
-        remaps.get(selected_code).cloned().unwrap_or_default()
+        layer_actions.get(selected_code)
     };
+    let selected_action_summary = selected_action
+        .map(format_action_badge)
+        .unwrap_or_default();
     let selected_has_base_override = selected_entry
         .is_some_and(|(idx, _)| has_base_key_override(&ui.base_key_overrides, &preset.id, idx));
+
+    let learning_base_key =
+        has_selected_slot && ui.capture_target == CaptureTarget::LearnBaseKey;
+    let capturing = !selected_code.is_empty()
+        && matches!(
+            ui.capture_target,
+            CaptureTarget::RemapTarget
+                | CaptureTarget::TapHoldTapKey
+                | CaptureTarget::TapHoldHoldKey
+        );
+    let capture_prompt = match ui.capture_target {
+        CaptureTarget::RemapTarget => {
+            format!("Press any key to assign as target for {selected_code} (Esc cancels)...")
+        }
+        CaptureTarget::TapHoldTapKey => {
+            "Press any key to set Tap Key (Esc cancels)...".to_string()
+        }
+        CaptureTarget::TapHoldHoldKey => {
+            "Press any key to set Hold Key (Esc cancels)...".to_string()
+        }
+        _ => String::new(),
+    };
 
     window.set_keymap_has_selected_slot(has_selected_slot);
     window.set_keymap_selected_key_code(SharedString::from(selected_code));
     window.set_keymap_selected_key_label(SharedString::from(&selected_label));
-    window.set_keymap_selected_key_mapped_to(SharedString::from(&selected_mapped_to));
+    window.set_keymap_selected_action_summary(SharedString::from(&selected_action_summary));
+    window.set_keymap_selected_has_action(selected_action.is_some());
     window.set_keymap_selected_has_base_override(selected_has_base_override);
-    window.set_keymap_learning_base_key(ui.learning_base_key && has_selected_slot);
-    window.set_keymap_capturing(ui.capturing && !selected_code.is_empty());
+    window.set_keymap_learning_base_key(learning_base_key);
+    window.set_keymap_capturing(capturing);
+    window.set_keymap_capture_prompt(SharedString::from(&capture_prompt));
+    window.set_keymap_action_mode(SharedString::from(&ui.action_mode));
+    window.set_keymap_th_hold_kind(SharedString::from(&ui.th_hold_kind));
+    window.set_keymap_th_picker_field(SharedString::from(&ui.th_picker_field));
 
+    let current_picker_code = match ui.action_mode.as_str() {
+        "remap" => match selected_action {
+            Some(GuiKeyAction::Remap { to_key }) => to_key.as_str(),
+            _ => "",
+        },
+        "tap-hold" => {
+            if ui.th_picker_field == "tap" {
+                ui.th_tap_key.as_str()
+            } else {
+                ui.th_hold_key.as_str()
+            }
+        }
+        _ => "",
+    };
     let filtered_targets: Vec<TargetKeyRow> = filter_target_keys(&ui.target_filter)
         .into_iter()
         .map(|entry| TargetKeyRow {
             code: SharedString::from(entry.code),
             label: SharedString::from(entry.label),
-            is_current: !selected_mapped_to.is_empty() && selected_mapped_to == entry.code,
+            is_current: !current_picker_code.is_empty() && current_picker_code == entry.code,
         })
         .collect();
     window.set_keymap_target_keys(ModelRc::new(VecModel::from(filtered_targets)));
@@ -544,6 +745,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     if let Ok(guard) = keymap_ui.lock() {
         sync_keymap_to_window(&window, &guard);
+        sync_keymap_draft_fields(&window, &guard);
     }
 
     let _instance_guard = match single_instance::acquire(router_tx.clone(), Box::new(|| {})) {
@@ -758,8 +960,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let snapshot = if let Ok(mut guard) = ui.lock() {
                 guard.preset_id = preset_id.to_string();
                 guard.selected_slot = None;
-                guard.learning_base_key = false;
-                guard.capturing = false;
+                guard.capture_target = CaptureTarget::None;
                 guard.local_status = None;
                 guard.local_error = None;
                 Some(guard.clone())
@@ -778,8 +979,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let snapshot = if let Ok(mut guard) = ui.lock() {
                 let rules_path = guard.last_state.remap.rules_path.clone();
                 guard.reload_presets(&rules_path);
-                guard.learning_base_key = false;
-                guard.capturing = false;
+                guard.capture_target = CaptureTarget::None;
                 guard.local_error = None;
                 guard.local_status = Some(format!(
                     "Reloaded {} keyboard layout(s).",
@@ -800,14 +1000,18 @@ fn main() -> Result<(), slint::PlatformError> {
         window.on_keymap_select_scope(move |scope_id| {
             let snapshot = if let Ok(mut guard) = ui.lock() {
                 guard.scope_id = scope_id.to_string();
-                guard.learning_base_key = false;
-                guard.capturing = false;
+                guard.active_layer = None;
+                guard.capture_target = CaptureTarget::None;
+                guard.local_status = None;
+                guard.local_error = None;
+                guard.populate_draft_from_selected();
                 Some(guard.clone())
             } else {
                 None
             };
             if let (Some(w), Some(snap)) = (weak.upgrade(), snapshot) {
                 sync_keymap_to_window(&w, &snap);
+                sync_keymap_draft_fields(&w, &snap);
             }
         });
     }
@@ -825,19 +1029,123 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let ui = Arc::clone(&keymap_ui);
         let weak = window.as_weak();
-        window.on_keymap_select_key(move |slot_id| {
+        window.on_keymap_select_layer(move |layer_id| {
             let snapshot = if let Ok(mut guard) = ui.lock() {
-                let parsed = slot_id.parse::<usize>().ok();
-                let key_count = guard.active_preset().keys.len();
-                guard.selected_slot = parsed.filter(|&idx| idx < key_count);
-                guard.learning_base_key = false;
-                guard.capturing = false;
+                guard.active_layer = if layer_id.is_empty() {
+                    None
+                } else {
+                    Some(layer_id.to_string())
+                };
+                guard.capture_target = CaptureTarget::None;
+                guard.local_status = None;
+                guard.local_error = None;
+                guard.populate_draft_from_selected();
                 Some(guard.clone())
             } else {
                 None
             };
             if let (Some(w), Some(snap)) = (weak.upgrade(), snapshot) {
                 sync_keymap_to_window(&w, &snap);
+                sync_keymap_draft_fields(&w, &snap);
+            }
+        });
+    }
+    {
+        let ui = Arc::clone(&keymap_ui);
+        let weak = window.as_weak();
+        window.on_keymap_add_layer(move |raw_name| {
+            let (added, snapshot) = if let Ok(mut guard) = ui.lock() {
+                guard.capture_target = CaptureTarget::None;
+                match validate_layer_name(raw_name.as_str()) {
+                    Ok(name) => {
+                        let scope_id = guard.scope_id.clone();
+                        guard
+                            .draft_layers
+                            .entry(scope_id)
+                            .or_default()
+                            .insert(name.clone());
+                        guard.active_layer = Some(name.clone());
+                        guard.local_error = None;
+                        guard.local_status = Some(format!("Switched to layer `{name}`."));
+                        guard.populate_draft_from_selected();
+                        (true, Some(guard.clone()))
+                    }
+                    Err(msg) => {
+                        guard.local_error = Some(msg.to_string());
+                        (false, Some(guard.clone()))
+                    }
+                }
+            } else {
+                (false, None)
+            };
+            if let (Some(w), Some(snap)) = (weak.upgrade(), snapshot) {
+                if added {
+                    w.set_keymap_new_layer_name(SharedString::new());
+                    sync_keymap_draft_fields(&w, &snap);
+                }
+                sync_keymap_to_window(&w, &snap);
+            }
+        });
+    }
+    {
+        let ui = Arc::clone(&keymap_ui);
+        let tx = router_tx.clone();
+        let weak = window.as_weak();
+        window.on_keymap_delete_active_layer(move || {
+            let (updated, snapshot) = if let Ok(mut guard) = ui.lock() {
+                guard.capture_target = CaptureTarget::None;
+                guard.local_status = None;
+                guard.local_error = None;
+                if let Some(layer_name) = guard.active_layer.take() {
+                    let scope_id = guard.scope_id.clone();
+                    if let Some(drafts) = guard.draft_layers.get_mut(&scope_id) {
+                        drafts.remove(&layer_name);
+                    }
+                    let scope = RemapScope::from_id(&guard.scope_id);
+                    let next = clear_layer_rules(
+                        &guard.last_state.remap.rules,
+                        &scope,
+                        Some(layer_name.as_str()),
+                    );
+                    let rules_changed = next != guard.last_state.remap.rules;
+                    if !rules_changed {
+                        guard.local_status = Some(format!("Removed draft layer `{layer_name}`."));
+                    }
+                    guard.populate_draft_from_selected();
+                    (rules_changed.then_some(next), Some(guard.clone()))
+                } else {
+                    (None, Some(guard.clone()))
+                }
+            } else {
+                (None, None)
+            };
+            if let (Some(w), Some(snap)) = (weak.upgrade(), snapshot) {
+                sync_keymap_to_window(&w, &snap);
+                sync_keymap_draft_fields(&w, &snap);
+            }
+            if let Some(rules) = updated {
+                let _ = tx.send(GuiCommand::SetRemapRules(rules));
+            }
+        });
+    }
+    {
+        let ui = Arc::clone(&keymap_ui);
+        let weak = window.as_weak();
+        window.on_keymap_select_key(move |slot_id| {
+            let snapshot = if let Ok(mut guard) = ui.lock() {
+                let parsed = slot_id.parse::<usize>().ok();
+                let key_count = guard.active_preset().keys.len();
+                guard.selected_slot = parsed.filter(|&idx| idx < key_count);
+                guard.capture_target = CaptureTarget::None;
+                guard.local_error = None;
+                guard.populate_draft_from_selected();
+                Some(guard.clone())
+            } else {
+                None
+            };
+            if let (Some(w), Some(snap)) = (weak.upgrade(), snapshot) {
+                sync_keymap_to_window(&w, &snap);
+                sync_keymap_draft_fields(&w, &snap);
             }
         });
     }
@@ -847,12 +1155,13 @@ fn main() -> Result<(), slint::PlatformError> {
         window.on_keymap_toggle_learn_base_key(move || {
             let snapshot = if let Ok(mut guard) = ui.lock() {
                 if guard.selected_slot.is_some() {
-                    guard.learning_base_key = !guard.learning_base_key;
-                    if guard.learning_base_key {
-                        guard.capturing = false;
-                    }
+                    guard.capture_target = if guard.capture_target == CaptureTarget::LearnBaseKey {
+                        CaptureTarget::None
+                    } else {
+                        CaptureTarget::LearnBaseKey
+                    };
                 } else {
-                    guard.learning_base_key = false;
+                    guard.capture_target = CaptureTarget::None;
                 }
                 Some(guard.clone())
             } else {
@@ -868,8 +1177,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = window.as_weak();
         window.on_keymap_reset_base_key(move || {
             let snapshot = if let Ok(mut guard) = ui.lock() {
-                guard.learning_base_key = false;
-                guard.capturing = false;
+                guard.capture_target = CaptureTarget::None;
                 if let Some(slot_idx) = guard.selected_slot {
                     let preset_id = guard.active_preset().id.clone();
                     if clear_base_key_override(&mut guard.base_key_overrides, &preset_id, slot_idx)
@@ -880,6 +1188,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             .map(|dir| save_base_key_overrides(dir, &guard.base_key_overrides))
                             .unwrap_or(Ok(()));
                         guard.rebuild_effective_presets();
+                        guard.populate_draft_from_selected();
                         match save_result {
                             Ok(()) => {
                                 guard.local_error = None;
@@ -899,6 +1208,43 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             if let (Some(w), Some(snap)) = (weak.upgrade(), snapshot) {
                 sync_keymap_to_window(&w, &snap);
+                sync_keymap_draft_fields(&w, &snap);
+            }
+        });
+    }
+    {
+        let ui = Arc::clone(&keymap_ui);
+        let weak = window.as_weak();
+        window.on_keymap_select_action_mode(move |mode| {
+            let snapshot = if let Ok(mut guard) = ui.lock() {
+                guard.capture_target = CaptureTarget::None;
+                guard.local_error = None;
+                guard.action_mode = mode.to_string();
+                if guard.action_mode == "tap-hold" {
+                    if guard.th_tap_key.is_empty()
+                        && let Some(code) = guard.selected_key_code()
+                    {
+                        guard.th_tap_key = code.to_string();
+                    }
+                    if guard.th_ms.is_empty() {
+                        guard.th_ms = DEFAULT_TAP_HOLD_MS.to_string();
+                    }
+                }
+                if (guard.action_mode == "layer-hold" || guard.action_mode == "layer-toggle")
+                    && guard.layer_target.is_empty()
+                {
+                    let layers = guard.merged_scope_layers(&guard.scope_id);
+                    if let Some(first) = layers.first() {
+                        guard.layer_target = first.clone();
+                    }
+                }
+                Some(guard.clone())
+            } else {
+                None
+            };
+            if let (Some(w), Some(snap)) = (weak.upgrade(), snapshot) {
+                sync_keymap_to_window(&w, &snap);
+                sync_keymap_draft_fields(&w, &snap);
             }
         });
     }
@@ -907,22 +1253,222 @@ fn main() -> Result<(), slint::PlatformError> {
         let tx = router_tx.clone();
         let weak = window.as_weak();
         window.on_keymap_assign_target_key(move |target_code| {
-            let (updated, snapshot) = if let Ok(mut guard) = ui.lock() {
-                guard.capturing = false;
-                guard.learning_base_key = false;
+            let (updated, sync_drafts, snapshot) = if let Ok(mut guard) = ui.lock() {
+                guard.capture_target = CaptureTarget::None;
                 guard.local_status = None;
                 guard.local_error = None;
-                if let Some(from_key) = guard.selected_key_code().map(str::to_string) {
+                if guard.action_mode == "tap-hold" {
+                    if guard.th_picker_field == "tap" {
+                        guard.th_tap_key = target_code.to_string();
+                    } else {
+                        guard.th_hold_key = target_code.to_string();
+                    }
+                    (None, true, Some(guard.clone()))
+                } else if let Some(from_key) = guard.selected_key_code().map(str::to_string) {
                     let scope = RemapScope::from_id(&guard.scope_id);
-                    let next = apply_single_key_remap(
+                    let layer = guard.active_layer.as_deref();
+                    let next = apply_key_action(
                         &guard.last_state.remap.rules,
                         &scope,
+                        layer,
                         &from_key,
-                        target_code.as_str(),
+                        GuiKeyAction::Remap {
+                            to_key: target_code.to_string(),
+                        },
                     );
-                    (Some(next), Some(guard.clone()))
+                    (Some(next), false, Some(guard.clone()))
                 } else {
-                    (None, Some(guard.clone()))
+                    (None, false, Some(guard.clone()))
+                }
+            } else {
+                (None, false, None)
+            };
+            if let (Some(w), Some(snap)) = (weak.upgrade(), snapshot) {
+                if sync_drafts {
+                    sync_keymap_draft_fields(&w, &snap);
+                }
+                sync_keymap_to_window(&w, &snap);
+            }
+            if let Some(rules) = updated {
+                let _ = tx.send(GuiCommand::SetRemapRules(rules));
+            }
+        });
+    }
+    {
+        let ui = Arc::clone(&keymap_ui);
+        let weak = window.as_weak();
+        window.on_keymap_select_th_hold_kind(move |kind| {
+            let snapshot = if let Ok(mut guard) = ui.lock() {
+                guard.capture_target = CaptureTarget::None;
+                guard.th_hold_kind = kind.to_string();
+                if guard.th_hold_kind == "layer" {
+                    guard.th_picker_field = "tap".to_string();
+                    if guard.th_hold_layer.is_empty() {
+                        let layers = guard.merged_scope_layers(&guard.scope_id);
+                        if let Some(first) = layers.first() {
+                            guard.th_hold_layer = first.clone();
+                        }
+                    }
+                } else {
+                    guard.th_picker_field = "hold".to_string();
+                }
+                Some(guard.clone())
+            } else {
+                None
+            };
+            if let (Some(w), Some(snap)) = (weak.upgrade(), snapshot) {
+                sync_keymap_to_window(&w, &snap);
+                sync_keymap_draft_fields(&w, &snap);
+            }
+        });
+    }
+    {
+        let ui = Arc::clone(&keymap_ui);
+        let weak = window.as_weak();
+        window.on_keymap_select_th_picker_field(move |field| {
+            let snapshot = if let Ok(mut guard) = ui.lock() {
+                guard.th_picker_field = field.to_string();
+                Some(guard.clone())
+            } else {
+                None
+            };
+            if let (Some(w), Some(snap)) = (weak.upgrade(), snapshot) {
+                sync_keymap_to_window(&w, &snap);
+            }
+        });
+    }
+    {
+        let ui = Arc::clone(&keymap_ui);
+        let tx = router_tx.clone();
+        let weak = window.as_weak();
+        window.on_keymap_apply_tap_hold(move |tap_key, hold_kind, hold_key, hold_layer, ms_str| {
+            let (updated, snapshot) = if let Ok(mut guard) = ui.lock() {
+                guard.capture_target = CaptureTarget::None;
+                guard.local_status = None;
+                guard.local_error = None;
+                guard.th_tap_key = tap_key.trim().to_string();
+                guard.th_hold_kind = hold_kind.to_string();
+                guard.th_hold_key = hold_key.trim().to_string();
+                guard.th_hold_layer = hold_layer.trim().to_string();
+                guard.th_ms = ms_str.trim().to_string();
+
+                let result: Result<GuiKeyAction, String> = (|| {
+                    let tap_canonical = KeyCode::from_name(tap_key.trim())
+                        .and_then(KeyCode::name)
+                        .ok_or_else(|| format!("Unknown tap key `{}`.", tap_key.trim()))?;
+                    let ms = ms_str
+                        .trim()
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|v| (1..=MAX_TAP_HOLD_MS).contains(v))
+                        .ok_or_else(|| {
+                            format!("Timeout must be between 1 and {MAX_TAP_HOLD_MS} ms.")
+                        })?;
+
+                    if hold_kind == "layer" {
+                        let layer = validate_layer_name(hold_layer.as_str())
+                            .map_err(str::to_string)?;
+                        Ok(GuiKeyAction::TapHoldLayer {
+                            tap_key: tap_canonical.to_string(),
+                            layer,
+                            ms,
+                        })
+                    } else {
+                        let hold_canonical = KeyCode::from_name(hold_key.trim())
+                            .and_then(KeyCode::name)
+                            .ok_or_else(|| format!("Unknown hold key `{}`.", hold_key.trim()))?;
+                        Ok(GuiKeyAction::TapHoldKey {
+                            tap_key: tap_canonical.to_string(),
+                            hold_key: hold_canonical.to_string(),
+                            ms,
+                        })
+                    }
+                })();
+
+                match result {
+                    Ok(action) => {
+                        if let GuiKeyAction::TapHoldLayer { ref layer, .. } = action {
+                            let scope_id = guard.scope_id.clone();
+                            guard
+                                .draft_layers
+                                .entry(scope_id)
+                                .or_default()
+                                .insert(layer.clone());
+                        }
+                        if let Some(from_key) = guard.selected_key_code().map(str::to_string) {
+                            let scope = RemapScope::from_id(&guard.scope_id);
+                            let layer = guard.active_layer.as_deref();
+                            let next = apply_key_action(
+                                &guard.last_state.remap.rules,
+                                &scope,
+                                layer,
+                                &from_key,
+                                action,
+                            );
+                            (Some(next), Some(guard.clone()))
+                        } else {
+                            (None, Some(guard.clone()))
+                        }
+                    }
+                    Err(err) => {
+                        guard.local_error = Some(err);
+                        (None, Some(guard.clone()))
+                    }
+                }
+            } else {
+                (None, None)
+            };
+            if let (Some(w), Some(snap)) = (weak.upgrade(), snapshot) {
+                sync_keymap_to_window(&w, &snap);
+            }
+            if let Some(rules) = updated {
+                let _ = tx.send(GuiCommand::SetRemapRules(rules));
+            }
+        });
+    }
+    {
+        let ui = Arc::clone(&keymap_ui);
+        let tx = router_tx.clone();
+        let weak = window.as_weak();
+        window.on_keymap_apply_layer_key(move |raw_layer| {
+            let (updated, snapshot) = if let Ok(mut guard) = ui.lock() {
+                guard.capture_target = CaptureTarget::None;
+                guard.local_status = None;
+                guard.local_error = None;
+                guard.layer_target = raw_layer.trim().to_string();
+
+                match validate_layer_name(raw_layer.as_str()) {
+                    Ok(layer_name) => {
+                        let scope_id = guard.scope_id.clone();
+                        guard
+                            .draft_layers
+                            .entry(scope_id)
+                            .or_default()
+                            .insert(layer_name.clone());
+                        let action = if guard.action_mode == "layer-toggle" {
+                            GuiKeyAction::LayerToggle { layer: layer_name }
+                        } else {
+                            GuiKeyAction::LayerHold { layer: layer_name }
+                        };
+                        if let Some(from_key) = guard.selected_key_code().map(str::to_string) {
+                            let scope = RemapScope::from_id(&guard.scope_id);
+                            let layer = guard.active_layer.as_deref();
+                            let next = apply_key_action(
+                                &guard.last_state.remap.rules,
+                                &scope,
+                                layer,
+                                &from_key,
+                                action,
+                            );
+                            (Some(next), Some(guard.clone()))
+                        } else {
+                            (None, Some(guard.clone()))
+                        }
+                    }
+                    Err(err) => {
+                        guard.local_error = Some(err.to_string());
+                        (None, Some(guard.clone()))
+                    }
                 }
             } else {
                 (None, None)
@@ -941,17 +1487,14 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = window.as_weak();
         window.on_keymap_reset_selected_key(move || {
             let (updated, snapshot) = if let Ok(mut guard) = ui.lock() {
-                guard.capturing = false;
-                guard.learning_base_key = false;
+                guard.capture_target = CaptureTarget::None;
                 guard.local_status = None;
                 guard.local_error = None;
                 if let Some(from_key) = guard.selected_key_code().map(str::to_string) {
                     let scope = RemapScope::from_id(&guard.scope_id);
-                    let next = clear_single_key_remap(
-                        &guard.last_state.remap.rules,
-                        &scope,
-                        &from_key,
-                    );
+                    let layer = guard.active_layer.as_deref();
+                    let next =
+                        clear_key_action(&guard.last_state.remap.rules, &scope, layer, &from_key);
                     (Some(next), Some(guard.clone()))
                 } else {
                     (None, Some(guard.clone()))
@@ -973,12 +1516,11 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = window.as_weak();
         window.on_keymap_reset_scope(move || {
             let (updated, snapshot) = if let Ok(mut guard) = ui.lock() {
-                guard.capturing = false;
-                guard.learning_base_key = false;
+                guard.capture_target = CaptureTarget::None;
                 guard.local_status = None;
                 guard.local_error = None;
                 let scope = RemapScope::from_id(&guard.scope_id);
-                let next = clear_scope_remaps(&guard.last_state.remap.rules, &scope);
+                let next = clear_scope_actions(&guard.last_state.remap.rules, &scope);
                 (Some(next), Some(guard.clone()))
             } else {
                 (None, None)
@@ -1009,15 +1551,21 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let ui = Arc::clone(&keymap_ui);
         let weak = window.as_weak();
-        window.on_keymap_toggle_capture(move || {
+        window.on_keymap_toggle_capture(move |kind| {
+            let target = match kind.as_str() {
+                "th-tap" => CaptureTarget::TapHoldTapKey,
+                "th-hold" => CaptureTarget::TapHoldHoldKey,
+                _ => CaptureTarget::RemapTarget,
+            };
             let snapshot = if let Ok(mut guard) = ui.lock() {
                 if guard.selected_key_code().is_some() {
-                    guard.capturing = !guard.capturing;
-                    if guard.capturing {
-                        guard.learning_base_key = false;
-                    }
+                    guard.capture_target = if guard.capture_target == target {
+                        CaptureTarget::None
+                    } else {
+                        target
+                    };
                 } else {
-                    guard.capturing = false;
+                    guard.capture_target = CaptureTarget::None;
                 }
                 Some(guard.clone())
             } else {
@@ -1035,85 +1583,122 @@ fn main() -> Result<(), slint::PlatformError> {
         window.on_keymap_capture_key_pressed(move |text| {
             // Safety: never log captured key input.
             let mapped = slint_key_to_keycode_name(text.as_str());
-            let (updated, snapshot) = if let Ok(mut guard) = ui.lock() {
-                if guard.learning_base_key {
-                    if let Some(slot_idx) = guard.selected_slot {
-                        match mapped {
-                            Some("Esc") => {
-                                guard.learning_base_key = false;
-                                (None, Some(guard.clone()))
-                            }
-                            Some(base_code) => {
-                                guard.learning_base_key = false;
-                                let preset_id = guard.active_preset().id.clone();
-                                if set_base_key_override(
-                                    &mut guard.base_key_overrides,
-                                    &preset_id,
-                                    slot_idx,
-                                    base_code,
-                                ) {
-                                    let save_result = guard
-                                        .loaded_keyboards_dir
-                                        .as_deref()
-                                        .map(|dir| {
-                                            save_base_key_overrides(dir, &guard.base_key_overrides)
-                                        })
-                                        .unwrap_or(Ok(()));
-                                    guard.rebuild_effective_presets();
-                                    match save_result {
-                                        Ok(()) => {
-                                            guard.local_error = None;
-                                            guard.local_status =
-                                                Some("Saved learned base key.".to_string());
-                                        }
-                                        Err(err) => {
-                                            guard.local_error = Some(format!(
-                                                "Failed to save base-keys.json: {err}"
-                                            ));
+            let (updated, sync_drafts, snapshot) = if let Ok(mut guard) = ui.lock() {
+                match guard.capture_target {
+                    CaptureTarget::LearnBaseKey => {
+                        if let Some(slot_idx) = guard.selected_slot {
+                            match mapped {
+                                Some("Esc") => {
+                                    guard.capture_target = CaptureTarget::None;
+                                    (None, false, Some(guard.clone()))
+                                }
+                                Some(base_code) => {
+                                    guard.capture_target = CaptureTarget::None;
+                                    let preset_id = guard.active_preset().id.clone();
+                                    if set_base_key_override(
+                                        &mut guard.base_key_overrides,
+                                        &preset_id,
+                                        slot_idx,
+                                        base_code,
+                                    ) {
+                                        let save_result = guard
+                                            .loaded_keyboards_dir
+                                            .as_deref()
+                                            .map(|dir| {
+                                                save_base_key_overrides(
+                                                    dir,
+                                                    &guard.base_key_overrides,
+                                                )
+                                            })
+                                            .unwrap_or(Ok(()));
+                                        guard.rebuild_effective_presets();
+                                        guard.populate_draft_from_selected();
+                                        match save_result {
+                                            Ok(()) => {
+                                                guard.local_error = None;
+                                                guard.local_status =
+                                                    Some("Saved learned base key.".to_string());
+                                            }
+                                            Err(err) => {
+                                                guard.local_error = Some(format!(
+                                                    "Failed to save base-keys.json: {err}"
+                                                ));
+                                            }
                                         }
                                     }
+                                    (None, true, Some(guard.clone()))
                                 }
-                                (None, Some(guard.clone()))
+                                None => (None, false, None),
                             }
-                            None => (None, None),
+                        } else {
+                            guard.capture_target = CaptureTarget::None;
+                            (None, false, Some(guard.clone()))
                         }
-                    } else {
-                        guard.learning_base_key = false;
-                        (None, Some(guard.clone()))
                     }
-                } else if guard.capturing {
-                    if let Some(from_key) = guard.selected_key_code().map(str::to_string) {
-                        match mapped {
-                            Some("Esc") => {
-                                guard.capturing = false;
-                                (None, Some(guard.clone()))
+                    CaptureTarget::RemapTarget => {
+                        if let Some(from_key) = guard.selected_key_code().map(str::to_string) {
+                            match mapped {
+                                Some("Esc") => {
+                                    guard.capture_target = CaptureTarget::None;
+                                    (None, false, Some(guard.clone()))
+                                }
+                                Some(target_code) => {
+                                    guard.capture_target = CaptureTarget::None;
+                                    guard.local_status = None;
+                                    guard.local_error = None;
+                                    let scope = RemapScope::from_id(&guard.scope_id);
+                                    let layer = guard.active_layer.as_deref();
+                                    let next = apply_key_action(
+                                        &guard.last_state.remap.rules,
+                                        &scope,
+                                        layer,
+                                        &from_key,
+                                        GuiKeyAction::Remap {
+                                            to_key: target_code.to_string(),
+                                        },
+                                    );
+                                    (Some(next), false, Some(guard.clone()))
+                                }
+                                None => (None, false, None),
                             }
-                            Some(target_code) => {
-                                guard.capturing = false;
-                                guard.local_status = None;
-                                guard.local_error = None;
-                                let scope = RemapScope::from_id(&guard.scope_id);
-                                let next = apply_single_key_remap(
-                                    &guard.last_state.remap.rules,
-                                    &scope,
-                                    &from_key,
-                                    target_code,
-                                );
-                                (Some(next), Some(guard.clone()))
-                            }
-                            None => (None, None),
+                        } else {
+                            guard.capture_target = CaptureTarget::None;
+                            (None, false, Some(guard.clone()))
                         }
-                    } else {
-                        guard.capturing = false;
-                        (None, Some(guard.clone()))
                     }
-                } else {
-                    (None, None)
+                    CaptureTarget::TapHoldTapKey => match mapped {
+                        Some("Esc") => {
+                            guard.capture_target = CaptureTarget::None;
+                            (None, false, Some(guard.clone()))
+                        }
+                        Some(code) => {
+                            guard.capture_target = CaptureTarget::None;
+                            guard.th_tap_key = code.to_string();
+                            (None, true, Some(guard.clone()))
+                        }
+                        None => (None, false, None),
+                    },
+                    CaptureTarget::TapHoldHoldKey => match mapped {
+                        Some("Esc") => {
+                            guard.capture_target = CaptureTarget::None;
+                            (None, false, Some(guard.clone()))
+                        }
+                        Some(code) => {
+                            guard.capture_target = CaptureTarget::None;
+                            guard.th_hold_key = code.to_string();
+                            (None, true, Some(guard.clone()))
+                        }
+                        None => (None, false, None),
+                    },
+                    CaptureTarget::None => (None, false, None),
                 }
             } else {
-                (None, None)
+                (None, false, None)
             };
             if let (Some(w), Some(snap)) = (weak.upgrade(), snapshot) {
+                if sync_drafts {
+                    sync_keymap_draft_fields(&w, &snap);
+                }
                 sync_keymap_to_window(&w, &snap);
             }
             if let Some(rules) = updated {

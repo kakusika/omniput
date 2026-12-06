@@ -9,9 +9,10 @@
 //! [`omniput_proto::KeyCode`].
 //!
 //! Vocabulary modeled in this crate:
-//! - Conditions: `app(...)`, `device(...)`, `to(pc(...))`, `not(...)`
+//! - Conditions: `app(...)`, `device(...)`, `to(pc(...))`, `layer(...)`, `not(...)`
 //! - Actions: `remap(from, to)`, `swap(a, b)`, `map(chord(...), to)`,
-//!   `tap_hold(tap, hold, ms: ...)` with `layer(...)`
+//!   `tap_hold(from, tap, hold, ms: ...)` with `layer(...)`,
+//!   `layer_hold(from, layer)`, `layer_toggle(from, layer)`
 //!
 //! # Cotomet Calls and Serde Mapping (Observed Behavior & Gaps)
 //!
@@ -152,6 +153,8 @@ pub enum Condition {
     Device(String),
     /// Match destination PC (`to(pc("desktop"))`).
     To(Target),
+    /// Match when the named layer is active (`layer("nav")`).
+    Layer(String),
     /// Logical negation (`not(...)`).
     Not(Box<Condition>),
 }
@@ -171,6 +174,9 @@ pub enum HoldTarget {
     Layer(String),
 }
 
+/// Maximum allowed tap-hold timeout in milliseconds.
+pub const MAX_TAP_HOLD_MS: u32 = 5_000;
+
 /// Action performed by a remap rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -181,12 +187,18 @@ pub enum Action {
     Swap(KeyName, KeyName),
     /// Map a key chord to an output key: `map(chord(...), to)`.
     Map(Chord, KeyName),
-    /// Dual-role key on tap vs hold: `tap_hold(tap, hold, ms: ...)`.
+    /// Dual-role key on tap vs hold: `tap_hold(from, tap, hold, ms: ...)`.
     TapHold {
+        from: KeyName,
         tap: KeyName,
         hold: HoldTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         ms: Option<u32>,
     },
+    /// Momentarily activate a named layer while `from` is held (`MO`).
+    LayerHold { from: KeyName, layer: String },
+    /// Toggle a named layer on or off on each press of `from` (`TG`).
+    LayerToggle { from: KeyName, layer: String },
 }
 
 /// A single remap rule with `when:` conditions and `do:` actions.
@@ -679,6 +691,17 @@ pub fn validate_ruleset(file: Option<&Path>, ruleset: &RuleSet) -> Result<(), Co
     Ok(())
 }
 
+fn validate_layer_name(file: Option<&Path>, rule: &str, name: &str) -> Result<(), ConfigError> {
+    if name.is_empty() || name.trim() != name {
+        return Err(ConfigError::Validation {
+            file: file.map(Path::to_path_buf),
+            rule: rule.to_string(),
+            message: "`layer(...)` name must be non-empty without surrounding whitespace".to_string(),
+        });
+    }
+    Ok(())
+}
+
 fn validate_condition(
     file: Option<&Path>,
     rule: &str,
@@ -700,6 +723,7 @@ fn validate_condition(
             rule: rule.to_string(),
             message: "`pc(...)` name must not be empty".to_string(),
         }),
+        Condition::Layer(name) => validate_layer_name(file, rule, name),
         Condition::Not(inner) => validate_condition(file, rule, inner),
         _ => Ok(()),
     }
@@ -719,23 +743,22 @@ fn validate_action(file: Option<&Path>, rule: &str, action: &Action) -> Result<(
             Ok(())
         }
         Action::TapHold { hold, ms, .. } => {
-            if let HoldTarget::Layer(name) = hold
-                && name.is_empty()
+            if let HoldTarget::Layer(name) = hold {
+                validate_layer_name(file, rule, name)?;
+            }
+            if let Some(timeout) = *ms
+                && !(1..=MAX_TAP_HOLD_MS).contains(&timeout)
             {
                 return Err(ConfigError::Validation {
                     file: file.map(Path::to_path_buf),
                     rule: rule.to_string(),
-                    message: "`layer(...)` name must not be empty".to_string(),
-                });
-            }
-            if *ms == Some(0) {
-                return Err(ConfigError::Validation {
-                    file: file.map(Path::to_path_buf),
-                    rule: rule.to_string(),
-                    message: "`ms` must be greater than zero".to_string(),
+                    message: format!("`ms` must be between 1 and {MAX_TAP_HOLD_MS}"),
                 });
             }
             Ok(())
+        }
+        Action::LayerHold { layer, .. } | Action::LayerToggle { layer, .. } => {
+            validate_layer_name(file, rule, layer)
         }
     }
 }
@@ -802,12 +825,19 @@ caps-esc: (
   when: (app: "*")
   do: (
     (remap: (CapsLock, Esc))
-    (tap_hold: (tap: Space, hold: (layer: "nav"), ms: 200))
+    (tap_hold: (from: Space, tap: Space, hold: (layer: "nav"), ms: 200))
+    (layer_hold: (from: RightAlt, layer: "nav"))
+    (layer_toggle: (from: ScrollLock, layer: "num"))
   )
+)
+
+nav-arrows: (
+  when: (layer: "nav")
+  do: (remap: (H, Left))
 )
 "#;
         let rules = parse_rules(src).expect("map-form cotomet rules parse via serde_cotomet");
-        assert_eq!(rules.rules.len(), 3);
+        assert_eq!(rules.rules.len(), 4);
         assert_eq!(rules.rules[0].name, "win-mods");
         assert_eq!(
             rules.rules[0].rule.when,
@@ -845,11 +875,26 @@ caps-esc: (
             vec![
                 Action::Remap(KeyName(KeyCode::CAPS_LOCK), KeyName(KeyCode::ESC)),
                 Action::TapHold {
+                    from: KeyName(KeyCode::SPACE),
                     tap: KeyName(KeyCode::SPACE),
                     hold: HoldTarget::Layer("nav".into()),
                     ms: Some(200),
                 },
+                Action::LayerHold {
+                    from: KeyName(KeyCode::RIGHT_ALT),
+                    layer: "nav".into(),
+                },
+                Action::LayerToggle {
+                    from: KeyName(KeyCode::SCROLL_LOCK),
+                    layer: "num".into(),
+                },
             ]
+        );
+        assert_eq!(rules.rules[3].name, "nav-arrows");
+        assert_eq!(rules.rules[3].rule.when, vec![Condition::Layer("nav".into())]);
+        assert_eq!(
+            rules.rules[3].rule.r#do,
+            vec![Action::Remap(KeyName(KeyCode::H), KeyName(KeyCode::LEFT))]
         );
     }
 
@@ -931,11 +976,33 @@ bad: (
                                 KeyName(KeyCode::DOWN),
                             ),
                             Action::TapHold {
+                                from: KeyName(KeyCode::SPACE),
                                 tap: KeyName(KeyCode::SPACE),
                                 hold: HoldTarget::Layer("nav".into()),
                                 ms: Some(200),
                             },
+                            Action::TapHold {
+                                from: KeyName(KeyCode::CAPS_LOCK),
+                                tap: KeyName(KeyCode::ESC),
+                                hold: HoldTarget::Key(KeyName(KeyCode::LEFT_CTRL)),
+                                ms: None,
+                            },
+                            Action::LayerHold {
+                                from: KeyName(KeyCode::RIGHT_ALT),
+                                layer: "nav".into(),
+                            },
+                            Action::LayerToggle {
+                                from: KeyName(KeyCode::SCROLL_LOCK),
+                                layer: "num".into(),
+                            },
                         ],
+                    },
+                },
+                NamedRule {
+                    name: "nav-layer".into(),
+                    rule: Rule {
+                        when: vec![Condition::Layer("nav".into())],
+                        r#do: vec![Action::Remap(KeyName(KeyCode::H), KeyName(KeyCode::LEFT))],
                     },
                 },
             ],
@@ -1046,5 +1113,114 @@ bad: (
                 PathBuf::from("/tmp/omniput/custom.ctmt"),
             ]
         );
+    }
+
+    #[test]
+    fn validates_layer_names_and_tap_hold_bounds() {
+        let valid = RuleSet {
+            rules: vec![
+                NamedRule {
+                    name: "th-min".into(),
+                    rule: Rule {
+                        when: vec![Condition::Layer("nav".into())],
+                        r#do: vec![
+                            Action::TapHold {
+                                from: KeyName(KeyCode::CAPS_LOCK),
+                                tap: KeyName(KeyCode::ESC),
+                                hold: HoldTarget::Key(KeyName(KeyCode::LEFT_CTRL)),
+                                ms: Some(1),
+                            },
+                            Action::TapHold {
+                                from: KeyName(KeyCode::SPACE),
+                                tap: KeyName(KeyCode::SPACE),
+                                hold: HoldTarget::Layer("sym".into()),
+                                ms: Some(MAX_TAP_HOLD_MS),
+                            },
+                            Action::LayerHold {
+                                from: KeyName(KeyCode::RIGHT_ALT),
+                                layer: "nav".into(),
+                            },
+                            Action::LayerToggle {
+                                from: KeyName(KeyCode::SCROLL_LOCK),
+                                layer: "num".into(),
+                            },
+                        ],
+                    },
+                },
+            ],
+        };
+        assert!(validate_ruleset(None, &valid).is_ok());
+
+        let invalid_cases = [
+            // Empty layer in Condition::Layer
+            Rule {
+                when: vec![Condition::Layer(String::new())],
+                r#do: vec![Action::Remap(KeyName(KeyCode::A), KeyName(KeyCode::B))],
+            },
+            // Untrimmed layer in Condition::Layer
+            Rule {
+                when: vec![Condition::Layer(" nav ".into())],
+                r#do: vec![Action::Remap(KeyName(KeyCode::A), KeyName(KeyCode::B))],
+            },
+            // TapHold ms = 0
+            Rule {
+                when: vec![],
+                r#do: vec![Action::TapHold {
+                    from: KeyName(KeyCode::SPACE),
+                    tap: KeyName(KeyCode::SPACE),
+                    hold: HoldTarget::Key(KeyName(KeyCode::LEFT_CTRL)),
+                    ms: Some(0),
+                }],
+            },
+            // TapHold ms = 5001
+            Rule {
+                when: vec![],
+                r#do: vec![Action::TapHold {
+                    from: KeyName(KeyCode::SPACE),
+                    tap: KeyName(KeyCode::SPACE),
+                    hold: HoldTarget::Key(KeyName(KeyCode::LEFT_CTRL)),
+                    ms: Some(MAX_TAP_HOLD_MS + 1),
+                }],
+            },
+            // TapHold invalid hold layer
+            Rule {
+                when: vec![],
+                r#do: vec![Action::TapHold {
+                    from: KeyName(KeyCode::SPACE),
+                    tap: KeyName(KeyCode::SPACE),
+                    hold: HoldTarget::Layer("nav ".into()),
+                    ms: Some(200),
+                }],
+            },
+            // LayerHold empty layer
+            Rule {
+                when: vec![],
+                r#do: vec![Action::LayerHold {
+                    from: KeyName(KeyCode::RIGHT_ALT),
+                    layer: String::new(),
+                }],
+            },
+            // LayerToggle untrimmed layer
+            Rule {
+                when: vec![],
+                r#do: vec![Action::LayerToggle {
+                    from: KeyName(KeyCode::SCROLL_LOCK),
+                    layer: " num".into(),
+                }],
+            },
+        ];
+
+        for (idx, rule) in invalid_cases.into_iter().enumerate() {
+            let rs = RuleSet {
+                rules: vec![NamedRule {
+                    name: format!("bad-{idx}"),
+                    rule,
+                }],
+            };
+            assert!(
+                validate_ruleset(None, &rs).is_err(),
+                "expected invalid case {idx} to fail validation"
+            );
+        }
     }
 }

@@ -6240,3 +6240,244 @@ fn local_remap_emits_via_local_inject_hot_reloads_and_pauses_cleanly() {
 
     daemon.shutdown();
 }
+
+#[test]
+fn kvm_destination_tap_hold_layer_permissive_and_timeout_via_emit_tick() {
+    use omniput_proto::ipc_wire::ipc::{
+        RemapAction, RemapActionRemap, RemapActionTapHold, RemapCondition, RemapRule,
+        remap_action, remap_action_tap_hold, remap_condition,
+    };
+
+    let dir = TempDir::new("kvm-taphold-layer");
+    let cfg_a = test_daemon_config(&dir, "laptop");
+    let cfg_b = test_daemon_config(&dir, "desktop");
+
+    let (mut daemon_a, cap_a, _emit_a) = spawn_test_daemon(cfg_a);
+    let (mut daemon_b, _cap_b, emit_b) = spawn_test_daemon(cfg_b);
+
+    pair_daemons_via_ipc(
+        daemon_a.ipc_endpoint(),
+        daemon_b.ipc_endpoint(),
+        daemon_b.local_addr(),
+        None,
+        true,
+    );
+
+    let mut client_a = IpcClient::connect(daemon_a.ipc_endpoint()).unwrap();
+    let mut client_b = IpcClient::connect(daemon_b.ipc_endpoint()).unwrap();
+
+    // Configure destination-side rules on desktop (`target_chain` on emit thread):
+    // Space tap -> Space, hold (80ms) -> Layer("nav"); on Layer("nav"), H -> Left.
+    client_b
+        .set_remap_rules(vec![
+            RemapRule {
+                name: "space-nav".into(),
+                when: vec![RemapCondition {
+                    kind: Some(remap_condition::Kind::ToPc("desktop".into())),
+                }],
+                actions: vec![RemapAction {
+                    kind: Some(remap_action::Kind::TapHold(RemapActionTapHold {
+                        from_key: "Space".into(),
+                        tap_key: "Space".into(),
+                        hold: Some(remap_action_tap_hold::Hold::HoldLayer("nav".into())),
+                        ms: 80,
+                        has_ms: true,
+                    })),
+                }],
+            },
+            RemapRule {
+                name: "nav-h-left".into(),
+                when: vec![
+                    RemapCondition {
+                        kind: Some(remap_condition::Kind::ToPc("desktop".into())),
+                    },
+                    RemapCondition {
+                        kind: Some(remap_condition::Kind::Layer("nav".into())),
+                    },
+                ],
+                actions: vec![RemapAction {
+                    kind: Some(remap_action::Kind::Remap(RemapActionRemap {
+                        from_key: "H".into(),
+                        to_key: "Left".into(),
+                    })),
+                }],
+            },
+        ])
+        .unwrap();
+
+    client_a.go_peer("desktop").unwrap();
+    cap_a.wait_grabbed(true, Duration::from_secs(3));
+    // Allow RulesWatcher's 50ms debounce for the rules.ctmt write to settle
+    // before exercising timed tap-hold state on `target_chain`.
+    thread::sleep(Duration::from_millis(120));
+
+    // 1. Permissive hold: press Space, then tap H (Press+Release) before 80ms -> Left Press+Release.
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::SPACE,
+        state: KeyState::Press,
+    });
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::H,
+        state: KeyState::Press,
+    });
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::H,
+        state: KeyState::Release,
+    });
+    emit_b.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::LEFT,
+                state: KeyState::Press,
+            }
+        },
+        Duration::from_secs(2),
+    );
+    emit_b.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::LEFT,
+                state: KeyState::Release,
+            }
+        },
+        Duration::from_secs(2),
+    );
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::SPACE,
+        state: KeyState::Release,
+    });
+
+    // 2. Timeout hold via emit-thread `on_tick`: hold Space > 80ms, then press H -> immediate Left Press.
+    emit_b.clear_events();
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::SPACE,
+        state: KeyState::Press,
+    });
+    thread::sleep(Duration::from_millis(140));
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::H,
+        state: KeyState::Press,
+    });
+    emit_b.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::LEFT,
+                state: KeyState::Press,
+            }
+        },
+        Duration::from_secs(2),
+    );
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::H,
+        state: KeyState::Release,
+    });
+    emit_b.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::LEFT,
+                state: KeyState::Release,
+            }
+        },
+        Duration::from_secs(2),
+    );
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::SPACE,
+        state: KeyState::Release,
+    });
+
+    client_a.go_home().unwrap();
+    cap_a.wait_grabbed(false, Duration::from_secs(3));
+    daemon_a.shutdown();
+    daemon_b.shutdown();
+}
+
+#[test]
+fn local_remap_tap_hold_quick_tap_and_timeout_via_capture_tick() {
+    use omniput_proto::ipc_wire::ipc::{
+        RemapAction, RemapActionTapHold, RemapRule, remap_action, remap_action_tap_hold,
+    };
+
+    let dir = TempDir::new("local-remap-taphold");
+    let cfg = test_daemon_config(&dir, "laptop");
+    let (mut daemon, cap, emit) = spawn_test_daemon(cfg);
+    let mut client = IpcClient::connect(daemon.ipc_endpoint()).unwrap();
+
+    client
+        .set_remap_rules(vec![RemapRule {
+            name: "caps-esc-ctrl".into(),
+            when: Vec::new(),
+            actions: vec![RemapAction {
+                kind: Some(remap_action::Kind::TapHold(RemapActionTapHold {
+                    from_key: "CapsLock".into(),
+                    tap_key: "Esc".into(),
+                    hold: Some(remap_action_tap_hold::Hold::HoldKey("LeftCtrl".into())),
+                    ms: 80,
+                    has_ms: true,
+                })),
+            }],
+        }])
+        .unwrap();
+    cap.wait_local_remap_keys(&[KeyCode::CAPS_LOCK], Duration::from_secs(2));
+    // Allow RulesWatcher's 50ms debounce for the rules.ctmt write to settle
+    // before exercising timed tap-hold state on `local_chain`.
+    thread::sleep(Duration::from_millis(120));
+
+    // 1. Quick tap: CapsLock Press + Release -> Esc Press + Release.
+    cap.push_idle(IdleEvent::LocalRemapKey {
+        code: KeyCode::CAPS_LOCK,
+        state: KeyState::Press,
+    });
+    cap.push_idle(IdleEvent::LocalRemapKey {
+        code: KeyCode::CAPS_LOCK,
+        state: KeyState::Release,
+    });
+    emit.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::ESC,
+                state: KeyState::Press,
+            }
+        },
+        Duration::from_secs(2),
+    );
+    emit.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::ESC,
+                state: KeyState::Release,
+            }
+        },
+        Duration::from_secs(2),
+    );
+
+    // 2. Timeout hold via capture-thread `on_tick`: hold CapsLock -> LeftCtrl Press after 80ms.
+    emit.clear_events();
+    cap.push_idle(IdleEvent::LocalRemapKey {
+        code: KeyCode::CAPS_LOCK,
+        state: KeyState::Press,
+    });
+    emit.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::LEFT_CTRL,
+                state: KeyState::Press,
+            }
+        },
+        Duration::from_secs(2),
+    );
+    cap.push_idle(IdleEvent::LocalRemapKey {
+        code: KeyCode::CAPS_LOCK,
+        state: KeyState::Release,
+    });
+    emit.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::LEFT_CTRL,
+                state: KeyState::Release,
+            }
+        },
+        Duration::from_secs(2),
+    );
+
+    daemon.shutdown();
+}

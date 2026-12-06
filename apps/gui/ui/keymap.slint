@@ -21,6 +21,11 @@ export struct KeymapScopeRow {
     label: string,
 }
 
+export struct KeymapLayerRow {
+    id: string,
+    label: string,
+}
+
 export struct TargetKeyRow {
     code: string,
     label: string,
@@ -41,9 +46,17 @@ export component KeymapTab inherits ScrollView {
     in property <string> active-scope-id: "local";
     in property <string> active-scope-label: "Local";
 
+    // Layer bar models
+    in property <[KeymapLayerRow]> layers: [];
+    in property <[string]> named-layers: [];
+    in property <string> active-layer-id: "";
+    in property <string> active-layer-label: "Base";
+    in-out property <string> new-layer-name: "";
+
     // Keyboard canvas keys & counts
     in property <[KeyboardKey]> keys: [];
     in property <int> remapped-count: 0;
+    in property <int> scope-actions-count: 0;
     in property <int> total-rules-count: 0;
     in property <bool> paused: false;
 
@@ -51,12 +64,28 @@ export component KeymapTab inherits ScrollView {
     in property <bool> has-selected-slot: false;
     in property <string> selected-key-code: "";
     in property <string> selected-key-label: "";
-    in property <string> selected-key-mapped-to: "";
+    in property <string> selected-action-summary: "";
+    in property <bool> selected-has-action: false;
     in property <bool> selected-has-base-override: false;
     in property <bool> learning-base-key: false;
     in property <bool> capturing: false;
+    in property <string> capture-prompt: "";
+
+    // Action editor state
+    in property <string> action-mode: "remap";
     in-out property <string> target-filter: "";
     in property <[TargetKeyRow]> target-keys: [];
+
+    // Tap-Hold draft state
+    in-out property <string> th-tap-key: "";
+    in property <string> th-hold-kind: "key";
+    in-out property <string> th-hold-key: "";
+    in-out property <string> th-hold-layer: "";
+    in-out property <string> th-ms: "200";
+    in property <string> th-picker-field: "hold";
+
+    // MO / TG draft state
+    in-out property <string> layer-target: "";
 
     // Persistence & status feedback
     in property <string> rules-path: "";
@@ -68,15 +97,27 @@ export component KeymapTab inherits ScrollView {
     callback reload-keyboards();
     callback select-scope(string);
     callback toggle-paused();
+    callback reset-scope();
+
+    callback select-layer(string);
+    callback add-layer(string);
+    callback delete-active-layer();
+
     callback select-key(string);
     callback toggle-learn-base-key();
     callback reset-base-key();
+
+    callback select-action-mode(string);
     callback assign-target-key(string);
     callback reset-selected-key();
-    callback reset-scope();
     callback target-filter-changed(string);
-    callback toggle-capture();
+    callback toggle-capture(string);
     callback capture-key-pressed(string);
+
+    callback select-th-hold-kind(string);
+    callback select-th-picker-field(string);
+    callback apply-tap-hold(string, string, string, string, string);
+    callback apply-layer-key(string);
 
     changed capturing => {
         if (root.capturing) {
@@ -179,7 +220,7 @@ export component KeymapTab inherits ScrollView {
                         AppButton {
                             text: "Reset Scope";
                             destructive: true;
-                            enabled: root.daemon-connected && root.remapped-count > 0;
+                            enabled: root.daemon-connected && root.scope-actions-count > 0;
                             clicked => { root.reset-scope(); }
                         }
                     }
@@ -187,14 +228,14 @@ export component KeymapTab inherits ScrollView {
             }
         }
 
-        // Keyboard canvas card
+        // Keyboard canvas card with VIA-style layer bar
         Card {
             HorizontalLayout {
                 alignment: space-between;
                 spacing: Tokens.spacing-small;
 
                 Text {
-                    text: root.active-preset-name + "  —  " + root.active-scope-label;
+                    text: root.active-preset-name + "  —  " + root.active-scope-label + "  [" + root.active-layer-label + "]";
                     color: Tokens.text-primary;
                     font-size: Tokens.font-size-normal;
                     font-weight: 600;
@@ -204,12 +245,53 @@ export component KeymapTab inherits ScrollView {
                 HorizontalLayout {
                     spacing: Tokens.spacing-small;
                     Badge {
-                        text: root.remapped-count + " remapped";
+                        text: root.remapped-count + " active on layer";
                         variant: root.remapped-count > 0 ? "accent" : "neutral";
                     }
                     if root.total-rules-count > root.remapped-count: Badge {
                         text: root.total-rules-count + " total rules";
                         variant: "neutral";
+                    }
+                }
+            }
+
+            // VIA-style Layer Bar
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: Tokens.spacing-small;
+
+                HorizontalLayout {
+                    spacing: Tokens.spacing-small;
+                    Text {
+                        text: "Layer:";
+                        color: Tokens.text-secondary-on-surface;
+                        font-size: Tokens.font-size-small;
+                        vertical-alignment: center;
+                    }
+                    for layer in root.layers: AppButton {
+                        text: layer.label;
+                        primary: layer.id == root.active-layer-id;
+                        clicked => { root.select-layer(layer.id); }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: Tokens.spacing-small;
+
+                    AppTextField {
+                        width: 120px;
+                        text <=> root.new-layer-name;
+                        placeholder-text: "e.g. nav";
+                    }
+                    AppButton {
+                        text: "+ Add";
+                        enabled: root.new-layer-name != "";
+                        clicked => { root.add-layer(root.new-layer-name); }
+                    }
+                    if root.active-layer-id != "": AppButton {
+                        text: "Delete Layer";
+                        destructive: true;
+                        clicked => { root.delete-active-layer(); }
                     }
                 }
             }
@@ -226,7 +308,7 @@ export component KeymapTab inherits ScrollView {
         // Inspector card
         Card {
             if !root.has-selected-slot: Text {
-                text: "Select any key on the keyboard above to inspect or remap it.";
+                text: "Select any key on the keyboard above to inspect or edit its action.";
                 color: Tokens.text-secondary-on-surface;
                 font-size: Tokens.font-size-small;
             }
@@ -255,8 +337,10 @@ export component KeymapTab inherits ScrollView {
                             variant: "neutral";
                         }
                         if root.selected-key-code != "": Badge {
-                            text: root.selected-key-mapped-to != "" ? "→ " + root.selected-key-mapped-to : "Unmapped";
-                            variant: root.selected-key-mapped-to != "" ? "accent" : "neutral";
+                            text: root.selected-has-action
+                                ? root.selected-action-summary
+                                : (root.active-layer-id != "" ? "Transparent (▽)" : "Unmapped");
+                            variant: root.selected-has-action ? "accent" : "neutral";
                         }
                         if root.selected-has-base-override: Badge {
                             text: "Learned Base";
@@ -307,110 +391,388 @@ export component KeymapTab inherits ScrollView {
                     wrap: word-wrap;
                 }
 
-                Divider {}
+                if root.selected-key-code != "": VerticalLayout {
+                    spacing: Tokens.spacing-small;
 
-                // Target key assignment controls
-                HorizontalLayout {
-                    alignment: space-between;
-                    spacing: Tokens.spacing-medium;
+                    Divider {}
 
-                    Text {
-                        text: "Target Key Assignment";
-                        color: Tokens.text-secondary-on-surface;
-                        font-size: Tokens.font-size-small;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                    }
-
+                    // Action Mode Selector
                     HorizontalLayout {
-                        spacing: Tokens.spacing-small;
-                        AppButton {
-                            text: root.capturing ? "Cancel Capture" : "Capture Target Key";
-                            primary: root.capturing;
-                            enabled: root.daemon-connected && root.selected-key-code != "";
-                            clicked => { root.toggle-capture(); }
+                        alignment: space-between;
+                        spacing: Tokens.spacing-medium;
+
+                        HorizontalLayout {
+                            spacing: Tokens.spacing-small;
+                            Text {
+                                text: "Action:";
+                                color: Tokens.text-secondary-on-surface;
+                                font-size: Tokens.font-size-small;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            AppButton {
+                                text: "Remap";
+                                primary: root.action-mode == "remap";
+                                clicked => { root.select-action-mode("remap"); }
+                            }
+                            AppButton {
+                                text: "Tap-Hold";
+                                primary: root.action-mode == "tap-hold";
+                                clicked => { root.select-action-mode("tap-hold"); }
+                            }
+                            AppButton {
+                                text: "MO (Hold)";
+                                primary: root.action-mode == "layer-hold";
+                                clicked => { root.select-action-mode("layer-hold"); }
+                            }
+                            AppButton {
+                                text: "TG (Toggle)";
+                                primary: root.action-mode == "layer-toggle";
+                                clicked => { root.select-action-mode("layer-toggle"); }
+                            }
                         }
+
                         AppButton {
-                            text: "Reset Target";
+                            text: "Reset Key";
                             destructive: true;
-                            enabled: root.daemon-connected && root.selected-key-code != "" && root.selected-key-mapped-to != "";
+                            enabled: root.daemon-connected && root.selected-has-action;
                             clicked => { root.reset-selected-key(); }
                         }
                     }
-                }
 
-                if root.capturing: Rectangle {
-                    background: Tokens.accent-soft;
-                    border-radius: Tokens.corner-radius;
-                    border-width: 1px;
-                    border-color: Tokens.accent;
-                    height: 36px;
+                    if root.capturing: Rectangle {
+                        background: Tokens.accent-soft;
+                        border-radius: Tokens.corner-radius;
+                        border-width: 1px;
+                        border-color: Tokens.accent;
+                        height: 36px;
 
-                    Text {
-                        text: "Press any key to assign as target for " + root.selected-key-code + " (Esc cancels)...";
-                        color: Tokens.text-primary;
-                        font-size: Tokens.font-size-small;
-                        font-weight: 600;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                        Text {
+                            text: root.capture-prompt;
+                            color: Tokens.text-primary;
+                            font-size: Tokens.font-size-small;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        TouchArea {
+                            clicked => { capture-scope.focus(); }
+                        }
                     }
 
-                    TouchArea {
-                        clicked => { capture-scope.focus(); }
+                    // Mode 1: Remap
+                    if root.action-mode == "remap": VerticalLayout {
+                        spacing: Tokens.spacing-small;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            spacing: Tokens.spacing-small;
+
+                            Text {
+                                text: "Click a target key below or capture a key press to remap immediately.";
+                                color: Tokens.text-secondary-on-surface;
+                                font-size: Tokens.font-size-small;
+                                vertical-alignment: center;
+                            }
+
+                            AppButton {
+                                text: root.capturing ? "Cancel Capture" : "Capture Target Key";
+                                primary: root.capturing;
+                                enabled: root.daemon-connected;
+                                clicked => { root.toggle-capture("remap"); }
+                            }
+                        }
+
+                        AppTextField {
+                            text <=> root.target-filter;
+                            placeholder-text: "Filter target key (e.g. LeftCtrl, Esc, Space, Henkan)...";
+                            enabled: root.daemon-connected;
+                        }
+
+                        ScrollView {
+                            height: 132px;
+
+                            VerticalLayout {
+                                spacing: 2px;
+
+                                if root.target-keys.length == 0: Text {
+                                    text: "No matching target keys.";
+                                    color: Tokens.text-secondary-on-surface;
+                                    font-size: Tokens.font-size-small;
+                                }
+
+                                for target in root.target-keys: Rectangle {
+                                    height: 28px;
+                                    border-radius: 4px;
+                                    background: target.is-current ? Tokens.accent-soft : Tokens.surface-raised;
+                                    border-width: target.is-current ? 1px : 0px;
+                                    border-color: Tokens.accent;
+
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        alignment: space-between;
+
+                                        Text {
+                                            text: target.code;
+                                            color: Tokens.text-primary;
+                                            font-size: Tokens.font-size-small;
+                                            font-weight: target.is-current ? 700 : 600;
+                                            vertical-alignment: center;
+                                        }
+
+                                        Text {
+                                            text: target.label;
+                                            color: Tokens.text-secondary-on-surface;
+                                            font-size: Tokens.font-size-small;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    TouchArea {
+                                        mouse-cursor: pointer;
+                                        enabled: root.daemon-connected;
+                                        clicked => { root.assign-target-key(target.code); }
+                                    }
+                                }
+                            }
+                        }
                     }
-                }
 
-                AppTextField {
-                    text <=> root.target-filter;
-                    placeholder-text: "Filter target key (e.g. LeftCtrl, Esc, Space, Henkan)...";
-                    enabled: root.daemon-connected && root.selected-key-code != "";
-                }
+                    // Mode 2: Tap-Hold
+                    if root.action-mode == "tap-hold": VerticalLayout {
+                        spacing: Tokens.spacing-small;
 
-                ScrollView {
-                    height: 132px;
-                    opacity: root.selected-key-code != "" ? 1.0 : 0.5;
+                        // Tap key + timeout row
+                        HorizontalLayout {
+                            spacing: Tokens.spacing-small;
 
-                    VerticalLayout {
-                        spacing: 2px;
+                            Text {
+                                text: "Tap Key:";
+                                color: Tokens.text-secondary-on-surface;
+                                font-size: Tokens.font-size-small;
+                                vertical-alignment: center;
+                            }
+                            AppTextField {
+                                width: 140px;
+                                text <=> root.th-tap-key;
+                                placeholder-text: "e.g. Esc";
+                                enabled: root.daemon-connected;
+                            }
+                            AppButton {
+                                text: "Pick";
+                                primary: root.th-picker-field == "tap";
+                                enabled: root.daemon-connected;
+                                clicked => { root.select-th-picker-field("tap"); }
+                            }
+                            AppButton {
+                                text: "Capture";
+                                enabled: root.daemon-connected;
+                                clicked => { root.toggle-capture("th-tap"); }
+                            }
 
-                        if root.target-keys.length == 0: Text {
-                            text: "No matching target keys.";
+                            Text {
+                                text: "Timeout (ms):";
+                                color: Tokens.text-secondary-on-surface;
+                                font-size: Tokens.font-size-small;
+                                vertical-alignment: center;
+                            }
+                            AppTextField {
+                                width: 76px;
+                                text <=> root.th-ms;
+                                placeholder-text: "200";
+                                enabled: root.daemon-connected;
+                            }
+                        }
+
+                        // Hold kind + hold target row
+                        HorizontalLayout {
+                            spacing: Tokens.spacing-small;
+
+                            Text {
+                                text: "Hold:";
+                                color: Tokens.text-secondary-on-surface;
+                                font-size: Tokens.font-size-small;
+                                vertical-alignment: center;
+                            }
+                            AppButton {
+                                text: "Key";
+                                primary: root.th-hold-kind == "key";
+                                clicked => { root.select-th-hold-kind("key"); }
+                            }
+                            AppButton {
+                                text: "Layer";
+                                primary: root.th-hold-kind == "layer";
+                                clicked => { root.select-th-hold-kind("layer"); }
+                            }
+
+                            if root.th-hold-kind == "key": HorizontalLayout {
+                                spacing: Tokens.spacing-small;
+                                AppTextField {
+                                    width: 140px;
+                                    text <=> root.th-hold-key;
+                                    placeholder-text: "e.g. LeftCtrl";
+                                    enabled: root.daemon-connected;
+                                }
+                                AppButton {
+                                    text: "Pick";
+                                    primary: root.th-picker-field == "hold";
+                                    enabled: root.daemon-connected;
+                                    clicked => { root.select-th-picker-field("hold"); }
+                                }
+                                AppButton {
+                                    text: "Capture";
+                                    enabled: root.daemon-connected;
+                                    clicked => { root.toggle-capture("th-hold"); }
+                                }
+                            }
+
+                            if root.th-hold-kind == "layer": HorizontalLayout {
+                                spacing: Tokens.spacing-small;
+                                for layer-name in root.named-layers: AppButton {
+                                    text: layer-name;
+                                    primary: layer-name == root.th-hold-layer;
+                                    clicked => { root.th-hold-layer = layer-name; }
+                                }
+                                AppTextField {
+                                    width: 130px;
+                                    text <=> root.th-hold-layer;
+                                    placeholder-text: "e.g. nav";
+                                    enabled: root.daemon-connected;
+                                }
+                            }
+                        }
+
+                        // Shared key picker for Tap Key or Hold Key
+                        if root.th-hold-kind == "key" || root.th-picker-field == "tap": VerticalLayout {
+                            spacing: Tokens.spacing-small;
+
+                            Text {
+                                text: root.th-picker-field == "tap"
+                                    ? "Picking Tap Key:"
+                                    : "Picking Hold Key:";
+                                color: Tokens.text-secondary-on-surface;
+                                font-size: Tokens.font-size-small;
+                            }
+
+                            AppTextField {
+                                text <=> root.target-filter;
+                                placeholder-text: "Filter key (e.g. LeftCtrl, Esc, Space)...";
+                                enabled: root.daemon-connected;
+                            }
+
+                            ScrollView {
+                                height: 108px;
+
+                                VerticalLayout {
+                                    spacing: 2px;
+
+                                    if root.target-keys.length == 0: Text {
+                                        text: "No matching keys.";
+                                        color: Tokens.text-secondary-on-surface;
+                                        font-size: Tokens.font-size-small;
+                                    }
+
+                                    for target in root.target-keys: Rectangle {
+                                        height: 26px;
+                                        border-radius: 4px;
+                                        background: target.is-current ? Tokens.accent-soft : Tokens.surface-raised;
+                                        border-width: target.is-current ? 1px : 0px;
+                                        border-color: Tokens.accent;
+
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            alignment: space-between;
+
+                                            Text {
+                                                text: target.code;
+                                                color: Tokens.text-primary;
+                                                font-size: Tokens.font-size-small;
+                                                font-weight: target.is-current ? 700 : 600;
+                                                vertical-alignment: center;
+                                            }
+
+                                            Text {
+                                                text: target.label;
+                                                color: Tokens.text-secondary-on-surface;
+                                                font-size: Tokens.font-size-small;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            enabled: root.daemon-connected;
+                                            clicked => { root.assign-target-key(target.code); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: end;
+                            AppButton {
+                                text: "Apply Tap-Hold";
+                                primary: true;
+                                enabled: root.daemon-connected
+                                    && root.th-tap-key != ""
+                                    && (root.th-hold-kind == "key" ? root.th-hold-key != "" : root.th-hold-layer != "");
+                                clicked => {
+                                    root.apply-tap-hold(
+                                        root.th-tap-key,
+                                        root.th-hold-kind,
+                                        root.th-hold-key,
+                                        root.th-hold-layer,
+                                        root.th-ms,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // Mode 3 & 4: MO (Hold) / TG (Toggle)
+                    if root.action-mode == "layer-hold" || root.action-mode == "layer-toggle": VerticalLayout {
+                        spacing: Tokens.spacing-small;
+
+                        Text {
+                            text: root.action-mode == "layer-hold"
+                                ? "Momentarily activate the target layer while this key is held (MO)."
+                                : "Toggle the target layer on or off each time this key is pressed (TG).";
                             color: Tokens.text-secondary-on-surface;
                             font-size: Tokens.font-size-small;
                         }
 
-                        for target in root.target-keys: Rectangle {
-                            height: 28px;
-                            border-radius: 4px;
-                            background: target.is-current ? Tokens.accent-soft : Tokens.surface-raised;
-                            border-width: target.is-current ? 1px : 0px;
-                            border-color: Tokens.accent;
-
-                            HorizontalLayout {
-                                padding-left: 8px;
-                                padding-right: 8px;
-                                alignment: space-between;
-
-                                Text {
-                                    text: target.code;
-                                    color: Tokens.text-primary;
-                                    font-size: Tokens.font-size-small;
-                                    font-weight: target.is-current ? 700 : 600;
-                                    vertical-alignment: center;
-                                }
-
-                                Text {
-                                    text: target.label;
-                                    color: Tokens.text-secondary-on-surface;
-                                    font-size: Tokens.font-size-small;
-                                    vertical-alignment: center;
-                                }
+                        HorizontalLayout {
+                            spacing: Tokens.spacing-small;
+                            Text {
+                                text: "Target Layer:";
+                                color: Tokens.text-secondary-on-surface;
+                                font-size: Tokens.font-size-small;
+                                vertical-alignment: center;
                             }
+                            for layer-name in root.named-layers: AppButton {
+                                text: layer-name;
+                                primary: layer-name == root.layer-target;
+                                clicked => { root.layer-target = layer-name; }
+                            }
+                            AppTextField {
+                                width: 150px;
+                                text <=> root.layer-target;
+                                placeholder-text: "e.g. nav";
+                                enabled: root.daemon-connected;
+                            }
+                        }
 
-                            TouchArea {
-                                mouse-cursor: root.selected-key-code != "" ? pointer : default;
-                                enabled: root.daemon-connected && root.selected-key-code != "";
-                                clicked => { root.assign-target-key(target.code); }
+                        HorizontalLayout {
+                            alignment: end;
+                            AppButton {
+                                text: "Apply Layer Key";
+                                primary: true;
+                                enabled: root.daemon-connected && root.layer-target != "";
+                                clicked => { root.apply-layer-key(root.layer-target); }
                             }
                         }
                     }

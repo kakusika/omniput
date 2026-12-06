@@ -12,13 +12,14 @@ import {
 } from "@origiri/widgets.slint";
 import {
     KeyboardKey,
+    KeymapLayerRow,
     KeymapTab,
     KeymapPresetRow,
     KeymapScopeRow,
     TargetKeyRow,
 } from "./keymap.slint";
 
-export { KeyboardKey, KeymapPresetRow, KeymapScopeRow, TargetKeyRow }
+export { KeyboardKey, KeymapLayerRow, KeymapPresetRow, KeymapScopeRow, TargetKeyRow }
 
 export struct PeerRow {
     name: string,
@@ -140,19 +141,35 @@ export component MainWindow inherits Window {
     in property <[KeymapScopeRow]> keymap-scopes: [];
     in property <string> keymap-active-scope-id: "local";
     in property <string> keymap-active-scope-label: "Local";
+    in property <[KeymapLayerRow]> keymap-layers: [];
+    in property <[string]> keymap-named-layers: [];
+    in property <string> keymap-active-layer-id: "";
+    in property <string> keymap-active-layer-label: "Base";
+    in-out property <string> keymap-new-layer-name: "";
     in property <[KeyboardKey]> keymap-keys: [];
     in property <int> keymap-remapped-count: 0;
+    in property <int> keymap-scope-actions-count: 0;
     in property <int> keymap-total-rules-count: 0;
     in property <bool> keymap-paused: false;
     in property <bool> keymap-has-selected-slot: false;
     in property <string> keymap-selected-key-code: "";
     in property <string> keymap-selected-key-label: "";
-    in property <string> keymap-selected-key-mapped-to: "";
+    in property <string> keymap-selected-action-summary: "";
+    in property <bool> keymap-selected-has-action: false;
     in property <bool> keymap-selected-has-base-override: false;
     in property <bool> keymap-learning-base-key: false;
     in property <bool> keymap-capturing: false;
+    in property <string> keymap-capture-prompt: "";
+    in property <string> keymap-action-mode: "remap";
     in-out property <string> keymap-target-filter: "";
     in property <[TargetKeyRow]> keymap-target-keys: [];
+    in-out property <string> keymap-th-tap-key: "";
+    in property <string> keymap-th-hold-kind: "key";
+    in-out property <string> keymap-th-hold-key: "";
+    in-out property <string> keymap-th-hold-layer: "";
+    in-out property <string> keymap-th-ms: "200";
+    in property <string> keymap-th-picker-field: "hold";
+    in-out property <string> keymap-layer-target: "";
     in property <string> keymap-rules-path: "";
     in property <string> keymap-status-text: "";
     in property <string> keymap-error-text: "";
@@ -187,15 +204,23 @@ export component MainWindow inherits Window {
     callback keymap-reload-keyboards();
     callback keymap-select-scope(string);
     callback keymap-toggle-paused();
+    callback keymap-reset-scope();
+    callback keymap-select-layer(string);
+    callback keymap-add-layer(string);
+    callback keymap-delete-active-layer();
     callback keymap-select-key(string);
     callback keymap-toggle-learn-base-key();
     callback keymap-reset-base-key();
+    callback keymap-select-action-mode(string);
     callback keymap-assign-target-key(string);
     callback keymap-reset-selected-key();
-    callback keymap-reset-scope();
     callback keymap-target-filter-changed(string);
-    callback keymap-toggle-capture();
+    callback keymap-toggle-capture(string);
     callback keymap-capture-key-pressed(string);
+    callback keymap-select-th-hold-kind(string);
+    callback keymap-select-th-picker-field(string);
+    callback keymap-apply-tap-hold(string, string, string, string, string);
+    callback keymap-apply-layer-key(string);
     callback refresh();
 
     VerticalLayout {
@@ -1059,19 +1084,35 @@ export component MainWindow inherits Window {
             scopes: root.keymap-scopes;
             active-scope-id: root.keymap-active-scope-id;
             active-scope-label: root.keymap-active-scope-label;
+            layers: root.keymap-layers;
+            named-layers: root.keymap-named-layers;
+            active-layer-id: root.keymap-active-layer-id;
+            active-layer-label: root.keymap-active-layer-label;
+            new-layer-name <=> root.keymap-new-layer-name;
             keys: root.keymap-keys;
             remapped-count: root.keymap-remapped-count;
+            scope-actions-count: root.keymap-scope-actions-count;
             total-rules-count: root.keymap-total-rules-count;
             paused: root.keymap-paused;
             has-selected-slot: root.keymap-has-selected-slot;
             selected-key-code: root.keymap-selected-key-code;
             selected-key-label: root.keymap-selected-key-label;
-            selected-key-mapped-to: root.keymap-selected-key-mapped-to;
+            selected-action-summary: root.keymap-selected-action-summary;
+            selected-has-action: root.keymap-selected-has-action;
             selected-has-base-override: root.keymap-selected-has-base-override;
             learning-base-key: root.keymap-learning-base-key;
             capturing: root.keymap-capturing;
+            capture-prompt: root.keymap-capture-prompt;
+            action-mode: root.keymap-action-mode;
             target-filter <=> root.keymap-target-filter;
             target-keys: root.keymap-target-keys;
+            th-tap-key <=> root.keymap-th-tap-key;
+            th-hold-kind: root.keymap-th-hold-kind;
+            th-hold-key <=> root.keymap-th-hold-key;
+            th-hold-layer <=> root.keymap-th-hold-layer;
+            th-ms <=> root.keymap-th-ms;
+            th-picker-field: root.keymap-th-picker-field;
+            layer-target <=> root.keymap-layer-target;
             rules-path: root.keymap-rules-path;
             status-text: root.keymap-status-text;
             error-text: root.keymap-error-text;
@@ -1080,15 +1121,25 @@ export component MainWindow inherits Window {
             reload-keyboards => { root.keymap-reload-keyboards(); }
             select-scope(id) => { root.keymap-select-scope(id); }
             toggle-paused => { root.keymap-toggle-paused(); }
+            reset-scope => { root.keymap-reset-scope(); }
+            select-layer(id) => { root.keymap-select-layer(id); }
+            add-layer(name) => { root.keymap-add-layer(name); }
+            delete-active-layer => { root.keymap-delete-active-layer(); }
             select-key(slot-id) => { root.keymap-select-key(slot-id); }
             toggle-learn-base-key => { root.keymap-toggle-learn-base-key(); }
             reset-base-key => { root.keymap-reset-base-key(); }
+            select-action-mode(mode) => { root.keymap-select-action-mode(mode); }
             assign-target-key(code) => { root.keymap-assign-target-key(code); }
             reset-selected-key => { root.keymap-reset-selected-key(); }
-            reset-scope => { root.keymap-reset-scope(); }
             target-filter-changed(q) => { root.keymap-target-filter-changed(q); }
-            toggle-capture => { root.keymap-toggle-capture(); }
+            toggle-capture(kind) => { root.keymap-toggle-capture(kind); }
             capture-key-pressed(text) => { root.keymap-capture-key-pressed(text); }
+            select-th-hold-kind(kind) => { root.keymap-select-th-hold-kind(kind); }
+            select-th-picker-field(field) => { root.keymap-select-th-picker-field(field); }
+            apply-tap-hold(tap, kind, hold-key, hold-layer, ms) => {
+                root.keymap-apply-tap-hold(tap, kind, hold-key, hold-layer, ms);
+            }
+            apply-layer-key(layer) => { root.keymap-apply-layer-key(layer); }
         }
     }
 

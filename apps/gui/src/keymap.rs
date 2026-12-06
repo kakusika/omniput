@@ -4,13 +4,15 @@
 //! `info.json` (and optional `keymap.json`) files via [`crate::qmk_info`], so
 //! the Slint UI renders any physical layout with a single unified canvas.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use omniput_proto::KeyCode;
 use omniput_proto::ipc_wire::ipc::{
-    RemapAction, RemapActionRemap, RemapCondition, RemapRule, remap_action, remap_condition,
+    RemapAction, RemapActionLayerHold, RemapActionLayerToggle, RemapActionRemap,
+    RemapActionTapHold, RemapCondition, RemapRule, remap_action, remap_action_tap_hold,
+    remap_condition,
 };
 
 use crate::qmk_info::{
@@ -78,26 +80,59 @@ impl RemapScope {
         }
     }
 
-    fn matches_conditions(&self, when: &[RemapCondition]) -> bool {
+    /// Returns `Some(layer)` when `when` belongs exclusively to this scope
+    /// (with no extra `app`/`device`/`not` conditions), where `layer` is `None`
+    /// for the Base layer or `Some(layer_name)` for a named layer.
+    fn extract_scope_layer<'a>(&self, when: &'a [RemapCondition]) -> Option<Option<&'a str>> {
         match self {
-            Self::Local => when.is_empty(),
-            Self::Peer(name) => {
-                when.len() == 1
-                    && matches!(
-                        when[0].kind.as_ref(),
-                        Some(remap_condition::Kind::ToPc(pc)) if pc == name
+            Self::Local => match when {
+                [] => Some(None),
+                [cond] => match cond.kind.as_ref() {
+                    Some(remap_condition::Kind::Layer(layer)) if !layer.is_empty() => {
+                        Some(Some(layer.as_str()))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            Self::Peer(name) => match when {
+                [cond] => match cond.kind.as_ref() {
+                    Some(remap_condition::Kind::ToPc(pc)) if pc == name => Some(None),
+                    _ => None,
+                },
+                [c0, c1] => match (c0.kind.as_ref(), c1.kind.as_ref()) {
+                    (
+                        Some(remap_condition::Kind::ToPc(pc)),
+                        Some(remap_condition::Kind::Layer(layer)),
                     )
-            }
+                    | (
+                        Some(remap_condition::Kind::Layer(layer)),
+                        Some(remap_condition::Kind::ToPc(pc)),
+                    ) if pc == name && !layer.is_empty() => Some(Some(layer.as_str())),
+                    _ => None,
+                },
+                _ => None,
+            },
         }
     }
 
-    fn to_conditions(&self) -> Vec<RemapCondition> {
-        match self {
-            Self::Local => Vec::new(),
-            Self::Peer(name) => vec![RemapCondition {
+    fn matches_conditions_for_layer(&self, when: &[RemapCondition], layer: Option<&str>) -> bool {
+        self.extract_scope_layer(when) == Some(layer)
+    }
+
+    fn to_conditions_for_layer(&self, layer: Option<&str>) -> Vec<RemapCondition> {
+        let mut conds = Vec::with_capacity(2);
+        if let Self::Peer(name) = self {
+            conds.push(RemapCondition {
                 kind: Some(remap_condition::Kind::ToPc(name.clone())),
-            }],
+            });
         }
+        if let Some(layer_name) = layer {
+            conds.push(RemapCondition {
+                kind: Some(remap_condition::Kind::Layer(layer_name.to_string())),
+            });
+        }
+        conds
     }
 }
 
@@ -817,69 +852,314 @@ pub fn filter_target_keys(query: &str) -> Vec<TargetKeyDef> {
         .collect()
 }
 
-/// Extracts effective single-key `from_key -> to_key` remaps for `scope`.
+/// Default tap-hold timeout in milliseconds when a rule omits `ms`.
+pub const DEFAULT_TAP_HOLD_MS: u32 = 200;
+
+/// Single-key action editable in the GUI keymap inspector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuiKeyAction {
+    /// Simple key remap: `remap(from, to_key)`.
+    Remap { to_key: String },
+    /// Dual-role key tapping `tap_key` and holding `hold_key` after `ms`.
+    TapHoldKey {
+        tap_key: String,
+        hold_key: String,
+        ms: u32,
+    },
+    /// Dual-role key tapping `tap_key` and holding `layer` after `ms`.
+    TapHoldLayer {
+        tap_key: String,
+        layer: String,
+        ms: u32,
+    },
+    /// Momentary layer hold (`MO`): `layer_hold(from, layer)`.
+    LayerHold { layer: String },
+    /// Toggle layer (`TG`): `layer_toggle(from, layer)`.
+    LayerToggle { layer: String },
+}
+
+/// Validates and trims a user-provided layer name.
+pub fn validate_layer_name(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Layer name cannot be empty.");
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("Layer name cannot contain whitespace.");
+    }
+    if trimmed.eq_ignore_ascii_case("base") {
+        return Err("`Base` is reserved for the default base layer.");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Returns a compact keycap label for a canonical `KeyCode` name.
+pub fn short_key_label(code: &str) -> &str {
+    match code {
+        "LeftCtrl" => "LCtrl",
+        "RightCtrl" => "RCtrl",
+        "LeftShift" => "LShft",
+        "RightShift" => "RShft",
+        "LeftAlt" => "LAlt",
+        "RightAlt" => "RAlt",
+        "LeftMeta" => "LGui",
+        "RightMeta" => "RGui",
+        "CapsLock" => "Caps",
+        "Backspace" => "Bksp",
+        "Delete" => "Del",
+        "Insert" => "Ins",
+        "PageUp" => "PgUp",
+        "PageDown" => "PgDn",
+        "Space" => "Spc",
+        "Enter" => "Ent",
+        "Escape" | "Esc" => "Esc",
+        "LeftBrace" => "[",
+        "RightBrace" => "]",
+        "Backslash" => "\\",
+        "Semicolon" => ";",
+        "Apostrophe" => "'",
+        "Grave" => "`",
+        "Comma" => ",",
+        "Dot" => ".",
+        "Slash" => "/",
+        "Minus" => "-",
+        "Equal" => "=",
+        "Key0" => "0",
+        "Key1" => "1",
+        "Key2" => "2",
+        "Key3" => "3",
+        "Key4" => "4",
+        "Key5" => "5",
+        "Key6" => "6",
+        "Key7" => "7",
+        "Key8" => "8",
+        "Key9" => "9",
+        "Muhenkan" => "Mhen",
+        "Henkan" => "Henk",
+        "KatakanaHiragana" => "Kana",
+        "VolumeUp" => "Vol+",
+        "VolumeDown" => "Vol-",
+        "PlayPause" => "Play",
+        "NextSong" => "Next",
+        "PreviousSong" => "Prev",
+        other => other,
+    }
+}
+
+/// Formats a compact sub-label for a keycap in `KeyboardView`.
+pub fn format_action_sub_label(action: &GuiKeyAction) -> String {
+    match action {
+        GuiKeyAction::Remap { to_key } => format!("→ {}", short_key_label(to_key)),
+        GuiKeyAction::TapHoldKey { hold_key, .. } => format!("TH:{}", short_key_label(hold_key)),
+        GuiKeyAction::TapHoldLayer { layer, .. } => format!("TH:{layer}"),
+        GuiKeyAction::LayerHold { layer } => format!("MO:{layer}"),
+        GuiKeyAction::LayerToggle { layer } => format!("TG:{layer}"),
+    }
+}
+
+/// Formats a full human-readable summary for the inspector header badge.
+pub fn format_action_badge(action: &GuiKeyAction) -> String {
+    match action {
+        GuiKeyAction::Remap { to_key } => format!("→ {to_key}"),
+        GuiKeyAction::TapHoldKey {
+            tap_key,
+            hold_key,
+            ms,
+        } => format!("Tap: {tap_key} / Hold: {hold_key} ({ms}ms)"),
+        GuiKeyAction::TapHoldLayer { tap_key, layer, ms } => {
+            format!("Tap: {tap_key} / Hold: layer({layer}) ({ms}ms)")
+        }
+        GuiKeyAction::LayerHold { layer } => format!("MO({layer})"),
+        GuiKeyAction::LayerToggle { layer } => format!("TG({layer})"),
+    }
+}
+
+fn gui_action_from_proto(action: &RemapAction) -> Option<(String, GuiKeyAction)> {
+    match action.kind.as_ref()? {
+        remap_action::Kind::Remap(r) => Some((
+            r.from_key.clone(),
+            GuiKeyAction::Remap {
+                to_key: r.to_key.clone(),
+            },
+        )),
+        remap_action::Kind::TapHold(th) => {
+            let from_key = if th.from_key.is_empty() {
+                th.tap_key.clone()
+            } else {
+                th.from_key.clone()
+            };
+            let ms = if th.has_ms && th.ms > 0 {
+                th.ms
+            } else {
+                DEFAULT_TAP_HOLD_MS
+            };
+            let action = match th.hold.as_ref()? {
+                remap_action_tap_hold::Hold::HoldKey(hold_key) => GuiKeyAction::TapHoldKey {
+                    tap_key: th.tap_key.clone(),
+                    hold_key: hold_key.clone(),
+                    ms,
+                },
+                remap_action_tap_hold::Hold::HoldLayer(layer) => GuiKeyAction::TapHoldLayer {
+                    tap_key: th.tap_key.clone(),
+                    layer: layer.clone(),
+                    ms,
+                },
+            };
+            Some((from_key, action))
+        }
+        remap_action::Kind::LayerHold(lh) => Some((
+            lh.from_key.clone(),
+            GuiKeyAction::LayerHold {
+                layer: lh.layer.clone(),
+            },
+        )),
+        remap_action::Kind::LayerToggle(lt) => Some((
+            lt.from_key.clone(),
+            GuiKeyAction::LayerToggle {
+                layer: lt.layer.clone(),
+            },
+        )),
+        remap_action::Kind::Swap(_) | remap_action::Kind::Map(_) => None,
+    }
+}
+
+fn proto_from_gui_action(from_key: &str, action: &GuiKeyAction) -> RemapAction {
+    let kind = match action {
+        GuiKeyAction::Remap { to_key } => remap_action::Kind::Remap(RemapActionRemap {
+            from_key: from_key.to_string(),
+            to_key: to_key.clone(),
+        }),
+        GuiKeyAction::TapHoldKey {
+            tap_key,
+            hold_key,
+            ms,
+        } => remap_action::Kind::TapHold(RemapActionTapHold {
+            from_key: from_key.to_string(),
+            tap_key: tap_key.clone(),
+            hold: Some(remap_action_tap_hold::Hold::HoldKey(hold_key.clone())),
+            ms: *ms,
+            has_ms: true,
+        }),
+        GuiKeyAction::TapHoldLayer { tap_key, layer, ms } => {
+            remap_action::Kind::TapHold(RemapActionTapHold {
+                from_key: from_key.to_string(),
+                tap_key: tap_key.clone(),
+                hold: Some(remap_action_tap_hold::Hold::HoldLayer(layer.clone())),
+                ms: *ms,
+                has_ms: true,
+            })
+        }
+        GuiKeyAction::LayerHold { layer } => remap_action::Kind::LayerHold(RemapActionLayerHold {
+            from_key: from_key.to_string(),
+            layer: layer.clone(),
+        }),
+        GuiKeyAction::LayerToggle { layer } => {
+            remap_action::Kind::LayerToggle(RemapActionLayerToggle {
+                from_key: from_key.to_string(),
+                layer: layer.clone(),
+            })
+        }
+    };
+    RemapAction { kind: Some(kind) }
+}
+
+/// Returns sorted unique layer names referenced in `scope` via `Condition::Layer`,
+/// `TapHold` hold layer, `LayerHold`, or `LayerToggle`.
+pub fn collect_scope_layers(rules: &[RemapRule], scope: &RemapScope) -> Vec<String> {
+    let mut layers = BTreeSet::new();
+    for rule in rules {
+        let Some(rule_layer) = scope.extract_scope_layer(&rule.when) else {
+            continue;
+        };
+        if let Some(layer_name) = rule_layer
+            && !layer_name.is_empty()
+        {
+            layers.insert(layer_name.to_string());
+        }
+        for action in &rule.actions {
+            match action.kind.as_ref() {
+                Some(remap_action::Kind::TapHold(th)) => {
+                    if let Some(remap_action_tap_hold::Hold::HoldLayer(layer)) = &th.hold
+                        && !layer.is_empty()
+                    {
+                        layers.insert(layer.clone());
+                    }
+                }
+                Some(remap_action::Kind::LayerHold(lh)) if !lh.layer.is_empty() => {
+                    layers.insert(lh.layer.clone());
+                }
+                Some(remap_action::Kind::LayerToggle(lt)) if !lt.layer.is_empty() => {
+                    layers.insert(lt.layer.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    layers.into_iter().collect()
+}
+
+/// Extracts all GUI-editable key actions for `(scope, layer)`.
 ///
-/// Only unconditional rules (`when: []`) match [`RemapScope::Local`], and only
-/// single-condition `to_pc(name)` rules match [`RemapScope::Peer`].
-pub fn scope_single_key_remaps(
+/// `layer == None` targets the Base layer; `layer == Some(name)` targets `Condition::Layer(name)`.
+pub fn scope_layer_actions(
     rules: &[RemapRule],
     scope: &RemapScope,
-) -> BTreeMap<String, String> {
+    layer: Option<&str>,
+) -> BTreeMap<String, GuiKeyAction> {
     let mut map = BTreeMap::new();
     for rule in rules {
-        if !scope.matches_conditions(&rule.when) {
+        if !scope.matches_conditions_for_layer(&rule.when, layer) {
             continue;
         }
         for action in &rule.actions {
-            if let Some(remap_action::Kind::Remap(remap)) = &action.kind {
-                map.insert(remap.from_key.clone(), remap.to_key.clone());
+            if let Some((from_key, gui_action)) = gui_action_from_proto(action) {
+                map.insert(from_key, gui_action);
             }
         }
     }
     map
 }
 
-/// Sets `from_key -> to_key` in `scope`, preserving all unrelated rules and
-/// non-single-key actions (such as `swap`, `map`, `tap_hold`, or conditional rules).
+/// Sets or replaces the GUI key action for `(scope, layer, from_key)`, preserving
+/// all other rules (`swap`, `map`, `app`/`device` conditions, other layers, other scopes).
 ///
-/// Assigning a key to itself clears any single-key remap for `from_key` in `scope`.
-pub fn apply_single_key_remap(
+/// On the Base layer (`layer == None`), remapping `from_key` to itself clears the action.
+pub fn apply_key_action(
     rules: &[RemapRule],
     scope: &RemapScope,
+    layer: Option<&str>,
     from_key: &str,
-    to_key: &str,
+    action: GuiKeyAction,
 ) -> Vec<RemapRule> {
-    if from_key == to_key {
-        return clear_single_key_remap(rules, scope, from_key);
+    if layer.is_none()
+        && matches!(&action, GuiKeyAction::Remap { to_key } if to_key == from_key)
+    {
+        return clear_key_action(rules, scope, layer, from_key);
     }
 
-    let mut next = clear_single_key_remap(rules, scope, from_key);
+    let mut next = clear_key_action(rules, scope, layer, from_key);
     let existing_names: HashSet<String> = next.iter().map(|r| r.name.clone()).collect();
-    let rule_name = unique_gui_rule_name(scope, from_key, &existing_names);
+    let rule_name = unique_gui_rule_name(scope, layer, from_key, &existing_names);
 
     next.push(RemapRule {
         name: rule_name,
-        when: scope.to_conditions(),
-        actions: vec![RemapAction {
-            kind: Some(remap_action::Kind::Remap(RemapActionRemap {
-                from_key: from_key.to_string(),
-                to_key: to_key.to_string(),
-            })),
-        }],
+        when: scope.to_conditions_for_layer(layer),
+        actions: vec![proto_from_gui_action(from_key, &action)],
     });
     next
 }
 
-/// Removes any single-key remap for `from_key` in `scope` while preserving all
-/// other actions and all rules outside `scope`.
-pub fn clear_single_key_remap(
+/// Removes any GUI-editable key action for `(scope, layer, from_key)`, preserving
+/// all other actions (`swap`, `map`, other keys) and all rules outside `(scope, layer)`.
+pub fn clear_key_action(
     rules: &[RemapRule],
     scope: &RemapScope,
+    layer: Option<&str>,
     from_key: &str,
 ) -> Vec<RemapRule> {
     let mut out = Vec::with_capacity(rules.len());
     for rule in rules {
-        if !scope.matches_conditions(&rule.when) {
+        if !scope.matches_conditions_for_layer(&rule.when, layer) {
             out.push(rule.clone());
             continue;
         }
@@ -888,10 +1168,7 @@ pub fn clear_single_key_remap(
             .actions
             .iter()
             .filter(|action| {
-                !matches!(
-                    &action.kind,
-                    Some(remap_action::Kind::Remap(r)) if r.from_key == from_key
-                )
+                !gui_action_from_proto(action).is_some_and(|(k, _)| k == from_key)
             })
             .cloned()
             .collect();
@@ -907,12 +1184,16 @@ pub fn clear_single_key_remap(
     out
 }
 
-/// Removes all single-key remaps in `scope` while preserving non-single-key
-/// actions (`swap`, `map`, `tap_hold`) and all rules outside `scope`.
-pub fn clear_scope_remaps(rules: &[RemapRule], scope: &RemapScope) -> Vec<RemapRule> {
+/// Clears all GUI-editable rules on a specific `(scope, layer)` while preserving
+/// `swap`/`map` actions, `app`/`device` conditional rules, other layers, and other scopes.
+pub fn clear_layer_rules(
+    rules: &[RemapRule],
+    scope: &RemapScope,
+    layer: Option<&str>,
+) -> Vec<RemapRule> {
     let mut out = Vec::with_capacity(rules.len());
     for rule in rules {
-        if !scope.matches_conditions(&rule.when) {
+        if !scope.matches_conditions_for_layer(&rule.when, layer) {
             out.push(rule.clone());
             continue;
         }
@@ -920,7 +1201,35 @@ pub fn clear_scope_remaps(rules: &[RemapRule], scope: &RemapScope) -> Vec<RemapR
         let remaining_actions: Vec<RemapAction> = rule
             .actions
             .iter()
-            .filter(|action| !matches!(&action.kind, Some(remap_action::Kind::Remap(_))))
+            .filter(|action| gui_action_from_proto(action).is_none())
+            .cloned()
+            .collect();
+
+        if !remaining_actions.is_empty() {
+            out.push(RemapRule {
+                name: rule.name.clone(),
+                when: rule.when.clone(),
+                actions: remaining_actions,
+            });
+        }
+    }
+    out
+}
+
+/// Clears all GUI-editable key actions across all layers (Base and named) in `scope`,
+/// preserving `swap`/`map` actions, `app`/`device` rules, and other scopes.
+pub fn clear_scope_actions(rules: &[RemapRule], scope: &RemapScope) -> Vec<RemapRule> {
+    let mut out = Vec::with_capacity(rules.len());
+    for rule in rules {
+        if scope.extract_scope_layer(&rule.when).is_none() {
+            out.push(rule.clone());
+            continue;
+        }
+
+        let remaining_actions: Vec<RemapAction> = rule
+            .actions
+            .iter()
+            .filter(|action| gui_action_from_proto(action).is_none())
             .cloned()
             .collect();
 
@@ -953,13 +1262,24 @@ fn sanitize_rule_token(raw: &str) -> String {
 
 fn unique_gui_rule_name(
     scope: &RemapScope,
+    layer: Option<&str>,
     from_key: &str,
     existing: &HashSet<String>,
 ) -> String {
     let key_tok = sanitize_rule_token(from_key);
-    let base = match scope {
-        RemapScope::Local => format!("keymap-local-{key_tok}"),
-        RemapScope::Peer(name) => format!("keymap-pc-{}-{key_tok}", sanitize_rule_token(name)),
+    let base = match (scope, layer) {
+        (RemapScope::Local, None) => format!("keymap-local-{key_tok}"),
+        (RemapScope::Local, Some(l)) => {
+            format!("keymap-local-{}-{key_tok}", sanitize_rule_token(l))
+        }
+        (RemapScope::Peer(name), None) => {
+            format!("keymap-pc-{}-{key_tok}", sanitize_rule_token(name))
+        }
+        (RemapScope::Peer(name), Some(l)) => format!(
+            "keymap-pc-{}-{}-{key_tok}",
+            sanitize_rule_token(name),
+            sanitize_rule_token(l)
+        ),
     };
     if !existing.contains(&base) {
         return base;
@@ -1449,18 +1769,6 @@ mod tests {
                 },
             ],
         };
-        let tap_hold_rule = RemapRule {
-            name: "space-mod".to_string(),
-            when: vec![],
-            actions: vec![RemapAction {
-                kind: Some(remap_action::Kind::TapHold(RemapActionTapHold {
-                    tap_key: "Space".to_string(),
-                    hold: Some(remap_action_tap_hold::Hold::HoldKey("LeftShift".to_string())),
-                    ms: 200,
-                    has_ms: true,
-                })),
-            }],
-        };
         let app_rule = RemapRule {
             name: "vim-ctrl".to_string(),
             when: vec![RemapCondition {
@@ -1486,17 +1794,25 @@ mod tests {
             }],
         };
 
-        let initial = vec![
-            swap_rule.clone(),
-            tap_hold_rule.clone(),
-            app_rule.clone(),
-            peer_rule.clone(),
-        ];
+        let initial = vec![swap_rule.clone(), app_rule.clone(), peer_rule.clone()];
 
-        // Remap CapsLock -> LeftCtrl locally
-        let updated = apply_single_key_remap(&initial, &RemapScope::Local, "CapsLock", "LeftCtrl");
-        let local_map = scope_single_key_remaps(&updated, &RemapScope::Local);
-        assert_eq!(local_map.get("CapsLock").map(String::as_str), Some("LeftCtrl"));
+        // Remap CapsLock -> LeftCtrl locally on Base layer
+        let updated = apply_key_action(
+            &initial,
+            &RemapScope::Local,
+            None,
+            "CapsLock",
+            GuiKeyAction::Remap {
+                to_key: "LeftCtrl".to_string(),
+            },
+        );
+        let local_map = scope_layer_actions(&updated, &RemapScope::Local, None);
+        assert_eq!(
+            local_map.get("CapsLock"),
+            Some(&GuiKeyAction::Remap {
+                to_key: "LeftCtrl".to_string()
+            })
+        );
 
         // Preserved rules must remain intact:
         // - mac-swap keeps its Swap action (its old CapsLock remap was replaced)
@@ -1509,47 +1825,69 @@ mod tests {
             kept_swap.actions[0].kind,
             Some(remap_action::Kind::Swap(_))
         ));
-        assert!(updated.contains(&tap_hold_rule));
         assert!(updated.contains(&app_rule));
         assert!(updated.contains(&peer_rule));
 
         // Add a peer-scoped single-key remap
         let win_scope = RemapScope::Peer("win".to_string());
-        let updated = apply_single_key_remap(&updated, &win_scope, "LeftMeta", "LeftCtrl");
+        let updated = apply_key_action(
+            &updated,
+            &win_scope,
+            None,
+            "LeftMeta",
+            GuiKeyAction::Remap {
+                to_key: "LeftCtrl".to_string(),
+            },
+        );
         assert_eq!(
-            scope_single_key_remaps(&updated, &win_scope)
-                .get("LeftMeta")
-                .map(String::as_str),
-            Some("LeftCtrl")
+            scope_layer_actions(&updated, &win_scope, None).get("LeftMeta"),
+            Some(&GuiKeyAction::Remap {
+                to_key: "LeftCtrl".to_string()
+            })
         );
         // Local remap still intact
         assert_eq!(
-            scope_single_key_remaps(&updated, &RemapScope::Local)
-                .get("CapsLock")
-                .map(String::as_str),
-            Some("LeftCtrl")
+            scope_layer_actions(&updated, &RemapScope::Local, None).get("CapsLock"),
+            Some(&GuiKeyAction::Remap {
+                to_key: "LeftCtrl".to_string()
+            })
         );
 
-        // Clear local scope single-key remaps -> preserves swap, tap_hold, app_rule, and win scope
-        let cleared = clear_scope_remaps(&updated, &RemapScope::Local);
-        assert!(scope_single_key_remaps(&cleared, &RemapScope::Local).is_empty());
+        // Clear local scope actions -> preserves swap, app_rule, and win scope
+        let cleared = clear_scope_actions(&updated, &RemapScope::Local);
+        assert!(scope_layer_actions(&cleared, &RemapScope::Local, None).is_empty());
         assert!(cleared.iter().any(|r| r.name == "mac-swap"));
-        assert!(cleared.contains(&tap_hold_rule));
         assert!(cleared.contains(&app_rule));
         assert!(cleared.contains(&peer_rule));
         assert_eq!(
-            scope_single_key_remaps(&cleared, &win_scope)
-                .get("LeftMeta")
-                .map(String::as_str),
-            Some("LeftCtrl")
+            scope_layer_actions(&cleared, &win_scope, None).get("LeftMeta"),
+            Some(&GuiKeyAction::Remap {
+                to_key: "LeftCtrl".to_string()
+            })
         );
     }
 
     #[test]
-    fn self_remap_clears_existing_remap() {
-        let rules = apply_single_key_remap(&[], &RemapScope::Local, "CapsLock", "LeftCtrl");
+    fn self_remap_clears_existing_remap_on_base_layer() {
+        let rules = apply_key_action(
+            &[],
+            &RemapScope::Local,
+            None,
+            "CapsLock",
+            GuiKeyAction::Remap {
+                to_key: "LeftCtrl".to_string(),
+            },
+        );
         assert_eq!(rules.len(), 1);
-        let cleared = apply_single_key_remap(&rules, &RemapScope::Local, "CapsLock", "CapsLock");
+        let cleared = apply_key_action(
+            &rules,
+            &RemapScope::Local,
+            None,
+            "CapsLock",
+            GuiKeyAction::Remap {
+                to_key: "CapsLock".to_string(),
+            },
+        );
         assert!(cleared.is_empty());
     }
 
@@ -1694,5 +2032,371 @@ mod tests {
         assert_eq!(restored[0].keys[0].label, "");
         assert_eq!(restored[0].keys[1].code.as_deref(), Some("Tab"));
         assert_eq!(restored[0].keys[1].label, "Tab");
+    }
+
+    #[test]
+    fn collect_scope_layers_discovers_all_layer_sources_per_scope() {
+        let rules = vec![
+            // Local layer condition
+            RemapRule {
+                name: "local-nav-h".to_string(),
+                when: vec![RemapCondition {
+                    kind: Some(remap_condition::Kind::Layer("nav".to_string())),
+                }],
+                actions: vec![RemapAction {
+                    kind: Some(remap_action::Kind::Remap(RemapActionRemap {
+                        from_key: "H".to_string(),
+                        to_key: "Left".to_string(),
+                    })),
+                }],
+            },
+            // Local TapHoldLayer
+            RemapRule {
+                name: "local-caps-th".to_string(),
+                when: vec![],
+                actions: vec![RemapAction {
+                    kind: Some(remap_action::Kind::TapHold(RemapActionTapHold {
+                        from_key: "CapsLock".to_string(),
+                        tap_key: "Esc".to_string(),
+                        hold: Some(remap_action_tap_hold::Hold::HoldLayer("sym".to_string())),
+                        ms: 200,
+                        has_ms: true,
+                    })),
+                }],
+            },
+            // Local LayerHold
+            RemapRule {
+                name: "local-mo-fn".to_string(),
+                when: vec![],
+                actions: vec![RemapAction {
+                    kind: Some(remap_action::Kind::LayerHold(RemapActionLayerHold {
+                        from_key: "RightAlt".to_string(),
+                        layer: "fn".to_string(),
+                    })),
+                }],
+            },
+            // Local LayerToggle
+            RemapRule {
+                name: "local-tg-num".to_string(),
+                when: vec![],
+                actions: vec![RemapAction {
+                    kind: Some(remap_action::Kind::LayerToggle(RemapActionLayerToggle {
+                        from_key: "RightMeta".to_string(),
+                        layer: "num".to_string(),
+                    })),
+                }],
+            },
+            // Peer-scoped layer with reversed condition order (Layer before ToPc)
+            RemapRule {
+                name: "win-media".to_string(),
+                when: vec![
+                    RemapCondition {
+                        kind: Some(remap_condition::Kind::Layer("media".to_string())),
+                    },
+                    RemapCondition {
+                        kind: Some(remap_condition::Kind::ToPc("win".to_string())),
+                    },
+                ],
+                actions: vec![RemapAction {
+                    kind: Some(remap_action::Kind::Remap(RemapActionRemap {
+                        from_key: "J".to_string(),
+                        to_key: "VolumeDown".to_string(),
+                    })),
+                }],
+            },
+            // App-conditioned layer rule must not pollute plain scope layers
+            RemapRule {
+                name: "app-special".to_string(),
+                when: vec![
+                    RemapCondition {
+                        kind: Some(remap_condition::Kind::App("vim".to_string())),
+                    },
+                    RemapCondition {
+                        kind: Some(remap_condition::Kind::Layer("vim-layer".to_string())),
+                    },
+                ],
+                actions: vec![RemapAction {
+                    kind: Some(remap_action::Kind::Remap(RemapActionRemap {
+                        from_key: "A".to_string(),
+                        to_key: "B".to_string(),
+                    })),
+                }],
+            },
+        ];
+
+        assert_eq!(
+            collect_scope_layers(&rules, &RemapScope::Local),
+            vec!["fn", "nav", "num", "sym"]
+        );
+        assert_eq!(
+            collect_scope_layers(&rules, &RemapScope::Peer("win".to_string())),
+            vec!["media"]
+        );
+        assert!(collect_scope_layers(&rules, &RemapScope::Peer("mac".to_string())).is_empty());
+    }
+
+    #[test]
+    fn apply_clear_and_layer_rules_cover_all_five_actions_and_preserve_unrelated_rules() {
+        let swap_rule = RemapRule {
+            name: "keep-swap".to_string(),
+            when: vec![],
+            actions: vec![RemapAction {
+                kind: Some(remap_action::Kind::Swap(RemapActionSwap {
+                    key_a: "LeftAlt".to_string(),
+                    key_b: "LeftMeta".to_string(),
+                })),
+            }],
+        };
+        let app_rule = RemapRule {
+            name: "keep-app".to_string(),
+            when: vec![RemapCondition {
+                kind: Some(remap_condition::Kind::App("firefox".to_string())),
+            }],
+            actions: vec![RemapAction {
+                kind: Some(remap_action::Kind::Remap(RemapActionRemap {
+                    from_key: "CapsLock".to_string(),
+                    to_key: "Esc".to_string(),
+                })),
+            }],
+        };
+        let peer_rule = RemapRule {
+            name: "keep-peer-map".to_string(),
+            when: vec![RemapCondition {
+                kind: Some(remap_condition::Kind::ToPc("win".to_string())),
+            }],
+            actions: vec![RemapAction {
+                kind: Some(remap_action::Kind::Map(RemapActionMap {
+                    chord: vec!["LeftCtrl".to_string(), "N".to_string()],
+                    to_key: "Down".to_string(),
+                })),
+            }],
+        };
+
+        let mut rules = vec![swap_rule.clone(), app_rule.clone(), peer_rule.clone()];
+        let local = RemapScope::Local;
+        let win = RemapScope::Peer("win".to_string());
+
+        // Apply all 5 GuiKeyAction variants on Local Base layer
+        rules = apply_key_action(
+            &rules,
+            &local,
+            None,
+            "A",
+            GuiKeyAction::Remap {
+                to_key: "LeftCtrl".to_string(),
+            },
+        );
+        rules = apply_key_action(
+            &rules,
+            &local,
+            None,
+            "Space",
+            GuiKeyAction::TapHoldKey {
+                tap_key: "Space".to_string(),
+                hold_key: "LeftShift".to_string(),
+                ms: 180,
+            },
+        );
+        rules = apply_key_action(
+            &rules,
+            &local,
+            None,
+            "CapsLock",
+            GuiKeyAction::TapHoldLayer {
+                tap_key: "Esc".to_string(),
+                layer: "nav".to_string(),
+                ms: 200,
+            },
+        );
+        rules = apply_key_action(
+            &rules,
+            &local,
+            None,
+            "RightAlt",
+            GuiKeyAction::LayerHold {
+                layer: "sym".to_string(),
+            },
+        );
+        rules = apply_key_action(
+            &rules,
+            &local,
+            None,
+            "RightMeta",
+            GuiKeyAction::LayerToggle {
+                layer: "num".to_string(),
+            },
+        );
+
+        // Apply actions on Local `nav` layer and Peer `win` `nav` layer
+        rules = apply_key_action(
+            &rules,
+            &local,
+            Some("nav"),
+            "H",
+            GuiKeyAction::Remap {
+                to_key: "Left".to_string(),
+            },
+        );
+        rules = apply_key_action(
+            &rules,
+            &local,
+            Some("nav"),
+            "J",
+            GuiKeyAction::TapHoldKey {
+                tap_key: "Down".to_string(),
+                hold_key: "PageDown".to_string(),
+                ms: 250,
+            },
+        );
+        rules = apply_key_action(
+            &rules,
+            &win,
+            Some("nav"),
+            "H",
+            GuiKeyAction::Remap {
+                to_key: "Home".to_string(),
+            },
+        );
+
+        // Verify Base layer extraction
+        let base_actions = scope_layer_actions(&rules, &local, None);
+        assert_eq!(base_actions.len(), 5);
+        assert_eq!(
+            base_actions.get("A"),
+            Some(&GuiKeyAction::Remap {
+                to_key: "LeftCtrl".to_string()
+            })
+        );
+        assert_eq!(
+            base_actions.get("Space"),
+            Some(&GuiKeyAction::TapHoldKey {
+                tap_key: "Space".to_string(),
+                hold_key: "LeftShift".to_string(),
+                ms: 180,
+            })
+        );
+        assert_eq!(
+            base_actions.get("CapsLock"),
+            Some(&GuiKeyAction::TapHoldLayer {
+                tap_key: "Esc".to_string(),
+                layer: "nav".to_string(),
+                ms: 200,
+            })
+        );
+        assert_eq!(
+            base_actions.get("RightAlt"),
+            Some(&GuiKeyAction::LayerHold {
+                layer: "sym".to_string()
+            })
+        );
+        assert_eq!(
+            base_actions.get("RightMeta"),
+            Some(&GuiKeyAction::LayerToggle {
+                layer: "num".to_string()
+            })
+        );
+
+        // Verify named layer extraction & peer isolation
+        let nav_actions = scope_layer_actions(&rules, &local, Some("nav"));
+        assert_eq!(nav_actions.len(), 2);
+        assert_eq!(
+            nav_actions.get("H"),
+            Some(&GuiKeyAction::Remap {
+                to_key: "Left".to_string()
+            })
+        );
+        let win_nav_actions = scope_layer_actions(&rules, &win, Some("nav"));
+        assert_eq!(win_nav_actions.len(), 1);
+        assert_eq!(
+            win_nav_actions.get("H"),
+            Some(&GuiKeyAction::Remap {
+                to_key: "Home".to_string()
+            })
+        );
+
+        // Replacing an action on the same key switches its variant cleanly
+        rules = apply_key_action(
+            &rules,
+            &local,
+            None,
+            "CapsLock",
+            GuiKeyAction::LayerHold {
+                layer: "nav".to_string(),
+            },
+        );
+        assert_eq!(
+            scope_layer_actions(&rules, &local, None).get("CapsLock"),
+            Some(&GuiKeyAction::LayerHold {
+                layer: "nav".to_string()
+            })
+        );
+
+        // Clearing a single key on `nav` does not affect Base or `win` `nav`
+        rules = clear_key_action(&rules, &local, Some("nav"), "H");
+        assert_eq!(scope_layer_actions(&rules, &local, Some("nav")).len(), 1);
+        assert_eq!(scope_layer_actions(&rules, &win, Some("nav")).len(), 1);
+
+        // Clearing `nav` layer on Local removes remaining `nav` rules only
+        rules = clear_layer_rules(&rules, &local, Some("nav"));
+        assert!(scope_layer_actions(&rules, &local, Some("nav")).is_empty());
+        assert_eq!(scope_layer_actions(&rules, &local, None).len(), 5);
+        assert_eq!(scope_layer_actions(&rules, &win, Some("nav")).len(), 1);
+
+        // Clearing entire Local scope preserves swap, app, and peer rules
+        rules = clear_scope_actions(&rules, &local);
+        assert!(scope_layer_actions(&rules, &local, None).is_empty());
+        assert!(rules.contains(&swap_rule));
+        assert!(rules.contains(&app_rule));
+        assert!(rules.contains(&peer_rule));
+        assert_eq!(scope_layer_actions(&rules, &win, Some("nav")).len(), 1);
+    }
+
+    #[test]
+    fn format_action_sub_label_formats_all_variants() {
+        assert_eq!(
+            format_action_sub_label(&GuiKeyAction::Remap {
+                to_key: "LeftCtrl".to_string()
+            }),
+            "→ LCtrl"
+        );
+        assert_eq!(
+            format_action_sub_label(&GuiKeyAction::TapHoldKey {
+                tap_key: "Space".to_string(),
+                hold_key: "LeftShift".to_string(),
+                ms: 200,
+            }),
+            "TH:LShft"
+        );
+        assert_eq!(
+            format_action_sub_label(&GuiKeyAction::TapHoldLayer {
+                tap_key: "CapsLock".to_string(),
+                layer: "nav".to_string(),
+                ms: 200,
+            }),
+            "TH:nav"
+        );
+        assert_eq!(
+            format_action_sub_label(&GuiKeyAction::LayerHold {
+                layer: "nav".to_string()
+            }),
+            "MO:nav"
+        );
+        assert_eq!(
+            format_action_sub_label(&GuiKeyAction::LayerToggle {
+                layer: "sym".to_string()
+            }),
+            "TG:sym"
+        );
+    }
+
+    #[test]
+    fn validate_layer_name_rejects_empty_whitespace_and_base() {
+        assert_eq!(validate_layer_name("  nav "), Ok("nav".to_string()));
+        assert_eq!(validate_layer_name("sym-1"), Ok("sym-1".to_string()));
+        assert!(validate_layer_name("").is_err());
+        assert!(validate_layer_name("   ").is_err());
+        assert!(validate_layer_name("my layer").is_err());
+        assert!(validate_layer_name("Base").is_err());
+        assert!(validate_layer_name("base").is_err());
     }
 }

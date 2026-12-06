@@ -27,8 +27,16 @@
 //! - [`PointerSpeedStage`]: source-side per-target pointer motion multiplier
 //!   driven by an atomic [`PointerFactorHandle`], carrying sub-count
 //!   remainders per axis and resetting them on focus change.
-//! - `tap_hold` and layer switching are intentionally absent in P2 (their
-//!   configuration types live in `omniput-config`, with no runtime stage yet).
+//! - [`KeymapStage`]: QMK-style layer stack (`MO`, `TG`, `Transparent`
+//!   fallthrough) and time-driven / permissive tap-hold stage with zero
+//!   hot-path allocations.
+
+pub mod keymap;
+
+pub use keymap::{
+    BASE_LAYER, DEFAULT_TAP_HOLD_TIMEOUT_MS, HoldAction, KeyBinding, KeymapBuilder, KeymapStage,
+    LayerId, MAX_LAYERS,
+};
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
