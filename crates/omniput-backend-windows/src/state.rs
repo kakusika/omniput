@@ -7,8 +7,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use omniput_backend::{CannotInjectReason, KeyRepeat};
+use omniput_proto::{KeyCode, KeyState};
 
 use crate::error::WindowsError;
+use crate::scancode::ll_hook_to_evdev;
 
 /// Fixed-capacity lock-free bitset covering Win32 virtual-key codes `0..256`.
 ///
@@ -55,12 +57,207 @@ impl AtomicVkBitset {
         (prev & mask) != 0
     }
 
+    /// Returns `true` if `vk` is currently set.
+    #[must_use]
+    pub fn contains(&self, vk: u32) -> bool {
+        let idx = vk as usize;
+        if idx >= 256 {
+            return false;
+        }
+        let mask = 1u64 << (idx % 64);
+        (self.words[idx / 64].load(Ordering::Acquire) & mask) != 0
+    }
+
     /// Clears all recorded virtual keys.
     pub fn clear(&self) {
         for w in &self.words {
             w.store(0, Ordering::Release);
         }
     }
+}
+
+/// Fixed-capacity lock-free bitset covering Linux evdev keycodes `0..768`
+/// (`KEY_MAX = 767`), stored as `[AtomicU64; 12]` with zero heap allocation.
+#[derive(Debug, Default)]
+pub struct AtomicEvdevBitset {
+    words: [AtomicU64; 12],
+}
+
+impl AtomicEvdevBitset {
+    /// Maximum number of evdev keycodes representable (`768`, covering `KEY_MAX = 767`).
+    pub const CAPACITY: usize = 12 * 64;
+
+    /// Creates an empty atomic evdev bitset.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            words: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+        }
+    }
+
+    /// Returns `true` if `code` is currently set.
+    #[must_use]
+    pub fn contains(&self, code: u16) -> bool {
+        let idx = code as usize;
+        if idx >= Self::CAPACITY {
+            return false;
+        }
+        let mask = 1u64 << (idx % 64);
+        (self.words[idx / 64].load(Ordering::Acquire) & mask) != 0
+    }
+
+    /// Marks `code` as set. Returns `true` if it transitioned from unset to set.
+    pub fn insert(&self, code: u16) -> bool {
+        let idx = code as usize;
+        if idx >= Self::CAPACITY {
+            return false;
+        }
+        let mask = 1u64 << (idx % 64);
+        let prev = self.words[idx / 64].fetch_or(mask, Ordering::AcqRel);
+        (prev & mask) == 0
+    }
+
+    /// Clears `code`. Returns `true` if it had been set.
+    pub fn remove(&self, code: u16) -> bool {
+        let idx = code as usize;
+        if idx >= Self::CAPACITY {
+            return false;
+        }
+        let mask = 1u64 << (idx % 64);
+        let prev = self.words[idx / 64].fetch_and(!mask, Ordering::AcqRel);
+        (prev & mask) != 0
+    }
+
+    /// Replaces all bits from `keys` without allocating or transiently zeroing
+    /// unchanged bits. Returns `true` if at least one valid keycode was set.
+    pub fn replace(&self, keys: &[KeyCode]) -> bool {
+        let mut next = [0u64; 12];
+        let mut any = false;
+        for &code in keys {
+            let idx = code.raw() as usize;
+            if idx < Self::CAPACITY {
+                next[idx / 64] |= 1u64 << (idx % 64);
+                any = true;
+            }
+        }
+        for (dst, &val) in self.words.iter().zip(&next) {
+            dst.store(val, Ordering::Release);
+        }
+        any
+    }
+
+    /// Clears all recorded keycodes.
+    pub fn clear(&self) {
+        for w in &self.words {
+            w.store(0, Ordering::Release);
+        }
+    }
+}
+
+/// Lock-free active-key filter and per-key suppression tracker for ungrabbed
+/// local-PC key remapping inside `WH_KEYBOARD_LL`.
+///
+/// Tracks:
+/// - `active_keys`: evdev keycodes currently configured for local interception.
+/// - `suppressed_keys`: evdev keycodes whose physical `Press` was suppressed
+///   locally, ensuring their matching `Release` is also suppressed even if
+///   `active_keys` is cleared or updated mid-hold.
+#[derive(Debug, Default)]
+pub struct LocalRemapFilter {
+    active_keys: AtomicEvdevBitset,
+    suppressed_keys: AtomicEvdevBitset,
+    active_non_empty: AtomicBool,
+    suppressed_count: AtomicU32,
+}
+
+impl LocalRemapFilter {
+    /// Creates an empty filter that intercepts zero keys.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            active_keys: AtomicEvdevBitset::new(),
+            suppressed_keys: AtomicEvdevBitset::new(),
+            active_non_empty: AtomicBool::new(false),
+            suppressed_count: AtomicU32::new(0),
+        }
+    }
+
+    /// Replaces the set of active local-remap keycodes.
+    ///
+    /// Does not clear `suppressed_keys` so any key currently held down still
+    /// has its matching physical `Release` suppressed cleanly.
+    pub fn set_active_keys(&self, keys: &[KeyCode]) {
+        let any = self.active_keys.replace(keys);
+        self.active_non_empty.store(any, Ordering::Release);
+    }
+
+    /// Fast lock-free check whether any key is active or currently suppressed.
+    #[must_use]
+    pub fn may_intercept(&self) -> bool {
+        self.active_non_empty.load(Ordering::Acquire)
+            || self.suppressed_count.load(Ordering::Acquire) != 0
+    }
+
+    /// Evaluates a non-injected physical key transition for local remapping.
+    ///
+    /// Returns `true` if the physical key should be suppressed and forwarded as
+    /// `LocalRemapKey`, or `false` to pass straight through to Windows.
+    pub fn handle_key(&self, code: KeyCode, pressed: bool) -> bool {
+        let raw = code.raw();
+        if pressed {
+            if self.active_keys.contains(raw) || self.suppressed_keys.contains(raw) {
+                if self.suppressed_keys.insert(raw) {
+                    self.suppressed_count.fetch_add(1, Ordering::AcqRel);
+                }
+                true
+            } else {
+                false
+            }
+        } else if self.suppressed_keys.remove(raw) {
+            let _ = self
+                .suppressed_count
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                    Some(c.saturating_sub(1))
+                });
+            true
+        } else {
+            self.active_keys.contains(raw)
+        }
+    }
+
+    /// Clears all locally suppressed key state (called on KVM grab transitions,
+    /// power suspend/resume, session lock, or controlled-mode transitions).
+    pub fn clear_suppressed(&self) {
+        self.suppressed_keys.clear();
+        self.suppressed_count.store(0, Ordering::Release);
+    }
+}
+
+/// Decision produced by [`HookLossState::evaluate_ungrabbed_key`] for a
+/// `WH_KEYBOARD_LL` callback while not in an exclusive KVM grab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UngrabbedKeyDecision {
+    /// Pass the key event straight through to Windows untouched.
+    PassThrough,
+    /// Pass the key event through to Windows and report local takeover (while controlled).
+    PassThroughLocalTakeover,
+    /// Pass the key event through to Windows and enqueue an observed hotkey event.
+    Observe { local_takeover: bool },
+    /// Suppress the physical key event and enqueue `RawHookEvent::LocalRemapKey`.
+    SuppressLocalRemap { code: KeyCode, state: KeyState },
 }
 
 /// Fixed-capacity stack bitset covering Linux evdev codes `0..1024`
@@ -438,6 +635,7 @@ pub struct HookLossState {
     pub hook_lost: AtomicBool,
     pub reinstall_needed: AtomicBool,
     pub ungrabbed_vks: AtomicVkBitset,
+    pub local_remap: LocalRemapFilter,
     pub raw_mouse_since_hook: AtomicU32,
     pub raw_kbd_since_hook: AtomicU32,
     pub last_mouse_hook_ms: AtomicU64,
@@ -453,10 +651,68 @@ impl HookLossState {
             hook_lost: AtomicBool::new(false),
             reinstall_needed: AtomicBool::new(false),
             ungrabbed_vks: AtomicVkBitset::new(),
+            local_remap: LocalRemapFilter::new(),
             raw_mouse_since_hook: AtomicU32::new(0),
             raw_kbd_since_hook: AtomicU32::new(0),
             last_mouse_hook_ms: AtomicU64::new(now_ms),
             last_kbd_hook_ms: AtomicU64::new(now_ms),
+        }
+    }
+
+    /// Evaluates a `WH_KEYBOARD_LL` event while ungrabbed (`!grabbed`).
+    ///
+    /// Never blocks, allocates, or logs keycodes. Injected events always pass
+    /// through untouched so `SendInput` local remaps can never recurse.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_ungrabbed_key(
+        &self,
+        injected: bool,
+        controlled: bool,
+        observe_ungrabbed_keys: bool,
+        scan: u32,
+        flags: u32,
+        vk: u32,
+        pressed: bool,
+        local_takeover_reported: &AtomicBool,
+    ) -> UngrabbedKeyDecision {
+        if injected {
+            return UngrabbedKeyDecision::PassThrough;
+        }
+        if !controlled && self.local_remap.may_intercept() {
+            // If this key was already pressed locally before a rule was added,
+            // let its release pass through to Windows so the physical key does
+            // not stick down locally.
+            let releasing_ungrabbed = !pressed && self.ungrabbed_vks.contains(vk);
+            if !releasing_ungrabbed
+                && let Some(code) = ll_hook_to_evdev(scan, flags, vk)
+                && self.local_remap.handle_key(code, pressed)
+            {
+                return UngrabbedKeyDecision::SuppressLocalRemap {
+                    code,
+                    state: if pressed {
+                        KeyState::Press
+                    } else {
+                        KeyState::Release
+                    },
+                };
+            }
+        }
+        let was_held = if pressed {
+            !self.ungrabbed_vks.insert(vk)
+        } else {
+            self.ungrabbed_vks.remove(vk)
+        };
+        let local_takeover = controlled
+            && pressed
+            && !was_held
+            && !local_takeover_reported.swap(true, Ordering::AcqRel);
+        let edge_transition = !pressed || !was_held;
+        if edge_transition && observe_ungrabbed_keys {
+            UngrabbedKeyDecision::Observe { local_takeover }
+        } else if local_takeover {
+            UngrabbedKeyDecision::PassThroughLocalTakeover
+        } else {
+            UngrabbedKeyDecision::PassThrough
         }
     }
 
@@ -535,6 +791,7 @@ impl HookLossState {
         self.raw_kbd_since_hook.store(0, Ordering::Relaxed);
         self.last_mouse_hook_ms.store(now_ms, Ordering::Relaxed);
         self.last_kbd_hook_ms.store(now_ms, Ordering::Relaxed);
+        self.local_remap.clear_suppressed();
         self.grabbed.store(true, Ordering::Release);
     }
 
@@ -542,6 +799,7 @@ impl HookLossState {
     pub fn end_grab(&self) {
         self.grabbed.store(false, Ordering::Release);
         self.ungrabbed_vks.clear();
+        self.local_remap.clear_suppressed();
     }
 
     /// Resets hook counters and `hook_lost` after `reinstall_hooks` succeeds.
@@ -1367,5 +1625,147 @@ mod tests {
 
         // Out-of-range values clamp to (3, 31).
         assert_eq!(windows_key_repeat_from_spi(99, 99), max);
+    }
+
+    #[test]
+    fn local_remap_suppresses_active_key_and_passes_unmapped_keys() {
+        let state = HookLossState::new(0);
+        let takeover = AtomicBool::new(false);
+        state.local_remap.set_active_keys(&[KeyCode::A]);
+
+        // Physical 'A' (Set 1 scancode 0x1E, VK_A = 0x41) is suppressed on Press, repeat Press, and Release.
+        assert_eq!(
+            state.evaluate_ungrabbed_key(false, false, true, 0x1E, 0, 0x41, true, &takeover),
+            UngrabbedKeyDecision::SuppressLocalRemap {
+                code: KeyCode::A,
+                state: KeyState::Press,
+            }
+        );
+        // Typematic repeat while held is also suppressed and forwarded as Press.
+        assert_eq!(
+            state.evaluate_ungrabbed_key(false, false, true, 0x1E, 0, 0x41, true, &takeover),
+            UngrabbedKeyDecision::SuppressLocalRemap {
+                code: KeyCode::A,
+                state: KeyState::Press,
+            }
+        );
+        assert_eq!(
+            state.evaluate_ungrabbed_key(false, false, true, 0x1E, 0, 0x41, false, &takeover),
+            UngrabbedKeyDecision::SuppressLocalRemap {
+                code: KeyCode::A,
+                state: KeyState::Release,
+            }
+        );
+
+        // Physical 'B' (Set 1 scancode 0x30, VK_B = 0x42) is unmapped and passes through untouched.
+        assert_eq!(
+            state.evaluate_ungrabbed_key(false, false, false, 0x30, 0, 0x42, true, &takeover),
+            UngrabbedKeyDecision::PassThrough
+        );
+        assert_eq!(
+            state.evaluate_ungrabbed_key(false, false, false, 0x30, 0, 0x42, false, &takeover),
+            UngrabbedKeyDecision::PassThrough
+        );
+        // With observe_ungrabbed_keys enabled, unmapped keys are still observed without suppression.
+        assert_eq!(
+            state.evaluate_ungrabbed_key(false, false, true, 0x30, 0, 0x42, true, &takeover),
+            UngrabbedKeyDecision::Observe {
+                local_takeover: false,
+            }
+        );
+        assert_eq!(
+            state.evaluate_ungrabbed_key(false, false, true, 0x30, 0, 0x42, false, &takeover),
+            UngrabbedKeyDecision::Observe {
+                local_takeover: false,
+            }
+        );
+    }
+
+    #[test]
+    fn local_remap_never_triggers_on_injected_or_controlled_keys() {
+        let state = HookLossState::new(0);
+        let takeover = AtomicBool::new(false);
+        state.local_remap.set_active_keys(&[KeyCode::A]);
+
+        // Injected 'A' never triggers local remap (zero recursion on swap(A, B) or remap(A, A)).
+        assert_eq!(
+            state.evaluate_ungrabbed_key(true, false, true, 0x1E, 0, 0x41, true, &takeover),
+            UngrabbedKeyDecision::PassThrough
+        );
+        assert_eq!(
+            state.evaluate_ungrabbed_key(true, false, true, 0x1E, 0, 0x41, false, &takeover),
+            UngrabbedKeyDecision::PassThrough
+        );
+
+        // While remotely controlled, physical 'A' reports LocalTakeover instead of local remap.
+        assert_eq!(
+            state.evaluate_ungrabbed_key(false, true, false, 0x1E, 0, 0x41, true, &takeover),
+            UngrabbedKeyDecision::PassThroughLocalTakeover
+        );
+        assert!(takeover.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn local_remap_clearing_bitset_mid_hold_still_suppresses_matching_release() {
+        let state = HookLossState::new(0);
+        let takeover = AtomicBool::new(false);
+        state.local_remap.set_active_keys(&[KeyCode::A]);
+
+        // Press 'A' while active -> suppressed.
+        assert_eq!(
+            state.evaluate_ungrabbed_key(false, false, false, 0x1E, 0, 0x41, true, &takeover),
+            UngrabbedKeyDecision::SuppressLocalRemap {
+                code: KeyCode::A,
+                state: KeyState::Press,
+            }
+        );
+
+        // Clear active filter mid-hold (e.g. pause or rule hot-reload).
+        state.local_remap.set_active_keys(&[]);
+        assert!(state.local_remap.may_intercept());
+
+        // Matching Release of 'A' is still suppressed cleanly.
+        assert_eq!(
+            state.evaluate_ungrabbed_key(false, false, false, 0x1E, 0, 0x41, false, &takeover),
+            UngrabbedKeyDecision::SuppressLocalRemap {
+                code: KeyCode::A,
+                state: KeyState::Release,
+            }
+        );
+        assert!(!state.local_remap.may_intercept());
+
+        // Subsequent Press/Release of 'A' passes straight through untouched.
+        assert_eq!(
+            state.evaluate_ungrabbed_key(false, false, false, 0x1E, 0, 0x41, true, &takeover),
+            UngrabbedKeyDecision::PassThrough
+        );
+        assert_eq!(
+            state.evaluate_ungrabbed_key(false, false, false, 0x1E, 0, 0x41, false, &takeover),
+            UngrabbedKeyDecision::PassThrough
+        );
+    }
+
+    #[test]
+    fn local_remap_begin_grab_clears_suppressed_state() {
+        let state = HookLossState::new(0);
+        let takeover = AtomicBool::new(false);
+        state.local_remap.set_active_keys(&[KeyCode::A]);
+
+        // Press 'A' while ungrabbed -> suppressed.
+        assert_eq!(
+            state.evaluate_ungrabbed_key(false, false, false, 0x1E, 0, 0x41, true, &takeover),
+            UngrabbedKeyDecision::SuppressLocalRemap {
+                code: KeyCode::A,
+                state: KeyState::Press,
+            }
+        );
+        assert!(state.local_remap.may_intercept());
+
+        // Clear active keys and enter/exit a KVM grab: no stale suppressed state lingers.
+        state.local_remap.set_active_keys(&[]);
+        state.begin_grab(10);
+        assert!(!state.local_remap.may_intercept());
+        state.end_grab();
+        assert!(!state.local_remap.may_intercept());
     }
 }

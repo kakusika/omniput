@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod ipc;
+mod keymap;
 mod layout;
 mod log;
 mod notify;
@@ -16,6 +17,11 @@ use omniput_proto::ipc_wire::ipc::{LayoutAxis, LayoutRelation};
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::ipc::{IpcObserver, spawn_ipc_worker};
+use crate::keymap::{
+    DEFAULT_PRESET_ID, KEYBOARD_PRESETS, RemapScope, apply_single_key_remap, clear_scope_remaps,
+    clear_single_key_remap, filter_target_keys, find_preset, key_display_label,
+    scope_single_key_remaps, slint_key_to_keycode_name,
+};
 use crate::layout::{
     CANVAS_HEIGHT, CANVAS_WIDTH, PositionedNode, compute_layout_positions, infer_drop_relation,
 };
@@ -65,11 +71,35 @@ static OMNIPUT_BINARY_MARKER: [u8; 64] =
 
 slint::include_modules!();
 
+#[derive(Clone)]
+struct KeymapUiState {
+    preset_id: String,
+    scope_id: String,
+    selected_key: String,
+    target_filter: String,
+    capturing: bool,
+    last_state: GuiState,
+}
+
+impl Default for KeymapUiState {
+    fn default() -> Self {
+        Self {
+            preset_id: DEFAULT_PRESET_ID.to_string(),
+            scope_id: "local".to_string(),
+            selected_key: String::new(),
+            target_filter: String::new(),
+            capturing: false,
+            last_state: GuiState::default(),
+        }
+    }
+}
+
 struct GuiObserver {
     window_weak: slint::Weak<MainWindow>,
     tray: TrayHandle,
     pending_pairing_id: Arc<Mutex<Option<u64>>>,
     layout_nodes_cache: Arc<Mutex<Vec<PositionedNode>>>,
+    keymap_ui: Arc<Mutex<KeymapUiState>>,
 }
 
 impl IpcObserver for GuiObserver {
@@ -87,11 +117,21 @@ impl IpcObserver for GuiObserver {
         if let Ok(mut guard) = self.layout_nodes_cache.lock() {
             *guard = positioned.clone();
         }
+        let keymap_snapshot = if let Ok(mut guard) = self.keymap_ui.lock() {
+            guard.last_state = state.clone();
+            guard.clone()
+        } else {
+            KeymapUiState {
+                last_state: state.clone(),
+                ..Default::default()
+            }
+        };
         let snapshot = state.clone();
         let weak = self.window_weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(window) = weak.upgrade() {
                 apply_state_to_window(&window, &snapshot, &positioned);
+                sync_keymap_to_window(&window, &keymap_snapshot);
             }
         });
     }
@@ -275,6 +315,116 @@ fn apply_state_to_window(
     }
 }
 
+fn sync_keymap_to_window(window: &MainWindow, ui: &KeymapUiState) {
+    let state = &ui.last_state;
+    let preset = find_preset(&ui.preset_id);
+
+    let presets: Vec<KeymapPresetRow> = KEYBOARD_PRESETS
+        .iter()
+        .map(|p| KeymapPresetRow {
+            id: SharedString::from(p.id),
+            name: SharedString::from(p.name),
+        })
+        .collect();
+    window.set_keymap_presets(ModelRc::new(VecModel::from(presets)));
+    window.set_keymap_active_preset_id(SharedString::from(preset.id));
+    window.set_keymap_active_preset_name(SharedString::from(preset.name));
+    window.set_keymap_preset_width_u(preset.width_u);
+    window.set_keymap_preset_height_u(preset.height_u);
+
+    let local_label = if state.local_name.is_empty() {
+        "Local (this PC)".to_string()
+    } else {
+        format!("Local ({})", state.local_name)
+    };
+    let mut scopes = Vec::with_capacity(1 + state.peers.len());
+    scopes.push(KeymapScopeRow {
+        id: SharedString::from("local"),
+        label: SharedString::from(&local_label),
+    });
+    for peer in &state.peers {
+        if peer.trusted {
+            scopes.push(KeymapScopeRow {
+                id: SharedString::from(RemapScope::Peer(peer.name.clone()).to_id()),
+                label: SharedString::from(format!("To {}", peer.name)),
+            });
+        }
+    }
+
+    let effective_scope_row = scopes
+        .iter()
+        .find(|s| s.id.as_str() == ui.scope_id)
+        .unwrap_or(&scopes[0]);
+    let effective_scope_id = effective_scope_row.id.to_string();
+    let effective_scope_label = effective_scope_row.label.to_string();
+    let scope = RemapScope::from_id(&effective_scope_id);
+
+    window.set_keymap_scopes(ModelRc::new(VecModel::from(scopes)));
+    window.set_keymap_active_scope_id(SharedString::from(&effective_scope_id));
+    window.set_keymap_active_scope_label(SharedString::from(&effective_scope_label));
+
+    let remaps = scope_single_key_remaps(&state.remap.rules, &scope);
+    window.set_keymap_remapped_count(remaps.len() as i32);
+    window.set_keymap_total_rules_count(state.remap.rules.len() as i32);
+    window.set_keymap_paused(state.remap.paused);
+
+    let keys: Vec<KeycapRow> = preset
+        .keys
+        .iter()
+        .map(|k| {
+            let mapped = remaps.get(k.code).cloned().unwrap_or_default();
+            let is_remapped = !mapped.is_empty();
+            KeycapRow {
+                code: SharedString::from(k.code),
+                label: SharedString::from(k.label),
+                x_u: k.x,
+                y_u: k.y,
+                w_u: k.w,
+                h_u: k.h,
+                mapped_to: SharedString::from(mapped),
+                is_remapped,
+                is_selected: ui.selected_key == k.code,
+            }
+        })
+        .collect();
+    window.set_keymap_keys(ModelRc::new(VecModel::from(keys)));
+
+    let selected_code = if preset.keys.iter().any(|k| k.code == ui.selected_key) {
+        ui.selected_key.as_str()
+    } else {
+        ""
+    };
+    let selected_label = if selected_code.is_empty() {
+        ""
+    } else {
+        key_display_label(preset, selected_code)
+    };
+    let selected_mapped_to = if selected_code.is_empty() {
+        String::new()
+    } else {
+        remaps.get(selected_code).cloned().unwrap_or_default()
+    };
+
+    window.set_keymap_selected_key_code(SharedString::from(selected_code));
+    window.set_keymap_selected_key_label(SharedString::from(selected_label));
+    window.set_keymap_selected_key_mapped_to(SharedString::from(&selected_mapped_to));
+    window.set_keymap_capturing(ui.capturing && !selected_code.is_empty());
+
+    let filtered_targets: Vec<TargetKeyRow> = filter_target_keys(&ui.target_filter)
+        .into_iter()
+        .map(|entry| TargetKeyRow {
+            code: SharedString::from(entry.code),
+            label: SharedString::from(entry.label),
+            is_current: !selected_mapped_to.is_empty() && selected_mapped_to == entry.code,
+        })
+        .collect();
+    window.set_keymap_target_keys(ModelRc::new(VecModel::from(filtered_targets)));
+
+    window.set_keymap_rules_path(SharedString::from(&state.remap.rules_path));
+    window.set_keymap_status_text(SharedString::from(&state.remap.status_text));
+    window.set_keymap_error_text(SharedString::from(&state.remap.error_text));
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     log::init();
 
@@ -288,6 +438,11 @@ fn main() -> Result<(), slint::PlatformError> {
     let (router_tx, router_rx) = mpsc::channel::<GuiCommand>();
     let pending_pairing_id: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
     let layout_nodes_cache: Arc<Mutex<Vec<PositionedNode>>> = Arc::new(Mutex::new(Vec::new()));
+    let keymap_ui: Arc<Mutex<KeymapUiState>> = Arc::new(Mutex::new(KeymapUiState::default()));
+
+    if let Ok(guard) = keymap_ui.lock() {
+        sync_keymap_to_window(&window, &guard);
+    }
 
     let _instance_guard = match single_instance::acquire(router_tx.clone(), Box::new(|| {})) {
         Some(guard) => guard,
@@ -494,12 +649,231 @@ fn main() -> Result<(), slint::PlatformError> {
             });
         });
     }
+    {
+        let ui = Arc::clone(&keymap_ui);
+        let weak = window.as_weak();
+        window.on_keymap_select_preset(move |preset_id| {
+            let snapshot = if let Ok(mut guard) = ui.lock() {
+                guard.preset_id = preset_id.to_string();
+                guard.capturing = false;
+                let preset = find_preset(&guard.preset_id);
+                if !preset.keys.iter().any(|k| k.code == guard.selected_key) {
+                    guard.selected_key.clear();
+                }
+                Some(guard.clone())
+            } else {
+                None
+            };
+            if let (Some(w), Some(snap)) = (weak.upgrade(), snapshot) {
+                sync_keymap_to_window(&w, &snap);
+            }
+        });
+    }
+    {
+        let ui = Arc::clone(&keymap_ui);
+        let weak = window.as_weak();
+        window.on_keymap_select_scope(move |scope_id| {
+            let snapshot = if let Ok(mut guard) = ui.lock() {
+                guard.scope_id = scope_id.to_string();
+                guard.capturing = false;
+                Some(guard.clone())
+            } else {
+                None
+            };
+            if let (Some(w), Some(snap)) = (weak.upgrade(), snapshot) {
+                sync_keymap_to_window(&w, &snap);
+            }
+        });
+    }
+    {
+        let ui = Arc::clone(&keymap_ui);
+        let tx = router_tx.clone();
+        window.on_keymap_toggle_paused(move || {
+            let next_paused = ui
+                .lock()
+                .map(|g| !g.last_state.remap.paused)
+                .unwrap_or(false);
+            let _ = tx.send(GuiCommand::SetRemapPaused(next_paused));
+        });
+    }
+    {
+        let ui = Arc::clone(&keymap_ui);
+        let weak = window.as_weak();
+        window.on_keymap_select_key(move |code| {
+            let snapshot = if let Ok(mut guard) = ui.lock() {
+                guard.selected_key = code.to_string();
+                guard.capturing = false;
+                Some(guard.clone())
+            } else {
+                None
+            };
+            if let (Some(w), Some(snap)) = (weak.upgrade(), snapshot) {
+                sync_keymap_to_window(&w, &snap);
+            }
+        });
+    }
+    {
+        let ui = Arc::clone(&keymap_ui);
+        let tx = router_tx.clone();
+        let weak = window.as_weak();
+        window.on_keymap_assign_target_key(move |target_code| {
+            let (updated, snapshot) = if let Ok(mut guard) = ui.lock() {
+                guard.capturing = false;
+                if guard.selected_key.is_empty() {
+                    (None, Some(guard.clone()))
+                } else {
+                    let scope = RemapScope::from_id(&guard.scope_id);
+                    let next = apply_single_key_remap(
+                        &guard.last_state.remap.rules,
+                        &scope,
+                        &guard.selected_key,
+                        target_code.as_str(),
+                    );
+                    (Some(next), Some(guard.clone()))
+                }
+            } else {
+                (None, None)
+            };
+            if let (Some(w), Some(snap)) = (weak.upgrade(), snapshot) {
+                sync_keymap_to_window(&w, &snap);
+            }
+            if let Some(rules) = updated {
+                let _ = tx.send(GuiCommand::SetRemapRules(rules));
+            }
+        });
+    }
+    {
+        let ui = Arc::clone(&keymap_ui);
+        let tx = router_tx.clone();
+        let weak = window.as_weak();
+        window.on_keymap_reset_selected_key(move || {
+            let (updated, snapshot) = if let Ok(mut guard) = ui.lock() {
+                guard.capturing = false;
+                if guard.selected_key.is_empty() {
+                    (None, Some(guard.clone()))
+                } else {
+                    let scope = RemapScope::from_id(&guard.scope_id);
+                    let next = clear_single_key_remap(
+                        &guard.last_state.remap.rules,
+                        &scope,
+                        &guard.selected_key,
+                    );
+                    (Some(next), Some(guard.clone()))
+                }
+            } else {
+                (None, None)
+            };
+            if let (Some(w), Some(snap)) = (weak.upgrade(), snapshot) {
+                sync_keymap_to_window(&w, &snap);
+            }
+            if let Some(rules) = updated {
+                let _ = tx.send(GuiCommand::SetRemapRules(rules));
+            }
+        });
+    }
+    {
+        let ui = Arc::clone(&keymap_ui);
+        let tx = router_tx.clone();
+        let weak = window.as_weak();
+        window.on_keymap_reset_scope(move || {
+            let (updated, snapshot) = if let Ok(mut guard) = ui.lock() {
+                guard.capturing = false;
+                let scope = RemapScope::from_id(&guard.scope_id);
+                let next = clear_scope_remaps(&guard.last_state.remap.rules, &scope);
+                (Some(next), Some(guard.clone()))
+            } else {
+                (None, None)
+            };
+            if let (Some(w), Some(snap)) = (weak.upgrade(), snapshot) {
+                sync_keymap_to_window(&w, &snap);
+            }
+            if let Some(rules) = updated {
+                let _ = tx.send(GuiCommand::SetRemapRules(rules));
+            }
+        });
+    }
+    {
+        let ui = Arc::clone(&keymap_ui);
+        let weak = window.as_weak();
+        window.on_keymap_target_filter_changed(move |query| {
+            let snapshot = if let Ok(mut guard) = ui.lock() {
+                guard.target_filter = query.to_string();
+                Some(guard.clone())
+            } else {
+                None
+            };
+            if let (Some(w), Some(snap)) = (weak.upgrade(), snapshot) {
+                sync_keymap_to_window(&w, &snap);
+            }
+        });
+    }
+    {
+        let ui = Arc::clone(&keymap_ui);
+        let weak = window.as_weak();
+        window.on_keymap_toggle_capture(move || {
+            let snapshot = if let Ok(mut guard) = ui.lock() {
+                if guard.selected_key.is_empty() {
+                    guard.capturing = false;
+                } else {
+                    guard.capturing = !guard.capturing;
+                }
+                Some(guard.clone())
+            } else {
+                None
+            };
+            if let (Some(w), Some(snap)) = (weak.upgrade(), snapshot) {
+                sync_keymap_to_window(&w, &snap);
+            }
+        });
+    }
+    {
+        let ui = Arc::clone(&keymap_ui);
+        let tx = router_tx.clone();
+        let weak = window.as_weak();
+        window.on_keymap_capture_key_pressed(move |text| {
+            // Safety: never log or persist captured key input.
+            let mapped = slint_key_to_keycode_name(text.as_str());
+            let (updated, snapshot) = if let Ok(mut guard) = ui.lock() {
+                if !guard.capturing || guard.selected_key.is_empty() {
+                    (None, None)
+                } else {
+                    match mapped {
+                        Some("Esc") => {
+                            guard.capturing = false;
+                            (None, Some(guard.clone()))
+                        }
+                        Some(target_code) => {
+                            guard.capturing = false;
+                            let scope = RemapScope::from_id(&guard.scope_id);
+                            let next = apply_single_key_remap(
+                                &guard.last_state.remap.rules,
+                                &scope,
+                                &guard.selected_key,
+                                target_code,
+                            );
+                            (Some(next), Some(guard.clone()))
+                        }
+                        None => (None, None),
+                    }
+                }
+            } else {
+                (None, None)
+            };
+            if let (Some(w), Some(snap)) = (weak.upgrade(), snapshot) {
+                sync_keymap_to_window(&w, &snap);
+            }
+            if let Some(rules) = updated {
+                let _ = tx.send(GuiCommand::SetRemapRules(rules));
+            }
+        });
+    }
 
     let observer = GuiObserver {
         window_weak: window.as_weak(),
         tray: tray.clone(),
         pending_pairing_id,
         layout_nodes_cache,
+        keymap_ui,
     };
     let ipc_handle = spawn_ipc_worker(ipc_rx, observer);
 

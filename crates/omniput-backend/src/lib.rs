@@ -61,7 +61,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use omniput_proto::{Event, KeyCode};
+use omniput_proto::{Event, KeyCode, KeyState};
 
 pub mod pointer_measure;
 pub use pointer_measure::{
@@ -172,6 +172,10 @@ pub enum IdleEvent {
     /// ungrabbed keys (such as unprivileged Wayland layer-shell) never emit
     /// this variant.
     Key(Event),
+    /// Physical local key transition suppressed while ungrabbed because its
+    /// evdev [`KeyCode`] matched the active local-remap filter configured via
+    /// [`EdgeMonitor::set_local_remap_keys`].
+    LocalRemapKey { code: KeyCode, state: KeyState },
     /// A physical input device attached to this PC was used locally while
     /// being controlled remotely.
     LocalTakeover,
@@ -206,6 +210,17 @@ pub trait EdgeMonitor {
     /// Clears any backend-local per-mode held key/button tracking (e.g. across
     /// suspend/resume transitions).
     fn clear_held_state(&mut self) {}
+
+    /// Replaces the set of physical evdev [`KeyCode`]s to intercept and
+    /// suppress locally while ungrabbed for local-PC key remapping.
+    ///
+    /// Passing an empty slice disables local key interception so all local keys
+    /// pass straight through to the OS untouched. Backends that do not support
+    /// selective local interception (such as unprivileged Wayland layer-shell)
+    /// keep the default no-op implementation.
+    fn set_local_remap_keys(&mut self, _keys: &[KeyCode]) -> Result<(), Self::Error> {
+        Ok(())
+    }
 
     /// Waits up to `timeout` for pointer entry on any monitored edge and
     /// synchronously invokes `on_hit` without per-event heap allocation.

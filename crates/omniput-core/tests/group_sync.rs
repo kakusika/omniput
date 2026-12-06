@@ -181,6 +181,7 @@ impl EdgeMonitor for FakeCaptureBackend {
         self.dispatch_idle(timeout, &mut |ev| match ev {
             IdleEvent::EdgeHit(hit) => on_hit(hit),
             IdleEvent::Key(_)
+            | IdleEvent::LocalRemapKey { .. }
             | IdleEvent::LocalTakeover
             | IdleEvent::CannotInject(_)
             | IdleEvent::PowerSuspend

@@ -94,6 +94,9 @@ fn refresh_full_state(writer: &IpcClientWriter, state: &mut GuiState) -> bool {
             if let Ok(peers) = writer.list_peers() {
                 state.apply_peers(peers);
             }
+            if let Ok(remap) = writer.get_remap_rules() {
+                state.apply_remap_rules(remap);
+            }
             true
         }
         Err(err) => {
@@ -207,6 +210,34 @@ fn handle_command<O: IpcObserver>(
             module_name,
             raw_cotomet,
         } => writer.set_module_config(module_name, raw_cotomet).map(|_| ()),
+        GuiCommand::SetRemapRules(rules) => {
+            match writer.set_remap_rules(rules) {
+                Ok(resp) => {
+                    state.apply_set_remap_rules(resp);
+                }
+                Err(err) => {
+                    gui_warn!("set_remap_rules failed: {err}");
+                    state.remap.error_text = err.to_string();
+                    state.remap.status_text.clear();
+                }
+            }
+            observer.on_state_changed(state);
+            return;
+        }
+        GuiCommand::SetRemapPaused(paused) => {
+            match writer.set_remap_paused(paused) {
+                Ok(resp) => {
+                    state.apply_set_remap_paused(resp);
+                }
+                Err(err) => {
+                    gui_warn!("set_remap_paused failed: {err}");
+                    state.remap.error_text = err.to_string();
+                    state.remap.status_text.clear();
+                }
+            }
+            observer.on_state_changed(state);
+            return;
+        }
         GuiCommand::Refresh => {
             if refresh_full_state(writer, state) {
                 observer.on_state_changed(state);

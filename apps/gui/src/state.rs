@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 
 use omniput_proto::ipc_wire::ipc::{
     ConfigLoadState, ConfigValueSource, FocusChangeReason, FocusKind, FocusReturnReason,
-    FocusState, IpcEvent, LayoutAdjacency, LayoutAxis, LayoutRelation, ListPeersResponse,
-    ModuleNoticeSeverity, ScreenOutputInfo, StatusResponse, ipc_event,
+    FocusState, GetRemapRulesResponse, IpcEvent, LayoutAdjacency, LayoutAxis, LayoutRelation,
+    ListPeersResponse, ModuleNoticeSeverity, RemapRule, ScreenOutputInfo, SetRemapPausedResponse,
+    SetRemapRulesResponse, StatusResponse, ipc_event,
 };
 
 use crate::layout::{LayoutEdge, NodeInput, OutputRect};
@@ -165,7 +166,16 @@ pub struct GuiNotification {
     pub urgent: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RemapState {
+    pub rules_path: String,
+    pub paused: bool,
+    pub rules: Vec<RemapRule>,
+    pub status_text: String,
+    pub error_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum GuiCommand {
     ReturnHome,
     GoPeer(String),
@@ -182,6 +192,8 @@ pub enum GuiCommand {
         module_name: String,
         raw_cotomet: String,
     },
+    SetRemapRules(Vec<RemapRule>),
+    SetRemapPaused(bool),
     Refresh,
     StartDaemon,
     StopDaemon,
@@ -195,7 +207,7 @@ pub struct PendingDisconnect {
     pub disconnected_at: Instant,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct GuiState {
     pub connected: bool,
     pub local_name: String,
@@ -213,6 +225,7 @@ pub struct GuiState {
     pub config: ConfigSummary,
     pub overlay_config: OverlayConfigSummary,
     pub audio_config: AudioConfigSummary,
+    pub remap: RemapState,
     pub pending_pairing: Option<PendingPairing>,
     pub pending_disconnects: HashMap<String, PendingDisconnect>,
     pub notices: Vec<String>,
@@ -240,6 +253,7 @@ impl GuiState {
         self.config = ConfigSummary::default();
         self.overlay_config = OverlayConfigSummary::default();
         self.audio_config = AudioConfigSummary::default();
+        self.remap = RemapState::default();
         self.pending_pairing = None;
         self.pending_disconnects.clear();
     }
@@ -264,6 +278,7 @@ impl GuiState {
             .unwrap_or_default();
         self.pairing_window_open = status.pairing_window_open;
         self.pairing_window_remaining_secs = status.pairing_window_remaining_secs;
+        self.remap.paused = status.remap_paused;
         self.focus = focus_from_proto(status.focus);
         self.peers = status
             .peers
@@ -430,6 +445,35 @@ impl GuiState {
                 trusted: d.trusted,
             })
             .collect();
+    }
+
+    pub fn apply_remap_rules(&mut self, resp: GetRemapRulesResponse) {
+        self.remap.rules_path = resp.rules_path;
+        self.remap.paused = resp.paused;
+        self.remap.rules = resp.rules;
+        self.remap.error_text.clear();
+    }
+
+    pub fn apply_set_remap_rules(&mut self, resp: SetRemapRulesResponse) {
+        self.remap.rules_path = resp.saved_path;
+        self.remap.paused = resp.paused;
+        self.remap.rules = resp.rules;
+        self.remap.error_text.clear();
+        self.remap.status_text = if self.remap.rules_path.is_empty() {
+            "Saved remap rules.".to_string()
+        } else {
+            format!("Saved to {}", self.remap.rules_path)
+        };
+    }
+
+    pub fn apply_set_remap_paused(&mut self, resp: SetRemapPausedResponse) {
+        self.remap.paused = resp.paused;
+        self.remap.error_text.clear();
+        self.remap.status_text = if resp.paused {
+            "Remapping paused.".to_string()
+        } else {
+            "Remapping active.".to_string()
+        };
     }
 
     pub fn apply_event(&mut self, event: &IpcEvent) -> Option<GuiNotification> {
@@ -641,6 +685,13 @@ impl GuiState {
                     body,
                     urgent: matches!(sev, ModuleNoticeSeverity::Error),
                 })
+            }
+            ipc_event::Kind::RemapRulesChanged(ev) => {
+                self.remap.rules_path = ev.rules_path.clone();
+                self.remap.paused = ev.paused;
+                self.remap.rules = ev.rules.clone();
+                self.remap.error_text.clear();
+                None
             }
             ipc_event::Kind::DaemonStopping(_) => {
                 self.mark_disconnected();

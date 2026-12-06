@@ -236,6 +236,7 @@ struct FakeCaptureState {
     grab_blocked: AtomicBool,
     grab_entered: AtomicUsize,
     monitored_edges: Mutex<Vec<Edge>>,
+    local_remap_keys: Mutex<Vec<KeyCode>>,
 }
 
 impl FakeCaptureState {
@@ -255,7 +256,24 @@ impl FakeCaptureState {
             grab_blocked: AtomicBool::new(false),
             grab_entered: AtomicUsize::new(0),
             monitored_edges: Mutex::new(Vec::new()),
+            local_remap_keys: Mutex::new(Vec::new()),
         })
+    }
+
+    #[track_caller]
+    fn wait_local_remap_keys(&self, expected: &[KeyCode], timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let current = self.local_remap_keys.lock().unwrap().clone();
+            if current == expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for local_remap_keys={expected:?}, current={current:?}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn push_idle(&self, ev: IdleEvent) {
@@ -485,6 +503,11 @@ impl EdgeMonitor for FakeCaptureBackend {
         Ok(())
     }
 
+    fn set_local_remap_keys(&mut self, keys: &[KeyCode]) -> Result<(), Self::Error> {
+        *self.shared.local_remap_keys.lock().unwrap() = keys.to_vec();
+        Ok(())
+    }
+
     fn set_controlled_mode(&mut self, state: ControlledState) -> Result<(), Self::Error> {
         match state {
             ControlledState::Controlled { entry_edge } => {
@@ -523,6 +546,7 @@ impl EdgeMonitor for FakeCaptureBackend {
         self.dispatch_idle(timeout, &mut |ev| match ev {
             IdleEvent::EdgeHit(hit) => on_hit(hit),
             IdleEvent::Key(_)
+            | IdleEvent::LocalRemapKey { .. }
             | IdleEvent::LocalTakeover
             | IdleEvent::CannotInject(_)
             | IdleEvent::PowerSuspend
@@ -606,6 +630,10 @@ impl FakeEmitState {
             wake: Condvar::new(),
             accel_curve: curve,
         })
+    }
+
+    fn clear_events(&self) {
+        self.emitted.lock().unwrap().clear();
     }
 
     fn push_alert(&self, alert: EmitAlert) {
@@ -5790,4 +5818,425 @@ fn p12a_fast_session_replacement_resets_controlled_and_mirror_focus() {
     cap_b.wait_grabbed(false, Duration::from_secs(3));
     node_a3.shutdown();
     daemon_b.shutdown();
+}
+
+#[test]
+fn remap_rules_ipc_persistence_hot_reload_and_pause_release_held_keys() {
+    use omniput_proto::ipc_wire::ipc::{
+        RemapAction, RemapActionRemap, RemapActionSwap, RemapCondition, RemapRule, remap_action,
+        remap_condition,
+    };
+
+    let dir = TempDir::new("remap-hot-reload");
+    let cfg_a = test_daemon_config(&dir, "laptop");
+    let cfg_b = test_daemon_config(&dir, "desktop");
+    let expected_rules_path = omniput_config::default_rules_path(cfg_a.config_path.as_ref().unwrap());
+
+    let (mut daemon_a, cap_a, _emit_a) = spawn_test_daemon(cfg_a);
+    let (mut daemon_b, _cap_b, emit_b) = spawn_test_daemon(cfg_b);
+
+    pair_daemons_via_ipc(
+        daemon_a.ipc_endpoint(),
+        daemon_b.ipc_endpoint(),
+        daemon_b.local_addr(),
+        None,
+        true,
+    );
+
+    let mut client_a = IpcClient::connect(daemon_a.ipc_endpoint()).unwrap();
+    let sub_a = IpcClient::connect(daemon_a.ipc_endpoint())
+        .unwrap()
+        .subscribe()
+        .unwrap();
+
+    // 1. GetRemapRules resolves sibling rules.ctmt automatically even when config.ctmt has no rule_files.
+    let initial = client_a.get_remap_rules().unwrap();
+    assert_eq!(initial.rules_path, expected_rules_path.display().to_string());
+    assert!(!initial.paused);
+    assert!(initial.rules.is_empty());
+    assert!(!client_a.status().unwrap().remap_paused);
+
+    // 2. Invalid key name is rejected without creating rules.ctmt on disk.
+    let invalid_err = client_a
+        .set_remap_rules(vec![RemapRule {
+            name: "bad".into(),
+            when: Vec::new(),
+            actions: vec![RemapAction {
+                kind: Some(remap_action::Kind::Remap(RemapActionRemap {
+                    from_key: "NotAKey".into(),
+                    to_key: "Esc".into(),
+                })),
+            }],
+        }])
+        .unwrap_err();
+    assert!(matches!(invalid_err, omniput_ipc::IpcError::ConfigInvalid { .. }));
+    assert!(!expected_rules_path.exists());
+
+    // 3. Enter remote grab on desktop, then SetRemapRules via IPC and verify immediate hot reload.
+    client_a.go_peer("desktop").unwrap();
+    cap_a.wait_grabbed(true, Duration::from_secs(3));
+
+    let rules_v1 = vec![
+        RemapRule {
+            name: "local-caps".into(),
+            when: Vec::new(),
+            actions: vec![RemapAction {
+                kind: Some(remap_action::Kind::Remap(RemapActionRemap {
+                    from_key: "CapsLock".into(),
+                    to_key: "Esc".into(),
+                })),
+            }],
+        },
+        RemapRule {
+            name: "desktop-mods".into(),
+            when: vec![RemapCondition {
+                kind: Some(remap_condition::Kind::ToPc("desktop".into())),
+            }],
+            actions: vec![RemapAction {
+                kind: Some(remap_action::Kind::Swap(RemapActionSwap {
+                    key_a: "LeftCtrl".into(),
+                    key_b: "LeftMeta".into(),
+                })),
+            }],
+        },
+    ];
+    let saved_v1 = client_a.set_remap_rules(rules_v1.clone()).unwrap();
+    assert_eq!(saved_v1.saved_path, expected_rules_path.display().to_string());
+    assert_eq!(saved_v1.rules, rules_v1);
+    assert!(expected_rules_path.exists());
+
+    wait_ipc_event(&sub_a, Duration::from_secs(2), |e| {
+        matches!(
+            e,
+            ipc_event::Kind::RemapRulesChanged(ev) if !ev.paused && ev.rules.len() == 2
+        )
+    });
+
+    // Press CapsLock -> desktop receives Esc Press (held down!).
+    // Press LeftCtrl -> desktop receives LeftMeta Press (per-target rule on source!).
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::CAPS_LOCK,
+        state: KeyState::Press,
+    });
+    emit_b.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::ESC,
+                state: KeyState::Press,
+            }
+        },
+        Duration::from_secs(2),
+    );
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::LEFT_CTRL,
+        state: KeyState::Press,
+    });
+    emit_b.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::LEFT_META,
+                state: KeyState::Press,
+            }
+        },
+        Duration::from_secs(2),
+    );
+
+    // 4. Hot-swap rules while Esc and LeftMeta are held -> both must be released cleanly!
+    let rules_v2 = vec![RemapRule {
+        name: "a-to-b".into(),
+        when: Vec::new(),
+        actions: vec![RemapAction {
+            kind: Some(remap_action::Kind::Remap(RemapActionRemap {
+                from_key: "A".into(),
+                to_key: "B".into(),
+            })),
+        }],
+    }];
+    client_a.set_remap_rules(rules_v2).unwrap();
+    emit_b.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::ESC,
+                state: KeyState::Release,
+            }
+        },
+        Duration::from_secs(2),
+    );
+    emit_b.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::LEFT_META,
+                state: KeyState::Release,
+            }
+        },
+        Duration::from_secs(2),
+    );
+
+    // Press A -> desktop receives B Press (held).
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::A,
+        state: KeyState::Press,
+    });
+    emit_b.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::B,
+                state: KeyState::Press,
+            }
+        },
+        Duration::from_secs(2),
+    );
+
+    // 5. Pause remapping while B is held -> B Release emitted immediately, subsequent A passes through!
+    let paused_resp = client_a.set_remap_paused(true).unwrap();
+    assert!(paused_resp.paused);
+    assert!(client_a.status().unwrap().remap_paused);
+    emit_b.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::B,
+                state: KeyState::Release,
+            }
+        },
+        Duration::from_secs(2),
+    );
+
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::A,
+        state: KeyState::Press,
+    });
+    emit_b.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::A,
+                state: KeyState::Press,
+            }
+        },
+        Duration::from_secs(2),
+    );
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::A,
+        state: KeyState::Release,
+    });
+
+    // 6. Resume remapping -> saved A -> B rule works again immediately.
+    let resumed_resp = client_a.set_remap_paused(false).unwrap();
+    assert!(!resumed_resp.paused);
+    assert!(!client_a.status().unwrap().remap_paused);
+
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::A,
+        state: KeyState::Press,
+    });
+    emit_b.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::B,
+                state: KeyState::Press,
+            }
+        },
+        Duration::from_secs(2),
+    );
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::A,
+        state: KeyState::Release,
+    });
+
+    // 7. External edit of rules.ctmt triggers RulesWatcher hot-reload without restart.
+    fs::write(
+        &expected_rules_path,
+        "c-to-d: (\n  when: ()\n  do: (remap: (C, D))\n)\n",
+    )
+    .unwrap();
+    wait_ipc_event(&sub_a, Duration::from_secs(3), |e| {
+        matches!(
+            e,
+            ipc_event::Kind::RemapRulesChanged(ev)
+                if ev.rules.len() == 1 && ev.rules[0].name == "c-to-d"
+        )
+    });
+    cap_a.push_raw(Event::Key {
+        code: KeyCode::C,
+        state: KeyState::Press,
+    });
+    emit_b.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::D,
+                state: KeyState::Press,
+            }
+        },
+        Duration::from_secs(2),
+    );
+
+    // Verify GetRemapRules reflects the externally edited file.
+    let after_edit = client_a.get_remap_rules().unwrap();
+    assert_eq!(after_edit.rules.len(), 1);
+    assert_eq!(after_edit.rules[0].name, "c-to-d");
+
+    client_a.go_home().unwrap();
+    cap_a.wait_grabbed(false, Duration::from_secs(3));
+    daemon_a.shutdown();
+    daemon_b.shutdown();
+}
+
+#[test]
+fn local_remap_emits_via_local_inject_hot_reloads_and_pauses_cleanly() {
+    use omniput_proto::ipc_wire::ipc::{RemapAction, RemapActionRemap, RemapRule, remap_action};
+
+    let dir = TempDir::new("local-remap-pipeline");
+    let cfg = test_daemon_config(&dir, "laptop");
+    let (mut daemon, cap, emit) = spawn_test_daemon(cfg);
+    let mut client = IpcClient::connect(daemon.ipc_endpoint()).unwrap();
+
+    // Initially no local remap rules -> filter is empty and PC is not controlled.
+    cap.wait_local_remap_keys(&[], Duration::from_secs(2));
+    assert!(!cap.is_controlled());
+
+    // 1. Configure remap(A, B) -> active local-remap key filter updates to [A].
+    client
+        .set_remap_rules(vec![RemapRule {
+            name: "a-to-b".into(),
+            when: Vec::new(),
+            actions: vec![RemapAction {
+                kind: Some(remap_action::Kind::Remap(RemapActionRemap {
+                    from_key: "A".into(),
+                    to_key: "B".into(),
+                })),
+            }],
+        }])
+        .unwrap();
+    cap.wait_local_remap_keys(&[KeyCode::A], Duration::from_secs(2));
+
+    // 2. Inject LocalRemapKey(A, Press/Release) -> local EmitBackend receives B without entering Controlled mode.
+    cap.push_idle(IdleEvent::LocalRemapKey {
+        code: KeyCode::A,
+        state: KeyState::Press,
+    });
+    emit.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::B,
+                state: KeyState::Press,
+            }
+        },
+        Duration::from_secs(2),
+    );
+    assert!(!cap.is_controlled());
+
+    cap.push_idle(IdleEvent::LocalRemapKey {
+        code: KeyCode::A,
+        state: KeyState::Release,
+    });
+    emit.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::B,
+                state: KeyState::Release,
+            }
+        },
+        Duration::from_secs(2),
+    );
+
+    // 3. Hold A (so B is held locally), then hot-reload rules to remap(C, D):
+    //    held B must be released cleanly and filter must update to [C].
+    emit.clear_events();
+    cap.push_idle(IdleEvent::LocalRemapKey {
+        code: KeyCode::A,
+        state: KeyState::Press,
+    });
+    emit.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::B,
+                state: KeyState::Press,
+            }
+        },
+        Duration::from_secs(2),
+    );
+
+    client
+        .set_remap_rules(vec![RemapRule {
+            name: "c-to-d".into(),
+            when: Vec::new(),
+            actions: vec![RemapAction {
+                kind: Some(remap_action::Kind::Remap(RemapActionRemap {
+                    from_key: "C".into(),
+                    to_key: "D".into(),
+                })),
+            }],
+        }])
+        .unwrap();
+    cap.wait_local_remap_keys(&[KeyCode::C], Duration::from_secs(2));
+    emit.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::B,
+                state: KeyState::Release,
+            }
+        },
+        Duration::from_secs(2),
+    );
+
+    // 4. Hold C (so D is held locally), then SetRemapPaused(true):
+    //    held D must be released cleanly and filter must clear to [].
+    emit.clear_events();
+    cap.push_idle(IdleEvent::LocalRemapKey {
+        code: KeyCode::C,
+        state: KeyState::Press,
+    });
+    emit.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::D,
+                state: KeyState::Press,
+            }
+        },
+        Duration::from_secs(2),
+    );
+
+    client.set_remap_paused(true).unwrap();
+    cap.wait_local_remap_keys(&[], Duration::from_secs(2));
+    emit.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::D,
+                state: KeyState::Release,
+            }
+        },
+        Duration::from_secs(2),
+    );
+
+    // 5. Resume remapping -> filter restores to [C] and C -> D works again.
+    emit.clear_events();
+    client.set_remap_paused(false).unwrap();
+    cap.wait_local_remap_keys(&[KeyCode::C], Duration::from_secs(2));
+    cap.push_idle(IdleEvent::LocalRemapKey {
+        code: KeyCode::C,
+        state: KeyState::Press,
+    });
+    emit.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::D,
+                state: KeyState::Press,
+            }
+        },
+        Duration::from_secs(2),
+    );
+    cap.push_idle(IdleEvent::LocalRemapKey {
+        code: KeyCode::C,
+        state: KeyState::Release,
+    });
+    emit.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::D,
+                state: KeyState::Release,
+            }
+        },
+        Duration::from_secs(2),
+    );
+
+    daemon.shutdown();
 }

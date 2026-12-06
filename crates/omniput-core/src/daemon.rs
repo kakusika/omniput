@@ -37,8 +37,8 @@ use omniput_config::{
     ConfigError, ConfigLayerInput, GroupInfo, HotkeyConfig, LayerKind, LayoutAdjacency, LayoutAxis,
     LayoutDirection, LayoutRelation, ManagedState, MergedUserConfig, PartialUserConfig, TrustMode,
     TrustScope, UserConfig, UserConfigProvenance, ValueOrigin, default_managed_state_path,
-    default_user_config_path, load_layered_user_config, merge_user_config_layers,
-    validate_pointer_speed_factor,
+    default_user_config_path, load_layered_user_config, load_rules_file_optional,
+    merge_user_config_layers, validate_pointer_speed_factor, write_rules_file,
 };
 use omniput_net::discovery::DiscoveryEvent;
 use omniput_net::{
@@ -54,10 +54,11 @@ use omniput_proto::ipc_wire::ipc::{
     DaemonResponse, DaemonStoppingEvent, DiscoveredPeerInfo, DuplicateMemberCandidate,
     DuplicateNameWarning, EffectiveConfigEntry, ErrorCode, ErrorResponse, FocusChangeReason,
     FocusChangedEvent, FocusEndpoint, FocusKind, FocusReturnReason, FocusReturnedEvent, FocusState,
-    GroupMemberJoinedEvent, GroupMemberRemovedEvent, GroupNotice, IpcEvent, LayoutChangedEvent,
-    ListPeersResponse, ModuleInfo, ModulePeerInfo, OkResponse, PairingFailedEvent,
-    PairingRequestedEvent, PairingSucceededEvent, PeerChangedEvent, PeerStatus, SetLayoutResponse,
-    SetModuleConfigResponse, SetPointerSpeedResponse, StartPairingResponse, StatusResponse,
+    GetRemapRulesResponse, GroupMemberJoinedEvent, GroupMemberRemovedEvent, GroupNotice, IpcEvent,
+    LayoutChangedEvent, ListPeersResponse, ModuleInfo, ModulePeerInfo, OkResponse,
+    PairingFailedEvent, PairingRequestedEvent, PairingSucceededEvent, PeerChangedEvent, PeerStatus,
+    RemapRulesChangedEvent, SetLayoutResponse, SetModuleConfigResponse, SetPointerSpeedResponse,
+    SetRemapPausedResponse, SetRemapRulesResponse, StartPairingResponse, StatusResponse,
     SubscribeResponse, TargetCandidate, client_message, daemon_response, ipc_event,
 };
 use omniput_proto::net_wire::net::{GroupStateSync, NetPointerSettings, PointerMeasureResult};
@@ -70,7 +71,8 @@ use crate::module::{ModuleRegistry, module_err_resp, unclaimed_module_names};
 use crate::net_watch::{NetWatchHandle, NetworkWatcherSource};
 use crate::pipeline::{
     EmergencyConfigHandle, EmergencyHomeGuard, EmergencyTrigger, HotkeyAction, HotkeyDetector,
-    HotkeyOutcome, load_stage_chains_with_pointer_factor_and_logger,
+    HotkeyOutcome, SourcePipeline, load_all_stage_chains_with_logger, proto_to_ruleset,
+    ruleset_to_proto,
 };
 use crate::pointer::{
     MeasureWorkerParams, net_result_to_ipc_response, net_settings_to_ipc, pointer_env_to_ipc,
@@ -430,6 +432,10 @@ pub(crate) enum CoreMsg {
         write_seq: u64,
         result: Box<Result<MergedUserConfig, ConfigError>>,
     },
+    RulesWatched {
+        changed_path: Option<PathBuf>,
+        write_seq: u64,
+    },
     PointerMeasureCompleted {
         controller_fp: Fingerprint,
         session_id: u64,
@@ -453,10 +459,20 @@ pub(crate) enum EmitCmd {
     SetControlled(bool),
     PlaceCursor { edge: Edge, position: f64 },
     Input(Event),
+    LocalInject(Event),
     ReleaseAll,
+    UpdateTargetChain(StageChain),
+    SetRemapPaused(bool),
     StartPointerMeasure(mpsc::Sender<()>),
     StopPointerMeasure(mpsc::Sender<()>),
     Shutdown,
+}
+
+pub(crate) struct SourceChainUpdate {
+    pub source_rules: StageChain,
+    pub source_per_target: HashMap<String, StageChain>,
+    pub local_chain: StageChain,
+    pub local_remap_keys: EvdevBitset,
 }
 
 #[derive(Clone)]
@@ -541,6 +557,8 @@ struct SharedCaptureCtrl {
     dirty: AtomicBool,
     controlled: AtomicBool,
     clear_held_requested: AtomicBool,
+    remap_paused: AtomicBool,
+    chains_dirty: AtomicBool,
     active_factor: PointerFactorHandle,
     emergency_handle: EmergencyConfigHandle,
     state: Mutex<CaptureSharedState>,
@@ -759,15 +777,23 @@ impl CoreDaemon {
         let active_factor = PointerFactorHandle::new(1.0);
         let emergency_handle = EmergencyConfigHandle::new(&config.user_config.emergency);
 
-        let (source_chain, target_chain) = load_stage_chains_with_pointer_factor_and_logger(
+        let built_chains = load_all_stage_chains_with_logger(
             &config.device_name,
             &config.user_config,
             normalized_config_path.as_deref(),
-            active_factor.clone(),
             &logger,
         );
+        let source_pipeline = SourcePipeline::new(
+            active_factor.clone(),
+            built_chains.source_rules,
+            built_chains.source_per_target,
+        );
+        let target_chain = built_chains.target_chain;
+        let local_chain = built_chains.local_chain;
+        let local_remap_keys = built_chains.local_remap_keys;
 
         let (core_tx, core_rx) = mpsc::channel::<CoreMsg>();
+        let (source_chain_tx, source_chain_rx) = mpsc::channel::<SourceChainUpdate>();
         let (ipc_tx, ipc_rx) = mpsc::channel::<IncomingRequest>();
         let (ipc_disc_tx, ipc_disc_rx) = mpsc::channel::<u64>();
         let ipc_server = IpcServer::bind_with_disconnect(
@@ -777,6 +803,7 @@ impl CoreDaemon {
         )?;
         let ipc_endpoint = ipc_server.endpoint().clone();
         let config_write_seq = Arc::new(AtomicU64::new(0));
+        let rules_write_seq = Arc::new(AtomicU64::new(0));
         let config_watcher = if normalized_base_paths.is_empty() && normalized_config_path.is_none()
         {
             None
@@ -788,6 +815,27 @@ impl CoreDaemon {
                 Arc::clone(&config_write_seq),
                 logger.clone(),
             )?)
+        };
+        let watched_rule_files = config
+            .user_config
+            .effective_rule_files(normalized_config_path.as_deref());
+        let rules_watcher = if watched_rule_files.is_empty() {
+            None
+        } else {
+            match ConfigWatcherHandle::spawn_rules(
+                watched_rule_files.clone(),
+                core_tx.clone(),
+                Arc::clone(&rules_write_seq),
+                logger.clone(),
+            ) {
+                Ok(w) => Some(w),
+                Err(err) => {
+                    logger.log(&format!(
+                        "omniput-core: could not start rules file watcher: {err}"
+                    ));
+                    None
+                }
+            }
         };
 
         // Start mDNS advertisement & browse if enabled.
@@ -862,6 +910,8 @@ impl CoreDaemon {
             dirty: AtomicBool::new(true),
             controlled: AtomicBool::new(false),
             clear_held_requested: AtomicBool::new(false),
+            remap_paused: AtomicBool::new(false),
+            chains_dirty: AtomicBool::new(false),
             active_factor,
             emergency_handle,
             state: Mutex::new(CaptureSharedState {
@@ -937,6 +987,7 @@ impl CoreDaemon {
         let cap_ctrl_clone = Arc::clone(&capture_ctrl);
         let cap_net = Arc::clone(&net_node);
         let cap_core_tx = core_tx.clone();
+        let cap_emit_tx = emit_tx.clone();
         let cap_clock = Arc::clone(&clock);
         let cap_fatal = Arc::clone(&fatal);
         let hotkey_cfg = config.user_config.hotkeys.clone();
@@ -949,11 +1000,15 @@ impl CoreDaemon {
             .spawn(move || {
                 run_capture_thread(
                     make_capture,
-                    source_chain,
+                    source_pipeline,
+                    local_chain,
+                    local_remap_keys,
+                    source_chain_rx,
                     HotkeyDetector::from_config(&hotkey_cfg),
                     cap_ctrl_clone,
                     cap_net,
                     cap_core_tx,
+                    cap_emit_tx,
                     cap_tap,
                     cap_clock,
                     max_grab,
@@ -1199,6 +1254,11 @@ impl CoreDaemon {
                     config_file_exists,
                     config_error: None,
                     config_write_seq,
+                    rules_write_seq,
+                    rules_watcher,
+                    watched_rule_files,
+                    remap_paused: false,
+                    source_chain_tx,
                     restart_required: Vec::new(),
                     runtime_speed_overrides: HashMap::new(),
                     net_node: ctrl_net,
@@ -1429,6 +1489,11 @@ struct ControlLoop {
     config_file_exists: bool,
     config_error: Option<ConfigErrorInfo>,
     config_write_seq: Arc<AtomicU64>,
+    rules_write_seq: Arc<AtomicU64>,
+    rules_watcher: Option<ConfigWatcherHandle>,
+    watched_rule_files: Vec<PathBuf>,
+    remap_paused: bool,
+    source_chain_tx: mpsc::Sender<SourceChainUpdate>,
     restart_required: Vec<String>,
     runtime_speed_overrides: HashMap<Fingerprint, f64>,
     net_node: Arc<NetNode>,
@@ -1672,6 +1737,12 @@ impl ControlLoop {
                     result,
                 } => {
                     self.handle_config_watched(changed_path, write_seq, *result);
+                }
+                CoreMsg::RulesWatched {
+                    changed_path,
+                    write_seq,
+                } => {
+                    self.handle_rules_watched(changed_path, write_seq);
                 }
                 CoreMsg::PointerMeasureCompleted {
                     controller_fp,
@@ -3093,6 +3164,111 @@ impl ControlLoop {
                     )),
                 });
             }
+            client_message::Kind::GetRemapRules(_) => {
+                let (rules_path, rules) = self.current_primary_rules();
+                client.send_response(DaemonResponse {
+                    request_id: req_id,
+                    result: Some(daemon_response::Result::GetRemapRules(
+                        GetRemapRulesResponse {
+                            rules_path,
+                            paused: self.remap_paused,
+                            rules,
+                        },
+                    )),
+                });
+            }
+            client_message::Kind::SetRemapRules(msg) => {
+                let Some(rules_path) = self
+                    .active_user_config
+                    .primary_rules_path(self.config_path.as_deref())
+                else {
+                    client.send_error_response(
+                        req_id,
+                        ErrorResponse {
+                            message: "cannot save remap rules: daemon has no resolvable rules file path"
+                                .to_string(),
+                            code: ErrorCode::ConfigPathUnavailable as i32,
+                            ..Default::default()
+                        },
+                    );
+                    return;
+                };
+                let path_str = rules_path.display().to_string();
+                let ruleset = match proto_to_ruleset(&msg.rules) {
+                    Ok(rs) => rs,
+                    Err(err) => {
+                        client.send_error_response(
+                            req_id,
+                            ErrorResponse {
+                                message: format!("invalid remap rules: {err}"),
+                                code: ErrorCode::ConfigInvalid as i32,
+                                path: path_str,
+                                ..Default::default()
+                            },
+                        );
+                        return;
+                    }
+                };
+
+                self.rules_write_seq.fetch_add(1, Ordering::AcqRel);
+                let write_res = write_rules_file(&rules_path, &ruleset);
+                self.rules_write_seq.fetch_add(1, Ordering::AcqRel);
+                if let Err(err) = write_res {
+                    let code = match err {
+                        ConfigError::Io { .. } => ErrorCode::ConfigWriteFailed,
+                        _ => ErrorCode::ConfigInvalid,
+                    };
+                    client.send_error_response(
+                        req_id,
+                        ErrorResponse {
+                            message: format!("failed to write remap rules: {err}"),
+                            code: code as i32,
+                            path: path_str,
+                            ..Default::default()
+                        },
+                    );
+                    return;
+                }
+
+                self.reload_remap_chains();
+                let canonical_rules = ruleset_to_proto(&ruleset);
+                self.broadcast_event(&IpcEvent {
+                    kind: Some(ipc_event::Kind::RemapRulesChanged(
+                        RemapRulesChangedEvent {
+                            rules_path: path_str.clone(),
+                            paused: self.remap_paused,
+                            rules: canonical_rules.clone(),
+                        },
+                    )),
+                });
+                client.send_response(DaemonResponse {
+                    request_id: req_id,
+                    result: Some(daemon_response::Result::SetRemapRules(
+                        SetRemapRulesResponse {
+                            saved_path: path_str,
+                            paused: self.remap_paused,
+                            rules: canonical_rules,
+                        },
+                    )),
+                });
+            }
+            client_message::Kind::SetRemapPaused(msg) => {
+                self.remap_paused = msg.paused;
+                self.capture_ctrl
+                    .remap_paused
+                    .store(msg.paused, Ordering::Release);
+                self.capture_ctrl.dirty.store(true, Ordering::Release);
+                let _ = self.emit_tx.send(EmitCmd::SetRemapPaused(msg.paused));
+                self.broadcast_remap_rules_changed();
+                client.send_response(DaemonResponse {
+                    request_id: req_id,
+                    result: Some(daemon_response::Result::SetRemapPaused(
+                        SetRemapPausedResponse {
+                            paused: self.remap_paused,
+                        },
+                    )),
+                });
+            }
         }
     }
 
@@ -3575,10 +3751,101 @@ impl ControlLoop {
                 restart_required.push("listen_addr".to_string());
             }
         }
-        if next_cfg.rule_files != self.startup_user_config.rule_files {
-            restart_required.push("rule_files".to_string());
-        }
         restart_required
+    }
+
+    fn current_primary_rules(&self) -> (String, Vec<ipc::RemapRule>) {
+        let Some(path) = self
+            .active_user_config
+            .primary_rules_path(self.config_path.as_deref())
+        else {
+            return (String::new(), Vec::new());
+        };
+        let path_str = path.display().to_string();
+        let rules = match load_rules_file_optional(&path) {
+            Ok(Some(rs)) => ruleset_to_proto(&rs),
+            Ok(None) => Vec::new(),
+            Err(err) => {
+                self.logger.log(&format!(
+                    "omniput-core: could not load primary rule file `{path_str}`: {err}"
+                ));
+                Vec::new()
+            }
+        };
+        (path_str, rules)
+    }
+
+    fn reload_remap_chains(&mut self) {
+        let built = load_all_stage_chains_with_logger(
+            &self.local_name,
+            &self.active_user_config,
+            self.config_path.as_deref(),
+            &self.logger,
+        );
+        let _ = self.source_chain_tx.send(SourceChainUpdate {
+            source_rules: built.source_rules,
+            source_per_target: built.source_per_target,
+            local_chain: built.local_chain,
+            local_remap_keys: built.local_remap_keys,
+        });
+        self.capture_ctrl.chains_dirty.store(true, Ordering::Release);
+        self.capture_ctrl.dirty.store(true, Ordering::Release);
+        let _ = self
+            .emit_tx
+            .send(EmitCmd::UpdateTargetChain(built.target_chain));
+    }
+
+    fn refresh_rules_watcher(&mut self) {
+        let next_paths = self
+            .active_user_config
+            .effective_rule_files(self.config_path.as_deref());
+        if next_paths == self.watched_rule_files {
+            return;
+        }
+        self.rules_watcher = None;
+        if !next_paths.is_empty() {
+            match ConfigWatcherHandle::spawn_rules(
+                next_paths.clone(),
+                self.core_tx.clone(),
+                Arc::clone(&self.rules_write_seq),
+                self.logger.clone(),
+            ) {
+                Ok(w) => self.rules_watcher = Some(w),
+                Err(err) => {
+                    self.logger.log(&format!(
+                        "omniput-core: could not update rules file watcher: {err}"
+                    ));
+                }
+            }
+        }
+        self.watched_rule_files = next_paths;
+    }
+
+    fn broadcast_remap_rules_changed(&mut self) {
+        let (rules_path, rules) = self.current_primary_rules();
+        self.broadcast_event(&IpcEvent {
+            kind: Some(ipc_event::Kind::RemapRulesChanged(
+                RemapRulesChangedEvent {
+                    rules_path,
+                    paused: self.remap_paused,
+                    rules,
+                },
+            )),
+        });
+    }
+
+    fn handle_rules_watched(&mut self, changed_path: Option<PathBuf>, write_seq: u64) {
+        if write_seq != self.rules_write_seq.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(path) = changed_path {
+            self.logger.log(&format!(
+                "omniput-core: reloading remap rules after change to `{}`",
+                path.display()
+            ));
+        }
+        self.reload_remap_chains();
+        self.broadcast_remap_rules_changed();
     }
 
     fn handle_config_watched(
@@ -3628,6 +3895,8 @@ impl ControlLoop {
                 }
 
                 let restart_required = self.compute_restart_required(&merged.config);
+                let rule_files_changed =
+                    self.active_user_config.rule_files != merged.config.rule_files;
 
                 self.active_user_config = merged.config;
                 self.active_provenance = merged.provenance;
@@ -3638,6 +3907,11 @@ impl ControlLoop {
 
                 self.push_capture_config();
                 self.deliver_module_configs();
+                if rule_files_changed {
+                    self.refresh_rules_watcher();
+                    self.reload_remap_chains();
+                    self.broadcast_remap_rules_changed();
+                }
 
                 if !restart_required.is_empty() {
                     self.logger.log(&format!(
@@ -3967,6 +4241,7 @@ impl ControlLoop {
             local_modules: self
                 .module_registry
                 .status_infos(&self.active_user_config, &self.active_provenance),
+            remap_paused: self.remap_paused,
         }
     }
 
@@ -5257,14 +5532,47 @@ fn reconcile_trust_and_state_on_startup(
     Ok(())
 }
 
+fn sync_local_remap_keys<C: EdgeMonitor>(
+    backend: &mut C,
+    local_remap_keys: &EvdevBitset,
+    paused: bool,
+) -> Result<(), C::Error> {
+    if paused {
+        return backend.set_local_remap_keys(&[]);
+    }
+    let mut raw_codes = Vec::new();
+    local_remap_keys.collect_u32_into(&mut raw_codes);
+    let keys: Vec<KeyCode> = raw_codes
+        .into_iter()
+        .filter_map(|c| u16::try_from(c).ok().map(KeyCode::from_raw))
+        .collect();
+    backend.set_local_remap_keys(&keys)
+}
+
+fn flush_local_chain(
+    local_chain: &mut StageChain,
+    stage_cx: &mut StageCx,
+    emit_tx: &mpsc::Sender<EmitCmd>,
+) {
+    stage_cx.clear();
+    local_chain.on_focus_change(FocusChange::Lost, stage_cx);
+    for &ev in stage_cx.as_slice() {
+        let _ = emit_tx.send(EmitCmd::LocalInject(ev));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_capture_thread<C, CF>(
     make_capture: CF,
-    mut source_chain: StageChain,
+    mut source_pipeline: SourcePipeline,
+    mut local_chain: StageChain,
+    mut local_remap_keys: EvdevBitset,
+    chain_rx: mpsc::Receiver<SourceChainUpdate>,
     mut hotkey: HotkeyDetector,
     ctrl: Arc<SharedCaptureCtrl>,
     net_node: Arc<NetNode>,
     core_tx: mpsc::Sender<CoreMsg>,
+    emit_tx: mpsc::Sender<EmitCmd>,
     measure_tap: Arc<PointerMeasureTap>,
     clock: Arc<dyn Clock>,
     max_grab: Option<Duration>,
@@ -5324,10 +5632,55 @@ fn run_capture_thread<C, CF>(
         fatal.trigger("omniput-core-capture", &err.to_string());
         return;
     }
+    let initial_paused = ctrl.remap_paused.load(Ordering::Acquire);
+    if initial_paused {
+        stage_cx.clear();
+        source_pipeline.set_paused(None, true, &mut stage_cx);
+    }
+    if let Err(err) = sync_local_remap_keys(&mut backend, &local_remap_keys, initial_paused)
+        && err.is_fatal()
+    {
+        worker_guard.disarm();
+        fatal.trigger("omniput-core-capture", &err.to_string());
+        return;
+    }
     let mut focus_gen = 0u64;
 
     while !ctrl.shutdown.load(Ordering::Acquire) {
+        let mut local_keys_dirty = false;
+        if ctrl.chains_dirty.swap(false, Ordering::AcqRel) {
+            let mut latest: Option<SourceChainUpdate> = None;
+            while let Ok(u) = chain_rx.try_recv() {
+                latest = Some(u);
+            }
+            if let Some(u) = latest {
+                stage_cx.clear();
+                source_pipeline.swap_rules(None, u.source_rules, u.source_per_target, &mut stage_cx);
+                flush_local_chain(&mut local_chain, &mut stage_cx, &emit_tx);
+                local_chain = u.local_chain;
+                local_remap_keys = u.local_remap_keys;
+                local_keys_dirty = true;
+            }
+        }
+        let paused_now = ctrl.remap_paused.load(Ordering::Acquire);
+        if paused_now != source_pipeline.is_paused() {
+            stage_cx.clear();
+            source_pipeline.set_paused(None, paused_now, &mut stage_cx);
+            if paused_now {
+                flush_local_chain(&mut local_chain, &mut stage_cx, &emit_tx);
+            }
+            local_keys_dirty = true;
+        }
+        if local_keys_dirty
+            && let Err(err) = sync_local_remap_keys(&mut backend, &local_remap_keys, paused_now)
+            && err.is_fatal()
+        {
+            worker_guard.disarm();
+            fatal.trigger("omniput-core-capture", &err.to_string());
+            break;
+        }
         if ctrl.clear_held_requested.swap(false, Ordering::AcqRel) {
+            flush_local_chain(&mut local_chain, &mut stage_cx, &emit_tx);
             guard.reset();
             hotkey.reset();
             backend.clear_held_state();
@@ -5377,6 +5730,9 @@ fn run_capture_thread<C, CF>(
                     }
                 }
                 if !last_controlled || ack_controlled_seq.is_some() {
+                    if !last_controlled {
+                        flush_local_chain(&mut local_chain, &mut stage_cx, &emit_tx);
+                    }
                     last_controlled = true;
                     if let Err(err) = backend.set_controlled_mode(ControlledState::Controlled {
                         entry_edge: controlled_entry,
@@ -5421,7 +5777,9 @@ fn run_capture_thread<C, CF>(
                                 let _ = core_tx.send(CoreMsg::EndSession);
                                 ControlFlow::Break(())
                             }
-                            IdleEvent::EdgeHit(_) | IdleEvent::Key(_) => ControlFlow::Continue(()),
+                            IdleEvent::EdgeHit(_)
+                            | IdleEvent::Key(_)
+                            | IdleEvent::LocalRemapKey { .. } => ControlFlow::Continue(()),
                         });
                     if let Err(err) = grant_res {
                         if err.is_fatal() {
@@ -5549,6 +5907,15 @@ fn run_capture_thread<C, CF>(
                             return ControlFlow::Break(());
                         }
                     }
+                    IdleEvent::LocalRemapKey { code, state } => {
+                        if !last_controlled && !ctrl.remap_paused.load(Ordering::Acquire) {
+                            stage_cx.clear();
+                            local_chain.on_event(Event::Key { code, state }, &mut stage_cx);
+                            for &emitted in stage_cx.as_slice() {
+                                let _ = emit_tx.send(EmitCmd::LocalInject(emitted));
+                            }
+                        }
+                    }
                     IdleEvent::LocalTakeover => {
                         if last_controlled {
                             local_takeover = true;
@@ -5574,7 +5941,11 @@ fn run_capture_thread<C, CF>(
                         return ControlFlow::Break(());
                     }
                 }
-                if dirty_now || ctrl.dirty.load(Ordering::Acquire) {
+                if dirty_now
+                    || ctrl.dirty.load(Ordering::Acquire)
+                    || ctrl.chains_dirty.load(Ordering::Acquire)
+                    || ctrl.remap_paused.load(Ordering::Acquire) != source_pipeline.is_paused()
+                {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())
@@ -5591,18 +5962,21 @@ fn run_capture_thread<C, CF>(
                 continue;
             }
             if end_session {
+                flush_local_chain(&mut local_chain, &mut stage_cx, &emit_tx);
                 guard.reset();
                 hotkey.reset();
                 backend.clear_held_state();
                 let _ = core_tx.send(CoreMsg::EndSession);
                 break;
             } else if power_suspend {
+                flush_local_chain(&mut local_chain, &mut stage_cx, &emit_tx);
                 guard.reset();
                 hotkey.reset();
                 backend.clear_held_state();
                 let _ = core_tx.send(CoreMsg::PowerSuspend);
                 continue;
             } else if power_resume {
+                flush_local_chain(&mut local_chain, &mut stage_cx, &emit_tx);
                 guard.reset();
                 hotkey.reset();
                 backend.clear_held_state();
@@ -5650,8 +6024,10 @@ fn run_capture_thread<C, CF>(
             continue;
         }
 
-        // Reset hotkey detector on grab entry so modifiers released locally
-        // right after a hotkey-initiated grab cannot combine with bare keys.
+        // Release any held local remapped keys before entering an exclusive KVM grab,
+        // and reset hotkey detector so modifiers released locally right after a
+        // hotkey-initiated grab cannot combine with bare keys.
+        flush_local_chain(&mut local_chain, &mut stage_cx, &emit_tx);
         guard.reset();
         hotkey.reset();
 
@@ -5665,6 +6041,7 @@ fn run_capture_thread<C, CF>(
             /// Why the last `send_input` failed, kept for the focus-return detail.
             send_error: Option<String>,
             local_return: Option<FocusReturnInfo>,
+            local_keys_need_sync: bool,
             focus_gen: &'a mut u64,
             last_seq: &'a mut u64,
             last_controlled_seq: u64,
@@ -5672,7 +6049,10 @@ fn run_capture_thread<C, CF>(
             desired_focus: &'a mut FocusTarget,
             routes: &'a mut CaptureRoutes,
             last_monitored: &'a mut Vec<Edge>,
-            source_chain: &'a mut StageChain,
+            source_pipeline: &'a mut SourcePipeline,
+            local_chain: &'a mut StageChain,
+            local_remap_keys: &'a mut EvdevBitset,
+            chain_rx: &'a mpsc::Receiver<SourceChainUpdate>,
             hotkey: &'a mut HotkeyDetector,
             stage_cx: &'a mut StageCx,
             sent_keys: &'a mut EvdevBitset,
@@ -5681,6 +6061,48 @@ fn run_capture_thread<C, CF>(
         }
 
         impl GrabLoopState<'_> {
+            fn sync_chains_and_pause(
+                &mut self,
+                ctrl: &SharedCaptureCtrl,
+                net_node: &NetNode,
+            ) -> bool {
+                if ctrl.chains_dirty.swap(false, Ordering::AcqRel) {
+                    let mut latest: Option<SourceChainUpdate> = None;
+                    while let Ok(u) = self.chain_rx.try_recv() {
+                        latest = Some(u);
+                    }
+                    if let Some(u) = latest {
+                        self.stage_cx.clear();
+                        self.source_pipeline.swap_rules(
+                            Some(self.active_name.as_str()),
+                            u.source_rules,
+                            u.source_per_target,
+                            self.stage_cx,
+                        );
+                        *self.local_chain = u.local_chain;
+                        *self.local_remap_keys = u.local_remap_keys;
+                        self.local_keys_need_sync = true;
+                        if !self.forward_stage_output(net_node) {
+                            return false;
+                        }
+                    }
+                }
+                let paused_now = ctrl.remap_paused.load(Ordering::Acquire);
+                if paused_now != self.source_pipeline.is_paused() {
+                    self.stage_cx.clear();
+                    self.source_pipeline.set_paused(
+                        Some(self.active_name.as_str()),
+                        paused_now,
+                        self.stage_cx,
+                    );
+                    self.local_keys_need_sync = true;
+                    if !self.forward_stage_output(net_node) {
+                        return false;
+                    }
+                }
+                true
+            }
+
             #[allow(clippy::too_many_arguments)]
             fn switch_target(
                 &mut self,
@@ -5696,7 +6118,8 @@ fn run_capture_thread<C, CF>(
                 release_held_to_target(
                     net_node,
                     self.active_fp,
-                    self.source_chain,
+                    self.source_pipeline,
+                    Some(self.active_name.as_str()),
                     self.sent_keys,
                     self.sent_buttons,
                     self.scratch,
@@ -5710,8 +6133,11 @@ fn run_capture_thread<C, CF>(
                     g.sync_active_factor(&ctrl.active_factor);
                 }
                 self.stage_cx.clear();
-                self.source_chain
-                    .on_focus_change(FocusChange::Gained, self.stage_cx);
+                self.source_pipeline.on_focus_change(
+                    Some(self.active_name.as_str()),
+                    FocusChange::Gained,
+                    self.stage_cx,
+                );
                 let _ = self.forward_stage_output(net_node);
                 let _ = net_node.send_focus_enter(
                     &self.active_fp,
@@ -5763,6 +6189,7 @@ fn run_capture_thread<C, CF>(
             send_failed: false,
             send_error: None,
             local_return: None,
+            local_keys_need_sync: false,
             focus_gen: &mut focus_gen,
             last_seq: &mut last_seq,
             last_controlled_seq,
@@ -5770,7 +6197,10 @@ fn run_capture_thread<C, CF>(
             desired_focus: &mut desired_focus,
             routes: &mut routes,
             last_monitored: &mut last_monitored,
-            source_chain: &mut source_chain,
+            source_pipeline: &mut source_pipeline,
+            local_chain: &mut local_chain,
+            local_remap_keys: &mut local_remap_keys,
+            chain_rx: &chain_rx,
             hotkey: &mut hotkey,
             stage_cx: &mut stage_cx,
             sent_keys: &mut sent_keys,
@@ -5779,9 +6209,11 @@ fn run_capture_thread<C, CF>(
         };
 
         loop_state.stage_cx.clear();
-        loop_state
-            .source_chain
-            .on_focus_change(FocusChange::Gained, loop_state.stage_cx);
+        loop_state.source_pipeline.on_focus_change(
+            Some(loop_state.active_name.as_str()),
+            FocusChange::Gained,
+            loop_state.stage_cx,
+        );
         let pre_send_ok = loop_state.forward_stage_output(&net_node);
         let loop_cell = std::cell::RefCell::new(loop_state);
 
@@ -5825,7 +6257,10 @@ fn run_capture_thread<C, CF>(
                     if let Some(dl) = grab_deadline {
                         step = step.min(dl.saturating_duration_since(clock.now()));
                     }
-                    if let Some(stage_dl) = st.source_chain.next_deadline() {
+                    if let Some(stage_dl) = st
+                        .source_pipeline
+                        .next_deadline(Some(st.active_name.as_str()))
+                    {
                         step = step.min(stage_dl.saturating_duration_since(now));
                     }
                     Some(step)
@@ -5931,12 +6366,27 @@ fn run_capture_thread<C, CF>(
                         return GrabControl::ReleaseCenter;
                     }
 
-                    if let Some(dl) = st.source_chain.next_deadline()
+                    if !st.sync_chains_and_pause(&ctrl, &net_node) {
+                        st.local_return = Some(FocusReturnInfo {
+                            reason: FocusReturnReason::CaptureFailed,
+                            detail: send_failure_detail(st.send_error.as_deref()),
+                            centered_cursor: true,
+                        });
+                        return GrabControl::ReleaseCenter;
+                    }
+
+                    if let Some(dl) = st
+                        .source_pipeline
+                        .next_deadline(Some(st.active_name.as_str()))
                         && now >= dl
                     {
                         let st = &mut *st;
                         st.stage_cx.clear();
-                        st.source_chain.on_tick(now, st.stage_cx);
+                        st.source_pipeline.on_tick(
+                            Some(st.active_name.as_str()),
+                            now,
+                            st.stage_cx,
+                        );
                         if !st.forward_stage_output(&net_node) {
                             st.local_return = Some(FocusReturnInfo {
                                 reason: FocusReturnReason::CaptureFailed,
@@ -5970,8 +6420,25 @@ fn run_capture_thread<C, CF>(
                         return GrabControl::ReleaseCenter;
                     }
 
+                    if (ctrl.chains_dirty.load(Ordering::Acquire)
+                        || ctrl.remap_paused.load(Ordering::Acquire)
+                            != st.source_pipeline.is_paused())
+                        && !st.sync_chains_and_pause(&ctrl, &net_node)
+                    {
+                        st.local_return = Some(FocusReturnInfo {
+                            reason: FocusReturnReason::CaptureFailed,
+                            detail: send_failure_detail(st.send_error.as_deref()),
+                            centered_cursor: true,
+                        });
+                        return GrabControl::ReleaseCenter;
+                    }
+
                     st.stage_cx.clear();
-                    st.source_chain.on_event(raw, st.stage_cx);
+                    st.source_pipeline.on_event(
+                        Some(st.active_name.as_str()),
+                        raw,
+                        st.stage_cx,
+                    );
                     let mut idx = 0usize;
                     while idx < st.stage_cx.len() {
                         let ev = st.stage_cx.as_slice()[idx];
@@ -6035,8 +6502,10 @@ fn run_capture_thread<C, CF>(
 
         let final_state = loop_cell.into_inner();
         let active_fp = final_state.active_fp;
+        let active_name = final_state.active_name;
         let announced_grab = final_state.announced_grab;
         let send_failed = final_state.send_failed;
+        let local_keys_need_sync = final_state.local_keys_need_sync;
         let mut final_return_info = final_state.local_return;
 
         let mut grab_fatal_err: Option<String> = None;
@@ -6090,7 +6559,8 @@ fn run_capture_thread<C, CF>(
             release_held_to_target(
                 &net_node,
                 active_fp,
-                &mut source_chain,
+                &mut source_pipeline,
+                Some(active_name.as_str()),
                 &mut sent_keys,
                 &mut sent_buttons,
                 &mut scratch,
@@ -6100,7 +6570,11 @@ fn run_capture_thread<C, CF>(
             sent_keys.clear();
             sent_buttons.clear();
             stage_cx.clear();
-            source_chain.on_focus_change(FocusChange::Lost, &mut stage_cx);
+            source_pipeline.on_focus_change(
+                Some(active_name.as_str()),
+                FocusChange::Lost,
+                &mut stage_cx,
+            );
         }
 
         // Return desired_focus to Local unless a newer GoPeer command superseded it.
@@ -6149,6 +6623,18 @@ fn run_capture_thread<C, CF>(
             // Transient grab/capture failure: back off before retrying.
             thread::sleep(idle_step);
         }
+        if local_keys_need_sync
+            && let Err(err) = sync_local_remap_keys(
+                &mut backend,
+                &local_remap_keys,
+                source_pipeline.is_paused(),
+            )
+            && err.is_fatal()
+        {
+            worker_guard.disarm();
+            fatal.trigger("omniput-core-capture", &err.to_string());
+            break;
+        }
         if !ctrl.controlled.load(Ordering::Acquire)
             && let Err(err) = backend.set_monitored_edges(&last_monitored)
             && err.is_fatal()
@@ -6192,13 +6678,14 @@ fn track_sent_held(ev: Event, keys: &mut EvdevBitset, buttons: &mut EvdevBitset)
 fn release_held_to_target(
     net_node: &NetNode,
     peer_fp: Fingerprint,
-    source_chain: &mut StageChain,
+    source_pipeline: &mut SourcePipeline,
+    active_target: Option<&str>,
     sent_keys: &mut EvdevBitset,
     sent_buttons: &mut EvdevBitset,
     scratch: &mut SendScratch,
 ) {
     let mut cx = StageCx::new();
-    source_chain.on_focus_change(FocusChange::Lost, &mut cx);
+    source_pipeline.on_focus_change(active_target, FocusChange::Lost, &mut cx);
     for &ev in cx.as_slice() {
         track_sent_held(ev, sent_keys, sent_buttons);
         let _ = net_node.send_input(&peer_fp, ev, scratch);
@@ -6482,9 +6969,14 @@ fn run_emit_thread<E, EF>(
 
     let mut stage_cx = StageCx::new();
     let mut key_repeat = KeyRepeatState::new();
+    let mut remap_paused = ctrl.remap_paused.load(Ordering::Acquire);
 
     loop {
-        let chain_dl = target_chain.next_deadline();
+        let chain_dl = if remap_paused {
+            None
+        } else {
+            target_chain.next_deadline()
+        };
         let repeat_dl = key_repeat.next_deadline();
         let next_dl = match (chain_dl, repeat_dl) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -6592,7 +7084,11 @@ fn run_emit_thread<E, EF>(
             }
             EmitCmd::Input(ev) => {
                 stage_cx.clear();
-                target_chain.on_event(ev, &mut stage_cx);
+                if remap_paused {
+                    stage_cx.emit(ev);
+                } else {
+                    target_chain.on_event(ev, &mut stage_cx);
+                }
                 if let Some(msg) = emit_stage_slice(
                     stage_cx.as_slice(),
                     &mut emit,
@@ -6606,6 +7102,64 @@ fn run_emit_thread<E, EF>(
                     fatal.trigger("omniput-core-emit", &msg);
                     return;
                 }
+            }
+            EmitCmd::LocalInject(ev) => {
+                // Local-PC remap injection: emit directly without running the
+                // remote `target_chain`, altering `Controlled` state, or
+                // starting remote-control key-repeat timers (the local OS
+                // keyboard driver already generates repeat key-downs for held
+                // physical keys).
+                if let Err(err) = emit.emit(ev)
+                    && err.is_fatal()
+                {
+                    worker_guard.disarm();
+                    fatal.trigger("omniput-core-emit", &err.to_string());
+                    return;
+                }
+            }
+            EmitCmd::UpdateTargetChain(next_chain) => {
+                if !remap_paused {
+                    stage_cx.clear();
+                    target_chain.on_focus_change(FocusChange::Lost, &mut stage_cx);
+                    if !stage_cx.is_empty()
+                        && let Some(msg) = emit_stage_slice(
+                            stage_cx.as_slice(),
+                            &mut emit,
+                            &mut target_chain,
+                            &mut key_repeat,
+                            &measure_tap,
+                            &core_tx,
+                            None,
+                        )
+                    {
+                        worker_guard.disarm();
+                        fatal.trigger("omniput-core-emit", &msg);
+                        return;
+                    }
+                }
+                target_chain = next_chain;
+            }
+            EmitCmd::SetRemapPaused(paused) => {
+                if paused && !remap_paused {
+                    stage_cx.clear();
+                    target_chain.on_focus_change(FocusChange::Lost, &mut stage_cx);
+                    if !stage_cx.is_empty()
+                        && let Some(msg) = emit_stage_slice(
+                            stage_cx.as_slice(),
+                            &mut emit,
+                            &mut target_chain,
+                            &mut key_repeat,
+                            &measure_tap,
+                            &core_tx,
+                            None,
+                        )
+                    {
+                        worker_guard.disarm();
+                        fatal.trigger("omniput-core-emit", &msg);
+                        return;
+                    }
+                }
+                remap_paused = paused;
             }
             EmitCmd::ReleaseAll => {
                 key_repeat.stop();
@@ -7180,11 +7734,14 @@ mod tests {
         let net_node = Arc::new(node);
         let (emit_tx, emit_rx) = mpsc::channel();
         let (core_tx, core_rx) = mpsc::channel();
+        let (source_chain_tx, _source_chain_rx) = mpsc::channel();
         let capture_ctrl = Arc::new(SharedCaptureCtrl {
             shutdown: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
             controlled: AtomicBool::new(false),
             clear_held_requested: AtomicBool::new(false),
+            remap_paused: AtomicBool::new(false),
+            chains_dirty: AtomicBool::new(false),
             active_factor: PointerFactorHandle::new(1.0),
             emergency_handle: EmergencyConfigHandle::new(&Default::default()),
             state: Mutex::new(CaptureSharedState {
@@ -7242,6 +7799,11 @@ mod tests {
             config_file_exists: false,
             config_error: None,
             config_write_seq: Arc::new(AtomicU64::new(0)),
+            rules_write_seq: Arc::new(AtomicU64::new(0)),
+            rules_watcher: None,
+            watched_rule_files: Vec::new(),
+            remap_paused: false,
+            source_chain_tx,
             restart_required: Vec::new(),
             runtime_speed_overrides: HashMap::new(),
             net_node: Arc::clone(&net_node),
@@ -7776,6 +8338,8 @@ mod tests {
             dirty: AtomicBool::new(false),
             controlled: AtomicBool::new(false),
             clear_held_requested: AtomicBool::new(false),
+            remap_paused: AtomicBool::new(false),
+            chains_dirty: AtomicBool::new(false),
             active_factor: PointerFactorHandle::new(1.0),
             emergency_handle: EmergencyConfigHandle::new(&Default::default()),
             state: Mutex::new(CaptureSharedState {

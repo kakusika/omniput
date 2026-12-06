@@ -10,6 +10,15 @@ import {
     Divider,
     TabBar,
 } from "@origiri/widgets.slint";
+import {
+    KeymapTab,
+    KeymapPresetRow,
+    KeymapScopeRow,
+    KeycapRow,
+    TargetKeyRow,
+} from "./keymap.slint";
+
+export { KeymapPresetRow, KeymapScopeRow, KeycapRow, TargetKeyRow }
 
 export struct PeerRow {
     name: string,
@@ -122,6 +131,29 @@ export component MainWindow inherits Window {
     in property <[LayoutNodeRow]> layout-nodes: [];
     in property <[LayoutAdjacencyRow]> layout-adjacencies: [];
 
+    // Keymap state
+    in property <[KeymapPresetRow]> keymap-presets: [];
+    in property <string> keymap-active-preset-id: "corne-6col";
+    in property <string> keymap-active-preset-name: "Corne (6-col, 42 keys)";
+    in property <float> keymap-preset-width-u: 14.5;
+    in property <float> keymap-preset-height-u: 4.75;
+    in property <[KeymapScopeRow]> keymap-scopes: [];
+    in property <string> keymap-active-scope-id: "local";
+    in property <string> keymap-active-scope-label: "Local";
+    in property <[KeycapRow]> keymap-keys: [];
+    in property <int> keymap-remapped-count: 0;
+    in property <int> keymap-total-rules-count: 0;
+    in property <bool> keymap-paused: false;
+    in property <string> keymap-selected-key-code: "";
+    in property <string> keymap-selected-key-label: "";
+    in property <string> keymap-selected-key-mapped-to: "";
+    in property <bool> keymap-capturing: false;
+    in-out property <string> keymap-target-filter: "";
+    in property <[TargetKeyRow]> keymap-target-keys: [];
+    in property <string> keymap-rules-path: "";
+    in property <string> keymap-status-text: "";
+    in property <string> keymap-error-text: "";
+
     // Pending pairing modal
     in property <bool> has-pending-pairing: false;
     in property <string> pending-peer-name: "";
@@ -148,6 +180,16 @@ export component MainWindow inherits Window {
     callback set-layout-relation(string, string, string);
     callback save-overlay-config(bool, string);
     callback save-audio-config(bool, bool, bool);
+    callback keymap-select-preset(string);
+    callback keymap-select-scope(string);
+    callback keymap-toggle-paused();
+    callback keymap-select-key(string);
+    callback keymap-assign-target-key(string);
+    callback keymap-reset-selected-key();
+    callback keymap-reset-scope();
+    callback keymap-target-filter-changed(string);
+    callback keymap-toggle-capture();
+    callback keymap-capture-key-pressed(string);
     callback refresh();
 
     VerticalLayout {
@@ -188,6 +230,7 @@ export component MainWindow inherits Window {
                 { id: "layout", title: "Layout" },
                 { id: "pairing", title: "Peers & Pairing" },
                 { id: "config", title: "Config" },
+                { id: "keymap", title: "Keymap" },
             ];
         }
 
@@ -996,6 +1039,44 @@ export component MainWindow inherits Window {
                     }
                 }
             }
+        }
+
+        // Tab 4: Keymap
+        if root.active-tab == 4: KeymapTab {
+            vertical-stretch: 1;
+            daemon-connected: root.daemon-connected;
+            presets: root.keymap-presets;
+            active-preset-id: root.keymap-active-preset-id;
+            active-preset-name: root.keymap-active-preset-name;
+            preset-width-u: root.keymap-preset-width-u;
+            preset-height-u: root.keymap-preset-height-u;
+            scopes: root.keymap-scopes;
+            active-scope-id: root.keymap-active-scope-id;
+            active-scope-label: root.keymap-active-scope-label;
+            keys: root.keymap-keys;
+            remapped-count: root.keymap-remapped-count;
+            total-rules-count: root.keymap-total-rules-count;
+            paused: root.keymap-paused;
+            selected-key-code: root.keymap-selected-key-code;
+            selected-key-label: root.keymap-selected-key-label;
+            selected-key-mapped-to: root.keymap-selected-key-mapped-to;
+            capturing: root.keymap-capturing;
+            target-filter <=> root.keymap-target-filter;
+            target-keys: root.keymap-target-keys;
+            rules-path: root.keymap-rules-path;
+            status-text: root.keymap-status-text;
+            error-text: root.keymap-error-text;
+
+            select-preset(id) => { root.keymap-select-preset(id); }
+            select-scope(id) => { root.keymap-select-scope(id); }
+            toggle-paused => { root.keymap-toggle-paused(); }
+            select-key(code) => { root.keymap-select-key(code); }
+            assign-target-key(code) => { root.keymap-assign-target-key(code); }
+            reset-selected-key => { root.keymap-reset-selected-key(); }
+            reset-scope => { root.keymap-reset-scope(); }
+            target-filter-changed(q) => { root.keymap-target-filter-changed(q); }
+            toggle-capture => { root.keymap-toggle-capture(); }
+            capture-key-pressed(text) => { root.keymap-capture-key-pressed(text); }
         }
     }
 

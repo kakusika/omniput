@@ -9,16 +9,18 @@ use std::time::Duration;
 use omniput_proto::decode_daemon_message;
 use omniput_proto::ipc_wire::ipc::{
     AcceptPairingRequest, AcceptPairingResponse, CheckModuleConfigsRequest,
-    CheckModuleConfigsResponse, ClientMessage, DaemonResponse, ErrorCode, GetStatusRequest,
-    GoHomeRequest, GoPeerRequest, IpcEvent, LayoutRelation, ListPeersRequest, ListPeersResponse,
-    MeasurePointerRequest, MeasurePointerResponse, ModuleCancelBlobRequest, ModuleConfigError,
-    ModuleConfigSection, ModuleEmitNoticeRequest, ModuleNoticeSeverity, ModuleSendBlobChunkRequest,
+    CheckModuleConfigsResponse, ClientMessage, DaemonResponse, ErrorCode, GetRemapRulesRequest,
+    GetRemapRulesResponse, GetStatusRequest, GoHomeRequest, GoPeerRequest, IpcEvent,
+    LayoutRelation, ListPeersRequest, ListPeersResponse, MeasurePointerRequest,
+    MeasurePointerResponse, ModuleCancelBlobRequest, ModuleConfigError, ModuleConfigSection,
+    ModuleEmitNoticeRequest, ModuleNoticeSeverity, ModuleSendBlobChunkRequest,
     ModuleSendMessageRequest, ModuleStartBlobRequest, ModuleStartBlobResponse,
-    RegisterModuleRequest, RegisterModuleResponse, RemovePeerRequest,
+    RegisterModuleRequest, RegisterModuleResponse, RemapRule, RemovePeerRequest,
     ReplyModuleConfigValidationRequest, ReportModuleConfigErrorsRequest, RespondPairingRequest,
     SetLayoutRequest, SetLayoutResponse, SetModuleConfigRequest, SetModuleConfigResponse,
-    SetPointerSpeedRequest, SetPointerSpeedResponse, StartPairingRequest, StartPairingResponse,
-    StatusResponse, client_message, daemon_message, daemon_response,
+    SetPointerSpeedRequest, SetPointerSpeedResponse, SetRemapPausedRequest,
+    SetRemapPausedResponse, SetRemapRulesRequest, SetRemapRulesResponse, StartPairingRequest,
+    StartPairingResponse, StatusResponse, client_message, daemon_message, daemon_response,
 };
 
 use crate::endpoint::{AmbiguousTargetCandidate, IpcEndpoint, IpcError};
@@ -338,6 +340,39 @@ mod ops {
         }
     }
 
+    pub(super) fn get_remap_rules(
+        send: impl FnOnce(client_message::Kind) -> Result<daemon_response::Result, IpcError>,
+    ) -> Result<GetRemapRulesResponse, IpcError> {
+        match send(client_message::Kind::GetRemapRules(GetRemapRulesRequest {}))? {
+            daemon_response::Result::GetRemapRules(resp) => Ok(resp),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    pub(super) fn set_remap_rules(
+        send: impl FnOnce(client_message::Kind) -> Result<daemon_response::Result, IpcError>,
+        rules: Vec<RemapRule>,
+    ) -> Result<SetRemapRulesResponse, IpcError> {
+        match send(client_message::Kind::SetRemapRules(SetRemapRulesRequest {
+            rules,
+        }))? {
+            daemon_response::Result::SetRemapRules(resp) => Ok(resp),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
+    pub(super) fn set_remap_paused(
+        send: impl FnOnce(client_message::Kind) -> Result<daemon_response::Result, IpcError>,
+        paused: bool,
+    ) -> Result<SetRemapPausedResponse, IpcError> {
+        match send(client_message::Kind::SetRemapPaused(
+            SetRemapPausedRequest { paused },
+        ))? {
+            daemon_response::Result::SetRemapPaused(resp) => Ok(resp),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
     pub(super) fn module_send_message(
         send: impl FnOnce(client_message::Kind) -> Result<daemon_response::Result, IpcError>,
         peer_fingerprint: impl Into<String>,
@@ -585,6 +620,24 @@ impl IpcClient {
         ops::set_module_config(|k| self.request(k), module_name, raw_cotomet)
     }
 
+    /// Queries the active remap rules, writable rule file path, and pause state.
+    pub fn get_remap_rules(&mut self) -> Result<GetRemapRulesResponse, IpcError> {
+        ops::get_remap_rules(|k| self.request(k))
+    }
+
+    /// Validates, persists, and hot-reloads the daemon's remap rules.
+    pub fn set_remap_rules(
+        &mut self,
+        rules: Vec<RemapRule>,
+    ) -> Result<SetRemapRulesResponse, IpcError> {
+        ops::set_remap_rules(|k| self.request(k), rules)
+    }
+
+    /// Pauses or resumes runtime remapping without altering saved rule files.
+    pub fn set_remap_paused(&mut self, paused: bool) -> Result<SetRemapPausedResponse, IpcError> {
+        ops::set_remap_paused(|k| self.request(k), paused)
+    }
+
     /// Subscribes to daemon [`IpcEvent`] notifications, spawning a background
     /// reader that separates responses and events onto dedicated channels.
     pub fn subscribe(mut self) -> Result<IpcSubscription, IpcError> {
@@ -766,6 +819,24 @@ impl IpcClientWriter {
         raw_cotomet: impl Into<String>,
     ) -> Result<SetModuleConfigResponse, IpcError> {
         ops::set_module_config(|k| self.request(k), module_name, raw_cotomet)
+    }
+
+    /// Queries the active remap rules, writable rule file path, and pause state.
+    pub fn get_remap_rules(&self) -> Result<GetRemapRulesResponse, IpcError> {
+        ops::get_remap_rules(|k| self.request(k))
+    }
+
+    /// Validates, persists, and hot-reloads the daemon's remap rules.
+    pub fn set_remap_rules(
+        &self,
+        rules: Vec<RemapRule>,
+    ) -> Result<SetRemapRulesResponse, IpcError> {
+        ops::set_remap_rules(|k| self.request(k), rules)
+    }
+
+    /// Pauses or resumes runtime remapping without altering saved rule files.
+    pub fn set_remap_paused(&self, paused: bool) -> Result<SetRemapPausedResponse, IpcError> {
+        ops::set_remap_paused(|k| self.request(k), paused)
     }
 
     /// Removes `target` from the trust store and layout.
@@ -1034,6 +1105,24 @@ impl IpcSubscription {
         raw_cotomet: impl Into<String>,
     ) -> Result<SetModuleConfigResponse, IpcError> {
         ops::set_module_config(|k| self.request(k), module_name, raw_cotomet)
+    }
+
+    /// Queries the active remap rules, writable rule file path, and pause state.
+    pub fn get_remap_rules(&self) -> Result<GetRemapRulesResponse, IpcError> {
+        ops::get_remap_rules(|k| self.request(k))
+    }
+
+    /// Validates, persists, and hot-reloads the daemon's remap rules.
+    pub fn set_remap_rules(
+        &self,
+        rules: Vec<RemapRule>,
+    ) -> Result<SetRemapRulesResponse, IpcError> {
+        ops::set_remap_rules(|k| self.request(k), rules)
+    }
+
+    /// Pauses or resumes runtime remapping without altering saved rule files.
+    pub fn set_remap_paused(&self, paused: bool) -> Result<SetRemapPausedResponse, IpcError> {
+        ops::set_remap_paused(|k| self.request(k), paused)
     }
 
     /// Blocks until the next [`IpcEvent`] arrives or the daemon disconnects.

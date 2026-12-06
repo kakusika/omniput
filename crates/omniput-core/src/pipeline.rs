@@ -2,6 +2,7 @@
 //! allocation-free [`HotkeyDetector`], and `StageChain` construction from
 //! `omniput-config` rule sets.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,13 +10,16 @@ use std::time::{Duration, Instant};
 
 use omniput_backend::{GuardVerdict, RawGuard};
 use omniput_config::{
-    Action, Condition, EmergencyConfig, HotkeyConfig, LayoutDirection, MAX_EMERGENCY_COUNT,
-    RuleSet, Target, UserConfig,
+    Action, Chord, Condition, ConfigError, EmergencyConfig, HoldTarget, HotkeyConfig, KeyName,
+    LayoutDirection, MAX_EMERGENCY_COUNT, NamedRule, Rule, RuleSet, Target, UserConfig,
+    validate_ruleset,
 };
 use omniput_net::EvdevBitset;
+use omniput_proto::ipc_wire::ipc;
 use omniput_proto::{ButtonCode, Event, KeyCode, KeyState};
 use omniput_remap_engine::{
-    ChordMapStage, PointerFactorHandle, PointerSpeedStage, RemapStage, StageChain, SwapStage,
+    ChordMapStage, FocusChange, PointerFactorHandle, PointerSpeedStage, RemapStage, Stage,
+    StageChain, StageCx, SwapStage,
 };
 
 /// Required simultaneous hold duration of left and right pointer buttons to
@@ -458,6 +462,77 @@ impl HotkeyDetector {
     }
 }
 
+/// Compiled runtime stage chains and metadata built from one or more [`RuleSet`]s.
+pub struct BuiltStageChains {
+    /// Global remap rules applied on the capture thread before forwarding to
+    /// remote peers (excludes [`PointerSpeedStage`]).
+    pub source_rules: StageChain,
+    /// Per-target remap rules applied on the capture thread when controlling a
+    /// specific remote peer PC (keyed by peer PC name, for `to(pc("X"))` rules
+    /// where `X != local_name`).
+    pub source_per_target: HashMap<String, StageChain>,
+    /// Target remap rules applied on the emit thread when this PC receives
+    /// remote input (for `to(pc(local_name))` rules).
+    pub target_chain: StageChain,
+    /// Local remap rules applied when this PC has local focus (global rules
+    /// without `to(...)`, excluding [`PointerSpeedStage`]).
+    pub local_chain: StageChain,
+    /// Physical evdev keycodes referenced by `local_chain` (used by Phase 2
+    /// selective local interception).
+    pub local_remap_keys: EvdevBitset,
+}
+
+/// Builds all runtime stage chains ([`BuiltStageChains`]) from parsed [`RuleSet`]s.
+///
+/// - Rules with `to(pc(...))` conditions:
+///   - When matching `local_name`, placed in `target_chain` (applied on this PC
+///     when receiving remote input).
+///   - When matching a specific remote PC `pc_name != local_name`, placed in
+///     `source_per_target[pc_name]` (applied on the capture thread when this PC
+///     controls `pc_name`).
+/// - Rules without `to(...)` conditions whose remaining `app`/`device`
+///   conditions match globally (`*` or absent) are placed in both `source_rules`
+///   and `local_chain`, and their trigger/source keys are recorded in
+///   `local_remap_keys`.
+/// - `tap_hold` actions have no runtime stage in `omniput-remap-engine` yet
+///   and are skipped.
+#[must_use]
+pub fn build_all_stage_chains(local_name: &str, rulesets: &[RuleSet]) -> BuiltStageChains {
+    let mut source_rules = StageChain::new();
+    let mut source_per_target: HashMap<String, StageChain> = HashMap::new();
+    let mut target_chain = StageChain::new();
+    let mut local_chain = StageChain::new();
+    let mut local_remap_keys = EvdevBitset::new();
+
+    for ruleset in rulesets {
+        for named in &ruleset.rules {
+            if named.rule.when.iter().any(contains_to_condition) {
+                if eval_when(&named.rule.when, Some(local_name)) {
+                    push_actions(&mut target_chain, &named.rule.r#do);
+                }
+                for target_pc in collect_positive_to_pcs(&named.rule.when) {
+                    if target_pc != local_name && eval_when(&named.rule.when, Some(target_pc)) {
+                        let chain = source_per_target.entry(target_pc.to_string()).or_default();
+                        push_actions(chain, &named.rule.r#do);
+                    }
+                }
+            } else if eval_when(&named.rule.when, None) {
+                push_actions(&mut source_rules, &named.rule.r#do);
+                push_actions(&mut local_chain, &named.rule.r#do);
+                collect_action_keys(&named.rule.r#do, &mut local_remap_keys);
+            }
+        }
+    }
+
+    BuiltStageChains {
+        source_rules,
+        source_per_target,
+        target_chain,
+        local_chain,
+        local_remap_keys,
+    }
+}
+
 /// Builds `(source_chain, target_chain)` from parsed [`RuleSet`]s.
 ///
 /// - Rules with `to(pc(...))` conditions are evaluated against `local_name` and
@@ -468,22 +543,46 @@ impl HotkeyDetector {
 ///   and are skipped.
 #[must_use]
 pub fn build_stage_chains(local_name: &str, rulesets: &[RuleSet]) -> (StageChain, StageChain) {
-    let mut source_chain = StageChain::new();
-    let mut target_chain = StageChain::new();
+    let built = build_all_stage_chains(local_name, rulesets);
+    (built.source_rules, built.target_chain)
+}
 
-    for ruleset in rulesets {
-        for named in &ruleset.rules {
-            if named.rule.when.iter().any(contains_to_condition) {
-                if eval_when(&named.rule.when, Some(local_name)) {
-                    push_actions(&mut target_chain, &named.rule.r#do);
+/// Loads all parseable rule files referenced by `user_cfg` (or the default
+/// sibling `rules.ctmt` when `rule_files` is empty) and builds [`BuiltStageChains`].
+pub(crate) fn load_all_stage_chains_with_logger(
+    local_name: &str,
+    user_cfg: &UserConfig,
+    config_path: Option<&Path>,
+    logger: &crate::DaemonLogger,
+) -> BuiltStageChains {
+    let explicit_rules = !user_cfg.rule_files.is_empty();
+    let paths = user_cfg.effective_rule_files(config_path);
+
+    let mut rulesets = Vec::new();
+    for path in paths {
+        match std::fs::read_to_string(&path) {
+            Ok(src) => match omniput_config::check_str(Some(&path), &src) {
+                Ok(rs) => rulesets.push(rs),
+                Err(err) => {
+                    logger.log(&format!(
+                        "omniput-core: skipping rule file `{}` (note: call-syntax rules await tomet Value::Call support): {err}",
+                        path.display()
+                    ));
                 }
-            } else if eval_when(&named.rule.when, None) {
-                push_actions(&mut source_chain, &named.rule.r#do);
+            },
+            Err(err) if !explicit_rules && err.kind() == std::io::ErrorKind::NotFound => {
+                // Default sibling `rules.ctmt` is optional until created.
+            }
+            Err(err) => {
+                logger.log(&format!(
+                    "omniput-core: could not read rule file `{}`: {err}",
+                    path.display()
+                ));
             }
         }
     }
 
-    (source_chain, target_chain)
+    build_all_stage_chains(local_name, &rulesets)
 }
 
 /// Loads all parseable rule files referenced by `user_cfg` and builds `(source_chain, target_chain)`.
@@ -529,37 +628,374 @@ pub(crate) fn load_stage_chains_with_pointer_factor_and_logger(
     pointer_factor: PointerFactorHandle,
     logger: &crate::DaemonLogger,
 ) -> (StageChain, StageChain) {
-    let paths = match config_path {
-        Some(p) => user_cfg.resolved_rule_files(p),
-        None => user_cfg.rule_files.clone(),
-    };
+    let built = load_all_stage_chains_with_logger(local_name, user_cfg, config_path, logger);
+    let mut source_chain = StageChain::new();
+    source_chain.push(Box::new(PointerSpeedStage::with_handle(pointer_factor)));
+    source_chain.push(Box::new(built.source_rules));
+    (source_chain, built.target_chain)
+}
 
-    let mut rulesets = Vec::new();
-    for path in paths {
-        match std::fs::read_to_string(&path) {
-            Ok(src) => match omniput_config::check_str(Some(&path), &src) {
-                Ok(rs) => rulesets.push(rs),
-                Err(err) => {
-                    logger.log(&format!(
-                        "omniput-core: skipping rule file `{}` (note: call-syntax rules await tomet Value::Call support): {err}",
-                        path.display()
-                    ));
-                }
-            },
-            Err(err) => {
-                logger.log(&format!(
-                    "omniput-core: could not read rule file `{}`: {err}",
-                    path.display()
-                ));
+/// Allocation-free hot-path capture pipeline combining [`PointerSpeedStage`]
+/// (always active) with hot-swappable global and per-target remap [`StageChain`]s.
+///
+/// Pausing or hot-swapping releases any held remapped keys via
+/// [`Stage::on_focus_change`] before transitioning so no key ever sticks down.
+pub struct SourcePipeline {
+    pointer_speed: PointerSpeedStage,
+    global_rules: StageChain,
+    per_target: HashMap<String, StageChain>,
+    paused: bool,
+    scratch_a: StageCx,
+    scratch_b: StageCx,
+}
+
+impl SourcePipeline {
+    /// Creates a new capture pipeline with the given pointer factor handle and
+    /// initial remap chains.
+    #[must_use]
+    pub fn new(
+        pointer_factor: PointerFactorHandle,
+        global_rules: StageChain,
+        per_target: HashMap<String, StageChain>,
+    ) -> Self {
+        Self {
+            pointer_speed: PointerSpeedStage::with_handle(pointer_factor),
+            global_rules,
+            per_target,
+            paused: false,
+            scratch_a: StageCx::new(),
+            scratch_b: StageCx::new(),
+        }
+    }
+
+    /// Returns whether remapping is currently paused.
+    #[must_use]
+    pub const fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Processes a single raw input event through `pointer_speed` and (when
+    /// not paused) `global_rules` followed by the active target's per-target chain.
+    pub fn on_event(&mut self, active_target: Option<&str>, ev: Event, out: &mut StageCx) {
+        self.scratch_a.clear();
+        self.pointer_speed.on_event(ev, &mut self.scratch_a);
+        if self.paused {
+            for &e in self.scratch_a.as_slice() {
+                out.emit(e);
+            }
+            return;
+        }
+        self.scratch_b.clear();
+        for &e in self.scratch_a.as_slice() {
+            self.global_rules.on_event(e, &mut self.scratch_b);
+        }
+        if let Some(target_chain) = active_target.and_then(|name| self.per_target.get_mut(name)) {
+            for &e in self.scratch_b.as_slice() {
+                target_chain.on_event(e, out);
+            }
+        } else {
+            for &e in self.scratch_b.as_slice() {
+                out.emit(e);
             }
         }
     }
 
-    let (rules_source, target_chain) = build_stage_chains(local_name, &rulesets);
-    let mut source_chain = StageChain::new();
-    source_chain.push(Box::new(PointerSpeedStage::with_handle(pointer_factor)));
-    source_chain.push(Box::new(rules_source));
-    (source_chain, target_chain)
+    /// Returns the earliest timer deadline across active remap stages.
+    #[must_use]
+    pub fn next_deadline(&self, active_target: Option<&str>) -> Option<Instant> {
+        if self.paused {
+            return None;
+        }
+        let global_dl = self.global_rules.next_deadline();
+        let target_dl = active_target
+            .and_then(|name| self.per_target.get(name))
+            .and_then(Stage::next_deadline);
+        match (global_dl, target_dl) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Fires timer callbacks for active remap stages at `now`.
+    pub fn on_tick(&mut self, active_target: Option<&str>, now: Instant, out: &mut StageCx) {
+        if self.paused {
+            return;
+        }
+        self.scratch_a.clear();
+        self.global_rules.on_tick(now, &mut self.scratch_a);
+        if let Some(target_chain) = active_target.and_then(|name| self.per_target.get_mut(name)) {
+            for &e in self.scratch_a.as_slice() {
+                target_chain.on_event(e, out);
+            }
+            target_chain.on_tick(now, out);
+        } else {
+            for &e in self.scratch_a.as_slice() {
+                out.emit(e);
+            }
+        }
+    }
+
+    /// Delivers a focus transition to `pointer_speed` and active remap stages.
+    pub fn on_focus_change(
+        &mut self,
+        active_target: Option<&str>,
+        change: FocusChange,
+        out: &mut StageCx,
+    ) {
+        self.pointer_speed.on_focus_change(change, out);
+        if self.paused {
+            return;
+        }
+        self.flush_remap_focus_change(active_target, change, out);
+    }
+
+    /// Updates pause state, emitting held-key releases into `out` when
+    /// transitioning from active to paused.
+    pub fn set_paused(&mut self, active_target: Option<&str>, paused: bool, out: &mut StageCx) {
+        if self.paused == paused {
+            return;
+        }
+        if paused {
+            self.flush_remap_focus_change(active_target, FocusChange::Lost, out);
+            self.paused = true;
+        } else {
+            self.paused = false;
+            if active_target.is_some() {
+                self.flush_remap_focus_change(active_target, FocusChange::Gained, out);
+            }
+        }
+    }
+
+    /// Atomically swaps in newly built remap chains after releasing any held
+    /// keys from the outgoing chains into `out`.
+    pub fn swap_rules(
+        &mut self,
+        active_target: Option<&str>,
+        new_global: StageChain,
+        new_per_target: HashMap<String, StageChain>,
+        out: &mut StageCx,
+    ) {
+        if !self.paused {
+            self.flush_remap_focus_change(active_target, FocusChange::Lost, out);
+        }
+        self.global_rules = new_global;
+        self.per_target = new_per_target;
+        if !self.paused && active_target.is_some() {
+            self.flush_remap_focus_change(active_target, FocusChange::Gained, out);
+        }
+    }
+
+    fn flush_remap_focus_change(
+        &mut self,
+        active_target: Option<&str>,
+        change: FocusChange,
+        out: &mut StageCx,
+    ) {
+        self.scratch_a.clear();
+        self.global_rules
+            .on_focus_change(change, &mut self.scratch_a);
+        if let Some(target_chain) = active_target.and_then(|name| self.per_target.get_mut(name)) {
+            for &e in self.scratch_a.as_slice() {
+                target_chain.on_event(e, out);
+            }
+            target_chain.on_focus_change(change, out);
+        } else {
+            for &e in self.scratch_a.as_slice() {
+                out.emit(e);
+            }
+        }
+    }
+}
+
+/// Converts a validated [`RuleSet`] into protobuf [`ipc::RemapRule`] entries.
+#[must_use]
+pub fn ruleset_to_proto(ruleset: &RuleSet) -> Vec<ipc::RemapRule> {
+    ruleset
+        .rules
+        .iter()
+        .map(|entry| ipc::RemapRule {
+            name: entry.name.clone(),
+            when: entry.rule.when.iter().map(condition_to_proto).collect(),
+            actions: entry.rule.r#do.iter().map(action_to_proto).collect(),
+        })
+        .collect()
+}
+
+fn condition_to_proto(cond: &Condition) -> ipc::RemapCondition {
+    let kind = match cond {
+        Condition::App(pattern) => ipc::remap_condition::Kind::App(pattern.clone()),
+        Condition::Device(pattern) => ipc::remap_condition::Kind::Device(pattern.clone()),
+        Condition::To(Target::Pc(name)) => ipc::remap_condition::Kind::ToPc(name.clone()),
+        Condition::Not(inner) => {
+            ipc::remap_condition::Kind::NotCond(Box::new(condition_to_proto(inner)))
+        }
+    };
+    ipc::RemapCondition { kind: Some(kind) }
+}
+
+fn key_name_str(key: KeyName) -> String {
+    key.code()
+        .name()
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Key({})", key.code().raw()))
+}
+
+fn action_to_proto(action: &Action) -> ipc::RemapAction {
+    let kind = match action {
+        Action::Remap(from, to) => ipc::remap_action::Kind::Remap(ipc::RemapActionRemap {
+            from_key: key_name_str(*from),
+            to_key: key_name_str(*to),
+        }),
+        Action::Swap(a, b) => ipc::remap_action::Kind::Swap(ipc::RemapActionSwap {
+            key_a: key_name_str(*a),
+            key_b: key_name_str(*b),
+        }),
+        Action::Map(chord, to) => ipc::remap_action::Kind::Map(ipc::RemapActionMap {
+            chord: chord.0.iter().copied().map(key_name_str).collect(),
+            to_key: key_name_str(*to),
+        }),
+        Action::TapHold { tap, hold, ms } => {
+            let hold_field = match hold {
+                HoldTarget::Key(k) => ipc::remap_action_tap_hold::Hold::HoldKey(key_name_str(*k)),
+                HoldTarget::Layer(l) => ipc::remap_action_tap_hold::Hold::HoldLayer(l.clone()),
+            };
+            ipc::remap_action::Kind::TapHold(ipc::RemapActionTapHold {
+                tap_key: key_name_str(*tap),
+                hold: Some(hold_field),
+                ms: ms.unwrap_or(0),
+                has_ms: ms.is_some(),
+            })
+        }
+    };
+    ipc::RemapAction { kind: Some(kind) }
+}
+
+/// Parses and validates protobuf [`ipc::RemapRule`] entries into a [`RuleSet`].
+pub fn proto_to_ruleset(rules: &[ipc::RemapRule]) -> Result<RuleSet, ConfigError> {
+    let mut out = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let mut when = Vec::with_capacity(rule.when.len());
+        for cond in &rule.when {
+            when.push(proto_to_condition(&rule.name, cond)?);
+        }
+        let mut actions = Vec::with_capacity(rule.actions.len());
+        for action in &rule.actions {
+            actions.push(proto_to_action(&rule.name, action)?);
+        }
+        out.push(NamedRule {
+            name: rule.name.clone(),
+            rule: Rule {
+                when,
+                r#do: actions,
+            },
+        });
+    }
+    let ruleset = RuleSet { rules: out };
+    validate_ruleset(None, &ruleset)?;
+    Ok(ruleset)
+}
+
+fn parse_key_name(rule: &str, name: &str) -> Result<KeyName, ConfigError> {
+    KeyCode::from_name(name)
+        .map(KeyName)
+        .ok_or_else(|| ConfigError::Validation {
+            file: None,
+            rule: rule.to_string(),
+            message: format!("unknown key name `{name}`"),
+        })
+}
+
+fn proto_to_condition(rule: &str, cond: &ipc::RemapCondition) -> Result<Condition, ConfigError> {
+    match &cond.kind {
+        Some(ipc::remap_condition::Kind::App(p)) => Ok(Condition::App(p.clone())),
+        Some(ipc::remap_condition::Kind::Device(p)) => Ok(Condition::Device(p.clone())),
+        Some(ipc::remap_condition::Kind::ToPc(pc)) => Ok(Condition::To(Target::Pc(pc.clone()))),
+        Some(ipc::remap_condition::Kind::NotCond(inner)) => {
+            Ok(Condition::Not(Box::new(proto_to_condition(rule, inner)?)))
+        }
+        None => Err(ConfigError::Validation {
+            file: None,
+            rule: rule.to_string(),
+            message: "condition must specify a variant".to_string(),
+        }),
+    }
+}
+
+fn proto_to_action(rule: &str, action: &ipc::RemapAction) -> Result<Action, ConfigError> {
+    match &action.kind {
+        Some(ipc::remap_action::Kind::Remap(r)) => Ok(Action::Remap(
+            parse_key_name(rule, &r.from_key)?,
+            parse_key_name(rule, &r.to_key)?,
+        )),
+        Some(ipc::remap_action::Kind::Swap(s)) => Ok(Action::Swap(
+            parse_key_name(rule, &s.key_a)?,
+            parse_key_name(rule, &s.key_b)?,
+        )),
+        Some(ipc::remap_action::Kind::Map(m)) => {
+            let mut chord = Vec::with_capacity(m.chord.len());
+            for k in &m.chord {
+                chord.push(parse_key_name(rule, k)?);
+            }
+            Ok(Action::Map(Chord(chord), parse_key_name(rule, &m.to_key)?))
+        }
+        Some(ipc::remap_action::Kind::TapHold(th)) => {
+            let tap = parse_key_name(rule, &th.tap_key)?;
+            let hold = match &th.hold {
+                Some(ipc::remap_action_tap_hold::Hold::HoldKey(k)) => {
+                    HoldTarget::Key(parse_key_name(rule, k)?)
+                }
+                Some(ipc::remap_action_tap_hold::Hold::HoldLayer(l)) => {
+                    HoldTarget::Layer(l.clone())
+                }
+                None => {
+                    return Err(ConfigError::Validation {
+                        file: None,
+                        rule: rule.to_string(),
+                        message: "`tap_hold` must specify a hold key or layer".to_string(),
+                    });
+                }
+            };
+            let ms = th.has_ms.then_some(th.ms);
+            Ok(Action::TapHold { tap, hold, ms })
+        }
+        None => Err(ConfigError::Validation {
+            file: None,
+            rule: rule.to_string(),
+            message: "action must specify a variant".to_string(),
+        }),
+    }
+}
+
+fn collect_positive_to_pcs(when: &[Condition]) -> Vec<&str> {
+    let mut out = Vec::new();
+    for cond in when {
+        if let Condition::To(Target::Pc(name)) = cond {
+            out.push(name.as_str());
+        }
+    }
+    out
+}
+
+fn collect_action_keys(actions: &[Action], keys: &mut EvdevBitset) {
+    for action in actions {
+        match action {
+            Action::Remap(from, _) => {
+                keys.insert(from.code().raw());
+            }
+            Action::Swap(a, b) => {
+                keys.insert(a.code().raw());
+                keys.insert(b.code().raw());
+            }
+            Action::Map(chord, _) => {
+                for k in &chord.0 {
+                    keys.insert(k.code().raw());
+                }
+            }
+            Action::TapHold { tap, .. } => {
+                keys.insert(tap.code().raw());
+            }
+        }
+    }
 }
 
 fn contains_to_condition(cond: &Condition) -> bool {
@@ -948,5 +1384,256 @@ other-mods: (
                 state: KeyState::Release,
             }]
         );
+    }
+
+    #[test]
+    fn build_all_stage_chains_populates_local_per_target_and_key_bitset() {
+        let src = r#"
+local-caps: (
+  when: ()
+  do: (remap: (CapsLock, Esc))
+)
+win-mods: (
+  when: (to: (pc: "winbox"))
+  do: (swap: (LeftCtrl, LeftMeta))
+)
+self-mods: (
+  when: (to: (pc: "laptop"))
+  do: (remap: (A, B))
+)
+"#;
+        let rs = omniput_config::parse_rules(src).unwrap();
+        let mut built = build_all_stage_chains("laptop", &[rs]);
+
+        // Local chain has CapsLock -> Esc and bitset records CAPS_LOCK.
+        assert!(built.local_remap_keys.contains(KeyCode::CAPS_LOCK.raw()));
+        assert!(!built.local_remap_keys.contains(KeyCode::LEFT_CTRL.raw()));
+
+        let mut cx = StageCx::new();
+        built.local_chain.on_event(
+            Event::Key {
+                code: KeyCode::CAPS_LOCK,
+                state: KeyState::Press,
+            },
+            &mut cx,
+        );
+        assert_eq!(
+            cx.as_slice(),
+            &[Event::Key {
+                code: KeyCode::ESC,
+                state: KeyState::Press,
+            }]
+        );
+
+        // Per-target source chain for "winbox" swaps LeftCtrl <-> LeftMeta.
+        assert!(built.source_per_target.contains_key("winbox"));
+        assert!(!built.source_per_target.contains_key("laptop"));
+
+        // Target chain on "laptop" has A -> B.
+        cx.clear();
+        built.target_chain.on_event(
+            Event::Key {
+                code: KeyCode::A,
+                state: KeyState::Press,
+            },
+            &mut cx,
+        );
+        assert_eq!(
+            cx.as_slice(),
+            &[Event::Key {
+                code: KeyCode::B,
+                state: KeyState::Press,
+            }]
+        );
+    }
+
+    #[test]
+    fn source_pipeline_hot_swap_and_pause_release_held_keys_while_preserving_pointer_speed() {
+        let initial_rs = omniput_config::parse_rules(
+            r#"
+local-caps: (
+  when: ()
+  do: (remap: (CapsLock, Esc))
+)
+win-mods: (
+  when: (to: (pc: "winbox"))
+  do: (swap: (LeftCtrl, LeftMeta))
+)
+"#,
+        )
+        .unwrap();
+        let initial = build_all_stage_chains("laptop", &[initial_rs]);
+        let factor = PointerFactorHandle::new(2.0);
+        let mut pipe = SourcePipeline::new(factor, initial.source_rules, initial.source_per_target);
+
+        let mut cx = StageCx::new();
+        // Press CapsLock (global -> Esc) and LeftCtrl (per-target winbox -> LeftMeta).
+        pipe.on_event(
+            Some("winbox"),
+            Event::Key {
+                code: KeyCode::CAPS_LOCK,
+                state: KeyState::Press,
+            },
+            &mut cx,
+        );
+        pipe.on_event(
+            Some("winbox"),
+            Event::Key {
+                code: KeyCode::LEFT_CTRL,
+                state: KeyState::Press,
+            },
+            &mut cx,
+        );
+        assert_eq!(
+            cx.as_slice(),
+            &[
+                Event::Key {
+                    code: KeyCode::ESC,
+                    state: KeyState::Press,
+                },
+                Event::Key {
+                    code: KeyCode::LEFT_META,
+                    state: KeyState::Press,
+                },
+            ]
+        );
+
+        // Hot-swap to new rules (A -> B): must release held Esc and LeftMeta first!
+        let next_rs = omniput_config::parse_rules(
+            r#"
+ab: (
+  when: ()
+  do: (remap: (A, B))
+)
+"#,
+        )
+        .unwrap();
+        let next = build_all_stage_chains("laptop", &[next_rs]);
+        cx.clear();
+        pipe.swap_rules(
+            Some("winbox"),
+            next.source_rules,
+            next.source_per_target,
+            &mut cx,
+        );
+        assert_eq!(
+            cx.as_slice(),
+            &[
+                Event::Key {
+                    code: KeyCode::ESC,
+                    state: KeyState::Release,
+                },
+                Event::Key {
+                    code: KeyCode::LEFT_META,
+                    state: KeyState::Release,
+                },
+            ]
+        );
+
+        // New rule A -> B is active immediately.
+        cx.clear();
+        pipe.on_event(
+            Some("winbox"),
+            Event::Key {
+                code: KeyCode::A,
+                state: KeyState::Press,
+            },
+            &mut cx,
+        );
+        assert_eq!(
+            cx.as_slice(),
+            &[Event::Key {
+                code: KeyCode::B,
+                state: KeyState::Press,
+            }]
+        );
+
+        // Pausing releases held B and lets subsequent A pass through unchanged,
+        // while PointerSpeedStage (2.0x) continues scaling pointer motion.
+        cx.clear();
+        pipe.set_paused(Some("winbox"), true, &mut cx);
+        assert_eq!(
+            cx.as_slice(),
+            &[Event::Key {
+                code: KeyCode::B,
+                state: KeyState::Release,
+            }]
+        );
+
+        cx.clear();
+        pipe.on_event(
+            Some("winbox"),
+            Event::Key {
+                code: KeyCode::A,
+                state: KeyState::Press,
+            },
+            &mut cx,
+        );
+        pipe.on_event(
+            Some("winbox"),
+            Event::PointerMotion { dx: 3, dy: -2 },
+            &mut cx,
+        );
+        assert_eq!(
+            cx.as_slice(),
+            &[
+                Event::Key {
+                    code: KeyCode::A,
+                    state: KeyState::Press,
+                },
+                Event::PointerMotion { dx: 6, dy: -4 },
+            ]
+        );
+
+        // Resuming re-enables A -> B.
+        cx.clear();
+        pipe.set_paused(Some("winbox"), false, &mut cx);
+        pipe.on_event(
+            Some("winbox"),
+            Event::Key {
+                code: KeyCode::A,
+                state: KeyState::Press,
+            },
+            &mut cx,
+        );
+        assert_eq!(
+            cx.as_slice(),
+            &[Event::Key {
+                code: KeyCode::B,
+                state: KeyState::Press,
+            }]
+        );
+    }
+
+    #[test]
+    fn ruleset_proto_conversion_round_trips_and_rejects_invalid_keys() {
+        let rs = omniput_config::parse_rules(
+            r#"
+local-caps: (
+  when: ()
+  do: (remap: (CapsLock, Esc))
+)
+win-mods: (
+  when: (to: (pc: "winbox"))
+  do: (swap: (LeftCtrl, LeftMeta))
+)
+"#,
+        )
+        .unwrap();
+        let proto = ruleset_to_proto(&rs);
+        let round_tripped = proto_to_ruleset(&proto).unwrap();
+        assert_eq!(round_tripped, rs);
+
+        let bad = vec![ipc::RemapRule {
+            name: "bad".into(),
+            when: Vec::new(),
+            actions: vec![ipc::RemapAction {
+                kind: Some(ipc::remap_action::Kind::Remap(ipc::RemapActionRemap {
+                    from_key: "NotARealKey".into(),
+                    to_key: "Esc".into(),
+                })),
+            }],
+        }];
+        assert!(proto_to_ruleset(&bad).is_err());
     }
 }

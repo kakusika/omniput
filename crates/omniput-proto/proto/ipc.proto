@@ -292,6 +292,9 @@ message ClientMessage {
     ModuleCancelBlobRequest module_cancel_blob = 21;
     ModuleEmitNoticeRequest module_emit_notice = 22;
     SetModuleConfigRequest set_module_config = 23;
+    GetRemapRulesRequest get_remap_rules = 24;
+    SetRemapRulesRequest set_remap_rules = 25;
+    SetRemapPausedRequest set_remap_paused = 26;
   }
 }
 
@@ -302,6 +305,82 @@ message SetModuleConfigRequest {
 
 message SetModuleConfigResponse {
   string saved_path = 1;
+}
+
+// Structured remap rule representation mirroring omniput-config's declarative model.
+message RemapCondition {
+  oneof kind {
+    string app = 1;
+    string device = 2;
+    string to_pc = 3;
+    RemapCondition not_cond = 4;
+  }
+}
+
+message RemapActionRemap {
+  string from_key = 1;
+  string to_key = 2;
+}
+
+message RemapActionSwap {
+  string key_a = 1;
+  string key_b = 2;
+}
+
+message RemapActionMap {
+  repeated string chord = 1;
+  string to_key = 2;
+}
+
+message RemapActionTapHold {
+  string tap_key = 1;
+  oneof hold {
+    string hold_key = 2;
+    string hold_layer = 3;
+  }
+  uint32 ms = 4;
+  bool has_ms = 5;
+}
+
+message RemapAction {
+  oneof kind {
+    RemapActionRemap remap = 1;
+    RemapActionSwap swap = 2;
+    RemapActionMap map = 3;
+    RemapActionTapHold tap_hold = 4;
+  }
+}
+
+message RemapRule {
+  string name = 1;
+  repeated RemapCondition when = 2;
+  repeated RemapAction actions = 3;
+}
+
+message GetRemapRulesRequest {}
+
+message GetRemapRulesResponse {
+  string rules_path = 1;
+  bool paused = 2;
+  repeated RemapRule rules = 3;
+}
+
+message SetRemapRulesRequest {
+  repeated RemapRule rules = 1;
+}
+
+message SetRemapRulesResponse {
+  string saved_path = 1;
+  bool paused = 2;
+  repeated RemapRule rules = 3;
+}
+
+message SetRemapPausedRequest {
+  bool paused = 1;
+}
+
+message SetRemapPausedResponse {
+  bool paused = 1;
 }
 
 enum ErrorCode {
@@ -406,6 +485,7 @@ message StatusResponse {
   repeated DuplicateNameWarning duplicate_warnings = 13;
   ConfigStatusInfo config = 14;
   repeated ModuleStatusInfo local_modules = 15;
+  bool remap_paused = 16;
 }
 
 enum AccelVerdict {
@@ -516,6 +596,9 @@ message DaemonResponse {
     CheckModuleConfigsResponse check_module_configs = 13;
     ModuleStartBlobResponse module_start_blob = 14;
     SetModuleConfigResponse set_module_config = 15;
+    GetRemapRulesResponse get_remap_rules = 16;
+    SetRemapRulesResponse set_remap_rules = 17;
+    SetRemapPausedResponse set_remap_paused = 18;
   }
 }
 
@@ -736,6 +819,12 @@ message ModuleNoticeEvent {
   string reason = 6;
 }
 
+message RemapRulesChangedEvent {
+  string rules_path = 1;
+  bool paused = 2;
+  repeated RemapRule rules = 3;
+}
+
 message IpcEvent {
   oneof kind {
     PairingRequestedEvent pairing_requested = 1;
@@ -759,6 +848,7 @@ message IpcEvent {
     ModuleBlobReceiveChunkEvent module_blob_receive_chunk = 19;
     ModuleBlobFinishedEvent module_blob_finished = 20;
     ModuleNoticeEvent module_notice = 21;
+    RemapRulesChangedEvent remap_rules_changed = 22;
   }
 }
 

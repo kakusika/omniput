@@ -371,6 +371,45 @@ impl UserConfig {
             .collect()
     }
 
+    /// Returns the effective list of rule file paths to load and watch.
+    ///
+    /// When [`UserConfig::rule_files`] is non-empty, those entries are resolved
+    /// against `config_path`'s directory. When `rule_files` is empty and
+    /// `config_path` is available, returns the default sibling `rules.ctmt`
+    /// path so users can manage remap rules without hand-editing `config.ctmt`.
+    #[must_use]
+    pub fn effective_rule_files(&self, config_path: Option<&Path>) -> Vec<PathBuf> {
+        if !self.rule_files.is_empty() {
+            return match config_path {
+                Some(cp) => self.resolved_rule_files(cp),
+                None => self.rule_files.clone(),
+            };
+        }
+        config_path
+            .map(crate::default_rules_path)
+            .into_iter()
+            .collect()
+    }
+
+    /// Resolves the primary writable rule file path for programmatic edits
+    /// (such as the GUI or local IPC `SetRemapRules`).
+    ///
+    /// - When [`UserConfig::rule_files`] has entries, returns the last
+    ///   (highest-precedence) resolved rule file path.
+    /// - When [`UserConfig::rule_files`] is empty, returns the sibling
+    ///   `rules.ctmt` next to `config_path` (if `config_path` is available).
+    #[must_use]
+    pub fn primary_rules_path(&self, config_path: Option<&Path>) -> Option<PathBuf> {
+        if !self.rule_files.is_empty() {
+            let resolved = match config_path {
+                Some(cp) => self.resolved_rule_files(cp),
+                None => self.rule_files.clone(),
+            };
+            return resolved.into_iter().last();
+        }
+        config_path.map(crate::default_rules_path)
+    }
+
     /// Loads `path` if it exists, returning `Ok(None)` when the file is absent.
     pub fn load_optional(path: &Path) -> Result<Option<Self>, ConfigError> {
         match fs::read_to_string(path) {

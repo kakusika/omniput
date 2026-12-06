@@ -190,9 +190,12 @@ pub enum Action {
 }
 
 /// A single remap rule with `when:` conditions and `do:` actions.
+///
+/// An empty `when:` (written `when: ()` or omitted) matches unconditionally for
+/// local and source pipelines on this PC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
-    #[serde(with = "one_or_many")]
+    #[serde(default, with = "one_or_many")]
     pub when: Vec<Condition>,
     #[serde(rename = "do", with = "one_or_many")]
     pub r#do: Vec<Action>,
@@ -285,8 +288,46 @@ mod one_or_many {
                 Ok(items)
             }
 
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-                let single = T::deserialize(de::value::MapAccessDeserializer::new(map))?;
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                // `serde_cotomet` represents an empty tuple `()` as a 0-entry
+                // map when `deserialize_any` is called. Peek the first key so
+                // `when: ()` decodes to `Vec::new()`, while non-empty maps
+                // decode as a single item (such as an enum variant).
+                let Some(first_key) = map.next_key::<String>()? else {
+                    return Ok(Vec::new());
+                };
+                struct FirstKeyMapAccess<A> {
+                    first_key: Option<String>,
+                    rest: A,
+                }
+                impl<'de, A: MapAccess<'de>> MapAccess<'de> for FirstKeyMapAccess<A> {
+                    type Error = A::Error;
+
+                    fn next_key_seed<K: de::DeserializeSeed<'de>>(
+                        &mut self,
+                        seed: K,
+                    ) -> Result<Option<K::Value>, Self::Error> {
+                        if let Some(k) = self.first_key.take() {
+                            seed.deserialize(de::value::StringDeserializer::new(k))
+                                .map(Some)
+                        } else {
+                            self.rest.next_key_seed(seed)
+                        }
+                    }
+
+                    fn next_value_seed<V: de::DeserializeSeed<'de>>(
+                        &mut self,
+                        seed: V,
+                    ) -> Result<V::Value, Self::Error> {
+                        self.rest.next_value_seed(seed)
+                    }
+                }
+                let single = T::deserialize(de::value::MapAccessDeserializer::new(
+                    FirstKeyMapAccess {
+                        first_key: Some(first_key),
+                        rest: map,
+                    },
+                ))?;
                 Ok(vec![single])
             }
 
@@ -473,6 +514,18 @@ fn format_io_error(file: Option<&Path>, message: &str) -> String {
     }
 }
 
+/// Default filename for the dedicated remap rules file stored alongside `config.ctmt`.
+pub const DEFAULT_RULES_FILE_NAME: &str = "rules.ctmt";
+
+/// Resolves the default sibling `rules.ctmt` path next to `config_path`.
+#[must_use]
+pub fn default_rules_path(config_path: &Path) -> PathBuf {
+    match config_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(DEFAULT_RULES_FILE_NAME),
+        _ => PathBuf::from(DEFAULT_RULES_FILE_NAME),
+    }
+}
+
 /// Parses and validates a `.ctmt` rule configuration string via `cotomet` and `serde_cotomet`.
 pub fn parse_rules(src: &str) -> Result<RuleSet, ConfigError> {
     check_str(None, src)
@@ -483,6 +536,70 @@ pub fn check_str(file: Option<&Path>, src: &str) -> Result<RuleSet, ConfigError>
     let ruleset: RuleSet = from_cotomet_str(file, src)?;
     validate_ruleset(file, &ruleset)?;
     Ok(ruleset)
+}
+
+/// Validates, renders, and round-trip checks `ruleset` as a `.ctmt` document.
+pub fn render_rules(ruleset: &RuleSet) -> Result<String, ConfigError> {
+    validate_ruleset(None, ruleset)?;
+    if ruleset.rules.is_empty() {
+        return Ok(String::new());
+    }
+    let mut rendered = cotomet::to_string(ruleset).map_err(|err| ConfigError::Data {
+        file: None,
+        key_path: None,
+        message: format!("failed to serialize rules: {err}"),
+    })?;
+    if !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+    let reparsed = check_str(None, &rendered)?;
+    if reparsed != *ruleset {
+        return Err(ConfigError::Validation {
+            file: None,
+            rule: "rules".to_string(),
+            message: "rendered rules failed round-trip equivalence check".to_string(),
+        });
+    }
+    Ok(rendered)
+}
+
+/// Loads and validates a `.ctmt` rule file from `path`.
+pub fn load_rules_file(path: &Path) -> Result<RuleSet, ConfigError> {
+    let src = fs::read_to_string(path).map_err(|err| ConfigError::Io {
+        file: Some(path.to_path_buf()),
+        message: format!("failed to read rules file: {err}"),
+    })?;
+    check_str(Some(path), &src)
+}
+
+/// Loads and validates a `.ctmt` rule file from `path`, returning `Ok(None)` if
+/// the file does not exist.
+pub fn load_rules_file_optional(path: &Path) -> Result<Option<RuleSet>, ConfigError> {
+    match fs::read_to_string(path) {
+        Ok(src) => check_str(Some(path), &src).map(Some),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(ConfigError::Io {
+            file: Some(path.to_path_buf()),
+            message: format!("failed to read rules file: {err}"),
+        }),
+    }
+}
+
+/// Validates, renders, round-trip checks, and atomically writes `ruleset` to
+/// `path` (creating parent directories if needed).
+pub fn write_rules_file(path: &Path, ruleset: &RuleSet) -> Result<(), ConfigError> {
+    let rendered = render_rules(ruleset)?;
+    atomic_write_file(
+        path,
+        rendered.as_bytes(),
+        DEFAULT_RULES_FILE_NAME,
+        None,
+        None,
+    )
+    .map_err(|err| ConfigError::Io {
+        file: Some(path.to_path_buf()),
+        message: format!("failed to write rules file: {err}"),
+    })
 }
 
 pub(crate) fn from_cotomet_str<T: serde::de::DeserializeOwned>(
@@ -527,8 +644,24 @@ pub(crate) fn from_cotomet_str<T: serde::de::DeserializeOwned>(
     })
 }
 
-fn validate_ruleset(file: Option<&Path>, ruleset: &RuleSet) -> Result<(), ConfigError> {
+pub fn validate_ruleset(file: Option<&Path>, ruleset: &RuleSet) -> Result<(), ConfigError> {
+    let mut seen = HashSet::with_capacity(ruleset.rules.len());
     for entry in &ruleset.rules {
+        let trimmed = entry.name.trim();
+        if trimmed.is_empty() || trimmed != entry.name {
+            return Err(ConfigError::Validation {
+                file: file.map(Path::to_path_buf),
+                rule: entry.name.clone(),
+                message: "rule name must be non-empty without surrounding whitespace".to_string(),
+            });
+        }
+        if !seen.insert(entry.name.as_str()) {
+            return Err(ConfigError::Validation {
+                file: file.map(Path::to_path_buf),
+                rule: entry.name.clone(),
+                message: format!("duplicate rule `{}`", entry.name),
+            });
+        }
         if entry.rule.r#do.is_empty() {
             return Err(ConfigError::Validation {
                 file: file.map(Path::to_path_buf),
@@ -759,5 +892,159 @@ bad: (
         let rendered = cotomet::to_string(&ruleset).unwrap();
         let reparsed = parse_rules(&rendered).unwrap();
         assert_eq!(reparsed, ruleset);
+    }
+
+    #[test]
+    fn render_and_write_rules_file_round_trips_empty_when_and_all_actions() {
+        let ruleset = RuleSet {
+            rules: vec![
+                NamedRule {
+                    name: "local-caps".into(),
+                    rule: Rule {
+                        when: vec![],
+                        r#do: vec![Action::Remap(
+                            KeyName(KeyCode::CAPS_LOCK),
+                            KeyName(KeyCode::ESC),
+                        )],
+                    },
+                },
+                NamedRule {
+                    name: "win-mods".into(),
+                    rule: Rule {
+                        when: vec![Condition::To(Target::Pc("windows".into()))],
+                        r#do: vec![Action::Swap(
+                            KeyName(KeyCode::LEFT_CTRL),
+                            KeyName(KeyCode::LEFT_META),
+                        )],
+                    },
+                },
+                NamedRule {
+                    name: "nav-chords".into(),
+                    rule: Rule {
+                        when: vec![
+                            Condition::App("firefox".into()),
+                            Condition::Not(Box::new(Condition::Device("Wacom*".into()))),
+                        ],
+                        r#do: vec![
+                            Action::Map(
+                                Chord(vec![KeyName(KeyCode::LEFT_CTRL), KeyName(KeyCode::N)]),
+                                KeyName(KeyCode::DOWN),
+                            ),
+                            Action::TapHold {
+                                tap: KeyName(KeyCode::SPACE),
+                                hold: HoldTarget::Layer("nav".into()),
+                                ms: Some(200),
+                            },
+                        ],
+                    },
+                },
+            ],
+        };
+
+        let rendered = render_rules(&ruleset).expect("render rules");
+        let reparsed = check_str(Some(Path::new("rules.ctmt")), &rendered).expect("reparse rules");
+        assert_eq!(reparsed, ruleset);
+
+        let dir = std::env::temp_dir().join(format!(
+            "omniput-config-rules-test-{}-{}",
+            std::process::id(),
+            TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = dir.join("rules.ctmt");
+        assert_eq!(load_rules_file_optional(&path).unwrap(), None);
+
+        write_rules_file(&path, &ruleset).expect("atomic write rules");
+        assert_eq!(load_rules_file(&path).unwrap(), ruleset);
+        assert_eq!(load_rules_file_optional(&path).unwrap(), Some(ruleset));
+
+        // Empty ruleset round-trip and overwrite.
+        let empty = RuleSet::default();
+        write_rules_file(&path, &empty).expect("write empty rules");
+        assert_eq!(load_rules_file(&path).unwrap(), empty);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_rules_file_rejects_invalid_ruleset_without_touching_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "omniput-config-rules-invalid-{}-{}",
+            std::process::id(),
+            TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = dir.join("rules.ctmt");
+
+        let dup = RuleSet {
+            rules: vec![
+                NamedRule {
+                    name: "same".into(),
+                    rule: Rule {
+                        when: vec![],
+                        r#do: vec![Action::Remap(KeyName(KeyCode::A), KeyName(KeyCode::B))],
+                    },
+                },
+                NamedRule {
+                    name: "same".into(),
+                    rule: Rule {
+                        when: vec![],
+                        r#do: vec![Action::Remap(KeyName(KeyCode::C), KeyName(KeyCode::D))],
+                    },
+                },
+            ],
+        };
+        assert!(write_rules_file(&path, &dup).is_err());
+        assert!(!path.exists());
+
+        let empty_name = RuleSet {
+            rules: vec![NamedRule {
+                name: "  ".into(),
+                rule: Rule {
+                    when: vec![],
+                    r#do: vec![Action::Remap(KeyName(KeyCode::A), KeyName(KeyCode::B))],
+                },
+            }],
+        };
+        assert!(write_rules_file(&path, &empty_name).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn default_and_primary_rules_path_resolution() {
+        let cfg_path = Path::new("/tmp/omniput/config.ctmt");
+        assert_eq!(
+            default_rules_path(cfg_path),
+            PathBuf::from("/tmp/omniput/rules.ctmt")
+        );
+        assert_eq!(
+            default_rules_path(Path::new("config.ctmt")),
+            PathBuf::from("rules.ctmt")
+        );
+
+        let empty_cfg = UserConfig::default();
+        assert_eq!(
+            empty_cfg.primary_rules_path(Some(cfg_path)),
+            Some(PathBuf::from("/tmp/omniput/rules.ctmt"))
+        );
+        assert_eq!(
+            empty_cfg.effective_rule_files(Some(cfg_path)),
+            vec![PathBuf::from("/tmp/omniput/rules.ctmt")]
+        );
+        assert_eq!(empty_cfg.primary_rules_path(None), None);
+
+        let custom_cfg = UserConfig {
+            rule_files: vec![PathBuf::from("base.ctmt"), PathBuf::from("custom.ctmt")],
+            ..Default::default()
+        };
+        assert_eq!(
+            custom_cfg.primary_rules_path(Some(cfg_path)),
+            Some(PathBuf::from("/tmp/omniput/custom.ctmt"))
+        );
+        assert_eq!(
+            custom_cfg.effective_rule_files(Some(cfg_path)),
+            vec![
+                PathBuf::from("/tmp/omniput/base.ctmt"),
+                PathBuf::from("/tmp/omniput/custom.ctmt"),
+            ]
+        );
     }
 }

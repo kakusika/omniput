@@ -22,6 +22,8 @@ use omniput_config::{ConfigError, MergedUserConfig, load_layered_user_config};
 use crate::DaemonLogger;
 use crate::daemon::CoreMsg;
 
+type WatchChangeCallback = Arc<dyn Fn(Option<PathBuf>) -> bool + Send + Sync>;
+
 pub(crate) struct ConfigWatcherHandle {
     shutdown: Arc<AtomicBool>,
     wake: Box<dyn Fn() + Send + Sync>,
@@ -36,14 +38,68 @@ impl ConfigWatcherHandle {
         write_seq: Arc<AtomicU64>,
         logger: DaemonLogger,
     ) -> std::io::Result<Self> {
-        if base_paths.is_empty() && top_path.is_none() {
-            return Ok(Self {
-                shutdown: Arc::new(AtomicBool::new(false)),
-                wake: Box::new(|| {}),
-                threads: Vec::new(),
-            });
+        let watch_paths = collect_unique_watch_paths(&base_paths, top_path.as_deref());
+        if watch_paths.is_empty() {
+            return Ok(Self::noop());
         }
-        spawn_platform_watcher(base_paths, top_path, core_tx, write_seq, logger)
+        let core_tx_cb = core_tx.clone();
+        let on_change: WatchChangeCallback = Arc::new(move |changed_path| {
+            reload_and_send(
+                &base_paths,
+                top_path.as_deref(),
+                changed_path,
+                &write_seq,
+                &core_tx_cb,
+            )
+        });
+        spawn_platform_watcher(
+            watch_paths,
+            "omniput-core-config",
+            on_change,
+            core_tx,
+            logger,
+        )
+    }
+
+    pub(crate) fn spawn_rules(
+        rule_paths: Vec<PathBuf>,
+        core_tx: mpsc::Sender<CoreMsg>,
+        write_seq: Arc<AtomicU64>,
+        logger: DaemonLogger,
+    ) -> std::io::Result<Self> {
+        let watch_paths = collect_unique_watch_paths(&rule_paths, None);
+        if watch_paths.is_empty() {
+            return Ok(Self::noop());
+        }
+        let core_tx_cb = core_tx.clone();
+        let on_change: WatchChangeCallback = Arc::new(move |changed_path| {
+            let seq = write_seq.load(Ordering::Acquire);
+            if (seq & 1) != 0 {
+                // Concurrent IPC rule write in flight; ignore transient change.
+                return true;
+            }
+            core_tx_cb
+                .send(CoreMsg::RulesWatched {
+                    changed_path,
+                    write_seq: seq,
+                })
+                .is_ok()
+        });
+        spawn_platform_watcher(
+            watch_paths,
+            "omniput-core-rules",
+            on_change,
+            core_tx,
+            logger,
+        )
+    }
+
+    fn noop() -> Self {
+        Self {
+            shutdown: Arc::new(AtomicBool::new(false)),
+            wake: Box::new(|| {}),
+            threads: Vec::new(),
+        }
     }
 
     pub(crate) fn shutdown(&mut self) {
@@ -122,10 +178,10 @@ impl Drop for WatcherPanicGuard {
 
 #[cfg(target_os = "linux")]
 fn spawn_platform_watcher(
-    base_paths: Vec<PathBuf>,
-    top_path: Option<PathBuf>,
+    watch_paths: Vec<PathBuf>,
+    thread_name: &'static str,
+    on_change: WatchChangeCallback,
     core_tx: mpsc::Sender<CoreMsg>,
-    write_seq: Arc<AtomicU64>,
     _logger: DaemonLogger,
 ) -> std::io::Result<ConfigWatcherHandle> {
     use std::collections::HashMap;
@@ -163,7 +219,6 @@ fn spawn_platform_watcher(
         watched_wd: Option<i32>,
     }
 
-    let watch_paths = collect_unique_watch_paths(&base_paths, top_path.as_deref());
     let mut targets = Vec::with_capacity(watch_paths.len());
     for p in watch_paths {
         let target_dir = p
@@ -174,7 +229,7 @@ fn spawn_platform_watcher(
         let Some(target_name) = p.file_name().map(OsStr::to_os_string) else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("config path `{}` must end with a file name", p.display()),
+                format!("watched path `{}` must end with a file name", p.display()),
             ));
         };
         targets.push(WatchTarget {
@@ -194,12 +249,12 @@ fn spawn_platform_watcher(
     let (ready_tx, ready_rx) = mpsc::sync_channel::<std::io::Result<()>>(1);
 
     let thread = thread::Builder::new()
-        .name("omniput-core-config".to_string())
+        .name(thread_name.to_string())
         .spawn(move || {
             let mut panic_guard = WatcherPanicGuard {
                 shutdown: Arc::clone(&shutdown_t),
                 core_tx: core_tx_guard,
-                worker: "omniput-core-config",
+                worker: thread_name,
                 disarmed: false,
             };
             let inot = match inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC) {
@@ -308,7 +363,7 @@ fn spawn_platform_watcher(
                     Err(err) => {
                         panic_guard.disarmed = true;
                         let _ = core_tx.send(CoreMsg::WorkerFatal {
-                            worker: "omniput-core-config",
+                            worker: thread_name,
                             detail: format!("inotify poll failed: {err}"),
                         });
                         break;
@@ -320,16 +375,10 @@ fn spawn_platform_watcher(
                 }
 
                 if ready == 0 {
-                    // Debounce window elapsed: parse, merge, and push updated config.
+                    // Debounce window elapsed: invoke change callback.
                     debounce_deadline = None;
                     let changed = pending_changed.take();
-                    if !reload_and_send(
-                        &base_paths,
-                        top_path.as_deref(),
-                        changed,
-                        &write_seq,
-                        &core_tx,
-                    ) {
+                    if !(on_change)(changed) {
                         break;
                     }
                     continue;
@@ -397,7 +446,7 @@ fn spawn_platform_watcher(
                     if sync_watches(&inot, &mut targets, &mut dir_to_wd, true).is_err() {
                         panic_guard.disarmed = true;
                         let _ = core_tx.send(CoreMsg::WorkerFatal {
-                            worker: "omniput-core-config",
+                            worker: thread_name,
                             detail: "failed to re-arm config inotify watches".to_string(),
                         });
                         break;
@@ -444,21 +493,18 @@ fn spawn_platform_watcher(
 
 #[cfg(target_os = "windows")]
 fn spawn_platform_watcher(
-    base_paths: Vec<PathBuf>,
-    top_path: Option<PathBuf>,
+    watch_paths: Vec<PathBuf>,
+    thread_name: &'static str,
+    on_change: WatchChangeCallback,
     core_tx: mpsc::Sender<CoreMsg>,
-    write_seq: Arc<AtomicU64>,
     logger: DaemonLogger,
 ) -> std::io::Result<ConfigWatcherHandle> {
     use std::sync::Mutex;
 
     use omniput_backend_windows::{WindowsConfigWatcher, WindowsConfigWatcherWaker};
 
-    let watch_paths = collect_unique_watch_paths(&base_paths, top_path.as_deref());
     let shutdown = Arc::new(AtomicBool::new(false));
     let reload_lock = Arc::new(Mutex::new(()));
-    let base_paths = Arc::new(base_paths);
-    let top_path = Arc::new(top_path);
 
     let mut wakers: Vec<WindowsConfigWatcherWaker> = Vec::with_capacity(watch_paths.len());
     let mut threads: Vec<JoinHandle<()>> = Vec::with_capacity(watch_paths.len());
@@ -466,21 +512,19 @@ fn spawn_platform_watcher(
     for (idx, watch_path) in watch_paths.into_iter().enumerate() {
         let shutdown_t = Arc::clone(&shutdown);
         let reload_lock_t = Arc::clone(&reload_lock);
-        let base_t = Arc::clone(&base_paths);
-        let top_t = Arc::clone(&top_path);
+        let on_change_t = Arc::clone(&on_change);
         let core_tx_t = core_tx.clone();
-        let write_seq_t = Arc::clone(&write_seq);
         let logger_t = logger.clone();
         let (ready_tx, ready_rx) =
             mpsc::sync_channel::<std::io::Result<WindowsConfigWatcherWaker>>(1);
 
         let thread = thread::Builder::new()
-            .name(format!("omniput-core-config-{idx}"))
+            .name(format!("{thread_name}-{idx}"))
             .spawn(move || {
                 let mut panic_guard = WatcherPanicGuard {
                     shutdown: Arc::clone(&shutdown_t),
                     core_tx: core_tx_t.clone(),
-                    worker: "omniput-core-config",
+                    worker: thread_name,
                     disarmed: false,
                 };
                 let mut watcher = match WindowsConfigWatcher::new(watch_path.clone()) {
@@ -501,23 +545,17 @@ fn spawn_platform_watcher(
                                 break;
                             }
                             let _guard = reload_lock_t.lock().unwrap();
-                            if !reload_and_send(
-                                &base_t,
-                                top_t.as_deref(),
-                                Some(watch_path.clone()),
-                                &write_seq_t,
-                                &core_tx_t,
-                            ) {
+                            if !(on_change_t)(Some(watch_path.clone())) {
                                 break;
                             }
                         }
                         Ok(false) => break,
                         Err(err) => {
-                            logger_t.log(&format!("omniput-core: config watcher stopped: {err}"));
+                            logger_t.log(&format!("omniput-core: {thread_name} stopped: {err}"));
                             if !shutdown_t.load(Ordering::Acquire) {
                                 panic_guard.disarmed = true;
                                 let _ = core_tx_t.send(CoreMsg::WorkerFatal {
-                                    worker: "omniput-core-config",
+                                    worker: thread_name,
                                     detail: err.to_string(),
                                 });
                             }
@@ -575,15 +613,11 @@ fn spawn_platform_watcher(
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn spawn_platform_watcher(
-    _base_paths: Vec<PathBuf>,
-    _top_path: Option<PathBuf>,
+    _watch_paths: Vec<PathBuf>,
+    _thread_name: &'static str,
+    _on_change: WatchChangeCallback,
     _core_tx: mpsc::Sender<CoreMsg>,
-    _write_seq: Arc<AtomicU64>,
     _logger: DaemonLogger,
 ) -> std::io::Result<ConfigWatcherHandle> {
-    Ok(ConfigWatcherHandle {
-        shutdown: Arc::new(AtomicBool::new(false)),
-        wake: Box::new(|| {}),
-        threads: Vec::new(),
-    })
+    Ok(ConfigWatcherHandle::noop())
 }

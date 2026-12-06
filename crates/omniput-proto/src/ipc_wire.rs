@@ -259,4 +259,148 @@ mod tests {
         encode_daemon_message_into(&focus_ev, &mut buf).unwrap();
         assert_eq!(decode_daemon_message(&buf).unwrap(), focus_ev);
     }
+
+    #[test]
+    fn remap_rules_ipc_messages_round_trip() {
+        let mut buf = Vec::new();
+        let sample_rules = vec![
+            ipc::RemapRule {
+                name: "local-caps".into(),
+                when: Vec::new(),
+                actions: vec![ipc::RemapAction {
+                    kind: Some(ipc::remap_action::Kind::Remap(ipc::RemapActionRemap {
+                        from_key: "CapsLock".into(),
+                        to_key: "Esc".into(),
+                    })),
+                }],
+            },
+            ipc::RemapRule {
+                name: "win-mods".into(),
+                when: vec![ipc::RemapCondition {
+                    kind: Some(ipc::remap_condition::Kind::ToPc("windows".into())),
+                }],
+                actions: vec![ipc::RemapAction {
+                    kind: Some(ipc::remap_action::Kind::Swap(ipc::RemapActionSwap {
+                        key_a: "LeftCtrl".into(),
+                        key_b: "LeftMeta".into(),
+                    })),
+                }],
+            },
+            ipc::RemapRule {
+                name: "advanced".into(),
+                when: vec![
+                    ipc::RemapCondition {
+                        kind: Some(ipc::remap_condition::Kind::App("firefox".into())),
+                    },
+                    ipc::RemapCondition {
+                        kind: Some(ipc::remap_condition::Kind::NotCond(Box::new(
+                            ipc::RemapCondition {
+                                kind: Some(ipc::remap_condition::Kind::Device("Wacom*".into())),
+                            },
+                        ))),
+                    },
+                ],
+                actions: vec![
+                    ipc::RemapAction {
+                        kind: Some(ipc::remap_action::Kind::Map(ipc::RemapActionMap {
+                            chord: vec!["LeftCtrl".into(), "N".into()],
+                            to_key: "Down".into(),
+                        })),
+                    },
+                    ipc::RemapAction {
+                        kind: Some(ipc::remap_action::Kind::TapHold(ipc::RemapActionTapHold {
+                            tap_key: "Space".into(),
+                            hold: Some(ipc::remap_action_tap_hold::Hold::HoldLayer("nav".into())),
+                            ms: 200,
+                            has_ms: true,
+                        })),
+                    },
+                ],
+            },
+        ];
+
+        let get_req = ipc::ClientMessage {
+            request_id: 301,
+            kind: Some(ipc::client_message::Kind::GetRemapRules(
+                ipc::GetRemapRulesRequest {},
+            )),
+        };
+        encode_client_message_into(&get_req, &mut buf).unwrap();
+        assert_eq!(decode_client_message(&buf).unwrap(), get_req);
+
+        let get_resp = ipc::DaemonMessage {
+            kind: Some(ipc::daemon_message::Kind::Response(ipc::DaemonResponse {
+                request_id: 301,
+                result: Some(ipc::daemon_response::Result::GetRemapRules(
+                    ipc::GetRemapRulesResponse {
+                        rules_path: "/home/user/.config/omniput/rules.ctmt".into(),
+                        paused: false,
+                        rules: sample_rules.clone(),
+                    },
+                )),
+            })),
+        };
+        encode_daemon_message_into(&get_resp, &mut buf).unwrap();
+        assert_eq!(decode_daemon_message(&buf).unwrap(), get_resp);
+
+        let set_req = ipc::ClientMessage {
+            request_id: 302,
+            kind: Some(ipc::client_message::Kind::SetRemapRules(
+                ipc::SetRemapRulesRequest {
+                    rules: sample_rules.clone(),
+                },
+            )),
+        };
+        encode_client_message_into(&set_req, &mut buf).unwrap();
+        assert_eq!(decode_client_message(&buf).unwrap(), set_req);
+
+        let set_resp = ipc::DaemonMessage {
+            kind: Some(ipc::daemon_message::Kind::Response(ipc::DaemonResponse {
+                request_id: 302,
+                result: Some(ipc::daemon_response::Result::SetRemapRules(
+                    ipc::SetRemapRulesResponse {
+                        saved_path: "/home/user/.config/omniput/rules.ctmt".into(),
+                        paused: false,
+                        rules: sample_rules.clone(),
+                    },
+                )),
+            })),
+        };
+        encode_daemon_message_into(&set_resp, &mut buf).unwrap();
+        assert_eq!(decode_daemon_message(&buf).unwrap(), set_resp);
+
+        let pause_req = ipc::ClientMessage {
+            request_id: 303,
+            kind: Some(ipc::client_message::Kind::SetRemapPaused(
+                ipc::SetRemapPausedRequest { paused: true },
+            )),
+        };
+        encode_client_message_into(&pause_req, &mut buf).unwrap();
+        assert_eq!(decode_client_message(&buf).unwrap(), pause_req);
+
+        let pause_resp = ipc::DaemonMessage {
+            kind: Some(ipc::daemon_message::Kind::Response(ipc::DaemonResponse {
+                request_id: 303,
+                result: Some(ipc::daemon_response::Result::SetRemapPaused(
+                    ipc::SetRemapPausedResponse { paused: true },
+                )),
+            })),
+        };
+        encode_daemon_message_into(&pause_resp, &mut buf).unwrap();
+        assert_eq!(decode_daemon_message(&buf).unwrap(), pause_resp);
+
+        let changed_ev = ipc::DaemonMessage {
+            kind: Some(ipc::daemon_message::Kind::Event(ipc::IpcEvent {
+                kind: Some(ipc::ipc_event::Kind::RemapRulesChanged(
+                    ipc::RemapRulesChangedEvent {
+                        rules_path: "/home/user/.config/omniput/rules.ctmt".into(),
+                        paused: true,
+                        rules: sample_rules,
+                    },
+                )),
+            })),
+        };
+        encode_daemon_message_into(&changed_ev, &mut buf).unwrap();
+        assert_eq!(decode_daemon_message(&buf).unwrap(), changed_ev);
+    }
 }

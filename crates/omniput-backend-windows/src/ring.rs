@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use omniput_proto::{ButtonCode, KeyState};
+use omniput_proto::{ButtonCode, KeyCode, KeyState};
 
 /// Fixed capacity of [`HookEventRing`] (must be a power of two).
 pub const RING_CAPACITY: usize = 1024;
@@ -18,6 +18,7 @@ const TAG_DISPLAY_CHANGED: u64 = 6;
 const TAG_HOOK_LOST: u64 = 7;
 const TAG_LOCAL_TAKEOVER: u64 = 8;
 const TAG_RELEASE_FENCE: u64 = 9;
+const TAG_LOCAL_REMAP_KEY: u64 = 10;
 
 /// Raw input event produced on the dedicated Windows hook/Raw-Input thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +46,8 @@ pub enum RawHookEvent {
     LocalTakeover,
     /// Fence pushed on the hook thread at grab release before `SetCursorPos`.
     ReleaseFence,
+    /// Physical local key transition suppressed while ungrabbed for local remapping.
+    LocalRemapKey { code: KeyCode, state: KeyState },
 }
 
 impl RawHookEvent {
@@ -77,6 +80,13 @@ impl RawHookEvent {
             Self::HookLost => (TAG_HOOK_LOST, 0),
             Self::LocalTakeover => (TAG_LOCAL_TAKEOVER, 0),
             Self::ReleaseFence => (TAG_RELEASE_FENCE, 0),
+            Self::LocalRemapKey { code, state } => {
+                let pressed_bit = u64::from(state.is_pressed());
+                let w0 = TAG_LOCAL_REMAP_KEY
+                    | (pressed_bit << 8)
+                    | (u64::from(code.raw()) << 16);
+                (w0, 0)
+            }
         }
     }
 
@@ -126,6 +136,18 @@ impl RawHookEvent {
             TAG_HOOK_LOST => Some(Self::HookLost),
             TAG_LOCAL_TAKEOVER => Some(Self::LocalTakeover),
             TAG_RELEASE_FENCE => Some(Self::ReleaseFence),
+            TAG_LOCAL_REMAP_KEY => {
+                let pressed = ((w0 >> 8) & 1) != 0;
+                let raw_code = ((w0 >> 16) & 0xFFFF) as u16;
+                Some(Self::LocalRemapKey {
+                    code: KeyCode::from_raw(raw_code),
+                    state: if pressed {
+                        KeyState::Press
+                    } else {
+                        KeyState::Release
+                    },
+                })
+            }
             _ => None,
         }
     }
@@ -268,6 +290,14 @@ mod tests {
             RawHookEvent::HookLost,
             RawHookEvent::LocalTakeover,
             RawHookEvent::ReleaseFence,
+            RawHookEvent::LocalRemapKey {
+                code: KeyCode::A,
+                state: KeyState::Press,
+            },
+            RawHookEvent::LocalRemapKey {
+                code: KeyCode::CAPS_LOCK,
+                state: KeyState::Release,
+            },
         ];
 
         for ev in samples {

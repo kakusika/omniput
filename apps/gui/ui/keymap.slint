@@ -1,0 +1,434 @@
+import { ScrollView } from "std-widgets.slint";
+import { Tokens } from "@origiri/tokens.slint";
+import {
+    AppButton,
+    AppTextField,
+    Badge,
+    Card,
+    Divider,
+} from "@origiri/widgets.slint";
+
+export struct KeymapPresetRow {
+    id: string,
+    name: string,
+}
+
+export struct KeymapScopeRow {
+    id: string,
+    label: string,
+}
+
+export struct KeycapRow {
+    code: string,
+    label: string,
+    x-u: float,
+    y-u: float,
+    w-u: float,
+    h-u: float,
+    mapped-to: string,
+    is-remapped: bool,
+    is-selected: bool,
+}
+
+export struct TargetKeyRow {
+    code: string,
+    label: string,
+    is-current: bool,
+}
+
+export component KeymapTab inherits ScrollView {
+    in property <bool> daemon-connected: false;
+
+    // Preset & scope models
+    in property <[KeymapPresetRow]> presets: [];
+    in property <string> active-preset-id: "corne-6col";
+    in property <string> active-preset-name: "Corne (6-col, 42 keys)";
+    in property <float> preset-width-u: 14.5;
+    in property <float> preset-height-u: 4.75;
+
+    in property <[KeymapScopeRow]> scopes: [];
+    in property <string> active-scope-id: "local";
+    in property <string> active-scope-label: "Local";
+
+    // Keyboard canvas keys & counts
+    in property <[KeycapRow]> keys: [];
+    in property <int> remapped-count: 0;
+    in property <int> total-rules-count: 0;
+    in property <bool> paused: false;
+
+    // Selected key inspector
+    in property <string> selected-key-code: "";
+    in property <string> selected-key-label: "";
+    in property <string> selected-key-mapped-to: "";
+    in property <bool> capturing: false;
+    in-out property <string> target-filter: "";
+    in property <[TargetKeyRow]> target-keys: [];
+
+    // Persistence & status feedback
+    in property <string> rules-path: "";
+    in property <string> status-text: "";
+    in property <string> error-text: "";
+
+    // Callbacks
+    callback select-preset(string);
+    callback select-scope(string);
+    callback toggle-paused();
+    callback select-key(string);
+    callback assign-target-key(string);
+    callback reset-selected-key();
+    callback reset-scope();
+    callback target-filter-changed(string);
+    callback toggle-capture();
+    callback capture-key-pressed(string);
+
+    changed capturing => {
+        if (root.capturing) {
+            capture-scope.focus();
+        }
+    }
+
+    changed target-filter => {
+        root.target-filter-changed(root.target-filter);
+    }
+
+    capture-scope := FocusScope {
+        width: 0px;
+        height: 0px;
+        enabled: root.capturing;
+        key-pressed(ev) => {
+            if (root.capturing) {
+                root.capture-key-pressed(ev.text);
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    VerticalLayout {
+        spacing: Tokens.spacing-medium;
+
+        // Toolbar card: preset, scope, pause, reset
+        Card {
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: Tokens.spacing-medium;
+
+                VerticalLayout {
+                    spacing: Tokens.spacing-small;
+                    horizontal-stretch: 1;
+
+                    HorizontalLayout {
+                        spacing: Tokens.spacing-small;
+                        Text {
+                            text: "Layout:";
+                            color: Tokens.text-secondary-on-surface;
+                            font-size: Tokens.font-size-small;
+                            vertical-alignment: center;
+                        }
+                        for preset in root.presets: AppButton {
+                            text: preset.name;
+                            primary: preset.id == root.active-preset-id;
+                            clicked => { root.select-preset(preset.id); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: Tokens.spacing-small;
+                        Text {
+                            text: "Scope:";
+                            color: Tokens.text-secondary-on-surface;
+                            font-size: Tokens.font-size-small;
+                            vertical-alignment: center;
+                        }
+                        for scope in root.scopes: AppButton {
+                            text: scope.label;
+                            primary: scope.id == root.active-scope-id;
+                            clicked => { root.select-scope(scope.id); }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: Tokens.spacing-small;
+                    alignment: start;
+
+                    HorizontalLayout {
+                        spacing: Tokens.spacing-small;
+                        alignment: end;
+                        Badge {
+                            text: root.paused ? "Paused" : "Active";
+                            variant: root.paused ? "destructive" : "success";
+                        }
+                        AppButton {
+                            text: root.paused ? "Resume" : "Pause";
+                            enabled: root.daemon-connected;
+                            clicked => { root.toggle-paused(); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: Tokens.spacing-small;
+                        alignment: end;
+                        AppButton {
+                            text: "Reset Scope";
+                            destructive: true;
+                            enabled: root.daemon-connected && root.remapped-count > 0;
+                            clicked => { root.reset-scope(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Keyboard canvas card
+        Card {
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: Tokens.spacing-small;
+
+                Text {
+                    text: root.active-preset-name + "  —  " + root.active-scope-label;
+                    color: Tokens.text-primary;
+                    font-size: Tokens.font-size-normal;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                HorizontalLayout {
+                    spacing: Tokens.spacing-small;
+                    Badge {
+                        text: root.remapped-count + " remapped";
+                        variant: root.remapped-count > 0 ? "accent" : "neutral";
+                    }
+                    if root.total-rules-count > root.remapped-count: Badge {
+                        text: root.total-rules-count + " total rules";
+                        variant: "neutral";
+                    }
+                }
+            }
+
+            canvas := Rectangle {
+                height: 224px;
+                background: Tokens.background;
+                border-radius: Tokens.corner-radius;
+                border-width: Tokens.border-width;
+                border-color: Tokens.border-on-surface;
+                clip: true;
+
+                property <length> pad: 10px;
+                property <length> avail-w: max(self.width - pad * 2, 1px);
+                property <length> avail-h: max(self.height - pad * 2, 1px);
+                property <length> unit: min(
+                    avail-w / max(root.preset-width-u, 1.0),
+                    avail-h / max(root.preset-height-u, 1.0)
+                );
+                property <length> board-w: unit * root.preset-width-u;
+                property <length> board-h: unit * root.preset-height-u;
+                property <length> origin-x: (self.width - board-w) / 2;
+                property <length> origin-y: (self.height - board-h) / 2;
+                property <length> gap: 3px;
+
+                for k in root.keys: Rectangle {
+                    x: canvas.origin-x + k.x-u * canvas.unit + canvas.gap / 2;
+                    y: canvas.origin-y + k.y-u * canvas.unit + canvas.gap / 2;
+                    width: max(k.w-u * canvas.unit - canvas.gap, 4px);
+                    height: max(k.h-u * canvas.unit - canvas.gap, 4px);
+                    border-radius: 5px;
+                    border-width: k.is-selected ? 2px : (k.is-remapped ? 1.5px : 1px);
+                    border-color: k.is-selected ? Tokens.accent :
+                        (k.is-remapped ? Tokens.accent-strong-on-surface : Tokens.border-on-surface);
+                    background: k.is-selected ? Tokens.accent-soft :
+                        (k.is-remapped ? Tokens.accent-soft : Tokens.surface-raised);
+
+                    VerticalLayout {
+                        padding: 2px;
+                        spacing: 1px;
+                        alignment: center;
+
+                        Text {
+                            text: k.label;
+                            color: Tokens.text-primary;
+                            font-size: k.is-remapped ? 10px : 11px;
+                            font-weight: k.is-selected || k.is-remapped ? 700 : 600;
+                            horizontal-alignment: center;
+                            overflow: elide;
+                        }
+
+                        if k.is-remapped: Text {
+                            text: "→ " + k.mapped-to;
+                            color: Tokens.accent;
+                            font-size: 9px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.select-key(k.code); }
+                    }
+                }
+            }
+        }
+
+        // Inspector card
+        Card {
+            if root.selected-key-code == "": Text {
+                text: "Select any key on the keyboard above to inspect or remap it.";
+                color: Tokens.text-secondary-on-surface;
+                font-size: Tokens.font-size-small;
+            }
+
+            if root.selected-key-code != "": VerticalLayout {
+                spacing: Tokens.spacing-small;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: Tokens.spacing-medium;
+
+                    HorizontalLayout {
+                        spacing: Tokens.spacing-small;
+                        Text {
+                            text: root.selected-key-label + " (" + root.selected-key-code + ")";
+                            color: Tokens.text-primary;
+                            font-size: Tokens.font-size-normal;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        Badge {
+                            text: root.selected-key-mapped-to != "" ? "→ " + root.selected-key-mapped-to : "Unmapped";
+                            variant: root.selected-key-mapped-to != "" ? "accent" : "neutral";
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: Tokens.spacing-small;
+                        AppButton {
+                            text: root.capturing ? "Cancel Capture" : "Capture Key";
+                            primary: root.capturing;
+                            enabled: root.daemon-connected;
+                            clicked => { root.toggle-capture(); }
+                        }
+                        AppButton {
+                            text: "Reset Key";
+                            destructive: true;
+                            enabled: root.daemon-connected && root.selected-key-mapped-to != "";
+                            clicked => { root.reset-selected-key(); }
+                        }
+                    }
+                }
+
+                if root.capturing: Rectangle {
+                    background: Tokens.accent-soft;
+                    border-radius: Tokens.corner-radius;
+                    border-width: 1px;
+                    border-color: Tokens.accent;
+                    height: 36px;
+
+                    Text {
+                        text: "Press any key to assign as target for " + root.selected-key-code + " (Esc cancels)...";
+                        color: Tokens.text-primary;
+                        font-size: Tokens.font-size-small;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    TouchArea {
+                        clicked => { capture-scope.focus(); }
+                    }
+                }
+
+                AppTextField {
+                    text <=> root.target-filter;
+                    placeholder-text: "Filter target key (e.g. LeftCtrl, Esc, Space, Henkan)...";
+                    enabled: root.daemon-connected;
+                }
+
+                ScrollView {
+                    height: 132px;
+
+                    VerticalLayout {
+                        spacing: 2px;
+
+                        if root.target-keys.length == 0: Text {
+                            text: "No matching target keys.";
+                            color: Tokens.text-secondary-on-surface;
+                            font-size: Tokens.font-size-small;
+                        }
+
+                        for target in root.target-keys: Rectangle {
+                            height: 28px;
+                            border-radius: 4px;
+                            background: target.is-current ? Tokens.accent-soft : Tokens.surface-raised;
+                            border-width: target.is-current ? 1px : 0px;
+                            border-color: Tokens.accent;
+
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                alignment: space-between;
+
+                                Text {
+                                    text: target.code;
+                                    color: Tokens.text-primary;
+                                    font-size: Tokens.font-size-small;
+                                    font-weight: target.is-current ? 700 : 600;
+                                    vertical-alignment: center;
+                                }
+
+                                Text {
+                                    text: target.label;
+                                    color: Tokens.text-secondary-on-surface;
+                                    font-size: Tokens.font-size-small;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                enabled: root.daemon-connected;
+                                clicked => { root.assign-target-key(target.code); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Status / rules file card
+        Card {
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: Tokens.spacing-medium;
+
+                VerticalLayout {
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+
+                    Text {
+                        text: root.rules-path != "" ? "Rules file: " + root.rules-path : (root.daemon-connected ? "Rules file: (not configured)" : "Connect to omniput-daemon to edit keymaps.");
+                        color: Tokens.text-secondary-on-surface;
+                        font-size: Tokens.font-size-small;
+                        wrap: word-wrap;
+                    }
+
+                    if root.error-text != "": Text {
+                        text: root.error-text;
+                        color: Tokens.destructive;
+                        font-size: Tokens.font-size-small;
+                        wrap: word-wrap;
+                    }
+
+                    if root.error-text == "" && root.status-text != "": Text {
+                        text: root.status-text;
+                        color: Tokens.text-primary;
+                        font-size: Tokens.font-size-small;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+}

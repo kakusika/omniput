@@ -25,7 +25,7 @@ use omniput_backend::{
     CannotInjectReason, CaptureBackend, CaptureSession, ControlledState, Edge, EdgeHit,
     EdgeMonitor, GrabGuard, GrabRelease, IdleEvent, PointerMeasureTap, ReleaseCursorHint,
 };
-use omniput_proto::{ButtonCode, Event, KeyState};
+use omniput_proto::{ButtonCode, Event, KeyCode, KeyState};
 
 use crate::error::WindowsError;
 use crate::geometry::{
@@ -36,7 +36,8 @@ use crate::ring::{HookEventRing, RawHookEvent};
 use crate::scancode::ll_hook_to_evdev;
 use crate::state::{
     AbsoluteMotionTracker, CaptureThreadHealth, EvdevBitset, HookLossState, InputDesktopState,
-    SessionDesktopEvent, SessionDesktopState, ThreadExitReason, format_panic_payload,
+    SessionDesktopEvent, SessionDesktopState, ThreadExitReason, UngrabbedKeyDecision,
+    format_panic_payload,
 };
 use crate::sys::{
     self, CaptureEventSink, ForegroundEventSink, ForegroundThreadHandle, WM_APP_FG_CHECK,
@@ -192,6 +193,7 @@ impl SharedCaptureState {
         };
         if actions.clear_held_state {
             self.hook_state.ungrabbed_vks.clear();
+            self.hook_state.local_remap.clear_suppressed();
         }
         if actions.trigger_shutdown {
             self.end_session_pending.store(true, Ordering::Release);
@@ -273,29 +275,38 @@ impl CaptureEventSink for SharedCaptureState {
         self.hook_state.record_kbd_hook(self.elapsed_ms());
 
         if !self.hook_state.grabbed.load(Ordering::Acquire) {
-            let was_held = if pressed {
-                !self.hook_state.ungrabbed_vks.insert(vk)
-            } else {
-                self.hook_state.ungrabbed_vks.remove(vk)
-            };
-            if self.controlled.load(Ordering::Acquire)
-                && pressed
-                && !was_held
-                && !self.local_takeover_reported.swap(true, Ordering::AcqRel)
-            {
-                self.push_and_wake(RawHookEvent::LocalTakeover);
+            match self.hook_state.evaluate_ungrabbed_key(
+                false,
+                self.controlled.load(Ordering::Acquire),
+                self.observe_ungrabbed_keys.load(Ordering::Acquire),
+                scan,
+                flags,
+                vk,
+                pressed,
+                &self.local_takeover_reported,
+            ) {
+                UngrabbedKeyDecision::PassThrough => return false,
+                UngrabbedKeyDecision::PassThroughLocalTakeover => {
+                    self.push_and_wake(RawHookEvent::LocalTakeover);
+                    return false;
+                }
+                UngrabbedKeyDecision::Observe { local_takeover } => {
+                    if local_takeover {
+                        self.push_and_wake(RawHookEvent::LocalTakeover);
+                    }
+                    self.push_and_wake(RawHookEvent::Key {
+                        scan,
+                        flags,
+                        vk,
+                        pressed,
+                    });
+                    return false;
+                }
+                UngrabbedKeyDecision::SuppressLocalRemap { code, state } => {
+                    self.push_and_wake(RawHookEvent::LocalRemapKey { code, state });
+                    return true;
+                }
             }
-            let edge_transition = !pressed || !was_held;
-            if edge_transition && self.observe_ungrabbed_keys.load(Ordering::Acquire) {
-                self.push_and_wake(RawHookEvent::Key {
-                    scan,
-                    flags,
-                    vk,
-                    pressed,
-                });
-            }
-            // Never suppress local key events while ungrabbed so local user keeps working.
-            return false;
         }
         if !pressed && self.hook_state.ungrabbed_vks.remove(vk) {
             // Key was pressed locally before the grab began; let its release
@@ -475,12 +486,14 @@ impl CaptureEventSink for SharedCaptureState {
 
     fn on_power_suspend(&self) {
         self.hook_state.ungrabbed_vks.clear();
+        self.hook_state.local_remap.clear_suppressed();
         self.power_suspend_pending.store(true, Ordering::Release);
         self.wake_event.signal();
     }
 
     fn on_power_resume(&self) {
         self.hook_state.ungrabbed_vks.clear();
+        self.hook_state.local_remap.clear_suppressed();
         self.power_resume_pending.store(true, Ordering::Release);
         self.wake_event.signal();
     }
@@ -873,6 +886,7 @@ impl WindowsCaptureBackend {
 
         // Always clear pre-grab and per-mode held key sets when a grab ends.
         self.shared.hook_state.ungrabbed_vks.clear();
+        self.shared.hook_state.local_remap.clear_suppressed();
         self.held_captured_keys.clear();
         self.held_ungrabbed_keys.clear();
         self.release_hint = None;
@@ -1017,6 +1031,11 @@ impl WindowsCaptureBackend {
                             }
                         }
                     }
+                    RawHookEvent::LocalRemapKey { code, state } if !desktop_unavailable => {
+                        if on_event(IdleEvent::LocalRemapKey { code, state }).is_break() {
+                            return Ok(ControlFlow::Break(()));
+                        }
+                    }
                     RawHookEvent::DisplayChanged => {
                         self.refresh_monitors()?;
                     }
@@ -1128,8 +1147,14 @@ impl EdgeMonitor for WindowsCaptureBackend {
 
     fn clear_held_state(&mut self) {
         self.shared.hook_state.ungrabbed_vks.clear();
+        self.shared.hook_state.local_remap.clear_suppressed();
         self.held_captured_keys.clear();
         self.held_ungrabbed_keys.clear();
+    }
+
+    fn set_local_remap_keys(&mut self, keys: &[KeyCode]) -> Result<(), Self::Error> {
+        self.shared.hook_state.local_remap.set_active_keys(keys);
+        Ok(())
     }
 
     fn dispatch_edges(
@@ -1140,6 +1165,7 @@ impl EdgeMonitor for WindowsCaptureBackend {
         self.dispatch_ring_idle(timeout, |ev| match ev {
             IdleEvent::EdgeHit(hit) => on_hit(hit),
             IdleEvent::Key(_)
+            | IdleEvent::LocalRemapKey { .. }
             | IdleEvent::LocalTakeover
             | IdleEvent::CannotInject(_)
             | IdleEvent::PowerSuspend
@@ -1353,7 +1379,8 @@ impl CaptureSession for WindowsCaptureSession<'_> {
                     }
                     RawHookEvent::MouseMove { .. }
                     | RawHookEvent::LocalTakeover
-                    | RawHookEvent::ReleaseFence => {}
+                    | RawHookEvent::ReleaseFence
+                    | RawHookEvent::LocalRemapKey { .. } => {}
                 }
             }
 
