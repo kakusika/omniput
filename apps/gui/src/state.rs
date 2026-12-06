@@ -846,7 +846,6 @@ fn focus_return_label(reason: FocusReturnReason) -> &'static str {
         FocusReturnReason::PeerTimeout => "peer timeout",
         FocusReturnReason::TargetHigherIntegrity => "elevated window on target",
         FocusReturnReason::TargetEmitFailed => "target emit failed",
-        FocusReturnReason::TargetLocalTakeover => "local input on target",
         FocusReturnReason::TargetShutdown => "target shutdown",
         FocusReturnReason::TargetDisconnected => "target disconnected",
         FocusReturnReason::CaptureFailed => "capture failed",

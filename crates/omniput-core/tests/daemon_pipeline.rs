@@ -522,12 +522,7 @@ impl EdgeMonitor for FakeCaptureBackend {
             ControlledState::Local => {
                 self.shared.controlled.store(false, Ordering::Release);
                 self.shared.idle_queue.lock().unwrap().retain(|ev| {
-                    !matches!(
-                        ev,
-                        IdleEvent::EdgeHit(_)
-                            | IdleEvent::LocalTakeover
-                            | IdleEvent::CannotInject(_)
-                    )
+                    !matches!(ev, IdleEvent::EdgeHit(_) | IdleEvent::CannotInject(_))
                 });
                 let cur_edge = *self.screen.active_edge.lock().unwrap();
                 if let Some(edge) = cur_edge {
@@ -547,7 +542,6 @@ impl EdgeMonitor for FakeCaptureBackend {
             IdleEvent::EdgeHit(hit) => on_hit(hit),
             IdleEvent::Key(_)
             | IdleEvent::LocalRemapKey { .. }
-            | IdleEvent::LocalTakeover
             | IdleEvent::CannotInject(_)
             | IdleEvent::PowerSuspend
             | IdleEvent::PowerResume
@@ -2676,7 +2670,7 @@ fn blocking_env_reader_never_delays_emitted_input_or_status() {
 }
 
 #[test]
-fn p7_target_cannot_inject_and_local_takeover_release_controller_with_center_cursor() {
+fn p7_target_cannot_inject_releases_controller_with_center_cursor() {
     let dir = TempDir::new("p7-target-returns");
     let (mut daemon_a, cap_a, _emit_a, screen_a) =
         spawn_test_daemon_screen(test_daemon_config(&dir, "controller"), 1920, 1080);
@@ -2738,31 +2732,7 @@ fn p7_target_cannot_inject_and_local_takeover_release_controller_with_center_cur
     assert!(!cap_a.is_grabbed());
     assert!(!cap_b.is_controlled());
 
-    // 2. Target reports local takeover via IdleEvent (Windows physical input path).
-    thread::sleep(Duration::from_millis(160));
-    cap_a.push_idle(IdleEvent::EdgeHit(EdgeHit {
-        edge: Edge::Right,
-        position: 0.4,
-        output_id: 1,
-    }));
-    cap_a.wait_grabbed(true, Duration::from_secs(2));
-    cap_b.wait_controlled(true, Duration::from_secs(2));
-
-    cap_b.push_idle(IdleEvent::LocalTakeover);
-    cap_a.wait_grabbed(false, Duration::from_secs(2));
-    cap_b.wait_controlled(false, Duration::from_secs(2));
-    wait_ipc_event(&sub_a, Duration::from_secs(2), |e| {
-        matches!(
-            e,
-            ipc_event::Kind::FocusReturned(fr)
-                if fr.reason == FocusReturnReason::TargetLocalTakeover as i32 && fr.centered_cursor
-        )
-    });
-    let place2 = screen_a.wait_placement_count(2, Duration::from_secs(2));
-    assert!(place2.is_release && place2.centered);
-    assert_eq!(screen_a.cursor(), (960, 540));
-
-    // 3. Target reports local takeover via EmitAlert (Hyprland cursor divergence path).
+    // 2. Target reports injection failure via EmitAlert -> controller releases & centers.
     thread::sleep(Duration::from_millis(160));
     cap_a.push_idle(IdleEvent::EdgeHit(EdgeHit {
         edge: Edge::Right,
@@ -2775,18 +2745,21 @@ fn p7_target_cannot_inject_and_local_takeover_release_controller_with_center_cur
         thread::sleep(Duration::from_millis(5));
     }
 
-    emit_b.push_alert(EmitAlert::LocalTakeover);
+    emit_b.push_alert(EmitAlert::CannotInject {
+        reason: CannotInjectReason::EmitFailed,
+        detail: "synthetic emit alert".to_string(),
+    });
     cap_a.wait_grabbed(false, Duration::from_secs(2));
     cap_b.wait_controlled(false, Duration::from_secs(2));
     wait_ipc_event(&sub_a, Duration::from_secs(2), |e| {
         matches!(
             e,
             ipc_event::Kind::FocusReturned(fr)
-                if fr.reason == FocusReturnReason::TargetLocalTakeover as i32 && fr.centered_cursor
+                if fr.reason == FocusReturnReason::TargetEmitFailed as i32 && fr.centered_cursor
         )
     });
-    let place3 = screen_a.wait_placement_count(3, Duration::from_secs(2));
-    assert!(place3.is_release && place3.centered);
+    let place2 = screen_a.wait_placement_count(2, Duration::from_secs(2));
+    assert!(place2.is_release && place2.centered);
     assert_eq!(screen_a.cursor(), (960, 540));
 
     daemon_a.shutdown();
@@ -4624,7 +4597,7 @@ fn p8b_hotkey_detector_resets_on_grab_entry() {
 }
 
 #[test]
-fn p8c_controlled_input_gating_drops_after_target_locked_and_takeover_and_leave() {
+fn p8c_controlled_input_gating_drops_after_target_locked_and_leave() {
     let dir = TempDir::new("p8c-gate");
     let cfg_a = test_daemon_config(&dir, "p8c-alpha");
     let cfg_b = test_daemon_config(&dir, "p8c-beta");
@@ -4689,27 +4662,7 @@ fn p8c_controlled_input_gating_drops_after_target_locked_and_takeover_and_leave(
         "input must not be emitted while B is locked/uncontrolled"
     );
 
-    // 2. Re-enter control, verify LocalTakeover also stops emission on B.
-    c_a.go_peer("p8c-beta").unwrap();
-    cap_a.wait_grabbed(true, Duration::from_secs(2));
-    cap_b.wait_controlled(true, Duration::from_secs(2));
-    let releases_before_takeover = emit_b.release_all_count.load(Ordering::Acquire);
-    cap_b.push_idle(IdleEvent::LocalTakeover);
-    wait_ipc_event(&sub_a, Duration::from_secs(2), |ev| match ev {
-        ipc_event::Kind::FocusReturned(fr) => {
-            fr.reason == FocusReturnReason::TargetLocalTakeover as i32 && fr.centered_cursor
-        }
-        _ => false,
-    });
-    cap_a.wait_grabbed(false, Duration::from_secs(2));
-    cap_b.wait_controlled(false, Duration::from_secs(2));
-    emit_b.wait_release_all_at_least(releases_before_takeover + 1, Duration::from_secs(2));
-
-    let count_after_takeover = emit_b.emitted.lock().unwrap().len();
-    std::thread::sleep(Duration::from_millis(80));
-    assert_eq!(emit_b.emitted.lock().unwrap().len(), count_after_takeover);
-
-    // 3. Re-enter control, trigger FocusLeave via Home, verify input drops cleanly.
+    // 2. Re-enter control, trigger FocusLeave via Home, verify input drops cleanly.
     c_a.go_peer("p8c-beta").unwrap();
     cap_a.wait_grabbed(true, Duration::from_secs(2));
     cap_b.wait_controlled(true, Duration::from_secs(2));

@@ -176,7 +176,7 @@ Each layer is parsed into a partial representation (distinguishing "unset" from 
 - **Emergency escapes (Guard)**: While grabbed on any OS, two raw pre-stage escapes release the grab immediately and place the local cursor at the center of its current monitor/output:
   - **Mouse-only**: Hold the left and right buttons together for 2 seconds.
   - **Keyboard**: Press `Esc` 3 times quickly (within 600 ms total, presses only; configurable via `emergency: (key: ..., count: ..., window_ms: ...)` in `config.ctmt`).
-- **Automatic & local-takeover return**: Control returns home automatically (centering the local cursor and emitting a typed IPC `FocusReturnedEvent`) when the controlled PC cannot inject (for example, an elevated foreground window on Windows or any emit failure), when a physical input device attached to the controlled PC is used locally, when the target shuts down, or after 2 seconds of peer silence.
+- **Automatic return**: Control returns home automatically (centering the local cursor and emitting a typed IPC `FocusReturnedEvent`) when the controlled PC cannot inject (for example, an elevated foreground window on Windows, a locked screen, or any emit failure), when the target shuts down, or after 2 seconds of peer silence.
 - **Hyprland local switching & radial overlay**: Unprivileged Wayland layer-shell does not observe keystrokes while focus is local, so bind local switching and radial overlay shortcuts in `hyprland.conf` to call `omniput go` / `omniput home` and `omniput-overlay --toggle`:
 
 ```conf

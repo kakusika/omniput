@@ -3947,7 +3947,6 @@ fn dispatch_authenticated_session_packet(
                         && let Ok(
                             reason @ (FocusReturnReason::HigherIntegrityForeground
                             | FocusReturnReason::EmitFailed
-                            | FocusReturnReason::LocalTakeover
                             | FocusReturnReason::TargetLocked),
                         ) = FocusReturnReason::try_from(ret.reason)
                     {

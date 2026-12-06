@@ -421,7 +421,6 @@ pub(crate) enum CoreMsg {
         edge: Edge,
         position: f64,
     },
-    ControlledLocalTakeover,
     ControlledCannotInject {
         reason: CannotInjectReason,
         detail: String,
@@ -1688,18 +1687,6 @@ impl ControlLoop {
                         );
                     }
                 }
-                CoreMsg::ControlledLocalTakeover => {
-                    if let Some(controller_fp) = self.controlled_by {
-                        let name = self.peer_name_for_fp(&controller_fp);
-                        let _ = self
-                            .net_node
-                            .send_focus_return(&controller_fp, NetFocusReturnReason::LocalTakeover);
-                        self.logger.log(&format!(
-                            "omniput-core: local input takeover detected while controlled by `{name}`; releasing control"
-                        ));
-                        self.exit_controlled_mode();
-                    }
-                }
                 CoreMsg::ControlledCannotInject { reason, detail } => {
                     if let Some(controller_fp) = self.controlled_by {
                         let name = self.peer_name_for_fp(&controller_fp);
@@ -1806,7 +1793,7 @@ impl ControlLoop {
                 // Not currently controlled by `peer`. Only buffer legitimate
                 // early packets from a newer focus turn (`focus_seq` strictly
                 // ahead of the last ended turn in this transport session) so
-                // late in-flight input after takeover, lock, liveness loss,
+                // late in-flight input after lock, cannot-inject, liveness loss,
                 // resume, or FocusLeave is always dropped.
                 let last_ended = self.last_ended_focus_seq.get(&peer).copied().unwrap_or(0);
                 if focus_seq > 0 && focus_seq > last_ended {
@@ -2095,10 +2082,6 @@ impl ControlLoop {
                         NetFocusReturnReason::EmitFailed => (
                             FocusReturnReason::TargetEmitFailed,
                             "target emit backend failed to inject input".to_string(),
-                        ),
-                        NetFocusReturnReason::LocalTakeover => (
-                            FocusReturnReason::TargetLocalTakeover,
-                            "local input device used on controlled PC".to_string(),
                         ),
                         NetFocusReturnReason::Unspecified => (
                             FocusReturnReason::TargetDisconnected,
@@ -5769,11 +5752,6 @@ fn run_capture_thread<C, CF>(
                     let mut blocked_at_grant = false;
                     let grant_res =
                         backend.dispatch_idle(Some(Duration::ZERO), &mut |ev| match ev {
-                            IdleEvent::LocalTakeover => {
-                                blocked_at_grant = true;
-                                let _ = core_tx.send(CoreMsg::ControlledLocalTakeover);
-                                ControlFlow::Break(())
-                            }
                             IdleEvent::CannotInject(reason) => {
                                 blocked_at_grant = true;
                                 let _ = core_tx.send(CoreMsg::ControlledCannotInject {
@@ -5854,7 +5832,6 @@ fn run_capture_thread<C, CF>(
 
         if target_to_grab.is_none() {
             let mut hit_to_report: Option<(Edge, f64)> = None;
-            let mut local_takeover = false;
             let mut cannot_inject: Option<CannotInjectReason> = None;
             let mut power_suspend = false;
             let mut power_resume = false;
@@ -5946,12 +5923,6 @@ fn run_capture_thread<C, CF>(
                             }
                         }
                     }
-                    IdleEvent::LocalTakeover => {
-                        if last_controlled {
-                            local_takeover = true;
-                            return ControlFlow::Break(());
-                        }
-                    }
                     IdleEvent::CannotInject(reason) => {
                         if last_controlled {
                             cannot_inject = Some(reason);
@@ -6037,8 +6008,6 @@ fn run_capture_thread<C, CF>(
                     reason,
                     detail: detail.to_string(),
                 });
-            } else if local_takeover {
-                let _ = core_tx.send(CoreMsg::ControlledLocalTakeover);
             } else if let Some((edge, position)) = hit_to_report {
                 let _ = core_tx.send(CoreMsg::ControlledEdgeHit { edge, position });
             }
@@ -6993,9 +6962,6 @@ fn run_emit_thread<E, EF>(
             b.set_pointer_measure_tap(Some(Arc::clone(&measure_tap)));
             let alert_tx = core_tx.clone();
             b.set_alert_sink(Some(Arc::new(move |alert| match alert {
-                EmitAlert::LocalTakeover => {
-                    let _ = alert_tx.send(CoreMsg::ControlledLocalTakeover);
-                }
                 EmitAlert::CannotInject { reason, detail } => {
                     let _ = alert_tx.send(CoreMsg::ControlledCannotInject { reason, detail });
                 }
@@ -7284,7 +7250,6 @@ const fn return_reason_to_change_reason(reason: FocusReturnReason) -> FocusChang
         FocusReturnReason::PeerTimeout => FocusChangeReason::PeerTimeout,
         FocusReturnReason::TargetHigherIntegrity => FocusChangeReason::TargetHigherIntegrity,
         FocusReturnReason::TargetEmitFailed => FocusChangeReason::TargetEmitFailed,
-        FocusReturnReason::TargetLocalTakeover => FocusChangeReason::TargetLocalTakeover,
         FocusReturnReason::TargetShutdown => FocusChangeReason::TargetShutdown,
         FocusReturnReason::TargetDisconnected => FocusChangeReason::TargetDisconnected,
         FocusReturnReason::CaptureFailed => FocusChangeReason::CaptureFailed,
@@ -7306,7 +7271,6 @@ const fn focus_return_reason_label(reason: FocusReturnReason) -> &'static str {
         FocusReturnReason::TargetHigherIntegrity => "target-higher-integrity",
         FocusReturnReason::TargetLocked => "target-locked",
         FocusReturnReason::TargetEmitFailed => "target-emit-failed",
-        FocusReturnReason::TargetLocalTakeover => "target-local-takeover",
         FocusReturnReason::TargetShutdown => "target-shutdown",
         FocusReturnReason::TargetDisconnected => "target-disconnected",
         FocusReturnReason::CaptureFailed => "capture-failed",
@@ -7961,7 +7925,7 @@ mod tests {
             "legitimate early hand-off input must be delivered on FocusEnter"
         );
 
-        // 2. Exit controlled mode (simulating local takeover / cannot-inject) for seq=1,
+        // 2. Exit controlled mode (simulating target lock / cannot-inject) for seq=1,
         // then confirm late in-flight input with focus_seq=1 is dropped and not re-buffered.
         ctl.exit_controlled_mode();
         while emit_rx.try_recv().is_ok() {}

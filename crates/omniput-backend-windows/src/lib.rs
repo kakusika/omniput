@@ -42,15 +42,11 @@
 //!   If the daemon is force-killed, Windows automatically removes all hooks, Raw
 //!   Input sinks, and windows, leaving the cursor completely free.
 //!
-//! - **Local takeover & foreground integrity monitoring:**
-//!   While remotely controlled (`Controlled`), `WH_KEYBOARD_LL` and
-//!   `WH_MOUSE_LL` distinguish physical local input from injected events using
-//!   `LLKHF_INJECTED` / `LLMHF_INJECTED` (and `*_LOWER_IL_INJECTED`), reporting
-//!   [`omniput_backend::IdleEvent::LocalTakeover`] without suppressing the
-//!   local user's input. A separate non-hot-path thread (`omniput-win-fg`)
-//!   installs an out-of-context `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)`
-//!   hook and checks the foreground process's token integrity level both at
-//!   the moment control is granted and on every foreground change, reporting
+//! - **Foreground integrity monitoring:**
+//!   A separate non-hot-path thread (`omniput-win-fg`) installs an
+//!   out-of-context `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` hook and checks
+//!   the foreground process's token integrity level both at the moment control
+//!   is granted and on every foreground change, reporting
 //!   [`omniput_backend::IdleEvent::CannotInject`] immediately if a higher
 //!   integrity window (UIPI) blocks `SendInput`.
 //!

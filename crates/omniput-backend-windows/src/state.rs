@@ -252,10 +252,8 @@ impl LocalRemapFilter {
 pub enum UngrabbedKeyDecision {
     /// Pass the key event straight through to Windows untouched.
     PassThrough,
-    /// Pass the key event through to Windows and report local takeover (while controlled).
-    PassThroughLocalTakeover,
     /// Pass the key event through to Windows and enqueue an observed hotkey event.
-    Observe { local_takeover: bool },
+    Observe,
     /// Suppress the physical key event and enqueue `RawHookEvent::LocalRemapKey`.
     SuppressLocalRemap { code: KeyCode, state: KeyState },
 }
@@ -673,7 +671,6 @@ impl HookLossState {
         flags: u32,
         vk: u32,
         pressed: bool,
-        local_takeover_reported: &AtomicBool,
     ) -> UngrabbedKeyDecision {
         if injected {
             return UngrabbedKeyDecision::PassThrough;
@@ -702,15 +699,9 @@ impl HookLossState {
         } else {
             self.ungrabbed_vks.remove(vk)
         };
-        let local_takeover = controlled
-            && pressed
-            && !was_held
-            && !local_takeover_reported.swap(true, Ordering::AcqRel);
         let edge_transition = !pressed || !was_held;
         if edge_transition && observe_ungrabbed_keys {
-            UngrabbedKeyDecision::Observe { local_takeover }
-        } else if local_takeover {
-            UngrabbedKeyDecision::PassThroughLocalTakeover
+            UngrabbedKeyDecision::Observe
         } else {
             UngrabbedKeyDecision::PassThrough
         }
@@ -1630,12 +1621,11 @@ mod tests {
     #[test]
     fn local_remap_suppresses_active_key_and_passes_unmapped_keys() {
         let state = HookLossState::new(0);
-        let takeover = AtomicBool::new(false);
         state.local_remap.set_active_keys(&[KeyCode::A]);
 
         // Physical 'A' (Set 1 scancode 0x1E, VK_A = 0x41) is suppressed on Press, repeat Press, and Release.
         assert_eq!(
-            state.evaluate_ungrabbed_key(false, false, true, 0x1E, 0, 0x41, true, &takeover),
+            state.evaluate_ungrabbed_key(false, false, true, 0x1E, 0, 0x41, true),
             UngrabbedKeyDecision::SuppressLocalRemap {
                 code: KeyCode::A,
                 state: KeyState::Press,
@@ -1643,14 +1633,14 @@ mod tests {
         );
         // Typematic repeat while held is also suppressed and forwarded as Press.
         assert_eq!(
-            state.evaluate_ungrabbed_key(false, false, true, 0x1E, 0, 0x41, true, &takeover),
+            state.evaluate_ungrabbed_key(false, false, true, 0x1E, 0, 0x41, true),
             UngrabbedKeyDecision::SuppressLocalRemap {
                 code: KeyCode::A,
                 state: KeyState::Press,
             }
         );
         assert_eq!(
-            state.evaluate_ungrabbed_key(false, false, true, 0x1E, 0, 0x41, false, &takeover),
+            state.evaluate_ungrabbed_key(false, false, true, 0x1E, 0, 0x41, false),
             UngrabbedKeyDecision::SuppressLocalRemap {
                 code: KeyCode::A,
                 state: KeyState::Release,
@@ -1659,61 +1649,54 @@ mod tests {
 
         // Physical 'B' (Set 1 scancode 0x30, VK_B = 0x42) is unmapped and passes through untouched.
         assert_eq!(
-            state.evaluate_ungrabbed_key(false, false, false, 0x30, 0, 0x42, true, &takeover),
+            state.evaluate_ungrabbed_key(false, false, false, 0x30, 0, 0x42, true),
             UngrabbedKeyDecision::PassThrough
         );
         assert_eq!(
-            state.evaluate_ungrabbed_key(false, false, false, 0x30, 0, 0x42, false, &takeover),
+            state.evaluate_ungrabbed_key(false, false, false, 0x30, 0, 0x42, false),
             UngrabbedKeyDecision::PassThrough
         );
         // With observe_ungrabbed_keys enabled, unmapped keys are still observed without suppression.
         assert_eq!(
-            state.evaluate_ungrabbed_key(false, false, true, 0x30, 0, 0x42, true, &takeover),
-            UngrabbedKeyDecision::Observe {
-                local_takeover: false,
-            }
+            state.evaluate_ungrabbed_key(false, false, true, 0x30, 0, 0x42, true),
+            UngrabbedKeyDecision::Observe
         );
         assert_eq!(
-            state.evaluate_ungrabbed_key(false, false, true, 0x30, 0, 0x42, false, &takeover),
-            UngrabbedKeyDecision::Observe {
-                local_takeover: false,
-            }
+            state.evaluate_ungrabbed_key(false, false, true, 0x30, 0, 0x42, false),
+            UngrabbedKeyDecision::Observe
         );
     }
 
     #[test]
     fn local_remap_never_triggers_on_injected_or_controlled_keys() {
         let state = HookLossState::new(0);
-        let takeover = AtomicBool::new(false);
         state.local_remap.set_active_keys(&[KeyCode::A]);
 
         // Injected 'A' never triggers local remap (zero recursion on swap(A, B) or remap(A, A)).
         assert_eq!(
-            state.evaluate_ungrabbed_key(true, false, true, 0x1E, 0, 0x41, true, &takeover),
+            state.evaluate_ungrabbed_key(true, false, true, 0x1E, 0, 0x41, true),
             UngrabbedKeyDecision::PassThrough
         );
         assert_eq!(
-            state.evaluate_ungrabbed_key(true, false, true, 0x1E, 0, 0x41, false, &takeover),
+            state.evaluate_ungrabbed_key(true, false, true, 0x1E, 0, 0x41, false),
             UngrabbedKeyDecision::PassThrough
         );
 
-        // While remotely controlled, physical 'A' reports LocalTakeover instead of local remap.
+        // While remotely controlled, physical 'A' passes through untouched instead of local remap.
         assert_eq!(
-            state.evaluate_ungrabbed_key(false, true, false, 0x1E, 0, 0x41, true, &takeover),
-            UngrabbedKeyDecision::PassThroughLocalTakeover
+            state.evaluate_ungrabbed_key(false, true, false, 0x1E, 0, 0x41, true),
+            UngrabbedKeyDecision::PassThrough
         );
-        assert!(takeover.load(Ordering::Acquire));
     }
 
     #[test]
     fn local_remap_clearing_bitset_mid_hold_still_suppresses_matching_release() {
         let state = HookLossState::new(0);
-        let takeover = AtomicBool::new(false);
         state.local_remap.set_active_keys(&[KeyCode::A]);
 
         // Press 'A' while active -> suppressed.
         assert_eq!(
-            state.evaluate_ungrabbed_key(false, false, false, 0x1E, 0, 0x41, true, &takeover),
+            state.evaluate_ungrabbed_key(false, false, false, 0x1E, 0, 0x41, true),
             UngrabbedKeyDecision::SuppressLocalRemap {
                 code: KeyCode::A,
                 state: KeyState::Press,
@@ -1726,7 +1709,7 @@ mod tests {
 
         // Matching Release of 'A' is still suppressed cleanly.
         assert_eq!(
-            state.evaluate_ungrabbed_key(false, false, false, 0x1E, 0, 0x41, false, &takeover),
+            state.evaluate_ungrabbed_key(false, false, false, 0x1E, 0, 0x41, false),
             UngrabbedKeyDecision::SuppressLocalRemap {
                 code: KeyCode::A,
                 state: KeyState::Release,
@@ -1736,11 +1719,11 @@ mod tests {
 
         // Subsequent Press/Release of 'A' passes straight through untouched.
         assert_eq!(
-            state.evaluate_ungrabbed_key(false, false, false, 0x1E, 0, 0x41, true, &takeover),
+            state.evaluate_ungrabbed_key(false, false, false, 0x1E, 0, 0x41, true),
             UngrabbedKeyDecision::PassThrough
         );
         assert_eq!(
-            state.evaluate_ungrabbed_key(false, false, false, 0x1E, 0, 0x41, false, &takeover),
+            state.evaluate_ungrabbed_key(false, false, false, 0x1E, 0, 0x41, false),
             UngrabbedKeyDecision::PassThrough
         );
     }
@@ -1748,12 +1731,11 @@ mod tests {
     #[test]
     fn local_remap_begin_grab_clears_suppressed_state() {
         let state = HookLossState::new(0);
-        let takeover = AtomicBool::new(false);
         state.local_remap.set_active_keys(&[KeyCode::A]);
 
         // Press 'A' while ungrabbed -> suppressed.
         assert_eq!(
-            state.evaluate_ungrabbed_key(false, false, false, 0x1E, 0, 0x41, true, &takeover),
+            state.evaluate_ungrabbed_key(false, false, false, 0x1E, 0, 0x41, true),
             UngrabbedKeyDecision::SuppressLocalRemap {
                 code: KeyCode::A,
                 state: KeyState::Press,

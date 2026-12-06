@@ -290,7 +290,6 @@ pub enum FocusChangeReason {
     PeerTimeout,
     TargetHigherIntegrity,
     TargetEmitFailed,
-    TargetLocalTakeover,
     TargetShutdown,
     TargetDisconnected,
     CaptureFailed,
@@ -1493,7 +1492,6 @@ fn map_focus_reason(raw: i32) -> FocusChangeReason {
             FocusChangeReason::TargetHigherIntegrity
         }
         Ok(ipc::FocusChangeReason::TargetEmitFailed) => FocusChangeReason::TargetEmitFailed,
-        Ok(ipc::FocusChangeReason::TargetLocalTakeover) => FocusChangeReason::TargetLocalTakeover,
         Ok(ipc::FocusChangeReason::TargetShutdown) => FocusChangeReason::TargetShutdown,
         Ok(ipc::FocusChangeReason::TargetDisconnected) => FocusChangeReason::TargetDisconnected,
         Ok(ipc::FocusChangeReason::CaptureFailed) => FocusChangeReason::CaptureFailed,

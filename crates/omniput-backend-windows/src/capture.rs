@@ -100,7 +100,6 @@ struct SharedCaptureState {
     observe_ungrabbed_keys: AtomicBool,
     thread_health: CaptureThreadHealth,
     fg_thread_exited: AtomicBool,
-    local_takeover_reported: AtomicBool,
     higher_il_detected: AtomicBool,
     power_suspend_pending: AtomicBool,
     power_resume_pending: AtomicBool,
@@ -283,17 +282,9 @@ impl CaptureEventSink for SharedCaptureState {
                 flags,
                 vk,
                 pressed,
-                &self.local_takeover_reported,
             ) {
                 UngrabbedKeyDecision::PassThrough => return false,
-                UngrabbedKeyDecision::PassThroughLocalTakeover => {
-                    self.push_and_wake(RawHookEvent::LocalTakeover);
-                    return false;
-                }
-                UngrabbedKeyDecision::Observe { local_takeover } => {
-                    if local_takeover {
-                        self.push_and_wake(RawHookEvent::LocalTakeover);
-                    }
+                UngrabbedKeyDecision::Observe => {
                     self.push_and_wake(RawHookEvent::Key {
                         scan,
                         flags,
@@ -333,12 +324,6 @@ impl CaptureEventSink for SharedCaptureState {
             // parked on our 1x1 window without global ClipCursor state.
             return !injected;
         }
-        if !injected
-            && self.controlled.load(Ordering::Acquire)
-            && !self.local_takeover_reported.swap(true, Ordering::AcqRel)
-        {
-            self.push_and_wake(RawHookEvent::LocalTakeover);
-        }
         if !injected || self.controlled.load(Ordering::Acquire) {
             if injected
                 && let Some(tap) = self.measure_tap.get()
@@ -355,11 +340,6 @@ impl CaptureEventSink for SharedCaptureState {
         self.hook_state.record_mouse_hook(self.elapsed_ms());
 
         if !self.hook_state.grabbed.load(Ordering::Acquire) {
-            if self.controlled.load(Ordering::Acquire)
-                && !self.local_takeover_reported.swap(true, Ordering::AcqRel)
-            {
-                self.push_and_wake(RawHookEvent::LocalTakeover);
-            }
             return false;
         }
         self.push_and_wake(RawHookEvent::MouseButton {
@@ -377,11 +357,6 @@ impl CaptureEventSink for SharedCaptureState {
         self.hook_state.record_mouse_hook(self.elapsed_ms());
 
         if !self.hook_state.grabbed.load(Ordering::Acquire) {
-            if self.controlled.load(Ordering::Acquire)
-                && !self.local_takeover_reported.swap(true, Ordering::AcqRel)
-            {
-                self.push_and_wake(RawHookEvent::LocalTakeover);
-            }
             return false;
         }
         if vertical != 0 || horizontal != 0 {
@@ -616,7 +591,6 @@ impl WindowsCaptureBackend {
             observe_ungrabbed_keys: AtomicBool::new(config.observe_ungrabbed_keys),
             thread_health: CaptureThreadHealth::new(),
             fg_thread_exited: AtomicBool::new(false),
-            local_takeover_reported: AtomicBool::new(false),
             higher_il_detected: AtomicBool::new(false),
             power_suspend_pending: AtomicBool::new(false),
             power_resume_pending: AtomicBool::new(false),
@@ -935,9 +909,6 @@ impl WindowsCaptureBackend {
             {
                 self.clear_held_state();
                 self.shared
-                    .local_takeover_reported
-                    .store(false, Ordering::Release);
-                self.shared
                     .higher_il_detected
                     .store(false, Ordering::Release);
             }
@@ -987,14 +958,6 @@ impl WindowsCaptureBackend {
             let desktop_unavailable = self.shared.desktop_unavailable.load(Ordering::Acquire);
             while let Some(raw) = self.shared.ring.pop() {
                 match raw {
-                    RawHookEvent::LocalTakeover => {
-                        if !desktop_unavailable
-                            && self.shared.controlled.load(Ordering::Acquire)
-                            && on_event(IdleEvent::LocalTakeover).is_break()
-                        {
-                            return Ok(ControlFlow::Break(()));
-                        }
-                    }
                     RawHookEvent::MouseMove { x, y } => {
                         if !desktop_unavailable
                             && let Some(hit) =
@@ -1098,9 +1061,6 @@ impl EdgeMonitor for WindowsCaptureBackend {
         match state {
             ControlledState::Controlled { entry_edge: _ } => {
                 self.shared
-                    .local_takeover_reported
-                    .store(false, Ordering::Release);
-                self.shared
                     .higher_il_detected
                     .store(false, Ordering::Release);
                 self.shared
@@ -1130,9 +1090,6 @@ impl EdgeMonitor for WindowsCaptureBackend {
             ControlledState::Local => {
                 self.shared.controlled.store(false, Ordering::Release);
                 self.shared.set_session_controlled(false);
-                self.shared
-                    .local_takeover_reported
-                    .store(false, Ordering::Release);
                 self.shared
                     .higher_il_detected
                     .store(false, Ordering::Release);
@@ -1166,7 +1123,6 @@ impl EdgeMonitor for WindowsCaptureBackend {
             IdleEvent::EdgeHit(hit) => on_hit(hit),
             IdleEvent::Key(_)
             | IdleEvent::LocalRemapKey { .. }
-            | IdleEvent::LocalTakeover
             | IdleEvent::CannotInject(_)
             | IdleEvent::PowerSuspend
             | IdleEvent::PowerResume
@@ -1378,7 +1334,6 @@ impl CaptureSession for WindowsCaptureSession<'_> {
                         }
                     }
                     RawHookEvent::MouseMove { .. }
-                    | RawHookEvent::LocalTakeover
                     | RawHookEvent::ReleaseFence
                     | RawHookEvent::LocalRemapKey { .. } => {}
                 }

@@ -176,9 +176,6 @@ pub enum IdleEvent {
     /// evdev [`KeyCode`] matched the active local-remap filter configured via
     /// [`EdgeMonitor::set_local_remap_keys`].
     LocalRemapKey { code: KeyCode, state: KeyState },
-    /// A physical input device attached to this PC was used locally while
-    /// being controlled remotely.
-    LocalTakeover,
     /// This controlled PC detected that it cannot inject remote input.
     CannotInject(CannotInjectReason),
     /// The OS is about to suspend (`PBT_APMSUSPEND` on Windows).
@@ -363,8 +360,6 @@ pub trait CaptureBackend {
 /// Non-hot-path alert emitted by an [`EmitBackend`] while remotely controlled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EmitAlert {
-    /// Local physical input device use detected while remotely controlled.
-    LocalTakeover,
     /// Input injection failed or was blocked by OS privilege boundaries.
     CannotInject {
         reason: CannotInjectReason,
@@ -416,8 +411,8 @@ pub trait EmitBackend {
     /// pointer-speed measurement window.
     fn set_pointer_measuring(&mut self, _active: bool) {}
 
-    /// Registers a callback for non-hot-path emit alerts (such as Hyprland
-    /// cursor-divergence local takeover detection).
+    /// Registers a callback for non-hot-path emit alerts (such as injection
+    /// failures detected asynchronously).
     fn set_alert_sink(&mut self, _sink: Option<EmitAlertSink>) {}
 
     /// Notifies the emit backend whether this PC is currently remotely controlled.

@@ -5,7 +5,7 @@ use std::os::unix::io::AsFd;
 use std::sync::Arc;
 use std::time::Instant;
 
-use omniput_backend::{Edge, EmitAlertSink, EmitBackend, PointerMeasureTap};
+use omniput_backend::{Edge, EmitBackend, PointerMeasureTap};
 use omniput_proto::{ButtonCode, Event, KeyState};
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
@@ -18,9 +18,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 };
 
 use crate::error::WaylandError;
-use crate::hyprland::{
-    EmitMotionTap, HyprlandDivergenceThread, HyprlandIpcClient, HyprlandMeasureThread,
-};
+use crate::hyprland::{HyprlandIpcClient, HyprlandMeasureThread};
 use crate::keymap::{XkbTracker, create_keymap_memfd, read_keymap_fd};
 use crate::math::{
     EvdevBitset, OutputGeometry, ScrollEmitAccumulator, virtual_pointer_center_coords,
@@ -37,7 +35,6 @@ struct EmitState {
     virtual_keyboard: Option<zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1>,
     outputs: Vec<OutputEntry>,
     needs_output_sync: bool,
-    motion_tap: Arc<EmitMotionTap>,
 
     xkb: XkbTracker,
     keymap_mirrored_from_seat: bool,
@@ -95,7 +92,7 @@ impl EmitState {
 /// seat's `wl_keyboard::keymap` (and following runtime keymap changes) while
 /// tracking modifier state via `xkbcommon`.
 pub struct WaylandEmitBackend {
-    conn: Connection,
+    _conn: Connection,
     queue: EventQueue<EmitState>,
     state: EmitState,
     virtual_pointer: zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
@@ -103,9 +100,6 @@ pub struct WaylandEmitBackend {
     start: Instant,
     measure_tap: Option<Arc<PointerMeasureTap>>,
     hypr_measure: Option<HyprlandMeasureThread>,
-    motion_tap: Arc<EmitMotionTap>,
-    alert_sink: Option<EmitAlertSink>,
-    hypr_divergence: Option<HyprlandDivergenceThread>,
 }
 
 impl WaylandEmitBackend {
@@ -117,7 +111,6 @@ impl WaylandEmitBackend {
         let mut queue: EventQueue<EmitState> = conn.new_event_queue();
         let qh = queue.handle();
 
-        let motion_tap = Arc::new(EmitMotionTap::new());
         let fallback_xkb = XkbTracker::new_default()?;
         let mut state = EmitState {
             seat: None,
@@ -128,7 +121,6 @@ impl WaylandEmitBackend {
             virtual_keyboard: None,
             outputs: Vec::new(),
             needs_output_sync: false,
-            motion_tap: Arc::clone(&motion_tap),
             xkb: fallback_xkb,
             keymap_mirrored_from_seat: false,
             held_buttons: EvdevBitset::new(),
@@ -179,7 +171,7 @@ impl WaylandEmitBackend {
         }
 
         Ok(Self {
-            conn,
+            _conn: conn,
             queue,
             state,
             virtual_pointer,
@@ -187,9 +179,6 @@ impl WaylandEmitBackend {
             start: Instant::now(),
             measure_tap: None,
             hypr_measure: None,
-            motion_tap,
-            alert_sink: None,
-            hypr_divergence: None,
         })
     }
 
@@ -214,9 +203,6 @@ impl WaylandEmitBackend {
 
 impl Drop for WaylandEmitBackend {
     fn drop(&mut self) {
-        if let Some(mut d) = self.hypr_divergence.take() {
-            d.stop_and_join();
-        }
         if let Some(mut m) = self.hypr_measure.take() {
             m.stop_and_join();
         }
@@ -237,7 +223,6 @@ impl EmitBackend for WaylandEmitBackend {
     type Error = WaylandError;
 
     fn place_cursor(&mut self, edge: Edge, position: f64) -> Result<(), Self::Error> {
-        self.motion_tap.record_place_reset();
         self.sync_pending_events()?;
         EmitState::wait_for_outputs_ready(&mut self.queue, &mut self.state)?;
         let geometries = self.state.ready_geometries();
@@ -251,7 +236,6 @@ impl EmitBackend for WaylandEmitBackend {
     }
 
     fn center_cursor(&mut self) -> Result<(), Self::Error> {
-        self.motion_tap.record_place_reset();
         self.sync_pending_events()?;
         EmitState::wait_for_outputs_ready(&mut self.queue, &mut self.state)?;
         let geometries = self.state.ready_geometries();
@@ -302,7 +286,6 @@ impl EmitBackend for WaylandEmitBackend {
             }
             Event::PointerMotion { dx, dy } => {
                 if dx != 0 || dy != 0 {
-                    self.motion_tap.record_motion(dx, dy);
                     self.virtual_pointer
                         .motion(time, f64::from(dx), f64::from(dy));
                     self.virtual_pointer.frame();
@@ -386,27 +369,6 @@ impl EmitBackend for WaylandEmitBackend {
             self.hypr_measure = Some(thread);
         }
     }
-
-    fn set_alert_sink(&mut self, sink: Option<EmitAlertSink>) {
-        self.alert_sink = sink;
-    }
-
-    fn set_controlled_mode(&mut self, controlled: bool) {
-        if let Some(mut prev) = self.hypr_divergence.take() {
-            prev.stop_and_join();
-        }
-        if controlled
-            && let (Some(sink), Some(client)) = (&self.alert_sink, HyprlandIpcClient::from_env())
-            && let Ok(thread) = HyprlandDivergenceThread::spawn(
-                client,
-                self.conn.clone(),
-                Arc::clone(&self.motion_tap),
-                Arc::clone(sink),
-            )
-        {
-            self.hypr_divergence = Some(thread);
-        }
-    }
 }
 
 fn emit_axis_step(
@@ -475,7 +437,6 @@ impl Dispatch<wl_registry::WlRegistry, ()> for EmitState {
                         .map(|mgr| mgr.get_xdg_output(&wl_out, qh, name));
                     state.outputs.push(OutputEntry::new(name, wl_out, xdg_out));
                     state.needs_output_sync = true;
-                    state.motion_tap.record_place_reset();
                 }
                 _ => {}
             },
@@ -483,7 +444,6 @@ impl Dispatch<wl_registry::WlRegistry, ()> for EmitState {
                 if let Some(pos) = state.outputs.iter().position(|o| o.id == name) {
                     let removed = state.outputs.swap_remove(pos);
                     removed.destroy_proxies();
-                    state.motion_tap.record_place_reset();
                 }
             }
             _ => {}
@@ -570,10 +530,8 @@ impl Dispatch<wl_output::WlOutput, u32> for EmitState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let Some(entry) = state.outputs.iter_mut().find(|o| o.id == *output_id)
-            && entry.apply_wl_event(event)
-        {
-            state.motion_tap.record_place_reset();
+        if let Some(entry) = state.outputs.iter_mut().find(|o| o.id == *output_id) {
+            let _ = entry.apply_wl_event(event);
         }
     }
 }
@@ -587,10 +545,8 @@ impl Dispatch<zxdg_output_v1::ZxdgOutputV1, u32> for EmitState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let Some(entry) = state.outputs.iter_mut().find(|o| o.id == *output_id)
-            && entry.apply_xdg_event(event)
-        {
-            state.motion_tap.record_place_reset();
+        if let Some(entry) = state.outputs.iter_mut().find(|o| o.id == *output_id) {
+            let _ = entry.apply_xdg_event(event);
         }
     }
 }
@@ -641,7 +597,6 @@ mod tests {
         let mut queue: EventQueue<EmitState> = conn.new_event_queue();
         let qh = queue.handle();
 
-        let motion_tap = Arc::new(EmitMotionTap::new());
         let mut state = EmitState {
             seat: None,
             virtual_pointer_manager: None,
@@ -651,7 +606,6 @@ mod tests {
             virtual_keyboard: None,
             outputs: Vec::new(),
             needs_output_sync: false,
-            motion_tap: Arc::clone(&motion_tap),
             xkb: XkbTracker::new_default().unwrap(),
             keymap_mirrored_from_seat: false,
             held_buttons: EvdevBitset::new(),
@@ -673,7 +627,6 @@ mod tests {
         state.needs_output_sync = true;
         assert!(!state.outputs[0].is_ready());
         assert!(!state.outputs[1].is_ready());
-        let seq_before = motion_tap.reset_seq();
 
         // Server answers `wl_display::sync` after delivering `wl_output::mode` + `done`
         // for output 1, and leaves output 2 unready.
@@ -715,23 +668,14 @@ mod tests {
 
         assert!(state.outputs[0].is_ready());
         assert!(!state.outputs[1].is_ready());
-        assert!(
-            motion_tap.reset_seq() > seq_before,
-            "wl_output geometry readiness must bump EmitMotionTap reset_seq"
-        );
         let geoms = state.ready_geometries();
         assert_eq!(geoms.len(), 1, "unready output 2 must be ignored");
         assert_eq!((geoms[0].width, geoms[0].height), (1280, 720));
         let (_, _, xe, ye) = virtual_pointer_edge_coords(&geoms, Edge::Left, 0.5);
         assert_eq!((xe, ye), (1280 * 256, 720 * 256));
 
-        // Existing output scale/geometry change + done must also bump reset_seq.
-        let seq_after_ready = motion_tap.reset_seq();
+        // Existing output scale/geometry change + done updates geometry cleanly.
         queue.roundtrip(&mut state).unwrap();
-        assert!(
-            motion_tap.reset_seq() > seq_after_ready,
-            "scale/geometry change on existing output must trigger record_place_reset()"
-        );
         let geoms2 = state.ready_geometries();
         assert_eq!((geoms2[0].width, geoms2[0].height), (640, 360));
 

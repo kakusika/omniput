@@ -103,17 +103,6 @@
 //!     pointer measurement, `set_pointer_measuring(true)` spawns
 //!     [`hyprland::HyprlandMeasureThread`], which obtains the initial baseline
 //!     `cursorpos` and subsequent samples on its own thread.
-//!   - *Local takeover detection (Hyprland without `input` group):* While
-//!     remotely controlled (`set_controlled_mode(true)`), `WaylandEmitBackend`
-//!     spawns [`hyprland::HyprlandDivergenceThread`], which compares Hyprland
-//!     `cursorpos` against omniput's injected relative motion (via lock-free
-//!     atomics in [`hyprland::EmitMotionTap`]) and emits
-//!     [`omniput_backend::EmitAlert::LocalTakeover`] on unexplained cursor
-//!     movement. **Detection scope:** local physical mouse motion is detected;
-//!     without `input` group / evdev access, unprivileged Wayland clients
-//!     cannot observe global keystrokes or mouse clicks/scrolls that do not
-//!     move the cursor, so local keyboard use (and motionless clicks) on
-//!     Hyprland are not detected as local takeover.
 //!
 //! - **Pointer environment reader (`WaylandPointerEnvironmentReader`):**
 //!   Implements [`omniput_backend::PointerEnvironmentReader`] on its own

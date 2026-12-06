@@ -182,7 +182,6 @@ impl EdgeMonitor for FakeCaptureBackend {
             IdleEvent::EdgeHit(hit) => on_hit(hit),
             IdleEvent::Key(_)
             | IdleEvent::LocalRemapKey { .. }
-            | IdleEvent::LocalTakeover
             | IdleEvent::CannotInject(_)
             | IdleEvent::PowerSuspend
             | IdleEvent::PowerResume

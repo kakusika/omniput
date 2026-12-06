@@ -16,9 +16,8 @@ const TAG_MOUSE_WHEEL: u64 = 4;
 const TAG_KEY: u64 = 5;
 const TAG_DISPLAY_CHANGED: u64 = 6;
 const TAG_HOOK_LOST: u64 = 7;
-const TAG_LOCAL_TAKEOVER: u64 = 8;
-const TAG_RELEASE_FENCE: u64 = 9;
-const TAG_LOCAL_REMAP_KEY: u64 = 10;
+const TAG_RELEASE_FENCE: u64 = 8;
+const TAG_LOCAL_REMAP_KEY: u64 = 9;
 
 /// Raw input event produced on the dedicated Windows hook/Raw-Input thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,8 +41,6 @@ pub enum RawHookEvent {
     DisplayChanged,
     /// A low-level hook was silently removed while grabbed.
     HookLost,
-    /// Physical local input occurred while this PC was remotely controlled.
-    LocalTakeover,
     /// Fence pushed on the hook thread at grab release before `SetCursorPos`.
     ReleaseFence,
     /// Physical local key transition suppressed while ungrabbed for local remapping.
@@ -78,7 +75,6 @@ impl RawHookEvent {
             }
             Self::DisplayChanged => (TAG_DISPLAY_CHANGED, 0),
             Self::HookLost => (TAG_HOOK_LOST, 0),
-            Self::LocalTakeover => (TAG_LOCAL_TAKEOVER, 0),
             Self::ReleaseFence => (TAG_RELEASE_FENCE, 0),
             Self::LocalRemapKey { code, state } => {
                 let pressed_bit = u64::from(state.is_pressed());
@@ -134,7 +130,6 @@ impl RawHookEvent {
             }
             TAG_DISPLAY_CHANGED => Some(Self::DisplayChanged),
             TAG_HOOK_LOST => Some(Self::HookLost),
-            TAG_LOCAL_TAKEOVER => Some(Self::LocalTakeover),
             TAG_RELEASE_FENCE => Some(Self::ReleaseFence),
             TAG_LOCAL_REMAP_KEY => {
                 let pressed = ((w0 >> 8) & 1) != 0;
@@ -288,7 +283,6 @@ mod tests {
             },
             RawHookEvent::DisplayChanged,
             RawHookEvent::HookLost,
-            RawHookEvent::LocalTakeover,
             RawHookEvent::ReleaseFence,
             RawHookEvent::LocalRemapKey {
                 code: KeyCode::A,
