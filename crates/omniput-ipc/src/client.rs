@@ -10,8 +10,8 @@ use omniput_proto::decode_daemon_message;
 use omniput_proto::ipc_wire::ipc::{
     AcceptPairingRequest, AcceptPairingResponse, CheckModuleConfigsRequest,
     CheckModuleConfigsResponse, ClientMessage, DaemonResponse, ErrorCode, GetRemapRulesRequest,
-    GetRemapRulesResponse, GetStatusRequest, GoHomeRequest, GoPeerRequest, IpcEvent,
-    LayoutRelation, ListPeersRequest, ListPeersResponse, MeasurePointerRequest,
+    GetRemapRulesResponse, GetStatusRequest, GoHomeRequest, GoPeerRequest, InjectKeyChordRequest,
+    IpcEvent, LayoutRelation, ListPeersRequest, ListPeersResponse, MeasurePointerRequest,
     MeasurePointerResponse, ModuleCancelBlobRequest, ModuleConfigError, ModuleConfigSection,
     ModuleEmitNoticeRequest, ModuleNoticeSeverity, ModuleSendBlobChunkRequest,
     ModuleSendMessageRequest, ModuleStartBlobRequest, ModuleStartBlobResponse,
@@ -373,6 +373,18 @@ mod ops {
         }
     }
 
+    pub(super) fn inject_key_chord(
+        send: impl FnOnce(client_message::Kind) -> Result<daemon_response::Result, IpcError>,
+        keys: Vec<String>,
+    ) -> Result<(), IpcError> {
+        match send(client_message::Kind::InjectKeyChord(
+            InjectKeyChordRequest { keys },
+        ))? {
+            daemon_response::Result::Ok(_) => Ok(()),
+            _ => Err(IpcError::UnexpectedResponse),
+        }
+    }
+
     pub(super) fn module_send_message(
         send: impl FnOnce(client_message::Kind) -> Result<daemon_response::Result, IpcError>,
         peer_fingerprint: impl Into<String>,
@@ -638,6 +650,11 @@ impl IpcClient {
         ops::set_remap_paused(|k| self.request(k), paused)
     }
 
+    /// Injects a single key or shortcut chord into the locally focused application.
+    pub fn inject_key_chord(&mut self, keys: Vec<String>) -> Result<(), IpcError> {
+        ops::inject_key_chord(|k| self.request(k), keys)
+    }
+
     /// Subscribes to daemon [`IpcEvent`] notifications, spawning a background
     /// reader that separates responses and events onto dedicated channels.
     pub fn subscribe(mut self) -> Result<IpcSubscription, IpcError> {
@@ -837,6 +854,11 @@ impl IpcClientWriter {
     /// Pauses or resumes runtime remapping without altering saved rule files.
     pub fn set_remap_paused(&self, paused: bool) -> Result<SetRemapPausedResponse, IpcError> {
         ops::set_remap_paused(|k| self.request(k), paused)
+    }
+
+    /// Injects a single key or shortcut chord into the locally focused application.
+    pub fn inject_key_chord(&self, keys: Vec<String>) -> Result<(), IpcError> {
+        ops::inject_key_chord(|k| self.request(k), keys)
     }
 
     /// Removes `target` from the trust store and layout.
@@ -1123,6 +1145,11 @@ impl IpcSubscription {
     /// Pauses or resumes runtime remapping without altering saved rule files.
     pub fn set_remap_paused(&self, paused: bool) -> Result<SetRemapPausedResponse, IpcError> {
         ops::set_remap_paused(|k| self.request(k), paused)
+    }
+
+    /// Injects a single key or shortcut chord into the locally focused application.
+    pub fn inject_key_chord(&self, keys: Vec<String>) -> Result<(), IpcError> {
+        ops::inject_key_chord(|k| self.request(k), keys)
     }
 
     /// Blocks until the next [`IpcEvent`] arrives or the daemon disconnects.

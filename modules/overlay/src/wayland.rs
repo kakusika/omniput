@@ -1,16 +1,20 @@
-//! Native Linux Wayland radial overlay using `zwlr_layer_surface_v1` and
+//! Native Linux Wayland overlay engine using `zwlr_layer_surface_v1` and
 //! Slint's `MinimalSoftwareWindow` over safe `wl_shm` (`memfd`) buffers.
 //!
 //! Zero `unsafe` code: pixel buffers are written into anonymous `memfd` files
 //! via standard `Seek` + `Write` calls and shared with the compositor through
 //! `wl_shm::create_pool`.
 //!
-//! Positioning queries Hyprland's UNIX IPC socket (`j/cursorpos` and
-//! `j/monitors`) when available to place the 360x360 layer surface centered
-//! around the cursor and clamped within the active monitor's work area,
-//! falling back to screen-centered placement on other wlroots compositors.
+//! Manages two independent layer surfaces in a single event loop:
+//! - **Popup surface**: `Layer::Overlay`, `KeyboardInteractivity::Exclusive`,
+//!   cursor-positioned (Hyprland) or centered (other wlroots compositors),
+//!   switching seamlessly between `RadialOverlay` and `GridOverlay`.
+//! - **Pinned HUD surface**: `Layer::Top`, `KeyboardInteractivity::None`
+//!   (never steals keyboard focus), `exclusive_zone(0)`, anchored to the
+//!   configured screen edge/corner with margin.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::env;
 use std::fs::{self, Permissions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -19,12 +23,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use memfd::Memfd;
-use memfd::MemfdOptions;
+use memfd::{Memfd, MemfdOptions};
 use omniput_ipc::IpcEndpoint;
 use rustix::event::{PollFd, PollFlags, Timespec};
 use serde::Deserialize;
@@ -43,13 +45,15 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity},
 };
 
-use crate::config::OverlayConfig;
-use crate::radial::{RadialGeometry, RadialSession, SessionOutcome, clamp_window_origin};
-use crate::{OverlayController, RadialOverlay, ipc};
+use crate::config::{OverlayConfig, OverlayStyle, PinnedAnchor};
+use crate::grid::{GridLayout, clamp_rect_origin, compute_grid_layout};
+use crate::radial::{RadialGeometry, RadialSession, SessionOutcome};
+use crate::{GridOverlay, OverlayController, RadialOverlay, ipc, sync_grid_ui};
 
 const HYPRLAND_IPC_TIMEOUT: Duration = Duration::from_millis(200);
 const TOGGLE_IO_TIMEOUT: Duration = Duration::from_millis(50);
-const LAYER_NAMESPACE: &str = "omniput-overlay";
+const POPUP_LAYER_NAMESPACE: &str = "omniput-overlay";
+const PINNED_LAYER_NAMESPACE: &str = "omniput-overlay-pinned";
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const KEY_ESC: u32 = 1;
@@ -140,12 +144,13 @@ pub fn parse_hyprland_monitors(raw: &str) -> Option<Vec<HyprlandMonitor>> {
 }
 
 /// Computes `(left_margin, top_margin)` in monitor-local logical pixels for a
-/// square `size x size` layer surface anchored to `TOP | LEFT`, centered on
-/// `cursor` and clamped inside the monitor's usable work area.
-pub fn compute_layer_margins(
+/// rectangular `width x height` layer surface anchored to `TOP | LEFT`,
+/// centered on `cursor` and clamped inside the monitor's usable work area.
+pub fn compute_layer_margins_rect(
     cursor: (i32, i32),
     monitors: &[HyprlandMonitor],
-    size: i32,
+    width: i32,
+    height: i32,
 ) -> Option<(i32, i32)> {
     let mon = monitors
         .iter()
@@ -165,9 +170,36 @@ pub fn compute_layer_margins(
         (lw - right_res).max(left_res),
         (lh - bottom_res).max(top_res),
     );
-    let half = size / 2;
-    let (origin, _center) = clamp_window_origin(local_cursor, half, size, work_area);
-    Some(origin)
+    Some(clamp_rect_origin(local_cursor, width, height, work_area))
+}
+
+/// Computes `(left_margin, top_margin)` for a square `size x size` layer surface.
+#[cfg(test)]
+pub fn compute_layer_margins(
+    cursor: (i32, i32),
+    monitors: &[HyprlandMonitor],
+    size: i32,
+) -> Option<(i32, i32)> {
+    compute_layer_margins_rect(cursor, monitors, size, size)
+}
+
+/// Maps a [`PinnedAnchor`] and logical margin to `(Anchor, (top, right, bottom, left))`
+/// for `zwlr_layer_surface_v1`.
+pub fn pinned_layer_anchor_and_margins(
+    anchor: PinnedAnchor,
+    margin: u32,
+) -> (Anchor, (i32, i32, i32, i32)) {
+    let m = i32::try_from(margin).unwrap_or(0);
+    match anchor {
+        PinnedAnchor::TopLeft => (Anchor::Top | Anchor::Left, (m, 0, 0, m)),
+        PinnedAnchor::TopRight => (Anchor::Top | Anchor::Right, (m, m, 0, 0)),
+        PinnedAnchor::BottomLeft => (Anchor::Bottom | Anchor::Left, (0, 0, m, m)),
+        PinnedAnchor::BottomRight => (Anchor::Bottom | Anchor::Right, (0, m, m, 0)),
+        PinnedAnchor::Top => (Anchor::Top, (m, 0, 0, 0)),
+        PinnedAnchor::Bottom => (Anchor::Bottom, (0, 0, m, 0)),
+        PinnedAnchor::Left => (Anchor::Left, (0, 0, 0, m)),
+        PinnedAnchor::Right => (Anchor::Right, (0, m, 0, 0)),
+    }
 }
 
 fn hyprland_socket_path() -> Option<PathBuf> {
@@ -195,15 +227,14 @@ fn hyprland_request(socket: &Path, command: &str) -> Option<String> {
 }
 
 /// Queries Hyprland for the cursor position and active monitor work area,
-/// returning `(left_margin, top_margin)` for a `size x size` layer surface.
-/// Returns `None` when not running on Hyprland or if IPC fails.
-fn query_hyprland_margins(size: i32) -> Option<(i32, i32)> {
+/// returning `(left_margin, top_margin)` for a `width x height` layer surface.
+fn query_hyprland_margins(width: i32, height: i32) -> Option<(i32, i32)> {
     let socket = hyprland_socket_path()?;
     let cursor_raw = hyprland_request(&socket, "j/cursorpos")?;
     let cursor = parse_hyprland_cursorpos(&cursor_raw)?;
     let monitors_raw = hyprland_request(&socket, "j/monitors")?;
     let monitors = parse_hyprland_monitors(&monitors_raw)?;
-    compute_layer_margins(cursor, &monitors, size)
+    compute_layer_margins_rect(cursor, &monitors, width, height)
 }
 
 // ---------------------------------------------------------------------------
@@ -224,7 +255,7 @@ pub fn premultiplied_to_argb8888_bytes(pixels: &[PremultipliedRgbaColor], out: &
 }
 
 // ---------------------------------------------------------------------------
-// Local Unix Control Socket (--toggle)
+// Local Unix Control Socket (--toggle & internal wakeups)
 // ---------------------------------------------------------------------------
 
 /// Command received over the local overlay control Unix socket.
@@ -235,6 +266,8 @@ pub enum ToggleCommand {
     Close,
     Press,
     Release,
+    Reload,
+    Refresh,
 }
 
 /// Resolves the per-user Unix socket path for `--toggle` control.
@@ -248,8 +281,8 @@ pub fn toggle_socket_path() -> PathBuf {
     PathBuf::from(format!("/tmp/omniput-overlay-{uid}.sock"))
 }
 
-/// Sends a control command (`"toggle"`, `"open"`, `"close"`, `"press"`, or
-/// `"release"`) to `socket_path`.
+/// Sends a control command (`"toggle"`, `"open"`, `"close"`, `"press"`,
+/// `"release"`, `"reload"`, or `"refresh"`) to `socket_path`.
 pub fn send_control_command(socket_path: &Path, command: &str) -> io::Result<()> {
     let mut stream = UnixStream::connect(socket_path)?;
     let _ = stream.set_write_timeout(Some(TOGGLE_IO_TIMEOUT));
@@ -317,6 +350,8 @@ impl ToggleServer {
                             "close" => cmds.push(ToggleCommand::Close),
                             "press" => cmds.push(ToggleCommand::Press),
                             "release" => cmds.push(ToggleCommand::Release),
+                            "reload" => cmds.push(ToggleCommand::Reload),
+                            "refresh" => cmds.push(ToggleCommand::Refresh),
                             _ => {}
                         }
                     }
@@ -336,18 +371,18 @@ impl Drop for ToggleServer {
 }
 
 // ---------------------------------------------------------------------------
-// Slint Custom Platform (MinimalSoftwareWindow)
+// Slint Custom Platform (Multi-Window MinimalSoftwareWindow)
 // ---------------------------------------------------------------------------
 
 struct WaylandPlatform {
-    window: Rc<MinimalSoftwareWindow>,
+    windows: RefCell<VecDeque<Rc<MinimalSoftwareWindow>>>,
     start_time: Instant,
 }
 
 impl WaylandPlatform {
-    fn new(window: Rc<MinimalSoftwareWindow>) -> Self {
+    fn new(windows: Vec<Rc<MinimalSoftwareWindow>>) -> Self {
         Self {
-            window,
+            windows: RefCell::new(VecDeque::from(windows)),
             start_time: Instant::now(),
         }
     }
@@ -355,7 +390,13 @@ impl WaylandPlatform {
 
 impl Platform for WaylandPlatform {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-        Ok(self.window.clone())
+        self.windows
+            .borrow_mut()
+            .pop_front()
+            .map(|w| w as Rc<dyn WindowAdapter>)
+            .ok_or_else(|| {
+                slint::PlatformError::Other("WaylandPlatform window queue exhausted".into())
+            })
     }
 
     fn duration_since_start(&self) -> Duration {
@@ -366,6 +407,12 @@ impl Platform for WaylandPlatform {
 // ---------------------------------------------------------------------------
 // Double-Buffered Safe wl_shm Pool
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SurfaceKind {
+    Popup,
+    Pinned,
+}
 
 struct ShmSlot {
     memfd: Memfd,
@@ -383,6 +430,7 @@ impl ShmRing {
     fn new(
         shm: &wl_shm::WlShm,
         qh: &QueueHandle<WaylandState>,
+        kind: SurfaceKind,
         width: u32,
         height: u32,
     ) -> io::Result<Self> {
@@ -397,7 +445,15 @@ impl ShmRing {
                 .map_err(io::Error::other)?;
             mfd.as_file().set_len(byte_len as u64)?;
             let pool = shm.create_pool(mfd.as_file().as_fd(), byte_len, qh, ());
-            let buffer = pool.create_buffer(0, w, h, stride, wl_shm::Format::Argb8888, qh, idx);
+            let buffer = pool.create_buffer(
+                0,
+                w,
+                h,
+                stride,
+                wl_shm::Format::Argb8888,
+                qh,
+                (kind, idx),
+            );
             pool.destroy();
             Ok(ShmSlot {
                 memfd: mfd,
@@ -452,15 +508,27 @@ impl ShmRing {
 }
 
 // ---------------------------------------------------------------------------
-// Wayland Layer-Shell State & Dispatch
+// Wayland Layer-Shell State & Dispatch (Popup + Pinned)
 // ---------------------------------------------------------------------------
 
 enum PendingEvent {
-    Configured { width: u32, height: u32 },
-    SurfaceClosed,
-    PointerMoved(f32, f32),
-    PointerExited,
-    PointerButton { pressed: bool, right_click: bool },
+    Configured {
+        kind: SurfaceKind,
+        width: u32,
+        height: u32,
+    },
+    SurfaceClosed(SurfaceKind),
+    PointerMoved {
+        kind: SurfaceKind,
+        x: f32,
+        y: f32,
+    },
+    PointerExited(SurfaceKind),
+    PointerButton {
+        kind: SurfaceKind,
+        pressed: bool,
+        right_click: bool,
+    },
     EscapePressed,
 }
 
@@ -473,6 +541,58 @@ struct ActiveSurface {
     height: u32,
     pointer_inside: bool,
     pointer_pos: (f32, f32),
+    pixel_buf: Vec<PremultipliedRgbaColor>,
+    argb_bytes: Vec<u8>,
+}
+
+impl ActiveSurface {
+    fn ensure_buffer_size(
+        &mut self,
+        shm: &wl_shm::WlShm,
+        qh: &QueueHandle<WaylandState>,
+        kind: SurfaceKind,
+        width: u32,
+        height: u32,
+    ) {
+        let w = width.max(1);
+        let h = height.max(1);
+        self.width = w;
+        self.height = h;
+        let expected_len = (w * h) as usize;
+        if self.pixel_buf.len() != expected_len {
+            self.pixel_buf
+                .resize(expected_len, PremultipliedRgbaColor::default());
+            self.argb_bytes.resize(expected_len * 4, 0);
+            if let Ok(new_ring) = ShmRing::new(shm, qh, kind, w, h) {
+                let old_ring = std::mem::replace(&mut self.shm, new_ring);
+                old_ring.destroy();
+            }
+        }
+    }
+
+    fn render_and_present(&mut self, sw_window: &Rc<MinimalSoftwareWindow>) {
+        if !self.configured {
+            return;
+        }
+        let stride_px = self.width as usize;
+        let mut rendered = false;
+        sw_window.draw_if_needed(|renderer| {
+            renderer.render(&mut self.pixel_buf, stride_px);
+            rendered = true;
+        });
+        if rendered {
+            premultiplied_to_argb8888_bytes(&self.pixel_buf, &mut self.argb_bytes);
+            if let Err(err) = self.shm.present(&self.wl_surface, &self.argb_bytes) {
+                eprintln!("omniput-overlay: failed to present wl_shm frame: {err}");
+            }
+        }
+    }
+
+    fn destroy(self) {
+        self.layer_surface.destroy();
+        self.wl_surface.destroy();
+        self.shm.destroy();
+    }
 }
 
 struct WaylandState {
@@ -482,7 +602,8 @@ struct WaylandState {
     layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
-    active: Option<ActiveSurface>,
+    popup: Option<ActiveSurface>,
+    pinned: Option<ActiveSurface>,
     pending: Vec<PendingEvent>,
 }
 
@@ -495,13 +616,33 @@ impl WaylandState {
             layer_shell: None,
             pointer: None,
             keyboard: None,
-            active: None,
+            popup: None,
+            pinned: None,
             pending: Vec::new(),
         }
     }
 
-    fn open_surface(&mut self, qh: &QueueHandle<Self>, size: u32) -> Result<(), String> {
-        if self.active.is_some() {
+    fn surface_mut(&mut self, kind: SurfaceKind) -> Option<&mut ActiveSurface> {
+        match kind {
+            SurfaceKind::Popup => self.popup.as_mut(),
+            SurfaceKind::Pinned => self.pinned.as_mut(),
+        }
+    }
+
+    fn surface_ref(&self, kind: SurfaceKind) -> Option<&ActiveSurface> {
+        match kind {
+            SurfaceKind::Popup => self.popup.as_ref(),
+            SurfaceKind::Pinned => self.pinned.as_ref(),
+        }
+    }
+
+    fn open_popup_surface(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        if self.popup.is_some() {
             return Ok(());
         }
         let compositor = self
@@ -517,21 +658,23 @@ impl WaylandState {
             .as_ref()
             .ok_or("missing Wayland zwlr_layer_shell_v1 global")?;
 
+        let w = width.max(1);
+        let h = height.max(1);
         let wl_surface = compositor.create_surface(qh, ());
         let layer_surface = layer_shell.get_layer_surface(
             &wl_surface,
             None,
             Layer::Overlay,
-            LAYER_NAMESPACE.to_string(),
+            POPUP_LAYER_NAMESPACE.to_string(),
             qh,
-            (),
+            SurfaceKind::Popup,
         );
 
-        layer_surface.set_size(size, size);
+        layer_surface.set_size(w, h);
         layer_surface.set_exclusive_zone(-1);
         layer_surface.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
 
-        if let Some((left, top)) = query_hyprland_margins(size as i32) {
+        if let Some((left, top)) = query_hyprland_margins(w as i32, h as i32) {
             layer_surface.set_anchor(Anchor::Top | Anchor::Left);
             layer_surface.set_margin(top, 0, 0, left);
         } else {
@@ -543,27 +686,100 @@ impl WaylandState {
         // Initial bufferless commit required by zwlr_layer_surface_v1 before configure.
         wl_surface.commit();
 
-        let ring = ShmRing::new(shm, qh, size, size)
-            .map_err(|err| format!("failed to allocate wl_shm ring: {err}"))?;
+        let ring = ShmRing::new(shm, qh, SurfaceKind::Popup, w, h)
+            .map_err(|err| format!("failed to allocate popup wl_shm ring: {err}"))?;
+        let pixel_len = (w * h) as usize;
 
-        self.active = Some(ActiveSurface {
+        self.popup = Some(ActiveSurface {
             wl_surface,
             layer_surface,
             shm: ring,
             configured: false,
-            width: size,
-            height: size,
+            width: w,
+            height: h,
             pointer_inside: false,
-            pointer_pos: (size as f32 * 0.5, size as f32 * 0.5),
+            pointer_pos: (w as f32 * 0.5, h as f32 * 0.5),
+            pixel_buf: vec![PremultipliedRgbaColor::default(); pixel_len],
+            argb_bytes: vec![0u8; pixel_len * 4],
         });
         Ok(())
     }
 
-    fn close_surface(&mut self) {
-        if let Some(active) = self.active.take() {
-            active.layer_surface.destroy();
-            active.wl_surface.destroy();
-            active.shm.destroy();
+    fn close_popup_surface(&mut self) {
+        if let Some(active) = self.popup.take() {
+            active.destroy();
+        }
+    }
+
+    /// Opens a persistent pinned HUD layer surface on `Layer::Top` with
+    /// `KeyboardInteractivity::None` so it NEVER steals keyboard focus.
+    fn open_pinned_surface(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        width: u32,
+        height: u32,
+        anchor: PinnedAnchor,
+        margin: u32,
+    ) -> Result<(), String> {
+        self.close_pinned_surface();
+        let compositor = self
+            .compositor
+            .as_ref()
+            .ok_or("missing Wayland wl_compositor global")?;
+        let shm = self
+            .shm
+            .as_ref()
+            .ok_or("missing Wayland wl_shm global")?;
+        let layer_shell = self
+            .layer_shell
+            .as_ref()
+            .ok_or("missing Wayland zwlr_layer_shell_v1 global")?;
+
+        let w = width.max(1);
+        let h = height.max(1);
+        let wl_surface = compositor.create_surface(qh, ());
+        let layer_surface = layer_shell.get_layer_surface(
+            &wl_surface,
+            None,
+            Layer::Top,
+            PINNED_LAYER_NAMESPACE.to_string(),
+            qh,
+            SurfaceKind::Pinned,
+        );
+
+        let (wl_anchor, (top, right, bottom, left)) =
+            pinned_layer_anchor_and_margins(anchor, margin);
+        layer_surface.set_size(w, h);
+        layer_surface.set_exclusive_zone(0);
+        // Critical: pinned HUD must never steal keyboard focus.
+        layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer_surface.set_anchor(wl_anchor);
+        layer_surface.set_margin(top, right, bottom, left);
+
+        wl_surface.commit();
+
+        let ring = ShmRing::new(shm, qh, SurfaceKind::Pinned, w, h)
+            .map_err(|err| format!("failed to allocate pinned wl_shm ring: {err}"))?;
+        let pixel_len = (w * h) as usize;
+
+        self.pinned = Some(ActiveSurface {
+            wl_surface,
+            layer_surface,
+            shm: ring,
+            configured: false,
+            width: w,
+            height: h,
+            pointer_inside: false,
+            pointer_pos: (w as f32 * 0.5, h as f32 * 0.5),
+            pixel_buf: vec![PremultipliedRgbaColor::default(); pixel_len],
+            argb_bytes: vec![0u8; pixel_len * 4],
+        });
+        Ok(())
+    }
+
+    fn close_pinned_surface(&mut self) {
+        if let Some(active) = self.pinned.take() {
+            active.destroy();
         }
     }
 }
@@ -671,14 +887,34 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                 surface_y,
                 ..
             } => {
-                if let Some(active) = state.active.as_mut()
-                    && active.wl_surface == surface
+                let x = surface_x as f32;
+                let y = surface_y as f32;
+                if let Some(popup) = state.popup.as_mut()
+                    && popup.wl_surface == surface
                 {
-                    let x = surface_x as f32;
-                    let y = surface_y as f32;
-                    active.pointer_inside = true;
-                    active.pointer_pos = (x, y);
-                    state.pending.push(PendingEvent::PointerMoved(x, y));
+                    popup.pointer_inside = true;
+                    popup.pointer_pos = (x, y);
+                    if let Some(pinned) = state.pinned.as_mut() {
+                        pinned.pointer_inside = false;
+                    }
+                    state.pending.push(PendingEvent::PointerMoved {
+                        kind: SurfaceKind::Popup,
+                        x,
+                        y,
+                    });
+                } else if let Some(pinned) = state.pinned.as_mut()
+                    && pinned.wl_surface == surface
+                {
+                    pinned.pointer_inside = true;
+                    pinned.pointer_pos = (x, y);
+                    if let Some(popup) = state.popup.as_mut() {
+                        popup.pointer_inside = false;
+                    }
+                    state.pending.push(PendingEvent::PointerMoved {
+                        kind: SurfaceKind::Pinned,
+                        x,
+                        y,
+                    });
                 }
             }
             wl_pointer::Event::Motion {
@@ -686,39 +922,72 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                 surface_y,
                 ..
             } => {
-                if let Some(active) = state.active.as_mut()
-                    && active.pointer_inside
+                let x = surface_x as f32;
+                let y = surface_y as f32;
+                if let Some(popup) = state.popup.as_mut()
+                    && popup.pointer_inside
                 {
-                    let x = surface_x as f32;
-                    let y = surface_y as f32;
-                    active.pointer_pos = (x, y);
-                    state.pending.push(PendingEvent::PointerMoved(x, y));
+                    popup.pointer_pos = (x, y);
+                    state.pending.push(PendingEvent::PointerMoved {
+                        kind: SurfaceKind::Popup,
+                        x,
+                        y,
+                    });
+                } else if let Some(pinned) = state.pinned.as_mut()
+                    && pinned.pointer_inside
+                {
+                    pinned.pointer_pos = (x, y);
+                    state.pending.push(PendingEvent::PointerMoved {
+                        kind: SurfaceKind::Pinned,
+                        x,
+                        y,
+                    });
                 }
             }
             wl_pointer::Event::Leave { surface, .. } => {
-                if let Some(active) = state.active.as_mut()
-                    && active.wl_surface == surface
+                if let Some(popup) = state.popup.as_mut()
+                    && popup.wl_surface == surface
                 {
-                    active.pointer_inside = false;
-                    state.pending.push(PendingEvent::PointerExited);
+                    popup.pointer_inside = false;
+                    state
+                        .pending
+                        .push(PendingEvent::PointerExited(SurfaceKind::Popup));
+                } else if let Some(pinned) = state.pinned.as_mut()
+                    && pinned.wl_surface == surface
+                {
+                    pinned.pointer_inside = false;
+                    state
+                        .pending
+                        .push(PendingEvent::PointerExited(SurfaceKind::Pinned));
                 }
             }
             wl_pointer::Event::Button {
                 button,
                 state: WEnum::Value(btn_state),
                 ..
-            } if state.active.as_ref().is_some_and(|a| a.pointer_inside) => {
-                let pressed = btn_state == wl_pointer::ButtonState::Pressed;
-                if button == BTN_LEFT {
-                    state.pending.push(PendingEvent::PointerButton {
-                        pressed,
-                        right_click: false,
-                    });
-                } else if button == BTN_RIGHT && pressed {
-                    state.pending.push(PendingEvent::PointerButton {
-                        pressed: true,
-                        right_click: true,
-                    });
+            } => {
+                let target = if state.popup.as_ref().is_some_and(|p| p.pointer_inside) {
+                    Some(SurfaceKind::Popup)
+                } else if state.pinned.as_ref().is_some_and(|p| p.pointer_inside) {
+                    Some(SurfaceKind::Pinned)
+                } else {
+                    None
+                };
+                if let Some(kind) = target {
+                    let pressed = btn_state == wl_pointer::ButtonState::Pressed;
+                    if button == BTN_LEFT {
+                        state.pending.push(PendingEvent::PointerButton {
+                            kind,
+                            pressed,
+                            right_click: false,
+                        });
+                    } else if button == BTN_RIGHT && pressed {
+                        state.pending.push(PendingEvent::PointerButton {
+                            kind,
+                            pressed: true,
+                            right_click: true,
+                        });
+                    }
                 }
             }
             _ => {}
@@ -742,19 +1011,19 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
             ..
         } = event
             && key == KEY_ESC
-            && state.active.is_some()
+            && state.popup.is_some()
         {
             state.pending.push(PendingEvent::EscapePressed);
         }
     }
 }
 
-impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for WaylandState {
+impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, SurfaceKind> for WaylandState {
     fn event(
         state: &mut Self,
         layer_surface: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
         event: zwlr_layer_surface_v1::Event,
-        _data: &(),
+        kind: &SurfaceKind,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
@@ -765,7 +1034,7 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for WaylandState {
                 height,
             } => {
                 layer_surface.ack_configure(serial);
-                if let Some(active) = state.active.as_mut() {
+                let configured_size = state.surface_mut(*kind).map(|active| {
                     active.configured = true;
                     if width > 0 {
                         active.width = width;
@@ -773,33 +1042,37 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for WaylandState {
                     if height > 0 {
                         active.height = height;
                     }
+                    (active.width, active.height)
+                });
+                if let Some((w, h)) = configured_size {
                     state.pending.push(PendingEvent::Configured {
-                        width: active.width,
-                        height: active.height,
+                        kind: *kind,
+                        width: w,
+                        height: h,
                     });
                 }
             }
             zwlr_layer_surface_v1::Event::Closed => {
-                state.pending.push(PendingEvent::SurfaceClosed);
+                state.pending.push(PendingEvent::SurfaceClosed(*kind));
             }
             _ => {}
         }
     }
 }
 
-impl Dispatch<wl_buffer::WlBuffer, usize> for WaylandState {
+impl Dispatch<wl_buffer::WlBuffer, (SurfaceKind, usize)> for WaylandState {
     fn event(
         state: &mut Self,
         _buffer: &wl_buffer::WlBuffer,
         event: wl_buffer::Event,
-        slot_idx: &usize,
+        data: &(SurfaceKind, usize),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
         if let wl_buffer::Event::Release = event
-            && let Some(active) = state.active.as_mut()
+            && let Some(active) = state.surface_mut(data.0)
         {
-            active.shm.mark_released(*slot_idx);
+            active.shm.mark_released(data.1);
         }
     }
 }
@@ -814,7 +1087,7 @@ delegate_noop!(WaylandState: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
 // Main Linux Wayland Event Loop
 // ---------------------------------------------------------------------------
 
-/// Desired visibility and initial session mode for the layer surface.
+/// Desired visibility and initial session mode for the popup layer surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DesiredOpen {
     Closed,
@@ -824,8 +1097,19 @@ enum DesiredOpen {
     Hybrid,
 }
 
-/// Runs the native Linux Wayland `zwlr_layer_surface_v1` overlay loop.
-pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PinnedSurfaceSpec {
+    style: OverlayStyle,
+    anchor: PinnedAnchor,
+    margin: u32,
+    width: u32,
+    height: u32,
+}
+
+/// Runs the native Linux Wayland `zwlr_layer_surface_v1` overlay loop supporting
+/// simultaneous popup (radial / grid / sectioned_grid) and non-focus-stealing
+/// pinned HUD surfaces.
+pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool, pin_now: bool) {
     let conn = Connection::connect_to_env().expect("failed to connect to Wayland display");
     let mut event_queue: EventQueue<WaylandState> = conn.new_event_queue();
     let qh = event_queue.handle();
@@ -846,28 +1130,61 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
     }
 
     let geom = RadialGeometry::default();
-    let surface_size = geom.window_size.round() as u32;
+    let radial_size = geom.window_size.round() as u32;
 
-    let sw_window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
-    sw_window.set_size(PhysicalSize::new(surface_size, surface_size));
-    slint::platform::set_platform(Box::new(WaylandPlatform::new(Rc::clone(&sw_window))))
-        .expect("failed to install Slint Wayland software platform");
+    let popup_radial_sw = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+    popup_radial_sw.set_size(PhysicalSize::new(radial_size, radial_size));
+    let popup_grid_sw = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+    popup_grid_sw.set_size(PhysicalSize::new(240, 160));
+    let pinned_grid_sw = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+    pinned_grid_sw.set_size(PhysicalSize::new(240, 160));
 
-    let ui = RadialOverlay::new().expect("failed to create RadialOverlay");
+    slint::platform::set_platform(Box::new(WaylandPlatform::new(vec![
+        Rc::clone(&popup_radial_sw),
+        Rc::clone(&popup_grid_sw),
+        Rc::clone(&pinned_grid_sw),
+    ])))
+    .expect("failed to install Slint Wayland software platform");
+
+    let popup_radial_ui = RadialOverlay::new().expect("failed to create RadialOverlay");
+    let popup_grid_ui = GridOverlay::new().expect("failed to create popup GridOverlay");
+    let pinned_grid_ui = GridOverlay::new().expect("failed to create pinned GridOverlay");
+
+    let sock_path = toggle_socket_path();
+    let toggle_server = ToggleServer::bind(sock_path.clone()).unwrap_or_else(|err| {
+        eprintln!(
+            "omniput-overlay: failed to bind control socket {}: {err}",
+            sock_path.display()
+        );
+        std::process::exit(1);
+    });
+
+    let shared_config = Arc::new(Mutex::new(OverlayConfig::default()));
+    {
+        let cfg_arc = Arc::clone(&shared_config);
+        let wake_sock = sock_path.clone();
+        ipc::spawn_module_worker(ipc_override.clone(), move |cfg, _spec| {
+            if let Ok(mut guard) = cfg_arc.lock() {
+                *guard = cfg;
+            }
+            let _ = send_control_command(&wake_sock, "reload");
+        });
+    }
+
     let controller = Rc::new(RefCell::new(OverlayController::new(ipc_override.clone())));
-
-    // Track whether the Slint callbacks or control socket want the layer surface
-    // open (and in which initial mode) or closed.
+    let popup_grid_layout: Rc<RefCell<Option<GridLayout>>> = Rc::new(RefCell::new(None));
+    let pinned_grid_layout: Rc<RefCell<Option<GridLayout>>> = Rc::new(RefCell::new(None));
     let desired_open = Rc::new(RefCell::new(if open_now {
         DesiredOpen::Toggle
     } else {
         DesiredOpen::Closed
     }));
 
+    // Radial popup callbacks.
     {
         let ctrl = Rc::clone(&controller);
-        let weak = ui.as_weak();
-        ui.on_pointer_moved(move |dx, dy| {
+        let weak = popup_radial_ui.as_weak();
+        popup_radial_ui.on_pointer_moved(move |dx, dy| {
             let Some(w) = weak.upgrade() else {
                 return;
             };
@@ -879,9 +1196,10 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
 
     {
         let ctrl = Rc::clone(&controller);
-        let weak = ui.as_weak();
+        let weak = popup_radial_ui.as_weak();
         let desired = Rc::clone(&desired_open);
-        ui.on_pointer_clicked(move |dx, dy| {
+        let wake_sock = sock_path.clone();
+        popup_radial_ui.on_pointer_clicked(move |dx, dy| {
             let Some(w) = weak.upgrade() else {
                 return;
             };
@@ -904,7 +1222,10 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
                     c.opened_at = None;
                     *desired.borrow_mut() = DesiredOpen::Closed;
                     if let Some(action) = action {
-                        ipc::execute_action(c.ipc_override.clone(), action);
+                        let sock = wake_sock.clone();
+                        ipc::execute_action_with_callback(c.ipc_override.clone(), action, move || {
+                            let _ = send_control_command(&sock, "refresh");
+                        });
                     }
                 }
                 SessionOutcome::Cancel => {
@@ -919,7 +1240,7 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
     {
         let ctrl = Rc::clone(&controller);
         let desired = Rc::clone(&desired_open);
-        ui.on_cancel_requested(move || {
+        popup_radial_ui.on_cancel_requested(move || {
             let mut c = ctrl.borrow_mut();
             c.session = None;
             c.opened_at = None;
@@ -929,7 +1250,7 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
 
     {
         let desired = Rc::clone(&desired_open);
-        ui.on_toggle_requested(move || {
+        popup_radial_ui.on_toggle_requested(move || {
             let mut d = desired.borrow_mut();
             *d = if *d == DesiredOpen::Closed {
                 DesiredOpen::Toggle
@@ -939,29 +1260,57 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
         });
     }
 
-    let sock_path = toggle_socket_path();
-    let toggle_server = ToggleServer::bind(sock_path.clone()).unwrap_or_else(|err| {
-        eprintln!(
-            "omniput-overlay: failed to bind control socket {}: {err}",
-            sock_path.display()
-        );
-        std::process::exit(1);
-    });
-
-    let enabled_flag = Arc::new(AtomicBool::new(OverlayConfig::default().enabled));
+    // Grid popup callbacks.
     {
-        let enabled = Arc::clone(&enabled_flag);
+        let layout_rc = Rc::clone(&popup_grid_layout);
+        let desired = Rc::clone(&desired_open);
+        let ipc_ov = ipc_override.clone();
         let wake_sock = sock_path.clone();
-        ipc::spawn_module_worker(ipc_override, move |cfg, _spec| {
-            enabled.store(cfg.enabled, Ordering::Release);
-            if !cfg.enabled {
-                let _ = send_control_command(&wake_sock, "close");
+        popup_grid_ui.on_tile_clicked(move |idx| {
+            let action = layout_rc
+                .borrow()
+                .as_ref()
+                .and_then(|l| usize::try_from(idx).ok().and_then(|i| l.action_at(i)));
+            *desired.borrow_mut() = DesiredOpen::Closed;
+            if let Some(action) = action {
+                let sock = wake_sock.clone();
+                ipc::execute_action_with_callback(ipc_ov.clone(), action, move || {
+                    let _ = send_control_command(&sock, "refresh");
+                });
             }
         });
     }
 
-    let mut pixel_buf = vec![PremultipliedRgbaColor::default(); (surface_size * surface_size) as usize];
-    let mut argb_bytes = vec![0u8; pixel_buf.len() * 4];
+    {
+        let desired = Rc::clone(&desired_open);
+        popup_grid_ui.on_cancel_requested(move || {
+            *desired.borrow_mut() = DesiredOpen::Closed;
+        });
+    }
+
+    // Pinned HUD callbacks: execute action without closing and refresh live state.
+    {
+        let layout_rc = Rc::clone(&pinned_grid_layout);
+        let ipc_ov = ipc_override.clone();
+        let wake_sock = sock_path.clone();
+        pinned_grid_ui.on_tile_clicked(move |idx| {
+            let action = layout_rc
+                .borrow()
+                .as_ref()
+                .and_then(|l| usize::try_from(idx).ok().and_then(|i| l.action_at(i)));
+            if let Some(action) = action {
+                let sock = wake_sock.clone();
+                ipc::execute_action_with_callback(ipc_ov.clone(), action, move || {
+                    let _ = send_control_command(&sock, "refresh");
+                });
+            }
+        });
+    }
+
+    let mut current_cfg = OverlayConfig::default();
+    let mut popup_active_style: Option<OverlayStyle> = None;
+    let mut pinned_spec: Option<PinnedSurfaceSpec> = None;
+    let mut pinned_needs_refresh = true;
 
     loop {
         slint::platform::update_timers_and_animations();
@@ -970,7 +1319,7 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
         for cmd in toggle_server.try_accept_commands() {
             match cmd {
                 ToggleCommand::Toggle => {
-                    if enabled_flag.load(Ordering::Acquire) || state.active.is_some() {
+                    if current_cfg.enabled || state.popup.is_some() {
                         let mut d = desired_open.borrow_mut();
                         *d = if *d == DesiredOpen::Closed {
                             DesiredOpen::Toggle
@@ -980,9 +1329,7 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
                     }
                 }
                 ToggleCommand::Open => {
-                    if enabled_flag.load(Ordering::Acquire)
-                        && *desired_open.borrow() == DesiredOpen::Closed
-                    {
+                    if current_cfg.enabled && *desired_open.borrow() == DesiredOpen::Closed {
                         *desired_open.borrow_mut() = DesiredOpen::Toggle;
                     }
                 }
@@ -990,162 +1337,278 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
                     *desired_open.borrow_mut() = DesiredOpen::Closed;
                 }
                 ToggleCommand::Press => {
-                    if *desired_open.borrow() != DesiredOpen::Closed || state.active.is_some() {
+                    if *desired_open.borrow() != DesiredOpen::Closed || state.popup.is_some() {
                         *desired_open.borrow_mut() = DesiredOpen::Closed;
-                    } else if enabled_flag.load(Ordering::Acquire) {
+                    } else if current_cfg.enabled {
                         *desired_open.borrow_mut() = DesiredOpen::Hybrid;
                     }
                 }
                 ToggleCommand::Release => {
-                    let result = controller.borrow_mut().on_hotkey_released();
-                    if let Some((outcome, action)) = result {
-                        match outcome {
-                            SessionOutcome::StayOpen => {
-                                controller.borrow().sync_ui(&ui);
-                                sw_window.request_redraw();
-                            }
-                            SessionOutcome::Confirm(_) => {
-                                *desired_open.borrow_mut() = DesiredOpen::Closed;
-                                if let Some(action) = action {
-                                    let ipc_ov = controller.borrow().ipc_override.clone();
-                                    ipc::execute_action(ipc_ov, action);
+                    if popup_active_style == Some(OverlayStyle::Radial) {
+                        let result = controller.borrow_mut().on_hotkey_released();
+                        if let Some((outcome, action)) = result {
+                            match outcome {
+                                SessionOutcome::StayOpen => {
+                                    controller.borrow().sync_ui(&popup_radial_ui);
+                                    popup_radial_sw.request_redraw();
                                 }
-                            }
-                            SessionOutcome::Cancel => {
-                                *desired_open.borrow_mut() = DesiredOpen::Closed;
+                                SessionOutcome::Confirm(_) => {
+                                    *desired_open.borrow_mut() = DesiredOpen::Closed;
+                                    if let Some(action) = action {
+                                        let ipc_ov = controller.borrow().ipc_override.clone();
+                                        let sock = sock_path.clone();
+                                        ipc::execute_action_with_callback(ipc_ov, action, move || {
+                                            let _ = send_control_command(&sock, "refresh");
+                                        });
+                                    }
+                                }
+                                SessionOutcome::Cancel => {
+                                    *desired_open.borrow_mut() = DesiredOpen::Closed;
+                                }
                             }
                         }
                     }
+                }
+                ToggleCommand::Reload => {
+                    if let Ok(guard) = shared_config.lock() {
+                        current_cfg = guard.clone();
+                    }
+                    if !current_cfg.enabled {
+                        *desired_open.borrow_mut() = DesiredOpen::Closed;
+                    }
+                    pinned_needs_refresh = true;
+                }
+                ToggleCommand::Refresh => {
+                    pinned_needs_refresh = true;
                 }
             }
 
             // Reconcile immediately after each command so a rapid Press+Release
             // pair arriving in the same poll batch initializes the Pending
             // session before Release transitions it to Toggle.
-            reconcile_surface_state(
+            reconcile_popup_surface(
                 &mut state,
                 &qh,
-                &sw_window,
-                &ui,
+                &popup_radial_sw,
+                &popup_radial_ui,
+                &popup_grid_sw,
+                &popup_grid_ui,
                 &controller,
+                &popup_grid_layout,
+                &mut popup_active_style,
                 *desired_open.borrow(),
-                surface_size,
-                &mut pixel_buf,
+                &current_cfg,
+                radial_size,
             );
         }
 
-        // 2. Apply open/close transitions requested by CLI, socket, or Slint callbacks.
-        reconcile_surface_state(
+        // 2. Reconcile popup and pinned layer surfaces.
+        reconcile_popup_surface(
             &mut state,
             &qh,
-            &sw_window,
-            &ui,
+            &popup_radial_sw,
+            &popup_radial_ui,
+            &popup_grid_sw,
+            &popup_grid_ui,
             &controller,
+            &popup_grid_layout,
+            &mut popup_active_style,
             *desired_open.borrow(),
-            surface_size,
-            &mut pixel_buf,
+            &current_cfg,
+            radial_size,
         );
+
+        if pinned_needs_refresh {
+            pinned_needs_refresh = false;
+            reconcile_pinned_surface(
+                &mut state,
+                &qh,
+                &pinned_grid_sw,
+                &pinned_grid_ui,
+                &pinned_grid_layout,
+                &mut pinned_spec,
+                &current_cfg,
+                pin_now,
+                ipc_override.as_ref(),
+            );
+        }
 
         // 3. Process queued Wayland events into Slint and overlay state.
         let pending = std::mem::take(&mut state.pending);
         for ev in pending {
             match ev {
-                PendingEvent::Configured { width, height } => {
+                PendingEvent::Configured {
+                    kind,
+                    width,
+                    height,
+                } => {
                     let w = width.max(1);
                     let h = height.max(1);
-                    if pixel_buf.len() != (w * h) as usize {
-                        pixel_buf.resize((w * h) as usize, PremultipliedRgbaColor::default());
-                        argb_bytes.resize(pixel_buf.len() * 4, 0);
-                        if let (Some(shm), Some(active)) =
-                            (state.shm.as_ref(), state.active.as_mut())
-                            && let Ok(new_ring) = ShmRing::new(shm, &qh, w, h)
-                        {
-                            let old_ring = std::mem::replace(&mut active.shm, new_ring);
-                            old_ring.destroy();
+                    if let Some(shm) = state.shm.clone()
+                        && let Some(active) = state.surface_mut(kind)
+                    {
+                        active.ensure_buffer_size(&shm, &qh, kind, w, h);
+                    }
+                    match kind {
+                        SurfaceKind::Popup => match popup_active_style {
+                            Some(OverlayStyle::Radial) => {
+                                popup_radial_sw.set_size(PhysicalSize::new(w, h));
+                                popup_radial_sw.request_redraw();
+                            }
+                            Some(OverlayStyle::Grid | OverlayStyle::SectionedGrid) => {
+                                popup_grid_sw.set_size(PhysicalSize::new(w, h));
+                                popup_grid_sw.request_redraw();
+                            }
+                            None => {}
+                        },
+                        SurfaceKind::Pinned => {
+                            pinned_grid_sw.set_size(PhysicalSize::new(w, h));
+                            pinned_grid_sw.request_redraw();
                         }
                     }
-                    sw_window.set_size(PhysicalSize::new(w, h));
-                    sw_window.request_redraw();
                 }
-                PendingEvent::SurfaceClosed | PendingEvent::EscapePressed => {
+                PendingEvent::SurfaceClosed(SurfaceKind::Popup) | PendingEvent::EscapePressed => {
                     let mut c = controller.borrow_mut();
                     c.session = None;
                     c.opened_at = None;
+                    *popup_grid_layout.borrow_mut() = None;
                     *desired_open.borrow_mut() = DesiredOpen::Closed;
                 }
-                PendingEvent::PointerMoved(x, y) => {
-                    // Directly update the radial session on both wl_pointer::Enter
-                    // and wl_pointer::Motion so Pending -> Hold transitions occur
-                    // reliably even before the first Slint frame renders.
-                    {
-                        let mut c = controller.borrow_mut();
-                        let half = c.geom.half();
-                        c.on_pointer_moved(x - half, y - half);
-                        c.sync_ui(&ui);
+                PendingEvent::SurfaceClosed(SurfaceKind::Pinned) => {
+                    let _ = pinned_grid_ui.hide();
+                    state.close_pinned_surface();
+                    *pinned_grid_layout.borrow_mut() = None;
+                    pinned_spec = None;
+                }
+                PendingEvent::PointerMoved { kind, x, y } => match kind {
+                    SurfaceKind::Popup => match popup_active_style {
+                        Some(OverlayStyle::Radial) => {
+                            {
+                                let mut c = controller.borrow_mut();
+                                let half = c.geom.half();
+                                c.on_pointer_moved(x - half, y - half);
+                                c.sync_ui(&popup_radial_ui);
+                            }
+                            popup_radial_sw.dispatch_event(WindowEvent::PointerMoved {
+                                position: LogicalPosition::new(x, y),
+                            });
+                        }
+                        Some(OverlayStyle::Grid | OverlayStyle::SectionedGrid) => {
+                            popup_grid_sw.dispatch_event(WindowEvent::PointerMoved {
+                                position: LogicalPosition::new(x, y),
+                            });
+                        }
+                        None => {}
+                    },
+                    SurfaceKind::Pinned => {
+                        pinned_grid_sw.dispatch_event(WindowEvent::PointerMoved {
+                            position: LogicalPosition::new(x, y),
+                        });
                     }
-                    sw_window.dispatch_event(WindowEvent::PointerMoved {
-                        position: LogicalPosition::new(x, y),
-                    });
-                }
-                PendingEvent::PointerExited => {
-                    sw_window.dispatch_event(WindowEvent::PointerExited);
-                }
+                },
+                PendingEvent::PointerExited(kind) => match kind {
+                    SurfaceKind::Popup => match popup_active_style {
+                        Some(OverlayStyle::Radial) => {
+                            popup_radial_sw.dispatch_event(WindowEvent::PointerExited);
+                        }
+                        Some(OverlayStyle::Grid | OverlayStyle::SectionedGrid) => {
+                            popup_grid_sw.dispatch_event(WindowEvent::PointerExited);
+                        }
+                        None => {}
+                    },
+                    SurfaceKind::Pinned => {
+                        pinned_grid_sw.dispatch_event(WindowEvent::PointerExited);
+                    }
+                },
                 PendingEvent::PointerButton {
+                    kind,
                     pressed,
                     right_click,
-                } => {
-                    if right_click {
-                        let mut c = controller.borrow_mut();
-                        c.session = None;
-                        c.opened_at = None;
-                        *desired_open.borrow_mut() = DesiredOpen::Closed;
-                    } else if let Some(active) = state.active.as_ref() {
-                        let pos = LogicalPosition::new(active.pointer_pos.0, active.pointer_pos.1);
-                        let event = if pressed {
-                            WindowEvent::PointerPressed {
-                                position: pos,
-                                button: PointerEventButton::Left,
+                } => match kind {
+                    SurfaceKind::Popup => {
+                        if right_click {
+                            let mut c = controller.borrow_mut();
+                            c.session = None;
+                            c.opened_at = None;
+                            *popup_grid_layout.borrow_mut() = None;
+                            *desired_open.borrow_mut() = DesiredOpen::Closed;
+                        } else if let Some(active) = state.surface_ref(SurfaceKind::Popup) {
+                            let pos =
+                                LogicalPosition::new(active.pointer_pos.0, active.pointer_pos.1);
+                            let event = if pressed {
+                                WindowEvent::PointerPressed {
+                                    position: pos,
+                                    button: PointerEventButton::Left,
+                                }
+                            } else {
+                                WindowEvent::PointerReleased {
+                                    position: pos,
+                                    button: PointerEventButton::Left,
+                                }
+                            };
+                            match popup_active_style {
+                                Some(OverlayStyle::Radial) => {
+                                    popup_radial_sw.dispatch_event(event);
+                                }
+                                Some(OverlayStyle::Grid | OverlayStyle::SectionedGrid) => {
+                                    popup_grid_sw.dispatch_event(event);
+                                }
+                                None => {}
                             }
-                        } else {
-                            WindowEvent::PointerReleased {
-                                position: pos,
-                                button: PointerEventButton::Left,
-                            }
-                        };
-                        sw_window.dispatch_event(event);
+                        }
                     }
-                }
+                    SurfaceKind::Pinned => {
+                        if !right_click
+                            && let Some(active) = state.surface_ref(SurfaceKind::Pinned)
+                        {
+                            let pos =
+                                LogicalPosition::new(active.pointer_pos.0, active.pointer_pos.1);
+                            let event = if pressed {
+                                WindowEvent::PointerPressed {
+                                    position: pos,
+                                    button: PointerEventButton::Left,
+                                }
+                            } else {
+                                WindowEvent::PointerReleased {
+                                    position: pos,
+                                    button: PointerEventButton::Left,
+                                }
+                            };
+                            pinned_grid_sw.dispatch_event(event);
+                        }
+                    }
+                },
             }
         }
 
-        // Reconcile again in case a pointer click or Esc closed the overlay.
-        reconcile_surface_state(
+        // Reconcile popup again in case a pointer click or Esc closed it.
+        reconcile_popup_surface(
             &mut state,
             &qh,
-            &sw_window,
-            &ui,
+            &popup_radial_sw,
+            &popup_radial_ui,
+            &popup_grid_sw,
+            &popup_grid_ui,
             &controller,
+            &popup_grid_layout,
+            &mut popup_active_style,
             *desired_open.borrow(),
-            surface_size,
-            &mut pixel_buf,
+            &current_cfg,
+            radial_size,
         );
 
-        // 4. Render Slint software buffer into wl_shm if open and configured.
-        if let Some(active) = state.active.as_mut()
-            && active.configured
-        {
-            let stride_px = active.width as usize;
-            let mut rendered = false;
-            sw_window.draw_if_needed(|renderer| {
-                renderer.render(&mut pixel_buf, stride_px);
-                rendered = true;
-            });
-            if rendered {
-                premultiplied_to_argb8888_bytes(&pixel_buf, &mut argb_bytes);
-                if let Err(err) = active.shm.present(&active.wl_surface, &argb_bytes) {
-                    eprintln!("omniput-overlay: failed to present wl_shm frame: {err}");
+        // 4. Render Slint software buffers into wl_shm for any open & configured surfaces.
+        if let Some(popup) = state.popup.as_mut() {
+            match popup_active_style {
+                Some(OverlayStyle::Radial) => popup.render_and_present(&popup_radial_sw),
+                Some(OverlayStyle::Grid | OverlayStyle::SectionedGrid) => {
+                    popup.render_and_present(&popup_grid_sw);
                 }
+                None => {}
             }
+        }
+        if let Some(pinned) = state.pinned.as_mut() {
+            pinned.render_and_present(&pinned_grid_sw);
         }
 
         // 5. Flush outgoing Wayland requests and sleep in poll() until either
@@ -1161,54 +1624,149 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
         }
     }
 
-    state.close_surface();
+    state.close_popup_surface();
+    state.close_pinned_surface();
     let _ = event_queue.flush();
 }
 
 #[allow(clippy::too_many_arguments)]
-fn reconcile_surface_state(
+fn reconcile_popup_surface(
     state: &mut WaylandState,
     qh: &QueueHandle<WaylandState>,
-    sw_window: &Rc<MinimalSoftwareWindow>,
-    ui: &RadialOverlay,
+    popup_radial_sw: &Rc<MinimalSoftwareWindow>,
+    popup_radial_ui: &RadialOverlay,
+    popup_grid_sw: &Rc<MinimalSoftwareWindow>,
+    popup_grid_ui: &GridOverlay,
     controller: &Rc<RefCell<OverlayController>>,
+    popup_grid_layout: &Rc<RefCell<Option<GridLayout>>>,
+    popup_active_style: &mut Option<OverlayStyle>,
     desired: DesiredOpen,
-    surface_size: u32,
-    pixel_buf: &mut [PremultipliedRgbaColor],
+    cfg: &OverlayConfig,
+    radial_size: u32,
 ) {
     let want_open = desired != DesiredOpen::Closed;
-    if want_open && state.active.is_none() {
-        let mut c = controller.borrow_mut();
-        let items = ipc::load_menu_items(c.ipc_override.as_ref());
-        let half = (surface_size / 2) as i32;
-        let session = match desired {
-            DesiredOpen::Hybrid => RadialSession::open(items, (half, half)),
-            DesiredOpen::Toggle | DesiredOpen::Closed => {
-                RadialSession::open_toggle(items, (half, half))
-            }
-        };
-        c.session = Some(session);
-        c.opened_at = Some(Instant::now());
-        c.sync_ui(ui);
-        drop(c);
+    if want_open && state.popup.is_none() {
+        match cfg.style {
+            OverlayStyle::Radial => {
+                let mut c = controller.borrow_mut();
+                let items = ipc::load_menu_items(c.ipc_override.as_ref(), cfg);
+                let half = (radial_size / 2) as i32;
+                let session = match desired {
+                    DesiredOpen::Hybrid => RadialSession::open(items, (half, half)),
+                    DesiredOpen::Toggle | DesiredOpen::Closed => {
+                        RadialSession::open_toggle(items, (half, half))
+                    }
+                };
+                c.session = Some(session);
+                c.opened_at = Some(Instant::now());
+                c.sync_ui(popup_radial_ui);
+                drop(c);
 
-        if let Err(err) = state.open_surface(qh, surface_size) {
-            eprintln!("omniput-overlay: failed to open Wayland layer surface: {err}");
-            let mut c = controller.borrow_mut();
-            c.session = None;
-            c.opened_at = None;
-            return;
+                if let Err(err) = state.open_popup_surface(qh, radial_size, radial_size) {
+                    eprintln!("omniput-overlay: failed to open Wayland popup surface: {err}");
+                    let mut c = controller.borrow_mut();
+                    c.session = None;
+                    c.opened_at = None;
+                    return;
+                }
+                *popup_active_style = Some(OverlayStyle::Radial);
+                popup_radial_sw.set_size(PhysicalSize::new(radial_size, radial_size));
+                let _ = popup_radial_ui.show();
+                popup_radial_sw.request_redraw();
+            }
+            OverlayStyle::Grid | OverlayStyle::SectionedGrid => {
+                let ipc_ov = controller.borrow().ipc_override.clone();
+                let sections = ipc::load_overlay_sections(ipc_ov.as_ref(), cfg);
+                let layout = compute_grid_layout(&sections, cfg.style, cfg.columns);
+                let (w, h) = layout.size_u32();
+                sync_grid_ui(popup_grid_ui, &layout, false);
+                *popup_grid_layout.borrow_mut() = Some(layout);
+
+                if let Err(err) = state.open_popup_surface(qh, w, h) {
+                    eprintln!("omniput-overlay: failed to open Wayland grid popup surface: {err}");
+                    *popup_grid_layout.borrow_mut() = None;
+                    return;
+                }
+                *popup_active_style = Some(cfg.style);
+                popup_grid_sw.set_size(PhysicalSize::new(w, h));
+                let _ = popup_grid_ui.show();
+                popup_grid_sw.request_redraw();
+            }
         }
-        pixel_buf.fill(PremultipliedRgbaColor::default());
-        let _ = ui.show();
-        sw_window.request_redraw();
-    } else if !want_open && state.active.is_some() {
-        let _ = ui.hide();
-        state.close_surface();
+    } else if !want_open && state.popup.is_some() {
+        match *popup_active_style {
+            Some(OverlayStyle::Radial) => {
+                let _ = popup_radial_ui.hide();
+            }
+            Some(OverlayStyle::Grid | OverlayStyle::SectionedGrid) => {
+                let _ = popup_grid_ui.hide();
+            }
+            None => {}
+        }
+        state.close_popup_surface();
         let mut c = controller.borrow_mut();
         c.session = None;
         c.opened_at = None;
+        *popup_grid_layout.borrow_mut() = None;
+        *popup_active_style = None;
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_pinned_surface(
+    state: &mut WaylandState,
+    qh: &QueueHandle<WaylandState>,
+    pinned_grid_sw: &Rc<MinimalSoftwareWindow>,
+    pinned_grid_ui: &GridOverlay,
+    pinned_grid_layout: &Rc<RefCell<Option<GridLayout>>>,
+    pinned_spec: &mut Option<PinnedSurfaceSpec>,
+    cfg: &OverlayConfig,
+    pin_now: bool,
+    ipc_override: Option<&IpcEndpoint>,
+) {
+    let want_pinned = (cfg.enabled && cfg.pinned.enabled) || pin_now;
+    if !want_pinned {
+        if state.pinned.is_some() {
+            let _ = pinned_grid_ui.hide();
+            state.close_pinned_surface();
+        }
+        *pinned_grid_layout.borrow_mut() = None;
+        *pinned_spec = None;
+        return;
+    }
+
+    let style = match cfg.pinned.style {
+        OverlayStyle::Radial => OverlayStyle::SectionedGrid,
+        other => other,
+    };
+    let sections = ipc::load_overlay_sections(ipc_override, cfg);
+    let layout = compute_grid_layout(&sections, style, cfg.pinned.columns);
+    let (w, h) = layout.size_u32();
+    let desired_spec = PinnedSurfaceSpec {
+        style,
+        anchor: cfg.pinned.anchor,
+        margin: cfg.pinned.margin,
+        width: w,
+        height: h,
+    };
+
+    sync_grid_ui(pinned_grid_ui, &layout, true);
+    *pinned_grid_layout.borrow_mut() = Some(layout);
+
+    if state.pinned.is_none() || *pinned_spec != Some(desired_spec) {
+        if let Err(err) =
+            state.open_pinned_surface(qh, w, h, cfg.pinned.anchor, cfg.pinned.margin)
+        {
+            eprintln!("omniput-overlay: failed to open Wayland pinned HUD surface: {err}");
+            *pinned_grid_layout.borrow_mut() = None;
+            *pinned_spec = None;
+            return;
+        }
+        *pinned_spec = Some(desired_spec);
+        pinned_grid_sw.set_size(PhysicalSize::new(w, h));
+        let _ = pinned_grid_ui.show();
+    }
+    pinned_grid_sw.request_redraw();
 }
 
 fn poll_wayland_and_toggle(
@@ -1353,6 +1911,42 @@ mod tests {
     }
 
     #[test]
+    fn pinned_layer_anchor_maps_all_eight_positions() {
+        assert_eq!(
+            pinned_layer_anchor_and_margins(PinnedAnchor::TopLeft, 16),
+            (Anchor::Top | Anchor::Left, (16, 0, 0, 16))
+        );
+        assert_eq!(
+            pinned_layer_anchor_and_margins(PinnedAnchor::TopRight, 16),
+            (Anchor::Top | Anchor::Right, (16, 16, 0, 0))
+        );
+        assert_eq!(
+            pinned_layer_anchor_and_margins(PinnedAnchor::BottomLeft, 16),
+            (Anchor::Bottom | Anchor::Left, (0, 0, 16, 16))
+        );
+        assert_eq!(
+            pinned_layer_anchor_and_margins(PinnedAnchor::BottomRight, 16),
+            (Anchor::Bottom | Anchor::Right, (0, 16, 16, 0))
+        );
+        assert_eq!(
+            pinned_layer_anchor_and_margins(PinnedAnchor::Top, 12),
+            (Anchor::Top, (12, 0, 0, 0))
+        );
+        assert_eq!(
+            pinned_layer_anchor_and_margins(PinnedAnchor::Bottom, 12),
+            (Anchor::Bottom, (0, 0, 12, 0))
+        );
+        assert_eq!(
+            pinned_layer_anchor_and_margins(PinnedAnchor::Left, 12),
+            (Anchor::Left, (0, 0, 0, 12))
+        );
+        assert_eq!(
+            pinned_layer_anchor_and_margins(PinnedAnchor::Right, 12),
+            (Anchor::Right, (0, 12, 0, 0))
+        );
+    }
+
+    #[test]
     fn premultiplied_to_argb8888_bytes_matches_wayland_format() {
         let pixels = [
             PremultipliedRgbaColor {
@@ -1401,6 +1995,8 @@ mod tests {
         send_control_command(&path, "toggle").expect("send toggle command");
         send_control_command(&path, "press").expect("send press command");
         send_control_command(&path, "release").expect("send release command");
+        send_control_command(&path, "reload").expect("send reload command");
+        send_control_command(&path, "refresh").expect("send refresh command");
         send_control_command(&path, "close").expect("send close command");
 
         let cmds = server.try_accept_commands();
@@ -1410,6 +2006,8 @@ mod tests {
                 ToggleCommand::Toggle,
                 ToggleCommand::Press,
                 ToggleCommand::Release,
+                ToggleCommand::Reload,
+                ToggleCommand::Refresh,
                 ToggleCommand::Close,
             ]
         );
@@ -1420,29 +2018,30 @@ mod tests {
 
     #[test]
     fn hybrid_session_flow_confirms_wedge_or_transitions_to_toggle() {
-        use crate::radial::{MenuItem, MenuMode, RadialAction};
+        use crate::config::OverlayAction;
+        use crate::radial::{MenuItem, MenuMode};
 
         let sample_items = || {
             vec![
                 MenuItem {
                     label: "Home".to_string(),
                     subtitle: String::new(),
-                    action: RadialAction::ReturnHome,
+                    action: OverlayAction::ReturnHome,
                 },
                 MenuItem {
                     label: "Peer A".to_string(),
                     subtitle: String::new(),
-                    action: RadialAction::GoToPeer("peer-a".to_string()),
+                    action: OverlayAction::GoToPeer("peer-a".to_string()),
                 },
                 MenuItem {
                     label: "Peer B".to_string(),
                     subtitle: String::new(),
-                    action: RadialAction::GoToPeer("peer-b".to_string()),
+                    action: OverlayAction::GoToPeer("peer-b".to_string()),
                 },
                 MenuItem {
                     label: "Peer C".to_string(),
                     subtitle: String::new(),
-                    action: RadialAction::GoToPeer("peer-c".to_string()),
+                    action: OverlayAction::GoToPeer("peer-c".to_string()),
                 },
             ]
         };
@@ -1461,7 +2060,7 @@ mod tests {
             res,
             Some((
                 SessionOutcome::Confirm(1),
-                Some(RadialAction::GoToPeer("peer-a".to_string()))
+                Some(OverlayAction::GoToPeer("peer-a".to_string()))
             ))
         );
         assert!(ctrl.session.is_none());

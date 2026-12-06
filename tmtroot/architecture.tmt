@@ -78,11 +78,14 @@ core は「信頼の管理者」だけを務め、データの中身は知らな
 
 ==[ オーバーレイ（`omniput-overlay`） ]
 
-モジュール `omniput-overlay`。PC の切り替えや将来のラジアルメニューを、画面の上に重ねて出す別プロセス。`omniput-module-sdk` で `overlay` モジュールとして core に登録し、`overlay: (...)` の設定を受け取る。
+モジュール `omniput-overlay`。PC の切り替えやリマップの一時停止、ショートカット実行を、画面の上に重ねて出す別プロセス。`omniput-module-sdk` で `overlay` モジュールとして core に登録し、`overlay: (...)` の設定を受け取る。
 
+- **3 つのレイアウト**：円形のラジアルメニュー（`radial`）、フラットなタイル一覧（`grid`）、見出しと区切り線でグループ化したタイル一覧（`sectioned_grid`）を切り替えられる。既定の PC 切り替えやリマップ切り替えに加えて、`sections` でユーザー定義のショートカット群も並べられる。
+- **ポップアップ（`popup`）と常駐 HUD（`pinned`）の同時稼働**：呼び出して閉じるポップアップ面とは別に、画面の四隅や端に常駐するピン留め HUD（`pinned`、形式は `grid` / `sectioned_grid`）を同じプロセス内で同時に出せる。常駐 HUD は Wayland では `KeyboardInteractivity::None`、Windows では `WS_EX_NOACTIVATE` を使い、作業中のウィンドウからフォーカスを奪わずにクリックできる。
+- **ショートカットキー送出（`InjectKeyChord` IPC）**：オーバーレイから `keys:<Key1>+<Key2>+...` のアクションを選ぶと、core の `InjectKeyChord` IPC 経由で今フォーカスしている PC（手元またはリモート）へキーコードの組み合わせを送出する。安全原則に従い、押下・送出するキー名はログにもディスクにも残さない。
 - **Linux（Wayland / Hyprland）**：`wayland-client` と `zwlr_layer_surface_v1` でオーバーレイの面を直接作り、Slint の `MinimalSoftwareWindow` で `wl_shm` バッファへソフトウェア描画する。Wayland の描画とイベント処理は `unsafe` ゼロで組む。
-- **呼び出し方**：常駐している `omniput-overlay` はユーザー専用のローカル Unix ソケットで待ち受け、`omniput-overlay --toggle` を実行すると即座に開閉を切り替える。Hyprland では `bind` から `--toggle` を呼ぶだけで、起動の待ち時間なく出せる。
-- **Windows**：`RegisterHotKey` でグローバルホットキーを受け、カーソルの位置に透明な Slint ウィンドウを出す。
+- **呼び出し方**：常駐している `omniput-overlay` はユーザー専用のローカル Unix ソケットで待ち受け、`omniput-overlay --toggle` を実行すると即座にポップアップの開閉を切り替える。Hyprland では `bind` から `--toggle` を呼ぶだけで、起動の待ち時間なく出せる。
+- **Windows**：`RegisterHotKey` でグローバルホットキーを受け、カーソルの位置に透明な Slint ウィンドウを出す。常駐 HUD も `WS_EX_NOACTIVATE` 付きの透明ウィンドウとして同時に表示する。
 
 ==[ 入力パイプラインと、変換の差し込み口 ]
 

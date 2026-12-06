@@ -88,6 +88,11 @@ pub struct OverlayConfigSummary {
     pub registered: bool,
     pub enabled: bool,
     pub hotkey: String,
+    pub style: String,
+    pub pinned_enabled: bool,
+    pub pinned_style: String,
+    pub pinned_anchor: String,
+    pub raw_cotomet: String,
     pub error_text: String,
 }
 
@@ -95,9 +100,44 @@ impl Default for OverlayConfigSummary {
     fn default() -> Self {
         Self {
             registered: false,
-            enabled: true,
-            hotkey: "ctrl+alt+space".to_string(),
+            enabled: default_overlay_enabled(),
+            hotkey: default_overlay_hotkey(),
+            style: default_overlay_style(),
+            pinned_enabled: false,
+            pinned_style: default_overlay_pinned_style(),
+            pinned_anchor: default_overlay_pinned_anchor(),
+            raw_cotomet: String::new(),
             error_text: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayConfigUpdate {
+    pub enabled: bool,
+    pub hotkey: String,
+    pub style: String,
+    pub pinned_enabled: bool,
+    pub pinned_style: String,
+    pub pinned_anchor: String,
+}
+
+#[derive(serde::Deserialize)]
+struct OverlayPinnedRaw {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default = "default_overlay_pinned_style")]
+    style: String,
+    #[serde(default = "default_overlay_pinned_anchor")]
+    anchor: String,
+}
+
+impl Default for OverlayPinnedRaw {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            style: default_overlay_pinned_style(),
+            anchor: default_overlay_pinned_anchor(),
         }
     }
 }
@@ -108,6 +148,10 @@ struct OverlaySectionRaw {
     enabled: bool,
     #[serde(default = "default_overlay_hotkey")]
     hotkey: String,
+    #[serde(default = "default_overlay_style")]
+    style: String,
+    #[serde(default)]
+    pinned: OverlayPinnedRaw,
 }
 
 const fn default_overlay_enabled() -> bool {
@@ -116,6 +160,101 @@ const fn default_overlay_enabled() -> bool {
 
 fn default_overlay_hotkey() -> String {
     "ctrl+alt+space".to_string()
+}
+
+fn default_overlay_style() -> String {
+    "radial".to_string()
+}
+
+fn default_overlay_pinned_style() -> String {
+    "sectioned_grid".to_string()
+}
+
+fn default_overlay_pinned_anchor() -> String {
+    "bottom-right".to_string()
+}
+
+impl OverlayConfigSummary {
+    /// Parses a merged `overlay: (...)` cotomet snippet from the daemon and
+    /// populates the UI fields while keeping the raw cotomet text for
+    /// lossless updates.
+    pub fn apply_merged_ctmt(&mut self, merged_ctmt: &str) {
+        self.raw_cotomet = merged_ctmt.to_string();
+        let Ok(value) = omniput_config::parse_module_section_value("overlay", merged_ctmt) else {
+            return;
+        };
+        let Ok(ov) = cotomet::from_value::<OverlaySectionRaw>(value) else {
+            return;
+        };
+        self.enabled = ov.enabled;
+        self.hotkey = ov.hotkey;
+        self.style = ov.style;
+        self.pinned_enabled = ov.pinned.enabled;
+        self.pinned_style = ov.pinned.style;
+        self.pinned_anchor = ov.pinned.anchor;
+    }
+}
+
+/// Builds the `raw_cotomet` value (`(...)` body of `overlay: (...)`) for
+/// `SetModuleConfig`, preserving any existing untouched fields (such as
+/// `columns`, `pinned.margin`, `pinned.columns`, and custom `sections`) from
+/// `existing_raw_cotomet`.
+pub fn render_overlay_config_update(
+    existing_raw_cotomet: &str,
+    update: &OverlayConfigUpdate,
+) -> String {
+    #[derive(serde::Serialize)]
+    struct OverlayPinnedPatch<'a> {
+        enabled: bool,
+        style: &'a str,
+        anchor: &'a str,
+    }
+
+    #[derive(serde::Serialize)]
+    struct OverlaySectionPatch<'a> {
+        enabled: bool,
+        hotkey: &'a str,
+        style: &'a str,
+        pinned: OverlayPinnedPatch<'a>,
+    }
+
+    let trimmed_existing = existing_raw_cotomet.trim();
+    let existing_val = if trimmed_existing.is_empty() {
+        None
+    } else {
+        omniput_config::parse_module_section_value("overlay", trimmed_existing)
+            .ok()
+            .or_else(|| {
+                let wrapped = format!("overlay: {trimmed_existing}\n");
+                omniput_config::parse_module_section_value("overlay", &wrapped).ok()
+            })
+    };
+
+    let patch = OverlaySectionPatch {
+        enabled: update.enabled,
+        hotkey: update.hotkey.trim(),
+        style: update.style.trim(),
+        pinned: OverlayPinnedPatch {
+            enabled: update.pinned_enabled,
+            style: update.pinned_style.trim(),
+            anchor: update.pinned_anchor.trim(),
+        },
+    };
+    let patch_val = cotomet::to_value(&patch)
+        .expect("serializing OverlaySectionPatch into cotomet::Value is infallible");
+
+    let merged = match existing_val {
+        Some(existing) => omniput_config::merge_cotomet_values(existing, patch_val),
+        None => patch_val,
+    };
+
+    let rendered = omniput_config::render_module_section_value("overlay", &merged);
+    rendered
+        .trim()
+        .strip_prefix("overlay:")
+        .map(str::trim)
+        .unwrap_or_else(|| rendered.trim())
+        .to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -313,14 +452,8 @@ impl GuiState {
                     overlay_summary.registered = true;
                     if let Some(sec) = &m.config
                         && sec.present
-                        && let Ok(mut map) =
-                            cotomet::from_str::<std::collections::BTreeMap<String, OverlaySectionRaw>>(
-                                &sec.merged_ctmt,
-                            )
-                        && let Some(ov) = map.remove("overlay")
                     {
-                        overlay_summary.enabled = ov.enabled;
-                        overlay_summary.hotkey = ov.hotkey;
+                        overlay_summary.apply_merged_ctmt(&sec.merged_ctmt);
                     }
                     if !m.config_errors.is_empty() {
                         overlay_summary.error_text = m
@@ -1122,5 +1255,174 @@ mod tests {
             .apply_event_at(&up, t0 + Duration::from_secs(20))
             .expect("should notify connect");
         assert_eq!(note2.title, "omniput: Peer Connected");
+    }
+
+    #[test]
+    fn apply_status_parses_overlay_style_pinned_and_sections() {
+        use omniput_proto::ipc_wire::ipc::{ModuleConfigSection, ModuleStatusInfo};
+
+        let merged = r#"overlay: (
+  enabled: true,
+  hotkey: "alt+shift+space",
+  style: "sectioned_grid",
+  columns: 4,
+  pinned: (
+    enabled: true,
+    style: "grid",
+    anchor: "top-left",
+    margin: 24,
+    columns: 3,
+  ),
+  sections: (
+    (
+      title: "Shortcuts",
+      items: (
+        (label: "Copy", subtitle: "Ctrl+C", action: "keys:LeftCtrl+C"),
+        (label: "Paste", action: "keys:LeftCtrl+V"),
+      ),
+    ),
+  ),
+)
+"#;
+
+        let mut state = GuiState::default();
+        state.apply_status(StatusResponse {
+            local_name: "hypr".into(),
+            local_modules: vec![ModuleStatusInfo {
+                name: "overlay".into(),
+                protocol_version: 1,
+                config_errors: vec![],
+                config: Some(ModuleConfigSection {
+                    module_name: "overlay".into(),
+                    present: true,
+                    merged_ctmt: merged.to_string(),
+                    layers: vec![],
+                }),
+            }],
+            ..Default::default()
+        });
+
+        assert!(state.overlay_config.registered);
+        assert!(state.overlay_config.enabled);
+        assert_eq!(state.overlay_config.hotkey, "alt+shift+space");
+        assert_eq!(state.overlay_config.style, "sectioned_grid");
+        assert!(state.overlay_config.pinned_enabled);
+        assert_eq!(state.overlay_config.pinned_style, "grid");
+        assert_eq!(state.overlay_config.pinned_anchor, "top-left");
+        assert_eq!(state.overlay_config.raw_cotomet, merged);
+    }
+
+    #[test]
+    fn render_overlay_config_update_preserves_custom_sections_columns_and_pinned_extras() {
+        let existing = r#"overlay: (
+  enabled: true,
+  hotkey: "ctrl+alt+space",
+  style: "radial",
+  columns: 4,
+  pinned: (
+    enabled: false,
+    style: "sectioned_grid",
+    anchor: "bottom-right",
+    margin: 28,
+    columns: 3,
+  ),
+  sections: (
+    (
+      title: "Editing",
+      items: (
+        (label: "Undo", subtitle: "Ctrl+Z", action: "keys:LeftCtrl+Z"),
+        (label: "Save", action: "keys:LeftCtrl+S"),
+      ),
+    ),
+  ),
+)
+"#;
+
+        let rendered = render_overlay_config_update(
+            existing,
+            &OverlayConfigUpdate {
+                enabled: false,
+                hotkey: "alt+f1".to_string(),
+                style: "grid".to_string(),
+                pinned_enabled: true,
+                pinned_style: "grid".to_string(),
+                pinned_anchor: "top-right".to_string(),
+            },
+        );
+
+        // Verify the rendered snippet is accepted by PartialUserConfig::set_module_section.
+        let mut user_cfg = omniput_config::PartialUserConfig::default();
+        user_cfg
+            .set_module_section("overlay", &rendered)
+            .expect("rendered overlay cotomet must be valid");
+        let overlay_val = user_cfg
+            .modules
+            .get("overlay")
+            .expect("overlay section present");
+
+        #[derive(serde::Deserialize, Debug, PartialEq, Eq)]
+        struct Item {
+            label: String,
+            #[serde(default)]
+            subtitle: Option<String>,
+            action: String,
+        }
+        #[derive(serde::Deserialize, Debug, PartialEq, Eq)]
+        struct Section {
+            title: String,
+            items: Vec<Item>,
+        }
+        #[derive(serde::Deserialize, Debug, PartialEq, Eq)]
+        struct Pinned {
+            enabled: bool,
+            style: String,
+            anchor: String,
+            margin: u32,
+            columns: u32,
+        }
+        #[derive(serde::Deserialize, Debug, PartialEq, Eq)]
+        struct FullOverlay {
+            enabled: bool,
+            hotkey: String,
+            style: String,
+            columns: u32,
+            pinned: Pinned,
+            sections: Vec<Section>,
+        }
+
+        let parsed: FullOverlay =
+            cotomet::from_value(overlay_val.clone()).expect("must deserialize full overlay config");
+        assert!(!parsed.enabled);
+        assert_eq!(parsed.hotkey, "alt+f1");
+        assert_eq!(parsed.style, "grid");
+        assert_eq!(parsed.columns, 4);
+        assert_eq!(
+            parsed.pinned,
+            Pinned {
+                enabled: true,
+                style: "grid".to_string(),
+                anchor: "top-right".to_string(),
+                margin: 28,
+                columns: 3,
+            }
+        );
+        assert_eq!(
+            parsed.sections,
+            vec![Section {
+                title: "Editing".to_string(),
+                items: vec![
+                    Item {
+                        label: "Undo".to_string(),
+                        subtitle: Some("Ctrl+Z".to_string()),
+                        action: "keys:LeftCtrl+Z".to_string(),
+                    },
+                    Item {
+                        label: "Save".to_string(),
+                        subtitle: None,
+                        action: "keys:LeftCtrl+S".to_string(),
+                    },
+                ],
+            }]
+        );
     }
 }

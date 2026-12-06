@@ -114,6 +114,10 @@ export component MainWindow inherits Window {
     in property <bool> overlay-registered: false;
     in-out property <bool> overlay-enabled-input: true;
     in-out property <string> overlay-hotkey-input: "ctrl+alt+space";
+    in-out property <string> overlay-style-input: "radial";
+    in-out property <bool> overlay-pinned-enabled-input: false;
+    in-out property <string> overlay-pinned-style-input: "sectioned_grid";
+    in-out property <string> overlay-pinned-anchor-input: "bottom-right";
     in property <string> overlay-error-text: "";
     in property <bool> audio-registered: false;
     in-out property <bool> audio-enabled-input: true;
@@ -198,7 +202,7 @@ export component MainWindow inherits Window {
     callback layout-drag-moved(int, length, length);
     callback layout-drag-dropped(int, length, length);
     callback set-layout-relation(string, string, string);
-    callback save-overlay-config(bool, string);
+    callback save-overlay-config(bool, string, string, bool, string, string);
     callback save-audio-config(bool, bool, bool);
     callback keymap-select-preset(string);
     callback keymap-reload-keyboards();
@@ -883,13 +887,146 @@ export component MainWindow inherits Window {
                             placeholder-text: "ctrl+alt+space";
                             horizontal-stretch: 1;
                         }
+                    }
+
+                    HorizontalLayout {
+                        spacing: Tokens.spacing-small;
+
+                        Text {
+                            text: "Popup style:";
+                            color: Tokens.text-secondary-on-surface;
+                            font-size: Tokens.font-size-small;
+                            vertical-alignment: center;
+                        }
+
+                        AppButton {
+                            text: "Radial";
+                            primary: root.overlay-style-input == "radial";
+                            clicked => { root.overlay-style-input = "radial"; }
+                        }
+
+                        AppButton {
+                            text: "Grid";
+                            primary: root.overlay-style-input == "grid";
+                            clicked => { root.overlay-style-input = "grid"; }
+                        }
+
+                        AppButton {
+                            text: "Sectioned Grid";
+                            primary: root.overlay-style-input == "sectioned_grid";
+                            clicked => { root.overlay-style-input = "sectioned_grid"; }
+                        }
+                    }
+
+                    Divider {}
+
+                    HorizontalLayout {
+                        spacing: Tokens.spacing-small;
+
+                        AppButton {
+                            text: root.overlay-pinned-enabled-input ? "Pinned HUD: Enabled" : "Pinned HUD: Disabled";
+                            primary: root.overlay-pinned-enabled-input;
+                            clicked => {
+                                root.overlay-pinned-enabled-input = !root.overlay-pinned-enabled-input;
+                            }
+                        }
+
+                        Text {
+                            text: "Style:";
+                            color: Tokens.text-secondary-on-surface;
+                            font-size: Tokens.font-size-small;
+                            vertical-alignment: center;
+                        }
+
+                        AppButton {
+                            text: "Grid";
+                            primary: root.overlay-pinned-style-input == "grid";
+                            clicked => { root.overlay-pinned-style-input = "grid"; }
+                        }
+
+                        AppButton {
+                            text: "Sectioned Grid";
+                            primary: root.overlay-pinned-style-input == "sectioned_grid";
+                            clicked => { root.overlay-pinned-style-input = "sectioned_grid"; }
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: Tokens.spacing-small;
+
+                        Text {
+                            text: "Pinned anchor:";
+                            color: Tokens.text-secondary-on-surface;
+                            font-size: Tokens.font-size-small;
+                        }
+
+                        HorizontalLayout {
+                            spacing: Tokens.spacing-small;
+
+                            AppButton {
+                                text: "Top-Left";
+                                primary: root.overlay-pinned-anchor-input == "top-left";
+                                clicked => { root.overlay-pinned-anchor-input = "top-left"; }
+                            }
+                            AppButton {
+                                text: "Top-Right";
+                                primary: root.overlay-pinned-anchor-input == "top-right";
+                                clicked => { root.overlay-pinned-anchor-input = "top-right"; }
+                            }
+                            AppButton {
+                                text: "Bottom-Left";
+                                primary: root.overlay-pinned-anchor-input == "bottom-left";
+                                clicked => { root.overlay-pinned-anchor-input = "bottom-left"; }
+                            }
+                            AppButton {
+                                text: "Bottom-Right";
+                                primary: root.overlay-pinned-anchor-input == "bottom-right";
+                                clicked => { root.overlay-pinned-anchor-input = "bottom-right"; }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: Tokens.spacing-small;
+
+                            AppButton {
+                                text: "Top";
+                                primary: root.overlay-pinned-anchor-input == "top";
+                                clicked => { root.overlay-pinned-anchor-input = "top"; }
+                            }
+                            AppButton {
+                                text: "Bottom";
+                                primary: root.overlay-pinned-anchor-input == "bottom";
+                                clicked => { root.overlay-pinned-anchor-input = "bottom"; }
+                            }
+                            AppButton {
+                                text: "Left";
+                                primary: root.overlay-pinned-anchor-input == "left";
+                                clicked => { root.overlay-pinned-anchor-input = "left"; }
+                            }
+                            AppButton {
+                                text: "Right";
+                                primary: root.overlay-pinned-anchor-input == "right";
+                                clicked => { root.overlay-pinned-anchor-input = "right"; }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: end;
 
                         AppButton {
                             text: "Save";
                             primary: true;
                             enabled: root.daemon-connected;
                             clicked => {
-                                root.save-overlay-config(root.overlay-enabled-input, root.overlay-hotkey-input);
+                                root.save-overlay-config(
+                                    root.overlay-enabled-input,
+                                    root.overlay-hotkey-input,
+                                    root.overlay-style-input,
+                                    root.overlay-pinned-enabled-input,
+                                    root.overlay-pinned-style-input,
+                                    root.overlay-pinned-anchor-input,
+                                );
                             }
                         }
                     }

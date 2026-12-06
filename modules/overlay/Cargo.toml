@@ -42,3 +42,6 @@ windows-sys = { version = "0.101.0", features = [
 
 [build-dependencies]
 slint-build.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

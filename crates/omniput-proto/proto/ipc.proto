@@ -295,6 +295,7 @@ message ClientMessage {
     GetRemapRulesRequest get_remap_rules = 24;
     SetRemapRulesRequest set_remap_rules = 25;
     SetRemapPausedRequest set_remap_paused = 26;
+    InjectKeyChordRequest inject_key_chord = 27;
   }
 }
 
@@ -395,6 +396,10 @@ message SetRemapPausedRequest {
 
 message SetRemapPausedResponse {
   bool paused = 1;
+}
+
+message InjectKeyChordRequest {
+  repeated string keys = 1;
 }
 
 enum ErrorCode {

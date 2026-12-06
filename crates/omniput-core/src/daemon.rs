@@ -98,6 +98,7 @@ const MAX_MEASURE_SECS: u32 = 300;
 const MEASURE_RESULT_GRACE: Duration = Duration::from_secs(5);
 const MAX_PRE_ENTER_INPUTS: usize = 64;
 const MAX_PENDING_CONTROLLED_INPUTS: usize = 256;
+const MAX_INJECT_KEY_CHORD_LEN: usize = 8;
 const PRE_ENTER_TTL: Duration = Duration::from_millis(500);
 
 struct PreEnterInput {
@@ -3267,6 +3268,54 @@ impl ControlLoop {
                         },
                     )),
                 });
+            }
+            client_message::Kind::InjectKeyChord(msg) => {
+                if msg.keys.is_empty() || msg.keys.len() > MAX_INJECT_KEY_CHORD_LEN {
+                    client.send_error_response(
+                        req_id,
+                        ErrorResponse {
+                            message: format!(
+                                "key chord must contain between 1 and {MAX_INJECT_KEY_CHORD_LEN} keys"
+                            ),
+                            code: ErrorCode::ConfigInvalid as i32,
+                            ..Default::default()
+                        },
+                    );
+                    return;
+                }
+
+                // Resolve all key names before emitting anything; never log key names.
+                let mut codes = Vec::with_capacity(msg.keys.len());
+                for (idx, name) in msg.keys.iter().enumerate() {
+                    match KeyCode::from_name(name) {
+                        Some(code) => codes.push(code),
+                        None => {
+                            client.send_error_response(
+                                req_id,
+                                ErrorResponse {
+                                    message: format!("unknown key name at index {idx}"),
+                                    code: ErrorCode::ConfigInvalid as i32,
+                                    ..Default::default()
+                                },
+                            );
+                            return;
+                        }
+                    }
+                }
+
+                for &code in &codes {
+                    let _ = self.emit_tx.send(EmitCmd::LocalInject(Event::Key {
+                        code,
+                        state: KeyState::Press,
+                    }));
+                }
+                for &code in codes.iter().rev() {
+                    let _ = self.emit_tx.send(EmitCmd::LocalInject(Event::Key {
+                        code,
+                        state: KeyState::Release,
+                    }));
+                }
+                client.send_response(ok_resp(req_id));
             }
         }
     }

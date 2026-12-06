@@ -432,4 +432,28 @@ mod tests {
         encode_daemon_message_into(&changed_ev, &mut buf).unwrap();
         assert_eq!(decode_daemon_message(&buf).unwrap(), changed_ev);
     }
+
+    #[test]
+    fn inject_key_chord_ipc_message_round_trip() {
+        let mut buf = Vec::new();
+        let req = ipc::ClientMessage {
+            request_id: 304,
+            kind: Some(ipc::client_message::Kind::InjectKeyChord(
+                ipc::InjectKeyChordRequest {
+                    keys: vec!["LeftCtrl".into(), "LeftShift".into(), "P".into()],
+                },
+            )),
+        };
+        encode_client_message_into(&req, &mut buf).unwrap();
+        assert_eq!(decode_client_message(&buf).unwrap(), req);
+
+        let resp = ipc::DaemonMessage {
+            kind: Some(ipc::daemon_message::Kind::Response(ipc::DaemonResponse {
+                request_id: 304,
+                result: Some(ipc::daemon_response::Result::Ok(ipc::OkResponse {})),
+            })),
+        };
+        encode_daemon_message_into(&resp, &mut buf).unwrap();
+        assert_eq!(decode_daemon_message(&buf).unwrap(), resp);
+    }
 }

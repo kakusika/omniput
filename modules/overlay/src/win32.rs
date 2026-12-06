@@ -30,8 +30,9 @@ mod platform {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
         HWND_TOPMOST, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SWP_FRAMECHANGED,
-        SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WM_APP,
-        WM_HOTKEY, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowPos, WM_APP, WM_HOTKEY, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     };
 
     use super::*;
@@ -216,6 +217,10 @@ mod platform {
         }
     }
 
+    pub fn primary_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
+        monitor_work_area((0, 0))
+    }
+
     pub fn configure_overlay_window(window: &slint::Window) {
         let Some(hwnd) = hwnd_from_slint(window) else {
             return;
@@ -238,6 +243,36 @@ mod platform {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
             );
             SetForegroundWindow(hwnd);
+        }
+    }
+
+    /// Configures a persistent pinned HUD window so it stays topmost, hidden
+    /// from the taskbar/Alt+Tab, and NEVER steals keyboard focus.
+    pub fn configure_pinned_overlay_window(window: &slint::Window, x: i32, y: i32) {
+        let Some(hwnd) = hwnd_from_slint(window) else {
+            return;
+        };
+        // SAFETY: `hwnd` is a valid Win32 window handle owned by this thread.
+        // Never call `SetForegroundWindow` on the pinned HUD.
+        unsafe {
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let next_style = (ex_style
+                | WS_EX_NOACTIVATE as isize
+                | WS_EX_TOOLWINDOW as isize
+                | WS_EX_TOPMOST as isize)
+                & !(WS_EX_APPWINDOW as isize);
+            if next_style != ex_style {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_style);
+            }
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
         }
     }
 
@@ -318,7 +353,13 @@ mod platform {
         None
     }
 
+    pub fn primary_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
+        None
+    }
+
     pub fn configure_overlay_window(_window: &slint::Window) {}
+
+    pub fn configure_pinned_overlay_window(_window: &slint::Window, _x: i32, _y: i32) {}
 
     pub fn is_overlay_foreground(_window: &slint::Window) -> bool {
         true
@@ -330,6 +371,6 @@ mod platform {
 }
 
 pub use platform::{
-    configure_overlay_window, cursor_pos, is_hotkey_held, is_overlay_foreground,
-    monitor_work_area, spawn_hotkey_listener,
+    configure_overlay_window, configure_pinned_overlay_window, cursor_pos, is_hotkey_held,
+    is_overlay_foreground, monitor_work_area, primary_monitor_work_area, spawn_hotkey_listener,
 };

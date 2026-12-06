@@ -6573,3 +6573,80 @@ fn controlled_pc_go_peer_returns_focus_to_controller() {
     daemon_ctrl.shutdown();
     daemon_target.shutdown();
 }
+
+#[test]
+fn inject_key_chord_ipc_emits_press_release_sequence_and_validates() {
+    let dir = TempDir::new("inject-key-chord");
+    let (mut daemon, _cap, emit, _screen) =
+        spawn_test_daemon_screen(test_daemon_config(&dir, "laptop"), 1920, 1080);
+
+    let mut client = IpcClient::connect(daemon.ipc_endpoint()).unwrap();
+
+    // 1. Valid chord emits Press in forward order then Release in reverse order.
+    client
+        .inject_key_chord(vec!["LeftCtrl".into(), "C".into()])
+        .unwrap();
+    emit.wait_for_event(
+        |e| {
+            *e == Event::Key {
+                code: KeyCode::LEFT_CTRL,
+                state: KeyState::Release,
+            }
+        },
+        Duration::from_secs(2),
+    );
+    let recorded = emit.emitted.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![
+            Event::Key {
+                code: KeyCode::LEFT_CTRL,
+                state: KeyState::Press,
+            },
+            Event::Key {
+                code: KeyCode::C,
+                state: KeyState::Press,
+            },
+            Event::Key {
+                code: KeyCode::C,
+                state: KeyState::Release,
+            },
+            Event::Key {
+                code: KeyCode::LEFT_CTRL,
+                state: KeyState::Release,
+            },
+        ]
+    );
+
+    // 2. Empty, oversized, and unknown-key chords fail with ConfigInvalid and emit nothing.
+    emit.clear_events();
+
+    let empty_err = client.inject_key_chord(Vec::new()).unwrap_err();
+    assert!(matches!(
+        empty_err,
+        omniput_ipc::IpcError::ConfigInvalid { .. }
+    ));
+
+    let unknown_err = client
+        .inject_key_chord(vec!["LeftCtrl".into(), "NotARealKey".into()])
+        .unwrap_err();
+    assert!(matches!(
+        unknown_err,
+        omniput_ipc::IpcError::ConfigInvalid { .. }
+    ));
+
+    let too_many_err = client.inject_key_chord(vec!["A".into(); 9]).unwrap_err();
+    assert!(matches!(
+        too_many_err,
+        omniput_ipc::IpcError::ConfigInvalid { .. }
+    ));
+
+    // Give the emit thread a brief window to ensure no stray events were queued.
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        emit.emitted.lock().unwrap().is_empty(),
+        "invalid chords must not emit any key events"
+    );
+
+    daemon.shutdown();
+}

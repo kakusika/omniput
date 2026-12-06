@@ -11,6 +11,8 @@
 
 use std::f32::consts::{PI, TAU};
 
+use crate::config::OverlayAction;
+
 /// Interaction mode of an open radial menu session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuMode {
@@ -22,23 +24,12 @@ pub enum MenuMode {
     Toggle,
 }
 
-/// Action attached to a radial menu slice.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RadialAction {
-    /// Return input focus to the local PC.
-    ReturnHome,
-    /// Move input focus to the named remote peer.
-    GoToPeer(String),
-    /// Placeholder/demo action when no daemon is connected.
-    Demo(String),
-}
-
 /// Single selectable item in the radial wheel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuItem {
     pub label: String,
     pub subtitle: String,
-    pub action: RadialAction,
+    pub action: OverlayAction,
 }
 
 /// Geometry of the circular radial menu in logical pixels.
@@ -146,6 +137,7 @@ impl RadialGeometry {
 
 /// Clamps the square overlay window origin inside `work_area = (left, top, right, bottom)`
 /// in physical pixels, returning `(window_origin, actual_center_screen)`.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub fn clamp_window_origin(
     cursor: (i32, i32),
     half_px: i32,
@@ -264,7 +256,7 @@ mod tests {
             .map(|i| MenuItem {
                 label: format!("Item {i}"),
                 subtitle: String::new(),
-                action: RadialAction::Demo(format!("item-{i}")),
+                action: OverlayAction::Demo(format!("item-{i}")),
             })
             .collect()
     }

@@ -33,7 +33,10 @@ use crate::keymap::{
 use crate::layout::{
     CANVAS_HEIGHT, CANVAS_WIDTH, PositionedNode, compute_layout_positions, infer_drop_relation,
 };
-use crate::state::{FocusTarget, GuiCommand, GuiNotification, GuiState};
+use crate::state::{
+    FocusTarget, GuiCommand, GuiNotification, GuiState, OverlayConfigUpdate,
+    render_overlay_config_update,
+};
 use crate::tray::TrayHandle;
 
 const MARKER_MAGIC: [u8; 16] = *b"OMNIPUT_BIN_V1\x00\x01";
@@ -266,6 +269,7 @@ struct GuiObserver {
     tray: TrayHandle,
     pending_pairing_id: Arc<Mutex<Option<u64>>>,
     layout_nodes_cache: Arc<Mutex<Vec<PositionedNode>>>,
+    overlay_raw_cotomet: Arc<Mutex<String>>,
     keymap_ui: Arc<Mutex<KeymapUiState>>,
 }
 
@@ -274,6 +278,9 @@ impl IpcObserver for GuiObserver {
         self.tray.update(state);
         if let Ok(mut guard) = self.pending_pairing_id.lock() {
             *guard = state.pending_pairing.as_ref().map(|p| p.pairing_id);
+        }
+        if let Ok(mut guard) = self.overlay_raw_cotomet.lock() {
+            *guard = state.overlay_config.raw_cotomet.clone();
         }
         let positioned = compute_layout_positions(
             &state.layout_node_inputs(),
@@ -387,6 +394,10 @@ fn apply_state_to_window(
     window.set_overlay_registered(state.overlay_config.registered);
     window.set_overlay_enabled_input(state.overlay_config.enabled);
     window.set_overlay_hotkey_input(SharedString::from(&state.overlay_config.hotkey));
+    window.set_overlay_style_input(SharedString::from(&state.overlay_config.style));
+    window.set_overlay_pinned_enabled_input(state.overlay_config.pinned_enabled);
+    window.set_overlay_pinned_style_input(SharedString::from(&state.overlay_config.pinned_style));
+    window.set_overlay_pinned_anchor_input(SharedString::from(&state.overlay_config.pinned_anchor));
     window.set_overlay_error_text(SharedString::from(&state.overlay_config.error_text));
     window.set_audio_registered(state.audio_config.registered);
     window.set_audio_enabled_input(state.audio_config.enabled);
@@ -740,6 +751,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let (router_tx, router_rx) = mpsc::channel::<GuiCommand>();
     let pending_pairing_id: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
     let layout_nodes_cache: Arc<Mutex<Vec<PositionedNode>>> = Arc::new(Mutex::new(Vec::new()));
+    let overlay_raw_cotomet: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let keymap_ui: Arc<Mutex<KeymapUiState>> = Arc::new(Mutex::new(KeymapUiState::default()));
 
     if let Ok(guard) = keymap_ui.lock() {
@@ -933,14 +945,30 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let tx = router_tx.clone();
-        window.on_save_overlay_config(move |enabled, hotkey| {
-            let hk = hotkey.trim();
-            let raw_cotomet = format!("(enabled: {enabled}, hotkey: {hk:?})");
-            let _ = tx.send(GuiCommand::SetModuleConfig {
-                module_name: "overlay".to_string(),
-                raw_cotomet,
-            });
-        });
+        let overlay_raw = Arc::clone(&overlay_raw_cotomet);
+        window.on_save_overlay_config(
+            move |enabled, hotkey, style, pinned_enabled, pinned_style, pinned_anchor| {
+                let existing = overlay_raw
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let raw_cotomet = render_overlay_config_update(
+                    &existing,
+                    &OverlayConfigUpdate {
+                        enabled,
+                        hotkey: hotkey.to_string(),
+                        style: style.to_string(),
+                        pinned_enabled,
+                        pinned_style: pinned_style.to_string(),
+                        pinned_anchor: pinned_anchor.to_string(),
+                    },
+                );
+                let _ = tx.send(GuiCommand::SetModuleConfig {
+                    module_name: "overlay".to_string(),
+                    raw_cotomet,
+                });
+            },
+        );
     }
     {
         let tx = router_tx.clone();
@@ -1711,6 +1739,7 @@ fn main() -> Result<(), slint::PlatformError> {
         tray: tray.clone(),
         pending_pairing_id,
         layout_nodes_cache,
+        overlay_raw_cotomet,
         keymap_ui,
     };
     let ipc_handle = spawn_ipc_worker(ipc_rx, observer);
