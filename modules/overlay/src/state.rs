@@ -1,7 +1,8 @@
 //! Per-PC local persistent state for `omniput-overlay` (`overlay-state.ctmt`).
 //!
-//! Stores user-dragged pinned HUD coordinates separately from declarative
-//! `config.ctmt` (which may be read-only under NixOS / home-manager).
+//! Stores per-overlay local pinned HUD geometry, lock state, and visibility
+//! separately from declarative `config.ctmt` (which may be read-only under
+//! NixOS / home-manager).
 
 use std::collections::BTreeMap;
 use std::env;
@@ -11,10 +12,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::DEFAULT_PINNED_ID;
-
 const STATE_FILE_NAME: &str = "overlay-state.ctmt";
-const STATE_HEADER: &str = "// Managed by omniput-overlay. Local pinned HUD position state.\n";
+const STATE_HEADER: &str = "// Managed by omniput-overlay. Local pinned HUD window state.\n";
 
 /// Saved top-left position of a persistent pinned HUD.
 ///
@@ -27,50 +26,128 @@ pub struct PinnedPosition {
     pub y: i32,
 }
 
+/// Saved logical window dimensions of a persistent pinned HUD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinnedSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Per-overlay local persistent state for a pinned HUD.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinnedWindowState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<PinnedPosition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<PinnedSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked: Option<bool>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
+}
+
+impl PinnedWindowState {
+    /// Returns `true` when all fields are at their default/empty values.
+    pub fn is_empty(&self) -> bool {
+        self.position.is_none()
+            && self.size.is_none()
+            && self.locked.is_none()
+            && !self.hidden
+    }
+}
+
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Local persistent state for `omniput-overlay`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OverlayState {
-    /// Legacy single-HUD position field (migrated into `pinned_positions["default-pinned"]` on load).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pinned_position: Option<PinnedPosition>,
-    /// Per-overlay saved pinned HUD coordinates keyed by overlay `id`.
+    /// Per-overlay saved pinned HUD state keyed by overlay `id`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub pinned_positions: BTreeMap<String, PinnedPosition>,
+    pub pinned: BTreeMap<String, PinnedWindowState>,
 }
 
 impl OverlayState {
+    /// Returns the saved pinned window state for `id`, if any.
+    #[allow(dead_code)]
+    pub fn get_pinned(&self, id: &str) -> Option<&PinnedWindowState> {
+        self.pinned.get(id)
+    }
+
     /// Returns the saved pinned HUD position for `id`, if any.
     pub fn get_pinned_position(&self, id: &str) -> Option<PinnedPosition> {
-        self.pinned_positions.get(id).copied()
+        self.pinned.get(id).and_then(|s| s.position)
+    }
+
+    /// Returns the saved pinned HUD size for `id`, if any.
+    pub fn get_pinned_size(&self, id: &str) -> Option<PinnedSize> {
+        self.pinned.get(id).and_then(|s| s.size)
+    }
+
+    /// Returns the effective locked state for `id`, falling back to `default_locked`.
+    pub fn is_pinned_locked(&self, id: &str, default_locked: bool) -> bool {
+        self.pinned
+            .get(id)
+            .and_then(|s| s.locked)
+            .unwrap_or(default_locked)
+    }
+
+    /// Returns `true` if the pinned HUD `id` is locally hidden.
+    pub fn is_pinned_hidden(&self, id: &str) -> bool {
+        self.pinned.get(id).is_some_and(|s| s.hidden)
     }
 
     /// Saves a pinned HUD position for `id`.
-    pub fn set_pinned_position(&mut self, id: &str, pos: PinnedPosition) {
-        self.pinned_position = None;
-        self.pinned_positions.insert(id.to_string(), pos);
+    pub fn set_position(&mut self, id: &str, pos: PinnedPosition) {
+        self.pinned.entry(id.to_string()).or_default().position = Some(pos);
     }
 
-    /// Removes the saved pinned HUD position for `id`.
-    pub fn remove_pinned_position(&mut self, id: &str) {
-        self.pinned_position = None;
-        self.pinned_positions.remove(id);
+    /// Saves a pinned HUD size for `id`.
+    pub fn set_size(&mut self, id: &str, size: PinnedSize) {
+        self.pinned.entry(id.to_string()).or_default().size = Some(size);
+    }
+
+    /// Saves a pinned HUD lock state for `id`.
+    pub fn set_locked(&mut self, id: &str, locked: bool) {
+        self.pinned.entry(id.to_string()).or_default().locked = Some(locked);
+    }
+
+    /// Sets whether the pinned HUD `id` is locally hidden, pruning empty entries.
+    pub fn set_hidden(&mut self, id: &str, hidden: bool) {
+        if hidden {
+            self.pinned.entry(id.to_string()).or_default().hidden = true;
+        } else if let Some(entry) = self.pinned.get_mut(id) {
+            entry.hidden = false;
+            if entry.is_empty() {
+                self.pinned.remove(id);
+            }
+        }
+    }
+
+    /// Clears saved position and size for `id` while preserving `locked` and `hidden`.
+    /// Prunes the entry if it becomes empty.
+    pub fn reset_geometry(&mut self, id: &str) {
+        if let Some(entry) = self.pinned.get_mut(id) {
+            entry.position = None;
+            entry.size = None;
+            if entry.is_empty() {
+                self.pinned.remove(id);
+            }
+        }
+    }
+
+    /// Removes all empty entries from `pinned`.
+    pub fn prune(&mut self) {
+        self.pinned.retain(|_, v| !v.is_empty());
     }
 
     /// Returns `true` when no persistent state is stored.
     pub fn is_empty(&self) -> bool {
-        self.pinned_position.is_none() && self.pinned_positions.is_empty()
-    }
-
-    fn migrate_legacy(&mut self) {
-        if self.pinned_positions.is_empty()
-            && let Some(pos) = self.pinned_position.take()
-        {
-            self.pinned_positions
-                .insert(DEFAULT_PINNED_ID.to_string(), pos);
-        } else {
-            self.pinned_position = None;
-        }
+        self.pinned.values().all(PinnedWindowState::is_empty)
     }
 }
 
@@ -131,7 +208,7 @@ pub fn load_state(path: &Path) -> OverlayState {
     match cotomet::parse_file(&raw) {
         Ok(parsed) => match cotomet::from_value::<OverlayState>(parsed.body) {
             Ok(mut state) => {
-                state.migrate_legacy();
+                state.prune();
                 state
             }
             Err(err) => {
@@ -161,7 +238,10 @@ pub fn load_overlay_state() -> OverlayState {
 
 /// Persists `state` atomically to `path` (or removes `path` when empty).
 pub fn save_state(path: &Path, state: &OverlayState) -> io::Result<()> {
-    if state.is_empty() {
+    let mut normalized = state.clone();
+    normalized.prune();
+
+    if normalized.is_empty() {
         match fs::remove_file(path) {
             Ok(()) => return Ok(()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -169,7 +249,7 @@ pub fn save_state(path: &Path, state: &OverlayState) -> io::Result<()> {
         }
     }
 
-    let body = cotomet::to_string(state).map_err(io::Error::other)?;
+    let body = cotomet::to_string(&normalized).map_err(io::Error::other)?;
     let mut rendered = String::with_capacity(STATE_HEADER.len() + body.len() + 1);
     rendered.push_str(STATE_HEADER);
     rendered.push_str(&body);
@@ -226,13 +306,23 @@ mod tests {
     }
 
     #[test]
-    fn save_load_and_clear_round_trip() {
+    fn save_load_and_prune_round_trip() {
         let path = temp_state_path("roundtrip");
         assert_eq!(load_state(&path), OverlayState::default());
 
         let mut saved = OverlayState::default();
-        saved.set_pinned_position("hud-a", PinnedPosition { x: 420, y: 128 });
-        saved.set_pinned_position("hud-b", PinnedPosition { x: -320, y: 64 });
+        saved.set_position("hud-a", PinnedPosition { x: 420, y: 128 });
+        saved.set_size(
+            "hud-a",
+            PinnedSize {
+                width: 360,
+                height: 210,
+            },
+        );
+        saved.set_locked("hud-a", true);
+        saved.set_position("hud-b", PinnedPosition { x: -320, y: 64 });
+        saved.set_hidden("hud-b", true);
+
         assert!(!saved.is_empty());
         save_state(&path, &saved).expect("save state");
         let loaded = load_state(&path);
@@ -242,22 +332,31 @@ mod tests {
             Some(PinnedPosition { x: 420, y: 128 })
         );
         assert_eq!(
-            loaded.get_pinned_position("hud-b"),
-            Some(PinnedPosition { x: -320, y: 64 })
+            loaded.get_pinned_size("hud-a"),
+            Some(PinnedSize {
+                width: 360,
+                height: 210
+            })
         );
+        assert!(loaded.is_pinned_locked("hud-a", false));
+        assert!(!loaded.is_pinned_hidden("hud-a"));
+        assert!(loaded.is_pinned_hidden("hud-b"));
+        assert!(!loaded.is_pinned_locked("hud-b", false));
+        assert!(loaded.is_pinned_locked("hud-b", true));
 
-        // Removing one entry preserves the other.
-        saved.remove_pinned_position("hud-a");
-        save_state(&path, &saved).expect("overwrite state");
-        let after_remove = load_state(&path);
-        assert_eq!(after_remove.get_pinned_position("hud-a"), None);
-        assert_eq!(
-            after_remove.get_pinned_position("hud-b"),
-            Some(PinnedPosition { x: -320, y: 64 })
-        );
+        // reset_geometry clears position & size while preserving locked/hidden.
+        saved.reset_geometry("hud-a");
+        assert_eq!(saved.get_pinned_position("hud-a"), None);
+        assert_eq!(saved.get_pinned_size("hud-a"), None);
+        assert!(saved.is_pinned_locked("hud-a", false));
 
-        // Clearing all entries removes the state file cleanly.
-        saved.remove_pinned_position("hud-b");
+        // Resetting geometry on an entry with only geometry prunes it completely.
+        saved.set_hidden("hud-b", false);
+        saved.reset_geometry("hud-b");
+        assert!(saved.get_pinned("hud-b").is_none());
+
+        // Clearing the last field removes the state file cleanly on save.
+        saved.pinned.clear();
         assert!(saved.is_empty());
         save_state(&path, &saved).expect("clear state");
         assert!(!path.exists());
@@ -269,28 +368,10 @@ mod tests {
     }
 
     #[test]
-    fn legacy_pinned_position_migrates_to_default_pinned_id() {
-        let path = temp_state_path("legacy-migrate");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "pinned_position: (x: 150, y: 240)\n").unwrap();
-
-        let loaded = load_state(&path);
-        assert!(loaded.pinned_position.is_none());
-        assert_eq!(
-            loaded.get_pinned_position(DEFAULT_PINNED_ID),
-            Some(PinnedPosition { x: 150, y: 240 })
-        );
-
-        if let Some(parent) = path.parent() {
-            let _ = fs::remove_dir_all(parent);
-        }
-    }
-
-    #[test]
     fn corrupt_state_file_falls_back_to_default() {
         let path = temp_state_path("corrupt");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "pinned_position: (not_a_valid_field: 123\n").unwrap();
+        fs::write(&path, "pinned: (not_a_valid_field: 123\n").unwrap();
 
         assert_eq!(load_state(&path), OverlayState::default());
 

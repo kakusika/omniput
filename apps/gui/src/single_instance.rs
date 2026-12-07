@@ -33,14 +33,41 @@ mod platform {
         base.join("omniput").join("omniput-gui.sock")
     }
 
-    pub fn acquire(cmd_tx: CommandSender, on_show: Box<dyn Fn() + Send + Sync>) -> Option<Guard> {
+    fn format_instance_message(initial_overlay: Option<&str>) -> String {
+        match initial_overlay.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => format!("SHOW overlays:{id}\n"),
+            None => "SHOW\n".to_string(),
+        }
+    }
+
+    pub(super) fn parse_instance_message(raw: &str) -> Option<GuiCommand> {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("SHOW overlays:") {
+            let id = rest.trim();
+            if !id.is_empty() {
+                return Some(GuiCommand::OpenOverlaySettings(id.to_string()));
+            }
+            return Some(GuiCommand::ShowWindow);
+        }
+        if trimmed.starts_with("SHOW") {
+            return Some(GuiCommand::ShowWindow);
+        }
+        None
+    }
+
+    pub fn acquire(
+        cmd_tx: CommandSender,
+        initial_overlay: Option<&str>,
+        on_show: Box<dyn Fn() + Send + Sync>,
+    ) -> Option<Guard> {
         let socket_path = gui_socket_path();
         if let Some(parent) = socket_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
 
         if let Ok(mut stream) = UnixStream::connect(&socket_path) {
-            let _ = stream.write_all(b"SHOW\n");
+            let msg = format_instance_message(initial_overlay);
+            let _ = stream.write_all(msg.as_bytes());
             return None;
         }
 
@@ -60,12 +87,13 @@ mod platform {
             .name("omniput-gui-instance".into())
             .spawn(move || {
                 for stream in listener.incoming().flatten() {
-                    let mut buf = [0u8; 16];
+                    let mut buf = [0u8; 256];
                     let mut s = stream;
                     if let Ok(n) = s.read(&mut buf)
-                        && buf[..n].starts_with(b"SHOW")
+                        && let Ok(text) = std::str::from_utf8(&buf[..n])
+                        && let Some(cmd) = parse_instance_message(text)
                     {
-                        let _ = cmd_tx.send(GuiCommand::ShowWindow);
+                        let _ = cmd_tx.send(cmd);
                         on_show();
                     }
                 }
@@ -103,7 +131,11 @@ mod platform {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub fn acquire(_cmd_tx: CommandSender, _on_show: Box<dyn Fn() + Send + Sync>) -> Option<Guard> {
+    pub fn acquire(
+        _cmd_tx: CommandSender,
+        _initial_overlay: Option<&str>,
+        _on_show: Box<dyn Fn() + Send + Sync>,
+    ) -> Option<Guard> {
         let name = to_wide_null("Local\\omniput-gui-instance");
         unsafe {
             let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
@@ -125,13 +157,45 @@ mod platform {
 mod platform {
     use crate::ipc::CommandSender;
     pub struct Guard;
-    pub fn acquire(_cmd_tx: CommandSender, _on_show: Box<dyn Fn() + Send + Sync>) -> Option<Guard> {
+    pub fn acquire(
+        _cmd_tx: CommandSender,
+        _initial_overlay: Option<&str>,
+        _on_show: Box<dyn Fn() + Send + Sync>,
+    ) -> Option<Guard> {
         Some(Guard)
     }
 }
 
 pub use platform::Guard;
 
-pub fn acquire(cmd_tx: CommandSender, on_show: Box<dyn Fn() + Send + Sync>) -> Option<Guard> {
-    platform::acquire(cmd_tx, on_show)
+pub fn acquire(
+    cmd_tx: CommandSender,
+    initial_overlay: Option<&str>,
+    on_show: Box<dyn Fn() + Send + Sync>,
+) -> Option<Guard> {
+    platform::acquire(cmd_tx, initial_overlay, on_show)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::platform::parse_instance_message;
+    use crate::state::GuiCommand;
+
+    #[test]
+    fn parse_instance_message_handles_show_and_overlay_targets() {
+        assert_eq!(parse_instance_message("SHOW\n"), Some(GuiCommand::ShowWindow));
+        assert_eq!(
+            parse_instance_message("SHOW overlays:default-pinned\n"),
+            Some(GuiCommand::OpenOverlaySettings("default-pinned".to_string()))
+        );
+        assert_eq!(
+            parse_instance_message("SHOW overlays:  macro-pad  \n"),
+            Some(GuiCommand::OpenOverlaySettings("macro-pad".to_string()))
+        );
+        assert_eq!(
+            parse_instance_message("SHOW overlays:\n"),
+            Some(GuiCommand::ShowWindow)
+        );
+        assert_eq!(parse_instance_message("PING\n"), None);
+    }
 }

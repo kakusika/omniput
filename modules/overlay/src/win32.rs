@@ -319,6 +319,32 @@ mod platform {
         }
     }
 
+    /// Moves and resizes a persistent pinned HUD window without stealing
+    /// keyboard focus or disturbing its z-order.
+    pub fn set_pinned_window_bounds(
+        window: &slint::Window,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) {
+        let Some(hwnd) = hwnd_from_slint(window) else {
+            return;
+        };
+        // SAFETY: `hwnd` is a valid Win32 window handle owned by this thread.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                width.max(1),
+                height.max(1),
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+    }
+
     /// Returns whether the primary (left) mouse button is currently held down.
     pub fn is_left_mouse_button_down() -> bool {
         // SAFETY: `GetAsyncKeyState` takes a virtual-key code and has no pointer args.
@@ -415,6 +441,15 @@ mod platform {
 
     pub fn move_pinned_overlay_window(_window: &slint::Window, _x: i32, _y: i32) {}
 
+    pub fn set_pinned_window_bounds(
+        _window: &slint::Window,
+        _x: i32,
+        _y: i32,
+        _width: i32,
+        _height: i32,
+    ) {
+    }
+
     pub fn is_left_mouse_button_down() -> bool {
         false
     }
@@ -431,5 +466,6 @@ mod platform {
 pub use platform::{
     HotkeyHandle, configure_overlay_window, configure_pinned_overlay_window, cursor_pos,
     is_hotkey_held, is_left_mouse_button_down, is_overlay_foreground, monitor_work_area,
-    move_pinned_overlay_window, primary_monitor_work_area, spawn_hotkey_listener,
+    move_pinned_overlay_window, primary_monitor_work_area, set_pinned_window_bounds,
+    spawn_hotkey_listener,
 };

@@ -50,6 +50,11 @@ export component OverlaysPage inherits Rectangle {
     in property <string> selected-overlay-columns: "3";
     in property <string> selected-overlay-anchor-label: "Bottom-Right";
     in-out property <string> selected-overlay-margin: "16";
+    in property <string> selected-overlay-grid-resize-mode-label: "Reflow";
+    in property <string> selected-overlay-grid-tile-display-label: "Auto";
+    in property <float> selected-overlay-grid-tile-width: 136;
+    in property <float> selected-overlay-grid-tile-height: 38;
+    in property <bool> selected-overlay-grid-locked: false;
     in property <float> selected-overlay-radial-center-radius: 44;
     in property <float> selected-overlay-radial-inner-radius: 48;
     in property <float> selected-overlay-radial-outer-radius: 170;
@@ -63,11 +68,15 @@ export component OverlaysPage inherits Rectangle {
     in property <bool> has-selected-item: false;
     in property <string> selected-item-action-kind: "home";
     in property <string> selected-item-action-label: "Return Home";
+    in property <string> selected-item-icon-label: "Auto";
     in-out property <string> selected-item-label: "";
     in-out property <string> selected-item-subtitle: "";
     in-out property <string> selected-item-peer: "";
+    in-out property <string> selected-item-overlay-id: "";
     in property <string> selected-item-chord-display: "";
     in property <[string]> known-peers: [];
+    in property <[string]> overlay-id-options: [];
+    in property <[string]> icon-options: [];
     in property <[string]> chord-key-options: [];
 
     // Callbacks
@@ -99,6 +108,11 @@ export component OverlaysPage inherits Rectangle {
     callback set-overlay-columns(int);
     callback set-overlay-anchor-index(int);
     callback set-overlay-margin(string);
+    callback set-overlay-grid-resize-mode-index(int);
+    callback set-overlay-grid-tile-display-index(int);
+    callback set-overlay-grid-tile-width(float);
+    callback set-overlay-grid-tile-height(float);
+    callback set-overlay-grid-locked(bool);
     callback set-overlay-radial-center-radius(float);
     callback set-overlay-radial-inner-radius(float);
     callback set-overlay-radial-outer-radius(float);
@@ -109,10 +123,13 @@ export component OverlaysPage inherits Rectangle {
     callback set-overlay-pie-item-gap(float);
 
     callback set-item-action-kind-index(int);
+    callback set-item-icon-index(int);
     callback set-item-label(string);
     callback set-item-subtitle(string);
     callback select-item-peer-index(int);
     callback set-item-peer(string);
+    callback select-item-overlay-id-index(int);
+    callback set-item-overlay-id(string);
     callback append-item-chord-key-index(int);
     callback remove-last-item-chord-key();
     callback clear-item-chord-keys();
@@ -488,16 +505,12 @@ export component OverlaysPage inherits Rectangle {
                                     padding-bottom: Tokens.spacing-small;
                                     spacing: Tokens.spacing-medium;
 
-                                    VerticalLayout {
+                                    if item.has-icon: VerticalLayout {
                                         horizontal-stretch: 0;
                                         alignment: center;
 
                                         Icon {
-                                            source: item.action-kind == "home" ? TablerIcons.home :
-                                                item.action-kind == "peers" ? TablerIcons.users :
-                                                item.action-kind == "go" ? TablerIcons.device-desktop :
-                                                item.action-kind == "toggle_remap" ? TablerIcons.toggle-left :
-                                                TablerIcons.keyboard;
+                                            source: item.icon;
                                             color: (root.selected-item-section == sec_idx && root.selected-item-index == item_idx)
                                                 ? Tokens.accent : Tokens.text-secondary-on-surface;
                                         }
@@ -695,7 +708,7 @@ export component OverlaysPage inherits Rectangle {
                             }
                         }
 
-                        if root.selected-overlay-style != "radial" && root.selected-overlay-style != "pie": PropertyRow {
+                        if root.selected-overlay-style == "grid" || root.selected-overlay-style == "sectioned_grid": PropertyRow {
                             label: "Columns";
 
                             DropdownButton {
@@ -703,6 +716,69 @@ export component OverlaysPage inherits Rectangle {
                                 text: root.selected-overlay-columns;
                                 options: ["1", "2", "3", "4", "5", "6"];
                                 selected(idx) => { root.set-overlay-columns(idx + 1); }
+                            }
+                        }
+
+                        if root.selected-overlay-style == "grid" || root.selected-overlay-style == "sectioned_grid": PropertyRow {
+                            label: "Resize Mode";
+
+                            DropdownButton {
+                                width: 155px;
+                                text: root.selected-overlay-grid-resize-mode-label;
+                                options: ["Reflow", "Scale"];
+                                selected(idx) => { root.set-overlay-grid-resize-mode-index(idx); }
+                            }
+                        }
+
+                        if root.selected-overlay-style == "grid" || root.selected-overlay-style == "sectioned_grid": PropertyRow {
+                            label: "Tile Display";
+
+                            DropdownButton {
+                                width: 155px;
+                                text: root.selected-overlay-grid-tile-display-label;
+                                options: ["Auto", "Icon + Label", "Icon Only", "Label Only"];
+                                selected(idx) => { root.set-overlay-grid-tile-display-index(idx); }
+                            }
+                        }
+
+                        if root.selected-overlay-style == "grid" || root.selected-overlay-style == "sectioned_grid": PropertyRow {
+                            label: "Tile Width";
+
+                            NumberInput {
+                                width: 155px;
+                                value: root.selected-overlay-grid-tile-width;
+                                minimum: 44;
+                                maximum: 320;
+                                step: 4;
+                                decimals: 0;
+                                suffix: "px";
+                                label: "Tile Width";
+                                value-changed(val) => { root.set-overlay-grid-tile-width(val); }
+                            }
+                        }
+
+                        if root.selected-overlay-style == "grid" || root.selected-overlay-style == "sectioned_grid": PropertyRow {
+                            label: "Tile Height";
+
+                            NumberInput {
+                                width: 155px;
+                                value: root.selected-overlay-grid-tile-height;
+                                minimum: 28;
+                                maximum: 120;
+                                step: 2;
+                                decimals: 0;
+                                suffix: "px";
+                                label: "Tile Height";
+                                value-changed(val) => { root.set-overlay-grid-tile-height(val); }
+                            }
+                        }
+
+                        if root.selected-overlay-mode == "pinned" && (root.selected-overlay-style == "grid" || root.selected-overlay-style == "sectioned_grid"): PropertyRow {
+                            label: "Default Locked";
+
+                            ToggleSwitch {
+                                checked: root.selected-overlay-grid-locked;
+                                toggled(val) => { root.set-overlay-grid-locked(val); }
                             }
                         }
 
@@ -860,9 +936,21 @@ export component OverlaysPage inherits Rectangle {
                                         "Online Peers (Dynamic)",
                                         "Go to Peer",
                                         "Toggle Remap",
+                                        "Toggle Overlay",
                                         "Send Key Chord",
                                     ];
                                     selected(idx) => { root.set-item-action-kind-index(idx); }
+                                }
+                            }
+
+                            PropertyRow {
+                                label: "Icon";
+
+                                DropdownButton {
+                                    width: 155px;
+                                    text: root.selected-item-icon-label;
+                                    options: root.icon-options;
+                                    selected(idx) => { root.set-item-icon-index(idx); }
                                 }
                             }
 
@@ -907,6 +995,28 @@ export component OverlaysPage inherits Rectangle {
                                     text <=> root.selected-item-peer;
                                     placeholder-text: "e.g. windows";
                                     edited(val) => { root.set-item-peer(val); }
+                                }
+                            }
+
+                            if root.selected-item-action-kind == "toggle_overlay" && root.overlay-id-options.length > 0: PropertyRow {
+                                label: "Target Overlay";
+
+                                DropdownButton {
+                                    width: 155px;
+                                    text: root.selected-item-overlay-id != "" ? root.selected-item-overlay-id : "Select overlay...";
+                                    options: root.overlay-id-options;
+                                    selected(idx) => { root.select-item-overlay-id-index(idx); }
+                                }
+                            }
+
+                            if root.selected-item-action-kind == "toggle_overlay": PropertyRow {
+                                label: "Overlay ID";
+
+                                AppTextField {
+                                    width: 155px;
+                                    text <=> root.selected-item-overlay-id;
+                                    placeholder-text: "e.g. default-pinned";
+                                    edited(val) => { root.set-item-overlay-id(val); }
                                 }
                             }
 

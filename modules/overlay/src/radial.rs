@@ -116,6 +116,7 @@ pub enum MenuMode {
 pub struct MenuItem {
     pub label: String,
     pub subtitle: String,
+    pub icon: Option<String>,
     pub action: OverlayAction,
 }
 
@@ -262,6 +263,7 @@ mod tests {
             .map(|i| MenuItem {
                 label: format!("Item {i}"),
                 subtitle: String::new(),
+                icon: Some("star".to_string()),
                 action: OverlayAction::Demo(format!("item-{i}")),
             })
             .collect()

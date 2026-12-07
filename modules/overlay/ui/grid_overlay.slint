@@ -1,4 +1,5 @@
 import { Tokens } from "@origiri/tokens.slint";
+import { Icon, TablerIcons } from "@origiri-icons/icons.slint";
 import {
     ActionButton,
     Divider,
@@ -24,6 +25,9 @@ export struct GridTileData {
     index: int,
     label: string,
     subtitle: string,
+    icon: image,
+    has-icon: bool,
+    show-label: bool,
     active: bool,
     x: length,
     y: length,
@@ -31,10 +35,60 @@ export struct GridTileData {
     height: length,
 }
 
+// Compact non-focus-stealing chrome button for the pinned HUD top bar.
+component HudChromeButton inherits Rectangle {
+    in property <image> icon;
+    in property <bool> shown: false;
+    in property <bool> destructive: false;
+    in property <string> label: "";
+    out property <bool> hovered: touch.has-hover;
+    callback clicked();
+
+    visible: root.shown;
+    width: 22px;
+    height: 22px;
+    border-radius: Tokens.corner-radius;
+    background: touch.has-hover ? Tokens.hover : transparent;
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.shown;
+    accessible-action-default => {
+        if (root.shown) {
+            root.clicked();
+        }
+    }
+
+    animate background {
+        duration: Tokens.anim-very-short * 1ms;
+        easing: ease-out;
+    }
+
+    Icon {
+        source: root.icon;
+        width: 16px;
+        height: 16px;
+        color: touch.has-hover
+            ? (root.destructive ? Tokens.destructive : Tokens.text-primary)
+            : Tokens.text-secondary;
+        x: round(((parent.width - self.width) / 2) / 1px) * 1px;
+        y: round(((parent.height - self.height) / 2) / 1px) * 1px;
+    }
+
+    touch := TouchArea {
+        enabled: root.shown;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 export component GridOverlay inherits Window {
     in property <length> panel-width: 240px;
     in property <length> panel-height: 160px;
     in property <bool> pinned: false;
+    in property <bool> locked: false;
+    in property <bool> panel-hovered: false;
+    in property <bool> interacting: false;
     in property <[GridHeaderData]> headers: [];
     in property <[GridSeparatorData]> separators: [];
     in property <[GridTileData]> tiles: [];
@@ -52,6 +106,18 @@ export component GridOverlay inherits Window {
     callback drag-started(float, float);
     callback drag-moved(float, float);
     callback drag-ended();
+    callback toggle-lock-requested();
+    callback open-settings-requested();
+    callback reset-geometry-requested();
+    callback close-requested();
+
+    private property <bool> internal-hovered: bg-drag.has-hover
+        || lock-btn.hovered
+        || settings-btn.hovered
+        || reset-btn.hovered
+        || close-btn.hovered;
+    private property <bool> chrome-active: root.pinned
+        && (root.panel-hovered || root.internal-hovered || root.interacting);
 
     FocusScope {
         width: 100%;
@@ -67,6 +133,7 @@ export component GridOverlay inherits Window {
         }
 
         // Origiri-themed floating container.
+        // Outer border highlights with accent ONLY when unlocked and hovered/interacting.
         Rectangle {
             x: 0px;
             y: 0px;
@@ -75,18 +142,27 @@ export component GridOverlay inherits Window {
             border-radius: Tokens.corner-radius + 4px;
             background: Tokens.background;
             border-width: max(1px, Tokens.border-width);
-            border-color: Tokens.border;
+            border-color: (root.chrome-active && !root.locked) ? Tokens.accent : Tokens.border;
             clip: true;
 
-            // Background drag surface for pinned HUD (sits behind interactive buttons).
+            animate border-color {
+                duration: Tokens.anim-very-short * 1ms;
+                easing: ease-out;
+            }
+
+            // Background interaction surface for pinned HUD (sits behind interactive tiles).
             bg-drag := TouchArea {
                 enabled: root.pinned;
                 width: 100%;
                 height: 100%;
-                mouse-cursor: self.pressed ? grabbing : grab;
+                mouse-cursor: !root.locked ? (self.pressed ? grabbing : grab) : default;
 
                 pointer-event(event) => {
-                    if (event.button == PointerEventButton.left) {
+                    if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down) {
+                        root.toggle-lock-requested();
+                        return;
+                    }
+                    if (!root.locked && event.button == PointerEventButton.left) {
                         if (event.kind == PointerEventKind.down) {
                             root.drag-started(self.mouse-x / 1px, self.mouse-y / 1px);
                         } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
@@ -96,20 +172,60 @@ export component GridOverlay inherits Window {
                 }
 
                 moved => {
-                    if (self.pressed) {
+                    if (!root.locked && self.pressed) {
                         root.drag-moved(self.mouse-x / 1px, self.mouse-y / 1px);
                     }
                 }
             }
 
-            // Origiri six-dot drag handle shown only on the persistent pinned HUD.
-            if root.pinned: DragHandle {
+            // Centered drag handle shown only when unlocked + hovered/interacting
+            // and the panel is wide enough not to collide with the chrome buttons.
+            if root.chrome-active && !root.locked && root.panel-width >= 152px: DragHandle {
                 horizontal: true;
                 x: round((root.panel-width - self.width) / 2 / 1px) * 1px;
-                y: 7px;
-                dot-color: bg-drag.pressed
+                y: 10px;
+                dot-color: (bg-drag.pressed || root.interacting)
                     ? Tokens.accent
                     : (bg-drag.has-hover ? Tokens.text-primary : Tokens.text-secondary);
+            }
+
+            // Fixed top-left Lock/Unlock toggle button (never shifts position on toggle).
+            lock-btn := HudChromeButton {
+                x: 4px;
+                y: 2px;
+                icon: root.locked ? TablerIcons.lock : TablerIcons.lock-open;
+                label: root.locked ? "Unlock HUD" : "Lock HUD";
+                shown: root.chrome-active;
+                clicked => { root.toggle-lock-requested(); }
+            }
+
+            // Unlocked + hover/interacting: Settings, Reset geometry, and Close buttons in top-right.
+            settings-btn := HudChromeButton {
+                x: root.panel-width - 72px;
+                y: 2px;
+                icon: TablerIcons.settings;
+                label: "Overlay Settings";
+                shown: root.chrome-active && !root.locked;
+                clicked => { root.open-settings-requested(); }
+            }
+
+            reset-btn := HudChromeButton {
+                x: root.panel-width - 48px;
+                y: 2px;
+                icon: TablerIcons.restore;
+                label: "Reset HUD geometry";
+                shown: root.chrome-active && !root.locked;
+                clicked => { root.reset-geometry-requested(); }
+            }
+
+            close-btn := HudChromeButton {
+                x: root.panel-width - 24px;
+                y: 2px;
+                icon: TablerIcons.x;
+                label: "Hide HUD";
+                destructive: true;
+                shown: root.chrome-active && !root.locked;
+                clicked => { root.close-requested(); }
             }
 
             // Origiri section headers (sectioned_grid only).
@@ -140,12 +256,49 @@ export component GridOverlay inherits Window {
                 width: tile.width;
                 height: tile.height;
                 max-width: tile.width;
-                text: tile.label;
-                shortcut-text: tile.subtitle;
+                icon: tile.icon;
+                has-icon: tile.has-icon;
+                text: tile.show-label ? tile.label : "";
+                shortcut-text: tile.show-label ? tile.subtitle : "";
                 active: tile.active;
 
                 clicked => {
                     root.tile-clicked(tile.index);
+                }
+            }
+
+            // Subtle bottom-right resize corner cue when unlocked + hovered/interacting.
+            if root.chrome-active && !root.locked: Rectangle {
+                x: root.panel-width - 10px;
+                y: root.panel-height - 10px;
+                width: 8px;
+                height: 8px;
+                background: transparent;
+                opacity: root.interacting ? 0.95 : 0.65;
+
+                Rectangle {
+                    x: 5px;
+                    y: 1px;
+                    width: 2px;
+                    height: 2px;
+                    border-radius: 1px;
+                    background: root.interacting ? Tokens.accent : Tokens.text-secondary;
+                }
+                Rectangle {
+                    x: 1px;
+                    y: 5px;
+                    width: 2px;
+                    height: 2px;
+                    border-radius: 1px;
+                    background: root.interacting ? Tokens.accent : Tokens.text-secondary;
+                }
+                Rectangle {
+                    x: 5px;
+                    y: 5px;
+                    width: 2px;
+                    height: 2px;
+                    border-radius: 1px;
+                    background: root.interacting ? Tokens.accent : Tokens.text-secondary;
                 }
             }
         }

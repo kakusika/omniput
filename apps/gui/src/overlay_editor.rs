@@ -22,6 +22,81 @@ pub const MAX_OVERLAY_ID_LEN: usize = 64;
 pub const MIN_GRID_COLUMNS: u32 = 1;
 pub const MAX_GRID_COLUMNS: u32 = 6;
 
+/// Minimum, maximum, and default grid tile dimensions in logical pixels.
+pub const MIN_GRID_TILE_WIDTH: u32 = 44;
+pub const MAX_GRID_TILE_WIDTH: u32 = 320;
+pub const DEFAULT_GRID_TILE_WIDTH: u32 = 136;
+
+pub const MIN_GRID_TILE_HEIGHT: u32 = 28;
+pub const MAX_GRID_TILE_HEIGHT: u32 = 120;
+pub const DEFAULT_GRID_TILE_HEIGHT: u32 = 38;
+
+/// All supported grid resize mode wire values in UI display order.
+pub const GRID_RESIZE_MODE_VALUES: &[&str] = &["reflow", "scale"];
+
+/// Display labels corresponding 1:1 to [`GRID_RESIZE_MODE_VALUES`].
+pub const GRID_RESIZE_MODE_LABELS: &[&str] = &["Reflow", "Scale"];
+
+/// All supported grid tile display mode wire values in UI display order.
+pub const GRID_TILE_DISPLAY_VALUES: &[&str] = &["auto", "icon_label", "icon_only", "label_only"];
+
+/// Display labels corresponding 1:1 to [`GRID_TILE_DISPLAY_VALUES`].
+pub const GRID_TILE_DISPLAY_LABELS: &[&str] = &["Auto", "Icon + Label", "Icon Only", "Label Only"];
+
+/// Special icon value that explicitly suppresses the default action icon.
+pub const ICON_NONE: &str = "none";
+
+/// Curated catalog of built-in Tabler icon slugs matching `modules/overlay/src/config.rs`.
+pub const BUILTIN_ICONS: &[&str] = &[
+    "adjustments",
+    "arrow-back",
+    "arrow-forward",
+    "arrows-maximize",
+    "bolt",
+    "browser",
+    "camera",
+    "check",
+    "clipboard",
+    "code",
+    "copy",
+    "device-desktop",
+    "eye",
+    "eye-off",
+    "file",
+    "flame",
+    "folder",
+    "home",
+    "keyboard",
+    "layout-grid",
+    "lock",
+    "lock-open",
+    "microphone",
+    "microphone-off",
+    "minus",
+    "moon",
+    "music",
+    "pin",
+    "player-pause",
+    "player-play",
+    "player-track-next",
+    "player-track-prev",
+    "plus",
+    "power",
+    "refresh",
+    "restore",
+    "scissors",
+    "search",
+    "settings",
+    "star",
+    "sun",
+    "terminal",
+    "toggle-left",
+    "users",
+    "volume",
+    "volume-off",
+    "x",
+];
+
 /// Maximum pinned HUD edge margin in logical pixels.
 pub const MAX_PINNED_MARGIN: u32 = 200;
 
@@ -93,6 +168,7 @@ pub enum ActionKind {
     OnlinePeers,
     GoToPeer,
     ToggleRemap,
+    ToggleOverlay,
     SendKeys,
 }
 
@@ -103,6 +179,7 @@ impl ActionKind {
             Self::OnlinePeers => "peers",
             Self::GoToPeer => "go",
             Self::ToggleRemap => "toggle_remap",
+            Self::ToggleOverlay => "toggle_overlay",
             Self::SendKeys => "keys",
         }
     }
@@ -113,6 +190,7 @@ impl ActionKind {
             Self::OnlinePeers => "Online Peers (Dynamic)",
             Self::GoToPeer => "Go to Peer",
             Self::ToggleRemap => "Toggle Remap",
+            Self::ToggleOverlay => "Toggle Overlay",
             Self::SendKeys => "Send Key Chord",
         }
     }
@@ -123,6 +201,7 @@ impl ActionKind {
 pub struct ParsedItemAction {
     pub kind: ActionKind,
     pub peer: String,
+    pub overlay_id: String,
     pub keys: Vec<String>,
 }
 
@@ -133,6 +212,7 @@ pub fn parse_item_action(action: &str) -> ParsedItemAction {
         return ParsedItemAction {
             kind: ActionKind::ReturnHome,
             peer: String::new(),
+            overlay_id: String::new(),
             keys: Vec::new(),
         };
     }
@@ -140,6 +220,7 @@ pub fn parse_item_action(action: &str) -> ParsedItemAction {
         return ParsedItemAction {
             kind: ActionKind::OnlinePeers,
             peer: String::new(),
+            overlay_id: String::new(),
             keys: Vec::new(),
         };
     }
@@ -147,6 +228,15 @@ pub fn parse_item_action(action: &str) -> ParsedItemAction {
         return ParsedItemAction {
             kind: ActionKind::ToggleRemap,
             peer: String::new(),
+            overlay_id: String::new(),
+            keys: Vec::new(),
+        };
+    }
+    if let Some(id) = trimmed.strip_prefix("toggle_overlay:") {
+        return ParsedItemAction {
+            kind: ActionKind::ToggleOverlay,
+            peer: String::new(),
+            overlay_id: id.trim().to_string(),
             keys: Vec::new(),
         };
     }
@@ -154,6 +244,7 @@ pub fn parse_item_action(action: &str) -> ParsedItemAction {
         return ParsedItemAction {
             kind: ActionKind::GoToPeer,
             peer: peer.trim().to_string(),
+            overlay_id: String::new(),
             keys: Vec::new(),
         };
     }
@@ -167,22 +258,30 @@ pub fn parse_item_action(action: &str) -> ParsedItemAction {
         return ParsedItemAction {
             kind: ActionKind::SendKeys,
             peer: String::new(),
+            overlay_id: String::new(),
             keys,
         };
     }
     ParsedItemAction {
         kind: ActionKind::ReturnHome,
         peer: String::new(),
+        overlay_id: String::new(),
         keys: Vec::new(),
     }
 }
 
 /// Formats structured action fields back into the canonical wire string.
-pub fn format_item_action(kind: ActionKind, peer: &str, keys: &[String]) -> String {
+pub fn format_item_action(
+    kind: ActionKind,
+    peer: &str,
+    overlay_id: &str,
+    keys: &[String],
+) -> String {
     match kind {
         ActionKind::ReturnHome => "home".to_string(),
         ActionKind::OnlinePeers => "peers".to_string(),
         ActionKind::ToggleRemap => "toggle_remap".to_string(),
+        ActionKind::ToggleOverlay => format!("toggle_overlay:{}", overlay_id.trim()),
         ActionKind::GoToPeer => format!("go:{}", peer.trim()),
         ActionKind::SendKeys => format!("keys:{}", keys.join("+")),
     }
@@ -195,6 +294,13 @@ pub fn format_action_badge(action: &str) -> String {
         ActionKind::ReturnHome => "Home".to_string(),
         ActionKind::OnlinePeers => "Dynamic Peers".to_string(),
         ActionKind::ToggleRemap => "Toggle Remap".to_string(),
+        ActionKind::ToggleOverlay => {
+            if parsed.overlay_id.is_empty() {
+                "Toggle: (unset)".to_string()
+            } else {
+                format!("Toggle: {}", parsed.overlay_id)
+            }
+        }
         ActionKind::GoToPeer => {
             if parsed.peer.is_empty() {
                 "Go: (unset)".to_string()
@@ -212,6 +318,56 @@ pub fn format_action_badge(action: &str) -> String {
     }
 }
 
+/// Returns `true` if `name` is `"none"` or a curated built-in Tabler icon slug.
+pub fn is_valid_icon_name(name: &str) -> bool {
+    name == ICON_NONE || BUILTIN_ICONS.contains(&name)
+}
+
+/// Returns the default built-in Tabler icon slug for an [`ActionKind`].
+pub fn default_icon_for_action_kind(kind: ActionKind) -> &'static str {
+    match kind {
+        ActionKind::ReturnHome => "home",
+        ActionKind::OnlinePeers => "users",
+        ActionKind::GoToPeer => "device-desktop",
+        ActionKind::ToggleRemap => "toggle-left",
+        ActionKind::ToggleOverlay => "layout-grid",
+        ActionKind::SendKeys => "keyboard",
+    }
+}
+
+/// Resolves the effective Tabler icon slug for an item, applying action defaults
+/// when `configured` is empty and returning `None` when `configured` is `"none"`.
+pub fn resolve_item_icon_slug(configured: &str, action: &str) -> Option<String> {
+    let trimmed = configured.trim();
+    if trimmed == ICON_NONE {
+        return None;
+    }
+    if !trimmed.is_empty() {
+        return Some(trimmed.to_string());
+    }
+    let parsed = parse_item_action(action);
+    Some(default_icon_for_action_kind(parsed.kind).to_string())
+}
+
+/// Human-readable label for the Item Icon selector dropdown.
+pub fn icon_display_label(icon: &str) -> String {
+    match icon.trim() {
+        "" => "Auto".to_string(),
+        ICON_NONE => "None".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Maps an icon selector dropdown index (`0` = Auto, `1` = None, `2..` = `BUILTIN_ICONS`)
+/// back to the stored icon string.
+pub fn icon_value_from_index(idx: usize) -> Option<String> {
+    match idx {
+        0 => Some(String::new()),
+        1 => Some(ICON_NONE.to_string()),
+        n => BUILTIN_ICONS.get(n - 2).map(|slug| (*slug).to_string()),
+    }
+}
+
 /// Returns `true` if the action expands dynamically at runtime (`"peers"`).
 pub fn is_dynamic_action(action: &str) -> bool {
     action.trim() == "peers"
@@ -222,6 +378,8 @@ pub fn is_dynamic_action(action: &str) -> bool {
 pub struct OverlayItemDraft {
     pub label: String,
     pub subtitle: String,
+    /// `""` = Auto (action default), `"none"` = hidden, or a curated Tabler slug.
+    pub icon: String,
     pub action: String,
 }
 
@@ -244,6 +402,11 @@ pub struct OverlayEntryDraft {
     pub columns: u32,
     pub anchor: String,
     pub margin: u32,
+    pub grid_resize_mode: String,
+    pub grid_tile_display: String,
+    pub grid_tile_width: u32,
+    pub grid_tile_height: u32,
+    pub grid_locked: bool,
     pub radial_center_radius: u32,
     pub radial_inner_radius: u32,
     pub radial_outer_radius: u32,
@@ -353,6 +516,8 @@ impl OverlayEditorState {
                     let mode = normalize_mode(&entry.mode).to_string();
                     let style = normalize_style_for_mode(&entry.style, &mode).to_string();
                     let anchor = normalize_anchor(&entry.anchor).to_string();
+                    let (g_resize, g_display, g_width, g_height, g_locked) =
+                        normalize_grid(&entry.grid);
                     let (r_center, r_inner, r_outer, r_gap) = normalize_radial(&entry.radial);
                     let (p_center, p_orbit, p_width, p_gap) = normalize_pie(&entry.pie);
                     OverlayEntryDraft {
@@ -365,6 +530,11 @@ impl OverlayEditorState {
                         columns: entry.columns.clamp(MIN_GRID_COLUMNS, MAX_GRID_COLUMNS),
                         anchor,
                         margin: entry.margin.min(MAX_PINNED_MARGIN),
+                        grid_resize_mode: g_resize,
+                        grid_tile_display: g_display,
+                        grid_tile_width: g_width,
+                        grid_tile_height: g_height,
+                        grid_locked: g_locked,
                         radial_center_radius: r_center,
                         radial_inner_radius: r_inner,
                         radial_outer_radius: r_outer,
@@ -388,6 +558,7 @@ impl OverlayEditorState {
                 .map(OverlaySectionDraft::from_raw)
                 .collect();
             let sections = default_builtin_sections(&extra);
+            let (g_resize, g_display, g_width, g_height, g_locked) = normalize_grid(&raw.grid);
             let (r_center, r_inner, r_outer, r_gap) = normalize_radial(&raw.radial);
             let (p_center, p_orbit, p_width, p_gap) = normalize_pie(&raw.pie);
             let mut popup = default_popup_entry(
@@ -402,6 +573,11 @@ impl OverlayEditorState {
                 raw.columns.clamp(MIN_GRID_COLUMNS, MAX_GRID_COLUMNS),
                 sections.clone(),
             );
+            popup.grid_resize_mode = g_resize.clone();
+            popup.grid_tile_display = g_display.clone();
+            popup.grid_tile_width = g_width;
+            popup.grid_tile_height = g_height;
+            popup.grid_locked = g_locked;
             popup.radial_center_radius = r_center;
             popup.radial_inner_radius = r_inner;
             popup.radial_outer_radius = r_outer;
@@ -422,6 +598,11 @@ impl OverlayEditorState {
                     columns: raw.pinned.columns.clamp(MIN_GRID_COLUMNS, MAX_GRID_COLUMNS),
                     anchor: normalize_anchor(&raw.pinned.anchor).to_string(),
                     margin: raw.pinned.margin.min(MAX_PINNED_MARGIN),
+                    grid_resize_mode: g_resize,
+                    grid_tile_display: g_display,
+                    grid_tile_width: g_width,
+                    grid_tile_height: g_height,
+                    grid_locked: g_locked,
                     radial_center_radius: DEFAULT_RADIAL_CENTER_RADIUS,
                     radial_inner_radius: DEFAULT_RADIAL_INNER_RADIUS,
                     radial_outer_radius: DEFAULT_RADIAL_OUTER_RADIUS,
@@ -606,6 +787,16 @@ impl OverlayEditorState {
         }
     }
 
+    pub fn select_overlay_by_id(&mut self, id: &str) -> bool {
+        let trimmed = id.trim();
+        if let Some(idx) = self.overlays.iter().position(|o| o.id == trimmed) {
+            self.select_overlay(idx);
+            true
+        } else {
+            false
+        }
+    }
+
     #[allow(dead_code)]
     pub fn select_section(&mut self, sec_idx: usize) {
         if let Some(ov) = self.current_overlay()
@@ -649,6 +840,7 @@ impl OverlayEditorState {
                 items: vec![OverlayItemDraft {
                     label: "Home".to_string(),
                     subtitle: String::new(),
+                    icon: String::new(),
                     action: "home".to_string(),
                 }],
             }],
@@ -673,6 +865,11 @@ impl OverlayEditorState {
             columns: 2,
             anchor: "bottom-right".to_string(),
             margin: 16,
+            grid_resize_mode: "reflow".to_string(),
+            grid_tile_display: "auto".to_string(),
+            grid_tile_width: DEFAULT_GRID_TILE_WIDTH,
+            grid_tile_height: DEFAULT_GRID_TILE_HEIGHT,
+            grid_locked: false,
             radial_center_radius: DEFAULT_RADIAL_CENTER_RADIUS,
             radial_inner_radius: DEFAULT_RADIAL_INNER_RADIUS,
             radial_outer_radius: DEFAULT_RADIAL_OUTER_RADIUS,
@@ -686,6 +883,7 @@ impl OverlayEditorState {
                 items: vec![OverlayItemDraft {
                     label: "Home".to_string(),
                     subtitle: String::new(),
+                    icon: String::new(),
                     action: "home".to_string(),
                 }],
             }],
@@ -823,6 +1021,7 @@ impl OverlayEditorState {
         sec.items.push(OverlayItemDraft {
             label: format!("Action {num}"),
             subtitle: String::new(),
+            icon: String::new(),
             action: "home".to_string(),
         });
         let item_idx = sec.items.len() - 1;
@@ -977,6 +1176,55 @@ impl OverlayEditorState {
         }
     }
 
+    pub fn set_overlay_grid_resize_mode(&mut self, mode: &str) {
+        let normalized = normalize_grid_resize_mode(mode);
+        if let Some(ov) = self.current_overlay_mut()
+            && ov.grid_resize_mode != normalized
+        {
+            ov.grid_resize_mode = normalized.to_string();
+            self.mark_dirty();
+        }
+    }
+
+    pub fn set_overlay_grid_tile_display(&mut self, display: &str) {
+        let normalized = normalize_grid_tile_display(display);
+        if let Some(ov) = self.current_overlay_mut()
+            && ov.grid_tile_display != normalized
+        {
+            ov.grid_tile_display = normalized.to_string();
+            self.mark_dirty();
+        }
+    }
+
+    pub fn set_overlay_grid_tile_width(&mut self, val: u32) {
+        let clamped = val.clamp(MIN_GRID_TILE_WIDTH, MAX_GRID_TILE_WIDTH);
+        if let Some(ov) = self.current_overlay_mut()
+            && ov.grid_tile_width != clamped
+        {
+            ov.grid_tile_width = clamped;
+            self.mark_dirty();
+        }
+    }
+
+    pub fn set_overlay_grid_tile_height(&mut self, val: u32) {
+        let clamped = val.clamp(MIN_GRID_TILE_HEIGHT, MAX_GRID_TILE_HEIGHT);
+        if let Some(ov) = self.current_overlay_mut()
+            && ov.grid_tile_height != clamped
+        {
+            ov.grid_tile_height = clamped;
+            self.mark_dirty();
+        }
+    }
+
+    pub fn set_overlay_grid_locked(&mut self, locked: bool) {
+        if let Some(ov) = self.current_overlay_mut()
+            && ov.grid_locked != locked
+        {
+            ov.grid_locked = locked;
+            self.mark_dirty();
+        }
+    }
+
     pub fn set_overlay_radial_center_radius(&mut self, val: u32) {
         let center = val.clamp(MIN_RADIAL_CENTER_RADIUS, MAX_RADIAL_CENTER_RADIUS);
         if let Some(ov) = self.current_overlay_mut() {
@@ -1114,20 +1362,43 @@ impl OverlayEditorState {
         }
     }
 
-    pub fn set_item_action_kind(&mut self, kind: ActionKind, default_peer: Option<&str>) {
+    pub fn set_item_icon(&mut self, icon: String) {
+        let normalized = icon.trim().to_string();
+        if let Some(item) = self.current_item_mut()
+            && item.icon != normalized
+        {
+            item.icon = normalized;
+            self.mark_dirty();
+        }
+    }
+
+    pub fn set_item_action_kind(
+        &mut self,
+        kind: ActionKind,
+        default_peer: Option<&str>,
+        default_overlay_id: Option<&str>,
+    ) {
         if let Some(item) = self.current_item_mut() {
             let parsed = parse_item_action(&item.action);
             let next_action = match kind {
                 ActionKind::ReturnHome => "home".to_string(),
                 ActionKind::OnlinePeers => "peers".to_string(),
                 ActionKind::ToggleRemap => "toggle_remap".to_string(),
+                ActionKind::ToggleOverlay => {
+                    let target_id = if !parsed.overlay_id.is_empty() {
+                        parsed.overlay_id
+                    } else {
+                        default_overlay_id.unwrap_or("").to_string()
+                    };
+                    format_item_action(ActionKind::ToggleOverlay, "", &target_id, &[])
+                }
                 ActionKind::GoToPeer => {
                     let peer = if !parsed.peer.is_empty() {
                         parsed.peer
                     } else {
                         default_peer.unwrap_or("").to_string()
                     };
-                    format_item_action(ActionKind::GoToPeer, &peer, &[])
+                    format_item_action(ActionKind::GoToPeer, &peer, "", &[])
                 }
                 ActionKind::SendKeys => {
                     let keys = if !parsed.keys.is_empty() {
@@ -1135,7 +1406,7 @@ impl OverlayEditorState {
                     } else {
                         vec!["LeftCtrl".to_string(), "C".to_string()]
                     };
-                    format_item_action(ActionKind::SendKeys, "", &keys)
+                    format_item_action(ActionKind::SendKeys, "", "", &keys)
                 }
             };
             if item.action != next_action {
@@ -1147,7 +1418,17 @@ impl OverlayEditorState {
 
     pub fn set_item_peer(&mut self, peer: String) {
         if let Some(item) = self.current_item_mut() {
-            let next = format_item_action(ActionKind::GoToPeer, &peer, &[]);
+            let next = format_item_action(ActionKind::GoToPeer, &peer, "", &[]);
+            if item.action != next {
+                item.action = next;
+                self.mark_dirty();
+            }
+        }
+    }
+
+    pub fn set_item_overlay_id(&mut self, overlay_id: String) {
+        if let Some(item) = self.current_item_mut() {
+            let next = format_item_action(ActionKind::ToggleOverlay, "", &overlay_id, &[]);
             if item.action != next {
                 item.action = next;
                 self.mark_dirty();
@@ -1166,7 +1447,7 @@ impl OverlayEditorState {
                 return;
             }
             parsed.keys.push(trimmed.to_string());
-            item.action = format_item_action(ActionKind::SendKeys, "", &parsed.keys);
+            item.action = format_item_action(ActionKind::SendKeys, "", "", &parsed.keys);
             self.mark_dirty();
         }
     }
@@ -1175,7 +1456,7 @@ impl OverlayEditorState {
         if let Some(item) = self.current_item_mut() {
             let mut parsed = parse_item_action(&item.action);
             if parsed.keys.pop().is_some() {
-                item.action = format_item_action(ActionKind::SendKeys, "", &parsed.keys);
+                item.action = format_item_action(ActionKind::SendKeys, "", "", &parsed.keys);
                 self.mark_dirty();
             }
         }
@@ -1183,7 +1464,7 @@ impl OverlayEditorState {
 
     pub fn clear_item_chord_keys(&mut self) {
         if let Some(item) = self.current_item_mut() {
-            let next = format_item_action(ActionKind::SendKeys, "", &[]);
+            let next = format_item_action(ActionKind::SendKeys, "", "", &[]);
             if item.action != next {
                 item.action = next;
                 self.mark_dirty();
@@ -1315,6 +1596,28 @@ impl OverlayEditorState {
                     "{ov_label}: pie item gap must be at most {MAX_PIE_ITEM_GAP}px."
                 ));
             }
+            if !GRID_RESIZE_MODE_VALUES.contains(&ov.grid_resize_mode.as_str()) {
+                return Err(format!(
+                    "{ov_label}: invalid grid resize mode '{}'.",
+                    ov.grid_resize_mode
+                ));
+            }
+            if !GRID_TILE_DISPLAY_VALUES.contains(&ov.grid_tile_display.as_str()) {
+                return Err(format!(
+                    "{ov_label}: invalid grid tile display '{}'.",
+                    ov.grid_tile_display
+                ));
+            }
+            if !(MIN_GRID_TILE_WIDTH..=MAX_GRID_TILE_WIDTH).contains(&ov.grid_tile_width) {
+                return Err(format!(
+                    "{ov_label}: grid tile width must be between {MIN_GRID_TILE_WIDTH} and {MAX_GRID_TILE_WIDTH}px."
+                ));
+            }
+            if !(MIN_GRID_TILE_HEIGHT..=MAX_GRID_TILE_HEIGHT).contains(&ov.grid_tile_height) {
+                return Err(format!(
+                    "{ov_label}: grid tile height must be between {MIN_GRID_TILE_HEIGHT} and {MAX_GRID_TILE_HEIGHT}px."
+                ));
+            }
 
             for (sec_idx, sec) in ov.sections.iter().enumerate() {
                 for (item_idx, item) in sec.items.iter().enumerate() {
@@ -1328,6 +1631,10 @@ impl OverlayEditorState {
                         item_idx + 1
                     );
                     validate_item_action(&item.action).map_err(|err| format!("{loc}: {err}"))?;
+                    let icon = item.icon.trim();
+                    if !icon.is_empty() && !is_valid_icon_name(icon) {
+                        return Err(format!("{loc}: unknown icon '{icon}'."));
+                    }
                     if item.label.trim().is_empty() && !is_dynamic_action(&item.action) {
                         return Err(format!("{loc}: label must not be empty."));
                     }
@@ -1360,15 +1667,25 @@ impl OverlayEditorState {
                             .iter()
                             .map(|it| {
                                 let sub = it.subtitle.trim();
+                                let icon = it.icon.trim();
                                 OverlayItemSer {
                                     label: it.label.as_str(),
                                     subtitle: if sub.is_empty() { None } else { Some(sub) },
+                                    icon: if icon.is_empty() { None } else { Some(icon) },
                                     action: it.action.trim(),
                                 }
                             })
                             .collect(),
                     })
                     .collect();
+
+                let is_grid = matches!(ov.style.as_str(), "grid" | "sectioned_grid");
+                let effective_locked = !is_popup && ov.grid_locked;
+                let has_custom_grid = ov.grid_resize_mode != "reflow"
+                    || ov.grid_tile_display != "auto"
+                    || ov.grid_tile_width != DEFAULT_GRID_TILE_WIDTH
+                    || ov.grid_tile_height != DEFAULT_GRID_TILE_HEIGHT
+                    || effective_locked;
 
                 OverlayEntrySer {
                     id: ov.id.as_str(),
@@ -1388,6 +1705,17 @@ impl OverlayEditorState {
                         Some(ov.anchor.as_str())
                     },
                     margin: if is_popup { None } else { Some(ov.margin) },
+                    grid: if is_grid && has_custom_grid {
+                        Some(OverlayGridSer {
+                            resize_mode: ov.grid_resize_mode.as_str(),
+                            tile_display: ov.grid_tile_display.as_str(),
+                            tile_width: ov.grid_tile_width,
+                            tile_height: ov.grid_tile_height,
+                            locked: effective_locked,
+                        })
+                    } else {
+                        None
+                    },
                     radial: if is_popup && ov.style == "radial" {
                         Some(OverlayRadialSer {
                             center_radius: ov.radial_center_radius,
@@ -1447,6 +1775,38 @@ pub fn anchor_display_label(anchor: &str) -> &'static str {
         .position(|a| *a == anchor)
         .and_then(|idx| ANCHOR_LABELS.get(idx).copied())
         .unwrap_or("Bottom-Right")
+}
+
+pub fn grid_resize_mode_display_label(mode: &str) -> &'static str {
+    GRID_RESIZE_MODE_VALUES
+        .iter()
+        .position(|v| *v == mode)
+        .and_then(|idx| GRID_RESIZE_MODE_LABELS.get(idx).copied())
+        .unwrap_or("Reflow")
+}
+
+pub fn grid_tile_display_label(display: &str) -> &'static str {
+    GRID_TILE_DISPLAY_VALUES
+        .iter()
+        .position(|v| *v == display)
+        .and_then(|idx| GRID_TILE_DISPLAY_LABELS.get(idx).copied())
+        .unwrap_or("Auto")
+}
+
+fn normalize_grid_resize_mode(mode: &str) -> &'static str {
+    GRID_RESIZE_MODE_VALUES
+        .iter()
+        .copied()
+        .find(|v| *v == mode.trim())
+        .unwrap_or("reflow")
+}
+
+fn normalize_grid_tile_display(display: &str) -> &'static str {
+    GRID_TILE_DISPLAY_VALUES
+        .iter()
+        .copied()
+        .find(|v| *v == display.trim())
+        .unwrap_or("auto")
 }
 
 pub fn sanitize_overlay_id(raw: &str) -> String {
@@ -1509,11 +1869,13 @@ fn default_builtin_sections(extra: &[OverlaySectionDraft]) -> Vec<OverlaySection
                 OverlayItemDraft {
                     label: "Home".to_string(),
                     subtitle: String::new(),
+                    icon: String::new(),
                     action: "home".to_string(),
                 },
                 OverlayItemDraft {
                     label: "Online Peers".to_string(),
                     subtitle: String::new(),
+                    icon: String::new(),
                     action: "peers".to_string(),
                 },
             ],
@@ -1523,6 +1885,7 @@ fn default_builtin_sections(extra: &[OverlaySectionDraft]) -> Vec<OverlaySection
             items: vec![OverlayItemDraft {
                 label: "Remap".to_string(),
                 subtitle: String::new(),
+                icon: String::new(),
                 action: "toggle_remap".to_string(),
             }],
         },
@@ -1549,6 +1912,11 @@ fn default_popup_entry(
         columns,
         anchor: "bottom-right".to_string(),
         margin: 16,
+        grid_resize_mode: "reflow".to_string(),
+        grid_tile_display: "auto".to_string(),
+        grid_tile_width: DEFAULT_GRID_TILE_WIDTH,
+        grid_tile_height: DEFAULT_GRID_TILE_HEIGHT,
+        grid_locked: false,
         radial_center_radius: DEFAULT_RADIAL_CENTER_RADIUS,
         radial_inner_radius: DEFAULT_RADIAL_INNER_RADIUS,
         radial_outer_radius: DEFAULT_RADIAL_OUTER_RADIUS,
@@ -1559,6 +1927,24 @@ fn default_popup_entry(
         pie_item_gap: DEFAULT_PIE_ITEM_GAP,
         sections,
     }
+}
+
+fn normalize_grid(raw: &OverlayGridRaw) -> (String, String, u32, u32, bool) {
+    let resize_mode = normalize_grid_resize_mode(&raw.resize_mode).to_string();
+    let tile_display = normalize_grid_tile_display(&raw.tile_display).to_string();
+    let tile_width = raw
+        .tile_width
+        .clamp(MIN_GRID_TILE_WIDTH, MAX_GRID_TILE_WIDTH);
+    let tile_height = raw
+        .tile_height
+        .clamp(MIN_GRID_TILE_HEIGHT, MAX_GRID_TILE_HEIGHT);
+    (
+        resize_mode,
+        tile_display,
+        tile_width,
+        tile_height,
+        raw.locked,
+    )
 }
 
 fn normalize_radial(raw: &OverlayRadialRaw) -> (u32, u32, u32, u32) {
@@ -1663,6 +2049,14 @@ fn validate_item_action(action: &str) -> Result<(), String> {
     if matches!(trimmed, "home" | "peers" | "toggle_remap") {
         return Ok(());
     }
+    if let Some(id) = trimmed.strip_prefix("toggle_overlay:") {
+        if !is_valid_overlay_id(id.trim()) {
+            return Err(format!(
+                "target overlay ID must be 1..={MAX_OVERLAY_ID_LEN} ASCII alphanumeric, '-', or '_' characters."
+            ));
+        }
+        return Ok(());
+    }
     if let Some(peer) = trimmed.strip_prefix("go:") {
         if peer.trim().is_empty() {
             return Err("target peer name must not be empty.".to_string());
@@ -1700,6 +2094,8 @@ struct OverlayItemRaw {
     #[serde(default)]
     subtitle: Option<String>,
     #[serde(default)]
+    icon: Option<String>,
+    #[serde(default)]
     action: String,
 }
 
@@ -1721,6 +2117,7 @@ impl OverlaySectionDraft {
                 .map(|it| OverlayItemDraft {
                     label: it.label,
                     subtitle: it.subtitle.unwrap_or_default(),
+                    icon: it.icon.unwrap_or_default().trim().to_string(),
                     action: it.action,
                 })
                 .collect(),
@@ -1801,6 +2198,32 @@ impl Default for OverlayPieRaw {
 }
 
 #[derive(Deserialize)]
+struct OverlayGridRaw {
+    #[serde(default = "default_grid_resize_mode")]
+    resize_mode: String,
+    #[serde(default = "default_grid_tile_display")]
+    tile_display: String,
+    #[serde(default = "default_grid_tile_width")]
+    tile_width: u32,
+    #[serde(default = "default_grid_tile_height")]
+    tile_height: u32,
+    #[serde(default)]
+    locked: bool,
+}
+
+impl Default for OverlayGridRaw {
+    fn default() -> Self {
+        Self {
+            resize_mode: default_grid_resize_mode(),
+            tile_display: default_grid_tile_display(),
+            tile_width: DEFAULT_GRID_TILE_WIDTH,
+            tile_height: DEFAULT_GRID_TILE_HEIGHT,
+            locked: false,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct OverlayEntryRaw {
     #[serde(default)]
     id: String,
@@ -1821,6 +2244,8 @@ struct OverlayEntryRaw {
     #[serde(default = "default_pinned_margin")]
     margin: u32,
     #[serde(default)]
+    grid: OverlayGridRaw,
+    #[serde(default)]
     radial: OverlayRadialRaw,
     #[serde(default)]
     pie: OverlayPieRaw,
@@ -1838,6 +2263,8 @@ struct OverlaySectionRaw {
     style: String,
     #[serde(default = "default_columns")]
     columns: u32,
+    #[serde(default)]
+    grid: OverlayGridRaw,
     #[serde(default)]
     radial: OverlayRadialRaw,
     #[serde(default)]
@@ -1901,6 +2328,27 @@ const fn default_pie_item_width() -> u32 {
 const fn default_pie_item_gap() -> u32 {
     DEFAULT_PIE_ITEM_GAP
 }
+fn default_grid_resize_mode() -> String {
+    "reflow".to_string()
+}
+fn default_grid_tile_display() -> String {
+    "auto".to_string()
+}
+const fn default_grid_tile_width() -> u32 {
+    DEFAULT_GRID_TILE_WIDTH
+}
+const fn default_grid_tile_height() -> u32 {
+    DEFAULT_GRID_TILE_HEIGHT
+}
+
+#[derive(Serialize)]
+struct OverlayGridSer<'a> {
+    resize_mode: &'a str,
+    tile_display: &'a str,
+    tile_width: u32,
+    tile_height: u32,
+    locked: bool,
+}
 
 #[derive(Serialize)]
 struct OverlayRadialSer {
@@ -1923,6 +2371,8 @@ struct OverlayItemSer<'a> {
     label: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     subtitle: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    icon: Option<&'a str>,
     action: &'a str,
 }
 
@@ -1946,6 +2396,8 @@ struct OverlayEntrySer<'a> {
     anchor: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     margin: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grid: Option<OverlayGridSer<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     radial: Option<OverlayRadialSer>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2024,7 +2476,7 @@ overlay: (
         state.select_item(0, 0);
         state.set_item_label("Copy".to_string());
         state.set_item_subtitle("Ctrl+C".to_string());
-        state.set_item_action_kind(ActionKind::SendKeys, None);
+        state.set_item_action_kind(ActionKind::SendKeys, None, None);
 
         let rendered = state
             .render_overlay_module_cotomet(None)
@@ -2093,18 +2545,29 @@ overlay: (
         let mut state = OverlayEditorState::default();
         state.select_item(0, 0);
 
-        state.set_item_action_kind(ActionKind::OnlinePeers, None);
+        state.set_item_action_kind(ActionKind::OnlinePeers, None, None);
         assert_eq!(state.current_item().unwrap().action, "peers");
 
-        state.set_item_action_kind(ActionKind::GoToPeer, Some("windows"));
+        state.set_item_action_kind(ActionKind::GoToPeer, Some("windows"), None);
         assert_eq!(state.current_item().unwrap().action, "go:windows");
         state.set_item_peer("linux-box".to_string());
         assert_eq!(state.current_item().unwrap().action, "go:linux-box");
 
-        state.set_item_action_kind(ActionKind::ToggleRemap, None);
+        state.set_item_action_kind(ActionKind::ToggleRemap, None, None);
         assert_eq!(state.current_item().unwrap().action, "toggle_remap");
 
-        state.set_item_action_kind(ActionKind::SendKeys, None);
+        state.set_item_action_kind(ActionKind::ToggleOverlay, None, Some("default-pinned"));
+        assert_eq!(
+            state.current_item().unwrap().action,
+            "toggle_overlay:default-pinned"
+        );
+        state.set_item_overlay_id("media-hud".to_string());
+        assert_eq!(
+            state.current_item().unwrap().action,
+            "toggle_overlay:media-hud"
+        );
+
+        state.set_item_action_kind(ActionKind::SendKeys, None, None);
         assert_eq!(state.current_item().unwrap().action, "keys:LeftCtrl+C");
         state.clear_item_chord_keys();
         state.append_item_chord_key("LeftCtrl");
@@ -2244,5 +2707,132 @@ overlay: (
         reloaded.set_overlay_mode("pinned");
         assert_eq!(reloaded.overlays[0].mode, "pinned");
         assert_eq!(reloaded.overlays[0].style, "sectioned_grid");
+    }
+
+    #[test]
+    fn item_icon_round_trip_and_validation() {
+        let mut state = OverlayEditorState::default();
+        // Default Auto icon is omitted in rendered .ctmt.
+        let rendered_default = state
+            .render_overlay_module_cotomet(None)
+            .expect("default icons should render");
+        assert!(!rendered_default.contains("icon:"));
+
+        // Set explicit Tabler icon and "none" on two items.
+        state.select_item(0, 0);
+        state.set_item_icon("terminal".to_string());
+        state.select_item(0, 1);
+        state.set_item_icon("none".to_string());
+
+        let rendered = state
+            .render_overlay_module_cotomet(None)
+            .expect("valid icons should render");
+        assert!(rendered.contains("icon: terminal"));
+        assert!(rendered.contains("icon: \"none\"") || rendered.contains("icon: none"));
+
+        let mut reloaded = OverlayEditorState::load_from_merged_ctmt(&rendered);
+        assert_eq!(reloaded.overlays[0].sections[0].items[0].icon, "terminal");
+        assert_eq!(reloaded.overlays[0].sections[0].items[1].icon, "none");
+        assert_eq!(
+            resolve_item_icon_slug(&reloaded.overlays[0].sections[0].items[0].icon, "home")
+                .as_deref(),
+            Some("terminal")
+        );
+        assert_eq!(
+            resolve_item_icon_slug(&reloaded.overlays[0].sections[0].items[1].icon, "peers"),
+            None
+        );
+        assert_eq!(
+            resolve_item_icon_slug("", "toggle_overlay:hud-1").as_deref(),
+            Some("layout-grid")
+        );
+
+        // Invalid icon slug is rejected by validate().
+        reloaded.overlays[0].sections[0].items[0].icon = "not-a-real-icon".to_string();
+        assert!(reloaded.render_overlay_module_cotomet(None).is_err());
+    }
+
+    #[test]
+    fn grid_config_omitted_when_default_and_round_trips_when_customized() {
+        let mut state = OverlayEditorState::default();
+        state.add_pinned_overlay();
+        // All grid fields are default -> `grid:` should be omitted.
+        let rendered_default = state
+            .render_overlay_module_cotomet(None)
+            .expect("default grid should render");
+        assert!(!rendered_default.contains("grid:"));
+
+        // Out-of-bounds setter values clamp cleanly.
+        state.set_overlay_grid_tile_width(10);
+        assert_eq!(state.overlays[1].grid_tile_width, MIN_GRID_TILE_WIDTH);
+        state.set_overlay_grid_tile_width(999);
+        assert_eq!(state.overlays[1].grid_tile_width, MAX_GRID_TILE_WIDTH);
+        state.set_overlay_grid_tile_height(5);
+        assert_eq!(state.overlays[1].grid_tile_height, MIN_GRID_TILE_HEIGHT);
+        state.set_overlay_grid_tile_height(999);
+        assert_eq!(state.overlays[1].grid_tile_height, MAX_GRID_TILE_HEIGHT);
+
+        // Customize grid fields and verify round-trip.
+        state.set_overlay_grid_resize_mode("scale");
+        state.set_overlay_grid_tile_display("icon_only");
+        state.set_overlay_grid_tile_width(96);
+        state.set_overlay_grid_tile_height(48);
+        state.set_overlay_grid_locked(true);
+
+        let rendered = state
+            .render_overlay_module_cotomet(None)
+            .expect("custom grid should render");
+        assert!(rendered.contains("grid:"));
+        assert!(rendered.contains("resize_mode: scale"));
+        assert!(rendered.contains("tile_display: icon_only"));
+        assert!(rendered.contains("tile_width: 96"));
+        assert!(rendered.contains("tile_height: 48"));
+        assert!(rendered.contains("locked: true"));
+
+        let mut reloaded = OverlayEditorState::load_from_merged_ctmt(&rendered);
+        assert_eq!(reloaded.overlays[1].grid_resize_mode, "scale");
+        assert_eq!(reloaded.overlays[1].grid_tile_display, "icon_only");
+        assert_eq!(reloaded.overlays[1].grid_tile_width, 96);
+        assert_eq!(reloaded.overlays[1].grid_tile_height, 48);
+        assert!(reloaded.overlays[1].grid_locked);
+
+        // Direct invalid mutations are caught by validate().
+        reloaded.overlays[1].grid_tile_width = 10;
+        assert!(reloaded.render_overlay_module_cotomet(None).is_err());
+        reloaded.overlays[1].grid_tile_width = DEFAULT_GRID_TILE_WIDTH;
+        reloaded.overlays[1].grid_resize_mode = "bogus".to_string();
+        assert!(reloaded.render_overlay_module_cotomet(None).is_err());
+    }
+
+    #[test]
+    fn toggle_overlay_action_round_trip_and_validation() {
+        let mut state = OverlayEditorState::default();
+        state.select_item(0, 0);
+        state.set_item_label("Media HUD".to_string());
+        state.set_item_action_kind(ActionKind::ToggleOverlay, None, Some("media_hud-1"));
+
+        assert_eq!(
+            format_action_badge(&state.current_item().unwrap().action),
+            "Toggle: media_hud-1"
+        );
+        assert_eq!(format_action_badge("toggle_overlay:"), "Toggle: (unset)");
+
+        let rendered = state
+            .render_overlay_module_cotomet(None)
+            .expect("valid toggle_overlay should render");
+        assert!(rendered.contains("toggle_overlay:media_hud-1"));
+
+        let mut reloaded = OverlayEditorState::load_from_merged_ctmt(&rendered);
+        let parsed = parse_item_action(&reloaded.overlays[0].sections[0].items[0].action);
+        assert_eq!(parsed.kind, ActionKind::ToggleOverlay);
+        assert_eq!(parsed.overlay_id, "media_hud-1");
+
+        // Empty overlay ID fails validation.
+        reloaded.overlays[0].sections[0].items[0].action = "toggle_overlay:".to_string();
+        assert!(reloaded.render_overlay_module_cotomet(None).is_err());
+
+        // Invalid characters in overlay ID fail validation.
+        reloaded.overlays[0].sections[0].items[0].action = "toggle_overlay:bad id!".to_string();
+        assert!(reloaded.render_overlay_module_cotomet(None).is_err());
     }
 }

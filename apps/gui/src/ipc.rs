@@ -252,6 +252,7 @@ fn handle_command<O: IpcObserver>(
         GuiCommand::StartDaemon
         | GuiCommand::StopDaemon
         | GuiCommand::ShowWindow
+        | GuiCommand::OpenOverlaySettings(_)
         | GuiCommand::Quit => return,
     };
 

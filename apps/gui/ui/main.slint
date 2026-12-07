@@ -25,6 +25,7 @@ import {
     PeerRow,
     TargetKeyRow,
 } from "./types.slint";
+import { OverlayIcons } from "./overlay_icons.slint";
 import { PairingModal } from "./components/pairing_modal.slint";
 import { OverviewPage } from "./pages/overview.slint";
 import { LayoutPage } from "./pages/layout.slint";
@@ -36,6 +37,7 @@ import { ConfigPage } from "./pages/config.slint";
 
 export {
     Tokens,
+    OverlayIcons,
     ConfigLayerRow,
     DiscoveredRow,
     EffectiveConfigRow,
@@ -111,6 +113,11 @@ export component MainWindow inherits Window {
     in property <string> ov-ed-selected-overlay-columns: "3";
     in property <string> ov-ed-selected-overlay-anchor-label: "Bottom-Right";
     in-out property <string> ov-ed-selected-overlay-margin: "16";
+    in property <string> ov-ed-selected-overlay-grid-resize-mode-label: "Reflow";
+    in property <string> ov-ed-selected-overlay-grid-tile-display-label: "Auto";
+    in property <float> ov-ed-selected-overlay-grid-tile-width: 136;
+    in property <float> ov-ed-selected-overlay-grid-tile-height: 38;
+    in property <bool> ov-ed-selected-overlay-grid-locked: false;
     in property <float> ov-ed-selected-overlay-radial-center-radius: 44;
     in property <float> ov-ed-selected-overlay-radial-inner-radius: 48;
     in property <float> ov-ed-selected-overlay-radial-outer-radius: 170;
@@ -122,11 +129,15 @@ export component MainWindow inherits Window {
     in property <bool> ov-ed-has-selected-item: false;
     in property <string> ov-ed-selected-item-action-kind: "home";
     in property <string> ov-ed-selected-item-action-label: "Return Home";
+    in property <string> ov-ed-selected-item-icon-label: "Auto";
     in-out property <string> ov-ed-selected-item-label: "";
     in-out property <string> ov-ed-selected-item-subtitle: "";
     in-out property <string> ov-ed-selected-item-peer: "";
+    in-out property <string> ov-ed-selected-item-overlay-id: "";
     in property <string> ov-ed-selected-item-chord-display: "";
     in property <[string]> ov-ed-known-peers: [];
+    in property <[string]> ov-ed-overlay-id-options: [];
+    in property <[string]> ov-ed-icon-options: [];
     in property <[string]> ov-ed-chord-key-options: [];
 
     // Models
@@ -233,6 +244,11 @@ export component MainWindow inherits Window {
     callback ov-ed-set-overlay-columns(int);
     callback ov-ed-set-overlay-anchor-index(int);
     callback ov-ed-set-overlay-margin(string);
+    callback ov-ed-set-overlay-grid-resize-mode-index(int);
+    callback ov-ed-set-overlay-grid-tile-display-index(int);
+    callback ov-ed-set-overlay-grid-tile-width(float);
+    callback ov-ed-set-overlay-grid-tile-height(float);
+    callback ov-ed-set-overlay-grid-locked(bool);
     callback ov-ed-set-overlay-radial-center-radius(float);
     callback ov-ed-set-overlay-radial-inner-radius(float);
     callback ov-ed-set-overlay-radial-outer-radius(float);
@@ -242,10 +258,13 @@ export component MainWindow inherits Window {
     callback ov-ed-set-overlay-pie-item-width(float);
     callback ov-ed-set-overlay-pie-item-gap(float);
     callback ov-ed-set-item-action-kind-index(int);
+    callback ov-ed-set-item-icon-index(int);
     callback ov-ed-set-item-label(string);
     callback ov-ed-set-item-subtitle(string);
     callback ov-ed-select-item-peer-index(int);
     callback ov-ed-set-item-peer(string);
+    callback ov-ed-select-item-overlay-id-index(int);
+    callback ov-ed-set-item-overlay-id(string);
     callback ov-ed-append-item-chord-key-index(int);
     callback ov-ed-remove-last-item-chord-key();
     callback ov-ed-clear-item-chord-keys();
@@ -492,6 +511,11 @@ export component MainWindow inherits Window {
                         selected-overlay-columns: root.ov-ed-selected-overlay-columns;
                         selected-overlay-anchor-label: root.ov-ed-selected-overlay-anchor-label;
                         selected-overlay-margin <=> root.ov-ed-selected-overlay-margin;
+                        selected-overlay-grid-resize-mode-label: root.ov-ed-selected-overlay-grid-resize-mode-label;
+                        selected-overlay-grid-tile-display-label: root.ov-ed-selected-overlay-grid-tile-display-label;
+                        selected-overlay-grid-tile-width: root.ov-ed-selected-overlay-grid-tile-width;
+                        selected-overlay-grid-tile-height: root.ov-ed-selected-overlay-grid-tile-height;
+                        selected-overlay-grid-locked: root.ov-ed-selected-overlay-grid-locked;
                         selected-overlay-radial-center-radius: root.ov-ed-selected-overlay-radial-center-radius;
                         selected-overlay-radial-inner-radius: root.ov-ed-selected-overlay-radial-inner-radius;
                         selected-overlay-radial-outer-radius: root.ov-ed-selected-overlay-radial-outer-radius;
@@ -503,11 +527,15 @@ export component MainWindow inherits Window {
                         has-selected-item: root.ov-ed-has-selected-item;
                         selected-item-action-kind: root.ov-ed-selected-item-action-kind;
                         selected-item-action-label: root.ov-ed-selected-item-action-label;
+                        selected-item-icon-label: root.ov-ed-selected-item-icon-label;
                         selected-item-label <=> root.ov-ed-selected-item-label;
                         selected-item-subtitle <=> root.ov-ed-selected-item-subtitle;
                         selected-item-peer <=> root.ov-ed-selected-item-peer;
+                        selected-item-overlay-id <=> root.ov-ed-selected-item-overlay-id;
                         selected-item-chord-display: root.ov-ed-selected-item-chord-display;
                         known-peers: root.ov-ed-known-peers;
+                        overlay-id-options: root.ov-ed-overlay-id-options;
+                        icon-options: root.ov-ed-icon-options;
                         chord-key-options: root.ov-ed-chord-key-options;
 
                         toggle-module-enabled(val) => { root.ov-ed-toggle-module-enabled(val); }
@@ -534,6 +562,11 @@ export component MainWindow inherits Window {
                         set-overlay-columns(val) => { root.ov-ed-set-overlay-columns(val); }
                         set-overlay-anchor-index(idx) => { root.ov-ed-set-overlay-anchor-index(idx); }
                         set-overlay-margin(val) => { root.ov-ed-set-overlay-margin(val); }
+                        set-overlay-grid-resize-mode-index(idx) => { root.ov-ed-set-overlay-grid-resize-mode-index(idx); }
+                        set-overlay-grid-tile-display-index(idx) => { root.ov-ed-set-overlay-grid-tile-display-index(idx); }
+                        set-overlay-grid-tile-width(val) => { root.ov-ed-set-overlay-grid-tile-width(val); }
+                        set-overlay-grid-tile-height(val) => { root.ov-ed-set-overlay-grid-tile-height(val); }
+                        set-overlay-grid-locked(val) => { root.ov-ed-set-overlay-grid-locked(val); }
                         set-overlay-radial-center-radius(val) => { root.ov-ed-set-overlay-radial-center-radius(val); }
                         set-overlay-radial-inner-radius(val) => { root.ov-ed-set-overlay-radial-inner-radius(val); }
                         set-overlay-radial-outer-radius(val) => { root.ov-ed-set-overlay-radial-outer-radius(val); }
@@ -543,10 +576,13 @@ export component MainWindow inherits Window {
                         set-overlay-pie-item-width(val) => { root.ov-ed-set-overlay-pie-item-width(val); }
                         set-overlay-pie-item-gap(val) => { root.ov-ed-set-overlay-pie-item-gap(val); }
                         set-item-action-kind-index(idx) => { root.ov-ed-set-item-action-kind-index(idx); }
+                        set-item-icon-index(idx) => { root.ov-ed-set-item-icon-index(idx); }
                         set-item-label(val) => { root.ov-ed-set-item-label(val); }
                         set-item-subtitle(val) => { root.ov-ed-set-item-subtitle(val); }
                         select-item-peer-index(idx) => { root.ov-ed-select-item-peer-index(idx); }
                         set-item-peer(val) => { root.ov-ed-set-item-peer(val); }
+                        select-item-overlay-id-index(idx) => { root.ov-ed-select-item-overlay-id-index(idx); }
+                        set-item-overlay-id(val) => { root.ov-ed-set-item-overlay-id(val); }
                         append-item-chord-key-index(idx) => { root.ov-ed-append-item-chord-key-index(idx); }
                         remove-last-item-chord-key => { root.ov-ed-remove-last-item-chord-key(); }
                         clear-item-chord-keys => { root.ov-ed-clear-item-chord-keys(); }

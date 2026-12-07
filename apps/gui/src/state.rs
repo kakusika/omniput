@@ -14,8 +14,9 @@ use crate::layout::{LayoutEdge, NodeInput, OutputRect};
 
 const MAX_NOTICES: usize = 20;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum FocusTarget {
+    #[default]
     Local,
     Remote {
         peer_name: String,
@@ -342,6 +343,7 @@ pub enum GuiCommand {
     StartDaemon,
     StopDaemon,
     ShowWindow,
+    OpenOverlaySettings(String),
     Quit,
 }
 
@@ -374,12 +376,6 @@ pub struct GuiState {
     pub pending_disconnects: HashMap<String, PendingDisconnect>,
     pub notices: Vec<String>,
     pub last_notice: Option<String>,
-}
-
-impl Default for FocusTarget {
-    fn default() -> Self {
-        Self::Local
-    }
 }
 
 impl GuiState {
@@ -1044,11 +1040,13 @@ mod tests {
 
     #[test]
     fn focus_returned_normal_edge_does_not_notify_but_emergency_does() {
-        let mut state = GuiState::default();
-        state.connected = true;
-        state.focus = FocusTarget::Remote {
-            peer_name: "win".into(),
-            peer_fingerprint: "bbbb".into(),
+        let mut state = GuiState {
+            connected: true,
+            focus: FocusTarget::Remote {
+                peer_name: "win".into(),
+                peer_fingerprint: "bbbb".into(),
+            },
+            ..Default::default()
         };
 
         let normal = IpcEvent {

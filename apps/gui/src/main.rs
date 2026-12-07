@@ -36,14 +36,46 @@ use crate::layout::{
     CANVAS_HEIGHT, CANVAS_WIDTH, PositionedNode, compute_layout_positions, infer_drop_relation,
 };
 use crate::overlay_editor::{
-    ANCHOR_VALUES, ActionKind, OverlayEditorState, anchor_display_label,
-    format_action_badge as format_overlay_action_badge, is_dynamic_action, parse_item_action,
+    ANCHOR_VALUES, ActionKind, BUILTIN_ICONS, GRID_RESIZE_MODE_VALUES, GRID_TILE_DISPLAY_VALUES,
+    OverlayEditorState, anchor_display_label, format_action_badge as format_overlay_action_badge,
+    grid_resize_mode_display_label, grid_tile_display_label, icon_display_label,
+    icon_value_from_index, is_dynamic_action, parse_item_action, resolve_item_icon_slug,
 };
 use crate::state::{FocusTarget, GuiCommand, GuiNotification, GuiState};
 use crate::tray::TrayHandle;
 
 const MARKER_MAGIC: [u8; 16] = *b"OMNIPUT_BIN_V1\x00\x01";
 const MARKER_KIND_GUI: u8 = b'G';
+const OVERLAYS_TAB_INDEX: i32 = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct GuiCliArgs {
+    start_minimized: bool,
+    open_overlay: Option<String>,
+}
+
+fn parse_cli_args(args: impl IntoIterator<Item = String>) -> GuiCliArgs {
+    let mut parsed = GuiCliArgs::default();
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--minimized" {
+            parsed.start_minimized = true;
+        } else if arg == "--overlay" {
+            if let Some(id) = iter.next() {
+                let trimmed = id.trim();
+                if !trimmed.is_empty() {
+                    parsed.open_overlay = Some(trimmed.to_string());
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--overlay=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                parsed.open_overlay = Some(trimmed.to_string());
+            }
+        }
+    }
+    parsed
+}
 
 const fn build_binary_marker(kind: u8, version: &[u8]) -> [u8; 64] {
     let mut buf = [0u8; 64];
@@ -273,6 +305,7 @@ struct GuiObserver {
     pending_pairing_id: Arc<Mutex<Option<u64>>>,
     layout_nodes_cache: Arc<Mutex<Vec<PositionedNode>>>,
     overlay_editor: Arc<Mutex<OverlayEditorState>>,
+    pending_open_overlay: Arc<Mutex<Option<String>>>,
     known_peers_cache: Arc<Mutex<Vec<String>>>,
     keymap_ui: Arc<Mutex<KeymapUiState>>,
 }
@@ -288,7 +321,14 @@ impl IpcObserver for GuiObserver {
             *guard = known_peers.clone();
         }
         let (overlay_snapshot, overlay_synced) = if let Ok(mut guard) = self.overlay_editor.lock() {
-            let synced = guard.sync_from_daemon_if_clean(&state.overlay_config.raw_cotomet);
+            let mut synced = guard.sync_from_daemon_if_clean(&state.overlay_config.raw_cotomet);
+            if let Ok(mut pending) = self.pending_open_overlay.lock()
+                && let Some(target_id) = pending.clone()
+                && guard.select_overlay_by_id(&target_id)
+            {
+                *pending = None;
+                synced = true;
+            }
             (guard.clone(), synced)
         } else {
             (OverlayEditorState::default(), false)
@@ -750,12 +790,68 @@ fn sync_keymap_to_window(window: &MainWindow, ui: &KeymapUiState) {
     window.set_keymap_error_text(SharedString::from(error_text));
 }
 
+/// Resolves a curated built-in Tabler icon slug against [`OverlayIcons`].
+fn resolve_slint_icon(icons: &OverlayIcons<'_>, slug: Option<&str>) -> Option<slint::Image> {
+    let img = match slug? {
+        "adjustments" => icons.get_adjustments(),
+        "arrow-back" => icons.get_arrow_back(),
+        "arrow-forward" => icons.get_arrow_forward(),
+        "arrows-maximize" => icons.get_arrows_maximize(),
+        "bolt" => icons.get_bolt(),
+        "browser" => icons.get_browser(),
+        "camera" => icons.get_camera(),
+        "check" => icons.get_check(),
+        "clipboard" => icons.get_clipboard(),
+        "code" => icons.get_code(),
+        "copy" => icons.get_copy(),
+        "device-desktop" => icons.get_device_desktop(),
+        "eye" => icons.get_eye(),
+        "eye-off" => icons.get_eye_off(),
+        "file" => icons.get_file(),
+        "flame" => icons.get_flame(),
+        "folder" => icons.get_folder(),
+        "home" => icons.get_home(),
+        "keyboard" => icons.get_keyboard(),
+        "layout-grid" => icons.get_layout_grid(),
+        "lock" => icons.get_lock(),
+        "lock-open" => icons.get_lock_open(),
+        "microphone" => icons.get_microphone(),
+        "microphone-off" => icons.get_microphone_off(),
+        "minus" => icons.get_minus(),
+        "moon" => icons.get_moon(),
+        "music" => icons.get_music(),
+        "pin" => icons.get_pin(),
+        "player-pause" => icons.get_player_pause(),
+        "player-play" => icons.get_player_play(),
+        "player-track-next" => icons.get_player_track_next(),
+        "player-track-prev" => icons.get_player_track_prev(),
+        "plus" => icons.get_plus(),
+        "power" => icons.get_power(),
+        "refresh" => icons.get_refresh(),
+        "restore" => icons.get_restore(),
+        "scissors" => icons.get_scissors(),
+        "search" => icons.get_search(),
+        "settings" => icons.get_settings(),
+        "star" => icons.get_star(),
+        "sun" => icons.get_sun(),
+        "terminal" => icons.get_terminal(),
+        "toggle-left" => icons.get_toggle_left(),
+        "users" => icons.get_users(),
+        "volume" => icons.get_volume(),
+        "volume-off" => icons.get_volume_off(),
+        "x" => icons.get_x(),
+        _ => return None,
+    };
+    Some(img)
+}
+
 fn sync_overlay_editor_to_window(
     window: &MainWindow,
     editor: &OverlayEditorState,
     known_peers: &[String],
     sync_text_inputs: bool,
 ) {
+    let icons = window.global::<OverlayIcons>();
     let count = editor.overlays.len();
     let summary = if count == 1 {
         "1 overlay configured".to_string()
@@ -783,6 +879,14 @@ fn sync_overlay_editor_to_window(
     window.set_ov_ed_overlay_list(ModelRc::new(VecModel::from(rows)));
     window.set_ov_ed_selected_overlay_index(editor.selected_overlay as i32);
 
+    let overlay_ids: Vec<SharedString> = editor
+        .overlays
+        .iter()
+        .filter(|o| !o.id.trim().is_empty())
+        .map(|o| SharedString::from(&o.id))
+        .collect();
+    window.set_ov_ed_overlay_id_options(ModelRc::new(VecModel::from(overlay_ids)));
+
     let peer_strings: Vec<SharedString> = known_peers.iter().map(SharedString::from).collect();
     window.set_ov_ed_known_peers(ModelRc::new(VecModel::from(peer_strings)));
 
@@ -804,6 +908,8 @@ fn sync_overlay_editor_to_window(
                     .iter()
                     .map(|item| {
                         let parsed = parse_item_action(&item.action);
+                        let icon_slug = resolve_item_icon_slug(&item.icon, &item.action);
+                        let resolved_img = resolve_slint_icon(&icons, icon_slug.as_deref());
                         OverlayCanvasItemRow {
                             label: SharedString::from(&item.label),
                             subtitle: SharedString::from(&item.subtitle),
@@ -812,6 +918,8 @@ fn sync_overlay_editor_to_window(
                             )),
                             action_kind: SharedString::from(parsed.kind.as_str()),
                             is_dynamic: is_dynamic_action(&item.action),
+                            has_icon: resolved_img.is_some(),
+                            icon: resolved_img.unwrap_or_default(),
                         }
                     })
                     .collect();
@@ -830,6 +938,15 @@ fn sync_overlay_editor_to_window(
         window.set_ov_ed_selected_overlay_anchor_label(SharedString::from(anchor_display_label(
             &ov.anchor,
         )));
+        window.set_ov_ed_selected_overlay_grid_resize_mode_label(SharedString::from(
+            grid_resize_mode_display_label(&ov.grid_resize_mode),
+        ));
+        window.set_ov_ed_selected_overlay_grid_tile_display_label(SharedString::from(
+            grid_tile_display_label(&ov.grid_tile_display),
+        ));
+        window.set_ov_ed_selected_overlay_grid_tile_width(ov.grid_tile_width as f32);
+        window.set_ov_ed_selected_overlay_grid_tile_height(ov.grid_tile_height as f32);
+        window.set_ov_ed_selected_overlay_grid_locked(ov.grid_locked);
         window.set_ov_ed_selected_overlay_radial_center_radius(ov.radial_center_radius as f32);
         window.set_ov_ed_selected_overlay_radial_inner_radius(ov.radial_inner_radius as f32);
         window.set_ov_ed_selected_overlay_radial_outer_radius(ov.radial_outer_radius as f32);
@@ -861,6 +978,9 @@ fn sync_overlay_editor_to_window(
         window.set_ov_ed_selected_item_action_label(SharedString::from(
             parsed.kind.display_label(),
         ));
+        window.set_ov_ed_selected_item_icon_label(SharedString::from(icon_display_label(
+            &item.icon,
+        )));
         let chord_display = if parsed.keys.is_empty() {
             "(No keys)".to_string()
         } else {
@@ -872,6 +992,7 @@ fn sync_overlay_editor_to_window(
             window.set_ov_ed_selected_item_label(SharedString::from(&item.label));
             window.set_ov_ed_selected_item_subtitle(SharedString::from(&item.subtitle));
             window.set_ov_ed_selected_item_peer(SharedString::from(&parsed.peer));
+            window.set_ov_ed_selected_item_overlay_id(SharedString::from(&parsed.overlay_id));
         }
     } else {
         window.set_ov_ed_has_selected_item(false);
@@ -891,6 +1012,14 @@ fn wire_overlay_editor_callbacks(
         .map(|k| SharedString::from(format!("{} ({})", k.code, k.label)))
         .collect();
     window.set_ov_ed_chord_key_options(ModelRc::new(VecModel::from(chord_options)));
+
+    let mut icon_options: Vec<SharedString> = Vec::with_capacity(BUILTIN_ICONS.len() + 2);
+    icon_options.push(SharedString::from("Auto"));
+    icon_options.push(SharedString::from("None"));
+    for slug in BUILTIN_ICONS {
+        icon_options.push(SharedString::from(*slug));
+    }
+    window.set_ov_ed_icon_options(ModelRc::new(VecModel::from(icon_options)));
 
     let sync_now = |weak: &slint::Weak<MainWindow>,
                     ed: &Arc<Mutex<OverlayEditorState>>,
@@ -1247,6 +1376,65 @@ fn wire_overlay_editor_callbacks(
         let ed = Arc::clone(overlay_editor);
         let peers = Arc::clone(known_peers_cache);
         let weak = window.as_weak();
+        window.on_ov_ed_set_overlay_grid_resize_mode_index(move |idx| {
+            if let Some(&mode) = GRID_RESIZE_MODE_VALUES.get(idx.max(0) as usize)
+                && let Ok(mut guard) = ed.lock()
+            {
+                guard.set_overlay_grid_resize_mode(mode);
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_set_overlay_grid_tile_display_index(move |idx| {
+            if let Some(&display) = GRID_TILE_DISPLAY_VALUES.get(idx.max(0) as usize)
+                && let Ok(mut guard) = ed.lock()
+            {
+                guard.set_overlay_grid_tile_display(display);
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_set_overlay_grid_tile_width(move |val| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.set_overlay_grid_tile_width(val.round().max(0.0) as u32);
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_set_overlay_grid_tile_height(move |val| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.set_overlay_grid_tile_height(val.round().max(0.0) as u32);
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_set_overlay_grid_locked(move |locked| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.set_overlay_grid_locked(locked);
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
         window.on_ov_ed_set_overlay_radial_center_radius(move |val| {
             if let Ok(mut guard) = ed.lock() {
                 guard.set_overlay_radial_center_radius(val.round().max(0.0) as u32);
@@ -1343,13 +1531,37 @@ fn wire_overlay_editor_callbacks(
                 1 => ActionKind::OnlinePeers,
                 2 => ActionKind::GoToPeer,
                 3 => ActionKind::ToggleRemap,
+                4 => ActionKind::ToggleOverlay,
                 _ => ActionKind::SendKeys,
             };
             let first_peer = peers.lock().ok().and_then(|p| p.first().cloned());
             if let Ok(mut guard) = ed.lock() {
-                guard.set_item_action_kind(kind, first_peer.as_deref());
+                let default_overlay_id = guard
+                    .overlays
+                    .iter()
+                    .find(|o| o.mode == "pinned" && !o.id.trim().is_empty())
+                    .or_else(|| guard.overlays.iter().find(|o| !o.id.trim().is_empty()))
+                    .map(|o| o.id.clone());
+                guard.set_item_action_kind(
+                    kind,
+                    first_peer.as_deref(),
+                    default_overlay_id.as_deref(),
+                );
             }
             sync_now(&weak, &ed, &peers, true);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_set_item_icon_index(move |idx| {
+            if let Some(icon) = icon_value_from_index(idx.max(0) as usize)
+                && let Ok(mut guard) = ed.lock()
+            {
+                guard.set_item_icon(icon);
+            }
+            sync_now(&weak, &ed, &peers, false);
         });
     }
     {
@@ -1406,6 +1618,36 @@ fn wire_overlay_editor_callbacks(
         let ed = Arc::clone(overlay_editor);
         let peers = Arc::clone(known_peers_cache);
         let weak = window.as_weak();
+        window.on_ov_ed_select_item_overlay_id_index(move |idx| {
+            if let Ok(mut guard) = ed.lock() {
+                let chosen = guard
+                    .overlays
+                    .iter()
+                    .filter(|o| !o.id.trim().is_empty())
+                    .nth(idx.max(0) as usize)
+                    .map(|o| o.id.clone());
+                if let Some(overlay_id) = chosen {
+                    guard.set_item_overlay_id(overlay_id);
+                }
+            }
+            sync_now(&weak, &ed, &peers, true);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_set_item_overlay_id(move |val| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.set_item_overlay_id(val.to_string());
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
         window.on_ov_ed_append_item_chord_key_index(move |idx| {
             if let Some(entry) = TARGET_KEYS.get(idx.max(0) as usize)
                 && let Ok(mut guard) = ed.lock()
@@ -1442,7 +1684,7 @@ fn wire_overlay_editor_callbacks(
 fn main() -> Result<(), slint::PlatformError> {
     log::init();
 
-    let start_minimized = std::env::args().any(|a| a == "--minimized");
+    let cli = parse_cli_args(std::env::args());
 
     let window = MainWindow::new()?;
     theme::apply_system(&window);
@@ -1454,6 +1696,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let layout_nodes_cache: Arc<Mutex<Vec<PositionedNode>>> = Arc::new(Mutex::new(Vec::new()));
     let overlay_editor: Arc<Mutex<OverlayEditorState>> =
         Arc::new(Mutex::new(OverlayEditorState::default()));
+    let pending_open_overlay: Arc<Mutex<Option<String>>> =
+        Arc::new(Mutex::new(cli.open_overlay.clone()));
     let known_peers_cache: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let keymap_ui: Arc<Mutex<KeymapUiState>> = Arc::new(Mutex::new(KeymapUiState::default()));
 
@@ -1461,11 +1705,21 @@ fn main() -> Result<(), slint::PlatformError> {
         sync_keymap_to_window(&window, &guard);
         sync_keymap_draft_fields(&window, &guard);
     }
-    if let Ok(guard) = overlay_editor.lock() {
+    if let Ok(mut guard) = overlay_editor.lock() {
+        if let Some(target_id) = cli.open_overlay.as_deref() {
+            guard.select_overlay_by_id(target_id);
+        }
         sync_overlay_editor_to_window(&window, &guard, &[], true);
     }
+    if cli.open_overlay.is_some() {
+        window.set_active_tab(OVERLAYS_TAB_INDEX);
+    }
 
-    let _instance_guard = match single_instance::acquire(router_tx.clone(), Box::new(|| {})) {
+    let _instance_guard = match single_instance::acquire(
+        router_tx.clone(),
+        cli.open_overlay.as_deref(),
+        Box::new(|| {}),
+    ) {
         Some(guard) => guard,
         None => {
             gui_info!("another omniput-gui instance is already running; exiting");
@@ -1477,6 +1731,9 @@ fn main() -> Result<(), slint::PlatformError> {
     let router_ipc = ipc_tx.clone();
     let router_weak = window_weak.clone();
     let router_tray = tray.clone();
+    let router_overlay_editor = Arc::clone(&overlay_editor);
+    let router_pending_open_overlay = Arc::clone(&pending_open_overlay);
+    let router_known_peers = Arc::clone(&known_peers_cache);
     std::thread::Builder::new()
         .name("omniput-gui-cmd-router".into())
         .spawn(move || {
@@ -1486,6 +1743,35 @@ fn main() -> Result<(), slint::PlatformError> {
                         let weak = router_weak.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(w) = weak.upgrade() {
+                                theme::apply_system(&w);
+                                show_and_focus_window(&w);
+                            }
+                        });
+                    }
+                    GuiCommand::OpenOverlaySettings(overlay_id) => {
+                        let snapshot = if let Ok(mut guard) = router_overlay_editor.lock() {
+                            if guard.select_overlay_by_id(&overlay_id) {
+                                if let Ok(mut pending) = router_pending_open_overlay.lock() {
+                                    *pending = None;
+                                }
+                            } else if let Ok(mut pending) = router_pending_open_overlay.lock() {
+                                *pending = Some(overlay_id);
+                            }
+                            Some(guard.clone())
+                        } else {
+                            None
+                        };
+                        let peers = router_known_peers
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        let weak = router_weak.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = weak.upgrade() {
+                                w.set_active_tab(OVERLAYS_TAB_INDEX);
+                                if let Some(snap) = snapshot.as_ref() {
+                                    sync_overlay_editor_to_window(&w, snap, &peers, true);
+                                }
                                 theme::apply_system(&w);
                                 show_and_focus_window(&w);
                             }
@@ -2420,6 +2706,7 @@ fn main() -> Result<(), slint::PlatformError> {
         pending_pairing_id,
         layout_nodes_cache,
         overlay_editor,
+        pending_open_overlay,
         known_peers_cache,
         keymap_ui,
     };
@@ -2433,7 +2720,7 @@ fn main() -> Result<(), slint::PlatformError> {
         CloseRequestResponse::HideWindow
     });
 
-    if !start_minimized {
+    if !cli.start_minimized || cli.open_overlay.is_some() {
         window.show()?;
     }
 
@@ -2444,4 +2731,32 @@ fn main() -> Result<(), slint::PlatformError> {
     let _ = ipc_handle.join();
 
     run_result
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn parse_cli_args_handles_minimized_and_overlay_forms() {
+        let parsed = parse_cli_args(vec![
+            "omniput-gui".to_string(),
+            "--minimized".to_string(),
+            "--overlay".to_string(),
+            "default-pinned".to_string(),
+        ]);
+        assert!(parsed.start_minimized);
+        assert_eq!(parsed.open_overlay.as_deref(), Some("default-pinned"));
+
+        let eq_form = parse_cli_args(vec![
+            "omniput-gui".to_string(),
+            "--overlay=macro-pad".to_string(),
+        ]);
+        assert!(!eq_form.start_minimized);
+        assert_eq!(eq_form.open_overlay.as_deref(), Some("macro-pad"));
+
+        let empty = parse_cli_args(vec!["omniput-gui".to_string()]);
+        assert!(!empty.start_minimized);
+        assert_eq!(empty.open_overlay, None);
+    }
 }

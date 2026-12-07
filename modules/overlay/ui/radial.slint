@@ -1,15 +1,6 @@
 import { RadialMenu, RadialItemData } from "@origiri-overlay/radial_menu.slint";
-import { TablerIcons } from "@origiri-icons/icons.slint";
 
 export { RadialItemData }
-
-export global OverlayActionIcons {
-    out property <image> home: TablerIcons.home;
-    out property <image> peer: TablerIcons.device-desktop;
-    out property <image> remap: TablerIcons.toggle-left;
-    out property <image> keys: TablerIcons.keyboard;
-    out property <image> demo: TablerIcons.adjustments;
-}
 
 export component RadialOverlay inherits Window {
     width: root.canvas-size;

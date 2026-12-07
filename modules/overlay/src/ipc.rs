@@ -12,6 +12,7 @@ use omniput_proto::ipc_wire::ipc::{FocusKind, PeerStatus, StatusResponse};
 use crate::config::{
     DEFAULT_POPUP_ID, HotkeySpec, OVERLAY_MODULE_NAME, OVERLAY_PROTOCOL_VERSION, OverlayAction,
     OverlayConfig, OverlayEntryConfig, parse_and_validate_config, parse_overlay_action,
+    resolve_item_icon,
 };
 use crate::grid::{OverlayItem, OverlaySection};
 use crate::radial::MenuItem;
@@ -111,16 +112,21 @@ pub fn build_overlay_sections(
             let Ok(action) = parse_overlay_action(&cfg_item.action) else {
                 continue;
             };
+            let icon = resolve_item_icon(cfg_item.icon.as_deref(), &action);
             match action {
                 OverlayAction::OnlinePeers => {
                     if let Some(st) = status {
                         for peer in &st.peers {
                             let is_focused = focused_peer == Some(peer.name.as_str());
+                            let peer_action = OverlayAction::GoToPeer(peer.name.clone());
+                            let peer_icon =
+                                resolve_item_icon(cfg_item.icon.as_deref(), &peer_action);
                             items.push(OverlayItem {
                                 label: peer.name.clone(),
                                 subtitle: format_peer_subtitle(peer, is_focused),
+                                icon: peer_icon,
                                 active: is_focused,
-                                action: OverlayAction::GoToPeer(peer.name.clone()),
+                                action: peer_action,
                             });
                         }
                     } else {
@@ -129,11 +135,17 @@ pub fn build_overlay_sections(
                             ("Laptop", "laptop"),
                             ("Work", "work"),
                         ] {
+                            let peer_action = OverlayAction::Demo(id.to_string());
+                            let peer_icon = resolve_item_icon(
+                                cfg_item.icon.as_deref(),
+                                &OverlayAction::GoToPeer(id.to_string()),
+                            );
                             items.push(OverlayItem {
                                 label: label.to_string(),
                                 subtitle: "Demo".to_string(),
+                                icon: peer_icon,
                                 active: false,
-                                action: OverlayAction::Demo(id.to_string()),
+                                action: peer_action,
                             });
                         }
                     }
@@ -155,6 +167,7 @@ pub fn build_overlay_sections(
                         items.push(OverlayItem {
                             label,
                             subtitle,
+                            icon,
                             active: local_focused,
                             action: OverlayAction::ReturnHome,
                         });
@@ -169,6 +182,7 @@ pub fn build_overlay_sections(
                                 .subtitle
                                 .clone()
                                 .unwrap_or_else(|| "Local".to_string()),
+                            icon,
                             active: true,
                             action: OverlayAction::Demo("home".to_string()),
                         });
@@ -182,6 +196,7 @@ pub fn build_overlay_sections(
                         items.push(OverlayItem {
                             label: cfg_item.label.clone(),
                             subtitle,
+                            icon,
                             active: st.remap_paused,
                             action: OverlayAction::ToggleRemapPaused,
                         });
@@ -192,10 +207,20 @@ pub fn build_overlay_sections(
                                 .subtitle
                                 .clone()
                                 .unwrap_or_else(|| "Active".to_string()),
+                            icon,
                             active: false,
                             action: OverlayAction::Demo("toggle_remap".to_string()),
                         });
                     }
+                }
+                OverlayAction::ToggleOverlay(target_id) => {
+                    items.push(OverlayItem {
+                        label: cfg_item.label.clone(),
+                        subtitle: cfg_item.subtitle.clone().unwrap_or_default(),
+                        icon,
+                        active: false,
+                        action: OverlayAction::ToggleOverlay(target_id),
+                    });
                 }
                 OverlayAction::GoToPeer(peer_name) => {
                     if let Some(st) = status {
@@ -213,6 +238,7 @@ pub fn build_overlay_sections(
                         items.push(OverlayItem {
                             label: cfg_item.label.clone(),
                             subtitle,
+                            icon,
                             active: is_focused,
                             action: OverlayAction::GoToPeer(peer_name),
                         });
@@ -220,6 +246,7 @@ pub fn build_overlay_sections(
                         items.push(OverlayItem {
                             label: cfg_item.label.clone(),
                             subtitle: cfg_item.subtitle.clone().unwrap_or_default(),
+                            icon,
                             active: false,
                             action: OverlayAction::GoToPeer(peer_name),
                         });
@@ -229,6 +256,7 @@ pub fn build_overlay_sections(
                     items.push(OverlayItem {
                         label: cfg_item.label.clone(),
                         subtitle: cfg_item.subtitle.clone().unwrap_or_default(),
+                        icon,
                         active: false,
                         action: OverlayAction::SendKeys(keys),
                     });
@@ -237,6 +265,7 @@ pub fn build_overlay_sections(
                     items.push(OverlayItem {
                         label: cfg_item.label.clone(),
                         subtitle: cfg_item.subtitle.clone().unwrap_or_default(),
+                        icon,
                         active: false,
                         action: OverlayAction::Demo(name),
                     });
@@ -283,6 +312,7 @@ pub fn load_menu_items_for(
             items.push(MenuItem {
                 label: item.label,
                 subtitle: item.subtitle,
+                icon: item.icon,
                 action: item.action,
             });
         }
@@ -331,7 +361,7 @@ fn run_action_blocking(override_ep: Option<&IpcEndpoint>, action: OverlayAction)
                 eprintln!("omniput-overlay: inject_key_chord failed: {err}");
             }
         }
-        OverlayAction::OnlinePeers => {}
+        OverlayAction::OnlinePeers | OverlayAction::ToggleOverlay(_) => {}
         OverlayAction::Demo(name) => {
             eprintln!("omniput-overlay: confirmed demo item '{name}'");
         }
@@ -375,12 +405,14 @@ mod tests {
             margin: 16,
             radial: RadialOverlayConfig::default(),
             pie: PieOverlayConfig::default(),
+            grid: crate::config::GridOverlayConfig::default(),
             sections: vec![
                 OverlaySectionConfig {
                     title: "Macros".to_string(),
                     items: vec![OverlayItemConfig {
                         label: "Copy".to_string(),
                         subtitle: Some("Ctrl+C".to_string()),
+                        icon: None,
                         action: "keys:LeftCtrl+C".to_string(),
                     }],
                 },
@@ -390,16 +422,19 @@ mod tests {
                         OverlayItemConfig {
                             label: "Home".to_string(),
                             subtitle: None,
+                            icon: None,
                             action: "home".to_string(),
                         },
                         OverlayItemConfig {
                             label: String::new(),
                             subtitle: None,
+                            icon: None,
                             action: "peers".to_string(),
                         },
                         OverlayItemConfig {
                             label: "Remap".to_string(),
                             subtitle: None,
+                            icon: None,
                             action: "toggle_remap".to_string(),
                         },
                     ],
