@@ -2,7 +2,9 @@ import { Tokens } from "@origiri/tokens.slint";
 import {
     AppButton,
     Badge,
-    TabBar,
+    Divider,
+    SidebarCategoryList,
+    StatusBar,
 } from "@origiri/widgets.slint";
 import {
     ConfigLayerRow,
@@ -47,10 +49,10 @@ export {
 
 export component MainWindow inherits Window {
     title: "omniput";
-    preferred-width: 720px;
-    preferred-height: 560px;
-    min-width: 540px;
-    min-height: 420px;
+    preferred-width: 960px;
+    preferred-height: 640px;
+    min-width: 720px;
+    min-height: 480px;
     background: Tokens.background;
 
     // Connection & local state
@@ -187,198 +189,244 @@ export component MainWindow inherits Window {
     callback refresh();
 
     VerticalLayout {
-        padding: Tokens.spacing-large;
-        spacing: Tokens.spacing-medium;
+        padding: 0px;
+        spacing: 0px;
 
-        // Top header
+        // Main shell: sidebar rail + divider + content area
         HorizontalLayout {
-            spacing: Tokens.spacing-medium;
-            alignment: space-between;
+            vertical-stretch: 1;
+            padding: 0px;
+            spacing: 0px;
 
-            HorizontalLayout {
-                spacing: Tokens.spacing-medium;
-                Text {
-                    text: "omniput";
-                    color: Tokens.text-primary;
-                    font-size: Tokens.font-size-large;
-                    font-weight: 700;
-                    vertical-alignment: center;
+            // Left sidebar rail
+            Rectangle {
+                width: 196px;
+                horizontal-stretch: 0;
+                background: Tokens.background;
+
+                VerticalLayout {
+                    padding: Tokens.spacing-medium;
+                    spacing: Tokens.spacing-medium;
+
+                    // Sidebar header
+                    VerticalLayout {
+                        spacing: Tokens.spacing-small;
+
+                        Text {
+                            text: "omniput";
+                            color: Tokens.text-primary;
+                            font-size: Tokens.font-size-large;
+                            font-weight: 700;
+                        }
+
+                        HorizontalLayout {
+                            alignment: start;
+
+                            Badge {
+                                text: root.daemon-connected ? "Connected" : "Disconnected";
+                                variant: root.daemon-connected ? "success" : "destructive";
+                            }
+                        }
+                    }
+
+                    SidebarCategoryList {
+                        categories: ["Overview", "Layout", "Peers & Pairing", "Config", "Keymap"];
+                        current-index <=> root.active-tab;
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                    }
+
+                    AppButton {
+                        text: "Refresh";
+                        enabled: root.daemon-connected;
+                        clicked => { root.refresh(); }
+                    }
                 }
-                Badge {
-                    text: root.daemon-connected ? "Connected" : "Disconnected";
-                    variant: root.daemon-connected ? "success" : "destructive";
+            }
+
+            Divider {
+                vertical: true;
+            }
+
+            // Right content area
+            Rectangle {
+                horizontal-stretch: 1;
+                vertical-stretch: 1;
+                background: Tokens.background;
+
+                VerticalLayout {
+                    padding: Tokens.spacing-large;
+                    spacing: 0px;
+
+                    // Tab 0: Overview
+                    if root.active-tab == 0: OverviewPage {
+                        horizontal-stretch: 1;
+                        vertical-stretch: 1;
+                        daemon-connected: root.daemon-connected;
+                        local-name: root.local-name;
+                        local-fingerprint-short: root.local-fingerprint-short;
+                        listen-addr: root.listen-addr;
+                        focus-label: root.focus-label;
+                        is-remote: root.is-remote;
+                        unclaimed-text: root.unclaimed-text;
+                        peers: root.peers;
+                        local-modules: root.local-modules;
+                        notices: root.notices;
+
+                        return-home => { root.return-home(); }
+                        go-peer(fp) => { root.go-peer(fp); }
+                    }
+
+                    // Tab 1: Layout
+                    if root.active-tab == 1: LayoutPage {
+                        horizontal-stretch: 1;
+                        vertical-stretch: 1;
+                        daemon-connected: root.daemon-connected;
+                        layout-drag-hint: root.layout-drag-hint;
+                        layout-subject-input <=> root.layout-subject-input;
+                        layout-anchor-input <=> root.layout-anchor-input;
+                        layout-nodes: root.layout-nodes;
+                        layout-adjacencies: root.layout-adjacencies;
+
+                        layout-drag-moved(idx, x, y) => { root.layout-drag-moved(idx, x, y); }
+                        layout-drag-dropped(idx, x, y) => { root.layout-drag-dropped(idx, x, y); }
+                        set-layout-relation(subject, rel, anchor) => { root.set-layout-relation(subject, rel, anchor); }
+                    }
+
+                    // Tab 2: Peers & Pairing
+                    if root.active-tab == 2: PairingPage {
+                        horizontal-stretch: 1;
+                        vertical-stretch: 1;
+                        daemon-connected: root.daemon-connected;
+                        pairing-window-open: root.pairing-window-open;
+                        pairing-window-remaining-secs: root.pairing-window-remaining-secs;
+                        pair-target-input <=> root.pair-target-input;
+                        discovered-peers: root.discovered-peers;
+                        peers: root.peers;
+
+                        accept-pairing => { root.accept-pairing(); }
+                        start-pairing(target) => { root.start-pairing(target); }
+                        remove-peer(fp) => { root.remove-peer(fp); }
+                    }
+
+                    // Tab 3: Config
+                    if root.active-tab == 3: ConfigPage {
+                        horizontal-stretch: 1;
+                        vertical-stretch: 1;
+                        daemon-connected: root.daemon-connected;
+                        config-file-path: root.config-file-path;
+                        config-file-exists: root.config-file-exists;
+                        config-is-error: root.config-is-error;
+                        config-error-text: root.config-error-text;
+                        config-restart-required: root.config-restart-required;
+                        unclaimed-text: root.unclaimed-text;
+                        overlay-registered: root.overlay-registered;
+                        overlay-enabled-input <=> root.overlay-enabled-input;
+                        overlay-hotkey-input <=> root.overlay-hotkey-input;
+                        overlay-style-input <=> root.overlay-style-input;
+                        overlay-pinned-enabled-input <=> root.overlay-pinned-enabled-input;
+                        overlay-pinned-style-input <=> root.overlay-pinned-style-input;
+                        overlay-pinned-anchor-input <=> root.overlay-pinned-anchor-input;
+                        overlay-error-text: root.overlay-error-text;
+                        audio-registered: root.audio-registered;
+                        audio-enabled-input <=> root.audio-enabled-input;
+                        audio-listen-input <=> root.audio-listen-input;
+                        audio-send-input <=> root.audio-send-input;
+                        audio-error-text: root.audio-error-text;
+                        config-base-layers: root.config-base-layers;
+                        config-effective-values: root.config-effective-values;
+                        config-module-errors: root.config-module-errors;
+
+                        save-overlay-config(enabled, hotkey, style, pinned-enabled, pinned-style, pinned-anchor) => {
+                            root.save-overlay-config(enabled, hotkey, style, pinned-enabled, pinned-style, pinned-anchor);
+                        }
+                        save-audio-config(enabled, listen, send) => {
+                            root.save-audio-config(enabled, listen, send);
+                        }
+                    }
+
+                    // Tab 4: Keymap
+                    if root.active-tab == 4: KeymapPage {
+                        horizontal-stretch: 1;
+                        vertical-stretch: 1;
+                        daemon-connected: root.daemon-connected;
+                        presets: root.keymap-presets;
+                        active-preset-id: root.keymap-active-preset-id;
+                        active-preset-name: root.keymap-active-preset-name;
+                        preset-width-u: root.keymap-preset-width-u;
+                        preset-height-u: root.keymap-preset-height-u;
+                        scopes: root.keymap-scopes;
+                        active-scope-id: root.keymap-active-scope-id;
+                        active-scope-label: root.keymap-active-scope-label;
+                        layers: root.keymap-layers;
+                        named-layers: root.keymap-named-layers;
+                        active-layer-id: root.keymap-active-layer-id;
+                        active-layer-label: root.keymap-active-layer-label;
+                        new-layer-name <=> root.keymap-new-layer-name;
+                        keys: root.keymap-keys;
+                        remapped-count: root.keymap-remapped-count;
+                        scope-actions-count: root.keymap-scope-actions-count;
+                        total-rules-count: root.keymap-total-rules-count;
+                        paused: root.keymap-paused;
+                        has-selected-slot: root.keymap-has-selected-slot;
+                        selected-key-code: root.keymap-selected-key-code;
+                        selected-key-label: root.keymap-selected-key-label;
+                        selected-action-summary: root.keymap-selected-action-summary;
+                        selected-has-action: root.keymap-selected-has-action;
+                        selected-has-base-override: root.keymap-selected-has-base-override;
+                        learning-base-key: root.keymap-learning-base-key;
+                        capturing: root.keymap-capturing;
+                        capture-prompt: root.keymap-capture-prompt;
+                        action-mode: root.keymap-action-mode;
+                        target-filter <=> root.keymap-target-filter;
+                        target-keys: root.keymap-target-keys;
+                        th-tap-key <=> root.keymap-th-tap-key;
+                        th-hold-kind: root.keymap-th-hold-kind;
+                        th-hold-key <=> root.keymap-th-hold-key;
+                        th-hold-layer <=> root.keymap-th-hold-layer;
+                        th-ms <=> root.keymap-th-ms;
+                        th-picker-field: root.keymap-th-picker-field;
+                        layer-target <=> root.keymap-layer-target;
+                        rules-path: root.keymap-rules-path;
+                        status-text: root.keymap-status-text;
+                        error-text: root.keymap-error-text;
+
+                        select-preset(id) => { root.keymap-select-preset(id); }
+                        reload-keyboards => { root.keymap-reload-keyboards(); }
+                        select-scope(id) => { root.keymap-select-scope(id); }
+                        toggle-paused => { root.keymap-toggle-paused(); }
+                        reset-scope => { root.keymap-reset-scope(); }
+                        select-layer(id) => { root.keymap-select-layer(id); }
+                        add-layer(name) => { root.keymap-add-layer(name); }
+                        delete-active-layer => { root.keymap-delete-active-layer(); }
+                        select-key(slot-id) => { root.keymap-select-key(slot-id); }
+                        toggle-learn-base-key => { root.keymap-toggle-learn-base-key(); }
+                        reset-base-key => { root.keymap-reset-base-key(); }
+                        select-action-mode(mode) => { root.keymap-select-action-mode(mode); }
+                        assign-target-key(code) => { root.keymap-assign-target-key(code); }
+                        reset-selected-key => { root.keymap-reset-selected-key(); }
+                        target-filter-changed(q) => { root.keymap-target-filter-changed(q); }
+                        toggle-capture(kind) => { root.keymap-toggle-capture(kind); }
+                        capture-key-pressed(text) => { root.keymap-capture-key-pressed(text); }
+                        select-th-hold-kind(kind) => { root.keymap-select-th-hold-kind(kind); }
+                        select-th-picker-field(field) => { root.keymap-select-th-picker-field(field); }
+                        apply-tap-hold(tap, kind, hold-key, hold-layer, ms) => {
+                            root.keymap-apply-tap-hold(tap, kind, hold-key, hold-layer, ms);
+                        }
+                        apply-layer-key(layer) => { root.keymap-apply-layer-key(layer); }
+                    }
                 }
             }
-
-            AppButton {
-                text: "Refresh";
-                enabled: root.daemon-connected;
-                clicked => { root.refresh(); }
-            }
         }
 
-        TabBar {
-            current-index <=> root.active-tab;
-            tabs: [
-                { id: "overview", title: "Overview" },
-                { id: "layout", title: "Layout" },
-                { id: "pairing", title: "Peers & Pairing" },
-                { id: "config", title: "Config" },
-                { id: "keymap", title: "Keymap" },
-            ];
-        }
-
-        // Tab 0: Overview
-        if root.active-tab == 0: OverviewPage {
-            vertical-stretch: 1;
-            daemon-connected: root.daemon-connected;
-            local-name: root.local-name;
-            local-fingerprint-short: root.local-fingerprint-short;
-            listen-addr: root.listen-addr;
-            focus-label: root.focus-label;
-            is-remote: root.is-remote;
-            unclaimed-text: root.unclaimed-text;
-            peers: root.peers;
-            local-modules: root.local-modules;
-            notices: root.notices;
-
-            return-home => { root.return-home(); }
-            go-peer(fp) => { root.go-peer(fp); }
-        }
-
-        // Tab 1: Layout
-        if root.active-tab == 1: LayoutPage {
-            vertical-stretch: 1;
-            daemon-connected: root.daemon-connected;
-            layout-drag-hint: root.layout-drag-hint;
-            layout-subject-input <=> root.layout-subject-input;
-            layout-anchor-input <=> root.layout-anchor-input;
-            layout-nodes: root.layout-nodes;
-            layout-adjacencies: root.layout-adjacencies;
-
-            layout-drag-moved(idx, x, y) => { root.layout-drag-moved(idx, x, y); }
-            layout-drag-dropped(idx, x, y) => { root.layout-drag-dropped(idx, x, y); }
-            set-layout-relation(subject, rel, anchor) => { root.set-layout-relation(subject, rel, anchor); }
-        }
-
-        // Tab 2: Peers & Pairing
-        if root.active-tab == 2: PairingPage {
-            vertical-stretch: 1;
-            daemon-connected: root.daemon-connected;
-            pairing-window-open: root.pairing-window-open;
-            pairing-window-remaining-secs: root.pairing-window-remaining-secs;
-            pair-target-input <=> root.pair-target-input;
-            discovered-peers: root.discovered-peers;
-            peers: root.peers;
-
-            accept-pairing => { root.accept-pairing(); }
-            start-pairing(target) => { root.start-pairing(target); }
-            remove-peer(fp) => { root.remove-peer(fp); }
-        }
-
-        // Tab 3: Config
-        if root.active-tab == 3: ConfigPage {
-            vertical-stretch: 1;
-            daemon-connected: root.daemon-connected;
-            config-file-path: root.config-file-path;
-            config-file-exists: root.config-file-exists;
-            config-is-error: root.config-is-error;
-            config-error-text: root.config-error-text;
-            config-restart-required: root.config-restart-required;
-            unclaimed-text: root.unclaimed-text;
-            overlay-registered: root.overlay-registered;
-            overlay-enabled-input <=> root.overlay-enabled-input;
-            overlay-hotkey-input <=> root.overlay-hotkey-input;
-            overlay-style-input <=> root.overlay-style-input;
-            overlay-pinned-enabled-input <=> root.overlay-pinned-enabled-input;
-            overlay-pinned-style-input <=> root.overlay-pinned-style-input;
-            overlay-pinned-anchor-input <=> root.overlay-pinned-anchor-input;
-            overlay-error-text: root.overlay-error-text;
-            audio-registered: root.audio-registered;
-            audio-enabled-input <=> root.audio-enabled-input;
-            audio-listen-input <=> root.audio-listen-input;
-            audio-send-input <=> root.audio-send-input;
-            audio-error-text: root.audio-error-text;
-            config-base-layers: root.config-base-layers;
-            config-effective-values: root.config-effective-values;
-            config-module-errors: root.config-module-errors;
-
-            save-overlay-config(enabled, hotkey, style, pinned-enabled, pinned-style, pinned-anchor) => {
-                root.save-overlay-config(enabled, hotkey, style, pinned-enabled, pinned-style, pinned-anchor);
-            }
-            save-audio-config(enabled, listen, send) => {
-                root.save-audio-config(enabled, listen, send);
-            }
-        }
-
-        // Tab 4: Keymap
-        if root.active-tab == 4: KeymapPage {
-            vertical-stretch: 1;
-            daemon-connected: root.daemon-connected;
-            presets: root.keymap-presets;
-            active-preset-id: root.keymap-active-preset-id;
-            active-preset-name: root.keymap-active-preset-name;
-            preset-width-u: root.keymap-preset-width-u;
-            preset-height-u: root.keymap-preset-height-u;
-            scopes: root.keymap-scopes;
-            active-scope-id: root.keymap-active-scope-id;
-            active-scope-label: root.keymap-active-scope-label;
-            layers: root.keymap-layers;
-            named-layers: root.keymap-named-layers;
-            active-layer-id: root.keymap-active-layer-id;
-            active-layer-label: root.keymap-active-layer-label;
-            new-layer-name <=> root.keymap-new-layer-name;
-            keys: root.keymap-keys;
-            remapped-count: root.keymap-remapped-count;
-            scope-actions-count: root.keymap-scope-actions-count;
-            total-rules-count: root.keymap-total-rules-count;
-            paused: root.keymap-paused;
-            has-selected-slot: root.keymap-has-selected-slot;
-            selected-key-code: root.keymap-selected-key-code;
-            selected-key-label: root.keymap-selected-key-label;
-            selected-action-summary: root.keymap-selected-action-summary;
-            selected-has-action: root.keymap-selected-has-action;
-            selected-has-base-override: root.keymap-selected-has-base-override;
-            learning-base-key: root.keymap-learning-base-key;
-            capturing: root.keymap-capturing;
-            capture-prompt: root.keymap-capture-prompt;
-            action-mode: root.keymap-action-mode;
-            target-filter <=> root.keymap-target-filter;
-            target-keys: root.keymap-target-keys;
-            th-tap-key <=> root.keymap-th-tap-key;
-            th-hold-kind: root.keymap-th-hold-kind;
-            th-hold-key <=> root.keymap-th-hold-key;
-            th-hold-layer <=> root.keymap-th-hold-layer;
-            th-ms <=> root.keymap-th-ms;
-            th-picker-field: root.keymap-th-picker-field;
-            layer-target <=> root.keymap-layer-target;
-            rules-path: root.keymap-rules-path;
-            status-text: root.keymap-status-text;
-            error-text: root.keymap-error-text;
-
-            select-preset(id) => { root.keymap-select-preset(id); }
-            reload-keyboards => { root.keymap-reload-keyboards(); }
-            select-scope(id) => { root.keymap-select-scope(id); }
-            toggle-paused => { root.keymap-toggle-paused(); }
-            reset-scope => { root.keymap-reset-scope(); }
-            select-layer(id) => { root.keymap-select-layer(id); }
-            add-layer(name) => { root.keymap-add-layer(name); }
-            delete-active-layer => { root.keymap-delete-active-layer(); }
-            select-key(slot-id) => { root.keymap-select-key(slot-id); }
-            toggle-learn-base-key => { root.keymap-toggle-learn-base-key(); }
-            reset-base-key => { root.keymap-reset-base-key(); }
-            select-action-mode(mode) => { root.keymap-select-action-mode(mode); }
-            assign-target-key(code) => { root.keymap-assign-target-key(code); }
-            reset-selected-key => { root.keymap-reset-selected-key(); }
-            target-filter-changed(q) => { root.keymap-target-filter-changed(q); }
-            toggle-capture(kind) => { root.keymap-toggle-capture(kind); }
-            capture-key-pressed(text) => { root.keymap-capture-key-pressed(text); }
-            select-th-hold-kind(kind) => { root.keymap-select-th-hold-kind(kind); }
-            select-th-picker-field(field) => { root.keymap-select-th-picker-field(field); }
-            apply-tap-hold(tap, kind, hold-key, hold-layer, ms) => {
-                root.keymap-apply-tap-hold(tap, kind, hold-key, hold-layer, ms);
-            }
-            apply-layer-key(layer) => { root.keymap-apply-layer-key(layer); }
+        // Bottom status bar
+        StatusBar {
+            status-text: root.daemon-connected ? root.focus-label : "Daemon disconnected";
+            status-type: !root.daemon-connected ? "error" : (root.config-is-error ? "error" : (root.is-remote ? "busy" : "success"));
+            center-text: root.config-is-error ? "Config error" : (root.config-restart-required != "" ? "Restart required" : "");
+            right-info-text: root.local-name != "" ? (root.local-name + " (" + root.local-fingerprint-short + ")") : "";
         }
     }
 
