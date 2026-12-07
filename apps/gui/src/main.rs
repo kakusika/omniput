@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use omniput_config::MAX_TAP_HOLD_MS;
 use omniput_proto::KeyCode;
 use omniput_proto::ipc_wire::ipc::{LayoutAxis, LayoutRelation};
+use slint::winit_030::WinitWindowAccessor;
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::ipc::{IpcObserver, spawn_ipc_worker};
@@ -488,10 +489,18 @@ fn apply_state_to_window(
         window.set_pending_addr(SharedString::from(&pending.addr));
         window.set_pending_code(SharedString::from(&pending.code));
         window.set_pending_replaces(SharedString::from(pending.replaces.join(", ")));
-        let _ = window.show();
+        show_and_focus_window(window);
     } else {
         window.set_has_pending_pairing(false);
     }
+}
+
+fn show_and_focus_window(window: &MainWindow) {
+    let _ = window.show();
+    window.window().set_minimized(false);
+    let _ = window.window().with_winit_window(|winit_window| {
+        winit_window.focus_window();
+    });
 }
 
 fn sync_keymap_draft_fields(window: &MainWindow, ui: &KeymapUiState) {
@@ -773,7 +782,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(w) = weak.upgrade() {
                                 theme::apply_system(&w);
-                                let _ = w.show();
+                                show_and_focus_window(&w);
                             }
                         });
                     }

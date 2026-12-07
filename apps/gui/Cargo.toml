@@ -24,7 +24,7 @@ origiri-theme    = { workspace = true }
 prost            = { workspace = true }
 serde            = { workspace = true }
 serde_json       = { workspace = true }
-slint            = { workspace = true, features = ["backend-winit"] }
+slint            = { workspace = true, features = ["backend-winit", "unstable-winit-030"] }
 thiserror        = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]

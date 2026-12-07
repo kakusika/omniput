@@ -19,8 +19,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_GRAYED, MF_POPUP,
     MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
     SetForegroundWindow, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN,
-    TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
-    WNDCLASSW,
+    TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
 };
 
 use crate::ipc::CommandSender;
@@ -236,7 +235,7 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         WM_APP_TRAY => {
             let event = lparam as u32;
-            if event == WM_LBUTTONDBLCLK {
+            if event == WM_LBUTTONUP {
                 if let Some(shared) = TRAY_SHARED.get() {
                     let _ = shared.cmd_tx.send(GuiCommand::ShowWindow);
                     (shared.on_action)();
