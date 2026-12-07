@@ -26,8 +26,9 @@ import { PairingModal } from "./components/pairing_modal.slint";
 import { OverviewPage } from "./pages/overview.slint";
 import { LayoutPage } from "./pages/layout.slint";
 import { PairingPage } from "./pages/pairing.slint";
-import { ConfigPage } from "./pages/config.slint";
 import { KeymapPage } from "./pages/keymap.slint";
+import { ModulesPage } from "./pages/modules.slint";
+import { ConfigPage } from "./pages/config.slint";
 
 export {
     Tokens,
@@ -229,7 +230,7 @@ export component MainWindow inherits Window {
                     }
 
                     SidebarCategoryList {
-                        categories: ["Overview", "Layout", "Peers & Pairing", "Config", "Keymap"];
+                        categories: ["Overview", "Layout", "Peers & Pairing", "Keymap", "Modules", "Config"];
                         current-index <=> root.active-tab;
                     }
 
@@ -310,44 +311,8 @@ export component MainWindow inherits Window {
                         remove-peer(fp) => { root.remove-peer(fp); }
                     }
 
-                    // Tab 3: Config
-                    if root.active-tab == 3: ConfigPage {
-                        horizontal-stretch: 1;
-                        vertical-stretch: 1;
-                        daemon-connected: root.daemon-connected;
-                        config-file-path: root.config-file-path;
-                        config-file-exists: root.config-file-exists;
-                        config-is-error: root.config-is-error;
-                        config-error-text: root.config-error-text;
-                        config-restart-required: root.config-restart-required;
-                        unclaimed-text: root.unclaimed-text;
-                        overlay-registered: root.overlay-registered;
-                        overlay-enabled-input <=> root.overlay-enabled-input;
-                        overlay-hotkey-input <=> root.overlay-hotkey-input;
-                        overlay-style-input <=> root.overlay-style-input;
-                        overlay-pinned-enabled-input <=> root.overlay-pinned-enabled-input;
-                        overlay-pinned-style-input <=> root.overlay-pinned-style-input;
-                        overlay-pinned-anchor-input <=> root.overlay-pinned-anchor-input;
-                        overlay-error-text: root.overlay-error-text;
-                        audio-registered: root.audio-registered;
-                        audio-enabled-input <=> root.audio-enabled-input;
-                        audio-listen-input <=> root.audio-listen-input;
-                        audio-send-input <=> root.audio-send-input;
-                        audio-error-text: root.audio-error-text;
-                        config-base-layers: root.config-base-layers;
-                        config-effective-values: root.config-effective-values;
-                        config-module-errors: root.config-module-errors;
-
-                        save-overlay-config(enabled, hotkey, style, pinned-enabled, pinned-style, pinned-anchor) => {
-                            root.save-overlay-config(enabled, hotkey, style, pinned-enabled, pinned-style, pinned-anchor);
-                        }
-                        save-audio-config(enabled, listen, send) => {
-                            root.save-audio-config(enabled, listen, send);
-                        }
-                    }
-
-                    // Tab 4: Keymap
-                    if root.active-tab == 4: KeymapPage {
+                    // Tab 3: Keymap
+                    if root.active-tab == 3: KeymapPage {
                         horizontal-stretch: 1;
                         vertical-stretch: 1;
                         daemon-connected: root.daemon-connected;
@@ -415,6 +380,49 @@ export component MainWindow inherits Window {
                             root.keymap-apply-tap-hold(tap, kind, hold-key, hold-layer, ms);
                         }
                         apply-layer-key(layer) => { root.keymap-apply-layer-key(layer); }
+                    }
+
+                    // Tab 4: Modules
+                    if root.active-tab == 4: ModulesPage {
+                        horizontal-stretch: 1;
+                        vertical-stretch: 1;
+                        daemon-connected: root.daemon-connected;
+                        overlay-registered: root.overlay-registered;
+                        overlay-enabled-input <=> root.overlay-enabled-input;
+                        overlay-hotkey-input <=> root.overlay-hotkey-input;
+                        overlay-style-input <=> root.overlay-style-input;
+                        overlay-pinned-enabled-input <=> root.overlay-pinned-enabled-input;
+                        overlay-pinned-style-input <=> root.overlay-pinned-style-input;
+                        overlay-pinned-anchor-input <=> root.overlay-pinned-anchor-input;
+                        overlay-error-text: root.overlay-error-text;
+                        audio-registered: root.audio-registered;
+                        audio-enabled-input <=> root.audio-enabled-input;
+                        audio-listen-input <=> root.audio-listen-input;
+                        audio-send-input <=> root.audio-send-input;
+                        audio-error-text: root.audio-error-text;
+
+                        save-overlay-config(enabled, hotkey, style, pinned-enabled, pinned-style, pinned-anchor) => {
+                            root.save-overlay-config(enabled, hotkey, style, pinned-enabled, pinned-style, pinned-anchor);
+                        }
+                        save-audio-config(enabled, listen, send) => {
+                            root.save-audio-config(enabled, listen, send);
+                        }
+                    }
+
+                    // Tab 5: Config
+                    if root.active-tab == 5: ConfigPage {
+                        horizontal-stretch: 1;
+                        vertical-stretch: 1;
+                        daemon-connected: root.daemon-connected;
+                        config-file-path: root.config-file-path;
+                        config-file-exists: root.config-file-exists;
+                        config-is-error: root.config-is-error;
+                        config-error-text: root.config-error-text;
+                        config-restart-required: root.config-restart-required;
+                        unclaimed-text: root.unclaimed-text;
+                        config-base-layers: root.config-base-layers;
+                        config-effective-values: root.config-effective-values;
+                        config-module-errors: root.config-module-errors;
                     }
                 }
             }
