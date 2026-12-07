@@ -1,0 +1,827 @@
+import { ScrollView } from "std-widgets.slint";
+import { Tokens } from "@origiri/tokens.slint";
+import { Icon, TablerIcons } from "@origiri-icons/icons.slint";
+import {
+    AppButton,
+    AppTextField,
+    Badge,
+    Card,
+    CollapsibleSection,
+    Divider,
+    DropdownButton,
+    IconButton,
+    PropertyRow,
+    SectionLabel,
+    ToggleSwitch,
+} from "@origiri/widgets.slint";
+import {
+    OverlayCanvasItemRow,
+    OverlayCanvasSectionRow,
+    OverlayListRow,
+} from "../types.slint";
+
+export component OverlaysPage inherits Rectangle {
+    in property <bool> daemon-connected: false;
+    in property <bool> module-enabled: true;
+    in property <bool> dirty: false;
+    in property <string> status-message: "";
+    in property <string> error-message: "";
+
+    // Left pane: overlay list
+    in property <[OverlayListRow]> overlay-list: [];
+    in property <int> selected-overlay-index: 0;
+    in property <bool> has-selected-overlay: false;
+
+    // Center pane: selected overlay sections & items
+    in property <string> selected-overlay-title: "";
+    in property <string> selected-overlay-summary: "";
+    in property <[OverlayCanvasSectionRow]> selected-sections: [];
+    in property <int> selected-item-section: -1;
+    in property <int> selected-item-index: -1;
+
+    // Right pane: overlay inspector
+    in-out property <string> selected-overlay-name: "";
+    in-out property <string> selected-overlay-id: "";
+    in property <bool> selected-overlay-enabled: true;
+    in property <string> selected-overlay-mode: "popup";
+    in property <string> selected-overlay-style: "radial";
+    in-out property <string> selected-overlay-hotkey: "";
+    in property <string> selected-overlay-columns: "3";
+    in property <string> selected-overlay-anchor-label: "Bottom-Right";
+    in-out property <string> selected-overlay-margin: "16";
+
+    // Right pane: item inspector
+    in property <bool> has-selected-item: false;
+    in property <string> selected-item-action-kind: "home";
+    in property <string> selected-item-action-label: "Return Home";
+    in-out property <string> selected-item-label: "";
+    in-out property <string> selected-item-subtitle: "";
+    in-out property <string> selected-item-peer: "";
+    in property <string> selected-item-chord-display: "";
+    in property <[string]> known-peers: [];
+    in property <[string]> chord-key-options: [];
+
+    // Callbacks
+    callback toggle-module-enabled(bool);
+    callback save-overlays();
+
+    callback select-overlay(int);
+    callback add-popup-overlay();
+    callback add-pinned-overlay();
+    callback duplicate-selected-overlay();
+    callback delete-selected-overlay();
+
+    callback add-section();
+    callback rename-section(int, string);
+    callback move-section(int, int);
+    callback delete-section(int);
+
+    callback add-item(int);
+    callback select-item(int, int);
+    callback move-item(int, int, int);
+    callback delete-item(int, int);
+
+    callback set-overlay-name(string);
+    callback set-overlay-id(string);
+    callback set-overlay-enabled(bool);
+    callback set-overlay-mode(string);
+    callback set-overlay-style(string);
+    callback set-overlay-hotkey(string);
+    callback set-overlay-columns(int);
+    callback set-overlay-anchor-index(int);
+    callback set-overlay-margin(string);
+
+    callback set-item-action-kind-index(int);
+    callback set-item-label(string);
+    callback set-item-subtitle(string);
+    callback select-item-peer-index(int);
+    callback set-item-peer(string);
+    callback append-item-chord-key-index(int);
+    callback remove-last-item-chord-key();
+    callback clear-item-chord-keys();
+
+    background: transparent;
+
+    VerticalLayout {
+        spacing: Tokens.spacing-medium;
+        padding: 0px;
+
+        // Top header bar
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: Tokens.spacing-medium;
+
+            HorizontalLayout {
+                spacing: Tokens.spacing-medium;
+                alignment: start;
+
+                Text {
+                    text: "Overlays";
+                    color: Tokens.text-primary;
+                    font-size: Tokens.font-size-large;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                HorizontalLayout {
+                    spacing: Tokens.spacing-small;
+                    alignment: start;
+
+                    Text {
+                        text: "Module";
+                        color: Tokens.text-secondary;
+                        font-size: Tokens.font-size-small;
+                        vertical-alignment: center;
+                    }
+
+                    ToggleSwitch {
+                        checked: root.module-enabled;
+                        toggled(val) => { root.toggle-module-enabled(val); }
+                    }
+                }
+
+                if root.dirty: Badge {
+                    text: "Unsaved changes";
+                    variant: "accent";
+                }
+            }
+
+            AppButton {
+                text: "Save Overlays";
+                primary: true;
+                enabled: root.daemon-connected;
+                clicked => { root.save-overlays(); }
+            }
+        }
+
+        if root.error-message != "": Rectangle {
+            background: Tokens.destructive-soft;
+            border-radius: Tokens.corner-radius;
+            border-width: Tokens.border-width;
+            border-color: Tokens.destructive-border;
+
+            HorizontalLayout {
+                padding: Tokens.spacing-medium;
+
+                Text {
+                    text: root.error-message;
+                    color: Tokens.destructive;
+                    font-size: Tokens.font-size-small;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        if root.status-message != "" && root.error-message == "": Rectangle {
+            background: Tokens.success-soft;
+            border-radius: Tokens.corner-radius;
+            border-width: Tokens.border-width;
+            border-color: Tokens.success-border;
+
+            HorizontalLayout {
+                padding: Tokens.spacing-medium;
+
+                Text {
+                    text: root.status-message;
+                    color: Tokens.success;
+                    font-size: Tokens.font-size-small;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        // 3-Pane Body
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: Tokens.spacing-medium;
+
+            // Left Pane: Overlay List
+            Card {
+                width: 215px;
+                horizontal-stretch: 0;
+                vertical-stretch: 1;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: Tokens.spacing-small;
+
+                    SectionLabel {
+                        text: "Overlays";
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: Tokens.spacing-small;
+
+                    AppButton {
+                        text: "+ Popup";
+                        clicked => { root.add-popup-overlay(); }
+                    }
+
+                    AppButton {
+                        text: "+ Pinned";
+                        clicked => { root.add-pinned-overlay(); }
+                    }
+                }
+
+                Divider { }
+
+                ScrollView {
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        spacing: Tokens.spacing-small;
+                        alignment: start;
+
+                        if root.overlay-list.length == 0: Text {
+                            text: "No overlays configured.";
+                            color: Tokens.text-secondary-on-surface;
+                            font-size: Tokens.font-size-small;
+                            wrap: word-wrap;
+                        }
+
+                        for ov[idx] in root.overlay-list: Rectangle {
+                            border-radius: Tokens.corner-radius;
+                            border-width: Tokens.border-width;
+                            border-color: idx == root.selected-overlay-index ? Tokens.accent : Tokens.border-on-surface;
+                            background: idx == root.selected-overlay-index ? Tokens.selected-on-surface :
+                                (ov-ta.has-hover ? Tokens.hover-on-surface : Tokens.surface-raised);
+
+                            ov-ta := TouchArea {
+                                mouse-cursor: MouseCursor.pointer;
+                                clicked => { root.select-overlay(idx); }
+                            }
+
+                            VerticalLayout {
+                                padding-left: Tokens.spacing-medium;
+                                padding-right: Tokens.spacing-medium;
+                                padding-top: Tokens.spacing-small;
+                                padding-bottom: Tokens.spacing-small;
+                                spacing: 2px;
+
+                                HorizontalLayout {
+                                    spacing: Tokens.spacing-small;
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: ov.name;
+                                        color: ov.enabled ? Tokens.text-primary : Tokens.text-disabled-on-surface;
+                                        font-size: Tokens.font-size-normal;
+                                        font-weight: idx == root.selected-overlay-index ? 600 : 500;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Badge {
+                                        text: ov.mode == "pinned" ? "Pinned" : "Popup";
+                                        variant: ov.mode == "pinned" ? "neutral" : "accent";
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: Tokens.spacing-small;
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: ov.summary;
+                                        color: Tokens.text-secondary-on-surface;
+                                        font-size: Tokens.font-size-small;
+                                        overflow: elide;
+                                    }
+
+                                    if !ov.enabled: Badge {
+                                        text: "Off";
+                                        variant: "neutral";
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Divider { }
+
+                HorizontalLayout {
+                    spacing: Tokens.spacing-small;
+
+                    AppButton {
+                        text: "Duplicate";
+                        enabled: root.has-selected-overlay;
+                        clicked => { root.duplicate-selected-overlay(); }
+                    }
+
+                    AppButton {
+                        text: "Delete";
+                        destructive: true;
+                        enabled: root.has-selected-overlay;
+                        clicked => { root.delete-selected-overlay(); }
+                    }
+                }
+            }
+
+            // Center Pane: Layout Preview & Section/Item Editor
+            ScrollView {
+                horizontal-stretch: 1;
+                vertical-stretch: 1;
+
+                VerticalLayout {
+                    spacing: Tokens.spacing-medium;
+                    alignment: start;
+
+                    if !root.has-selected-overlay: Card {
+                        VerticalLayout {
+                            padding: Tokens.spacing-large;
+                            spacing: Tokens.spacing-small;
+                            alignment: center;
+
+                            Text {
+                                text: "No overlay selected";
+                                color: Tokens.text-primary;
+                                font-size: Tokens.font-size-normal;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                            }
+
+                            Text {
+                                text: "Create a Popup or Pinned overlay from the left panel to customize its sections and action tiles.";
+                                color: Tokens.text-secondary-on-surface;
+                                font-size: Tokens.font-size-small;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    if root.has-selected-overlay: VerticalLayout {
+                        spacing: Tokens.spacing-medium;
+
+                        // Selected overlay header card
+                        Card {
+                            HorizontalLayout {
+                                spacing: Tokens.spacing-medium;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: root.selected-overlay-title;
+                                        color: Tokens.text-primary;
+                                        font-size: Tokens.font-size-normal;
+                                        font-weight: 700;
+                                        overflow: elide;
+                                    }
+
+                                    Text {
+                                        text: root.selected-overlay-summary;
+                                        color: Tokens.text-secondary-on-surface;
+                                        font-size: Tokens.font-size-small;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                AppButton {
+                                    text: "+ Add Section";
+                                    clicked => { root.add-section(); }
+                                }
+                            }
+                        }
+
+                        if root.selected-sections.length == 0: Card {
+                            Text {
+                                text: "This overlay has no sections yet. Click \"+ Add Section\" to add action tiles.";
+                                color: Tokens.text-secondary-on-surface;
+                                font-size: Tokens.font-size-small;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        // Section list
+                        for sec[sec_idx] in root.selected-sections: Card {
+                            HorizontalLayout {
+                                spacing: Tokens.spacing-small;
+
+                                AppTextField {
+                                    horizontal-stretch: 1;
+                                    text: sec.title;
+                                    placeholder-text: "Section title";
+                                    edited(val) => { root.rename-section(sec_idx, val); }
+                                }
+
+                                HorizontalLayout {
+                                    horizontal-stretch: 0;
+                                    spacing: Tokens.spacing-small;
+                                    alignment: end;
+
+                                    IconButton {
+                                        icon: TablerIcons.chevron-up;
+                                        accessible-label: "Move section up";
+                                        enabled: sec_idx > 0;
+                                        clicked => { root.move-section(sec_idx, -1); }
+                                    }
+
+                                    IconButton {
+                                        icon: TablerIcons.chevron-down;
+                                        accessible-label: "Move section down";
+                                        enabled: sec_idx + 1 < root.selected-sections.length;
+                                        clicked => { root.move-section(sec_idx, 1); }
+                                    }
+
+                                    IconButton {
+                                        icon: TablerIcons.plus;
+                                        accessible-label: "Add item to section";
+                                        clicked => { root.add-item(sec_idx); }
+                                    }
+
+                                    IconButton {
+                                        icon: TablerIcons.trash;
+                                        icon-color: Tokens.destructive;
+                                        accessible-label: "Delete section";
+                                        clicked => { root.delete-section(sec_idx); }
+                                    }
+                                }
+                            }
+
+                            Divider { }
+
+                            if sec.items.length == 0: Text {
+                                text: "No tiles in this section yet. Click + to add one.";
+                                color: Tokens.text-secondary-on-surface;
+                                font-size: Tokens.font-size-small;
+                            }
+
+                            for item[item_idx] in sec.items: Rectangle {
+                                border-radius: Tokens.corner-radius;
+                                border-width: Tokens.border-width;
+                                border-color: (root.selected-item-section == sec_idx && root.selected-item-index == item_idx)
+                                    ? Tokens.accent : Tokens.border-on-surface;
+                                background: (root.selected-item-section == sec_idx && root.selected-item-index == item_idx)
+                                    ? Tokens.selected-on-surface :
+                                    (tile-ta.has-hover ? Tokens.hover-on-surface : Tokens.surface-raised);
+
+                                tile-ta := TouchArea {
+                                    mouse-cursor: MouseCursor.pointer;
+                                    clicked => { root.select-item(sec_idx, item_idx); }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: Tokens.spacing-medium;
+                                    padding-right: Tokens.spacing-small;
+                                    padding-top: Tokens.spacing-small;
+                                    padding-bottom: Tokens.spacing-small;
+                                    spacing: Tokens.spacing-medium;
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 0;
+                                        alignment: center;
+
+                                        Icon {
+                                            source: item.action-kind == "home" ? TablerIcons.home :
+                                                item.action-kind == "peers" ? TablerIcons.users :
+                                                item.action-kind == "go" ? TablerIcons.device-desktop :
+                                                item.action-kind == "toggle_remap" ? TablerIcons.toggle-left :
+                                                TablerIcons.keyboard;
+                                            color: (root.selected-item-section == sec_idx && root.selected-item-index == item_idx)
+                                                ? Tokens.accent : Tokens.text-secondary-on-surface;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 2px;
+                                        alignment: center;
+
+                                        Text {
+                                            text: item.label != "" ? item.label : (item.is-dynamic ? "Online Peers" : "(Untitled)");
+                                            color: Tokens.text-primary;
+                                            font-size: Tokens.font-size-normal;
+                                            font-weight: 600;
+                                            overflow: elide;
+                                        }
+
+                                        if item.subtitle != "": Text {
+                                            text: item.subtitle;
+                                            color: Tokens.text-secondary-on-surface;
+                                            font-size: Tokens.font-size-small;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 0;
+                                        alignment: center;
+
+                                        Badge {
+                                            text: item.action-badge;
+                                            variant: item.is-dynamic ? "success" : "neutral";
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        horizontal-stretch: 0;
+                                        spacing: 2px;
+                                        alignment: end;
+
+                                        IconButton {
+                                            icon: TablerIcons.chevron-up;
+                                            accessible-label: "Move item up";
+                                            enabled: item_idx > 0;
+                                            clicked => { root.move-item(sec_idx, item_idx, -1); }
+                                        }
+
+                                        IconButton {
+                                            icon: TablerIcons.chevron-down;
+                                            accessible-label: "Move item down";
+                                            enabled: item_idx + 1 < sec.items.length;
+                                            clicked => { root.move-item(sec_idx, item_idx, 1); }
+                                        }
+
+                                        IconButton {
+                                            icon: TablerIcons.trash;
+                                            icon-color: Tokens.destructive;
+                                            accessible-label: "Delete item";
+                                            clicked => { root.delete-item(sec_idx, item_idx); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Right Pane: Overlay & Item Inspector
+            ScrollView {
+                width: 300px;
+                horizontal-stretch: 0;
+                vertical-stretch: 1;
+
+                VerticalLayout {
+                    spacing: Tokens.spacing-medium;
+                    alignment: start;
+
+                    if root.has-selected-overlay: CollapsibleSection {
+                        title: "Overlay Settings";
+                        expanded: true;
+
+                        PropertyRow {
+                            label: "Name";
+
+                            AppTextField {
+                                width: 155px;
+                                text <=> root.selected-overlay-name;
+                                placeholder-text: "Display name";
+                                edited(val) => { root.set-overlay-name(val); }
+                            }
+                        }
+
+                        PropertyRow {
+                            label: "ID";
+
+                            AppTextField {
+                                width: 155px;
+                                text <=> root.selected-overlay-id;
+                                placeholder-text: "overlay-slug";
+                                edited(val) => { root.set-overlay-id(val); }
+                            }
+                        }
+
+                        PropertyRow {
+                            label: "Enabled";
+
+                            ToggleSwitch {
+                                checked: root.selected-overlay-enabled;
+                                toggled(val) => { root.set-overlay-enabled(val); }
+                            }
+                        }
+
+                        PropertyRow {
+                            label: "Mode";
+
+                            DropdownButton {
+                                width: 155px;
+                                text: root.selected-overlay-mode == "pinned" ? "Pinned (HUD)" : "Popup (Hotkey)";
+                                options: ["Popup (Hotkey)", "Pinned (HUD)"];
+                                selected(idx) => {
+                                    root.set-overlay-mode(idx == 1 ? "pinned" : "popup");
+                                }
+                            }
+                        }
+
+                        PropertyRow {
+                            label: "Style";
+
+                            DropdownButton {
+                                width: 155px;
+                                text: root.selected-overlay-style == "grid" ? "Flat Grid" :
+                                    root.selected-overlay-style == "sectioned_grid" ? "Sectioned Grid" :
+                                    "Radial Wheel";
+                                options: root.selected-overlay-mode == "pinned"
+                                    ? ["Flat Grid", "Sectioned Grid"]
+                                    : ["Radial Wheel", "Flat Grid", "Sectioned Grid"];
+                                selected(idx) => {
+                                    if (root.selected-overlay-mode == "pinned") {
+                                        root.set-overlay-style(idx == 0 ? "grid" : "sectioned_grid");
+                                    } else if (idx == 0) {
+                                        root.set-overlay-style("radial");
+                                    } else if (idx == 1) {
+                                        root.set-overlay-style("grid");
+                                    } else {
+                                        root.set-overlay-style("sectioned_grid");
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.selected-overlay-mode == "popup": PropertyRow {
+                            label: "Hotkey";
+
+                            AppTextField {
+                                width: 155px;
+                                text <=> root.selected-overlay-hotkey;
+                                placeholder-text: "ctrl+alt+space";
+                                edited(val) => { root.set-overlay-hotkey(val); }
+                            }
+                        }
+
+                        if root.selected-overlay-mode == "pinned": PropertyRow {
+                            label: "Anchor";
+
+                            DropdownButton {
+                                width: 155px;
+                                text: root.selected-overlay-anchor-label;
+                                options: [
+                                    "Top-Left",
+                                    "Top-Right",
+                                    "Bottom-Left",
+                                    "Bottom-Right",
+                                    "Top",
+                                    "Bottom",
+                                    "Left",
+                                    "Right",
+                                ];
+                                selected(idx) => { root.set-overlay-anchor-index(idx); }
+                            }
+                        }
+
+                        if root.selected-overlay-mode == "pinned": PropertyRow {
+                            label: "Margin (px)";
+
+                            AppTextField {
+                                width: 155px;
+                                text <=> root.selected-overlay-margin;
+                                placeholder-text: "16";
+                                edited(val) => { root.set-overlay-margin(val); }
+                            }
+                        }
+
+                        if root.selected-overlay-style != "radial": PropertyRow {
+                            label: "Columns";
+
+                            DropdownButton {
+                                width: 155px;
+                                text: root.selected-overlay-columns;
+                                options: ["1", "2", "3", "4", "5", "6"];
+                                selected(idx) => { root.set-overlay-columns(idx + 1); }
+                            }
+                        }
+                    }
+
+                    if root.has-selected-overlay: CollapsibleSection {
+                        title: "Selected Item";
+                        expanded: true;
+
+                        if !root.has-selected-item: Text {
+                            text: "Click a tile in the editor to customize its label and action.";
+                            color: Tokens.text-secondary-on-surface;
+                            font-size: Tokens.font-size-small;
+                            wrap: word-wrap;
+                        }
+
+                        if root.has-selected-item: VerticalLayout {
+                            spacing: Tokens.spacing-medium;
+
+                            PropertyRow {
+                                label: "Action";
+
+                                DropdownButton {
+                                    width: 155px;
+                                    text: root.selected-item-action-label;
+                                    options: [
+                                        "Return Home",
+                                        "Online Peers (Dynamic)",
+                                        "Go to Peer",
+                                        "Toggle Remap",
+                                        "Send Key Chord",
+                                    ];
+                                    selected(idx) => { root.set-item-action-kind-index(idx); }
+                                }
+                            }
+
+                            PropertyRow {
+                                label: "Label";
+
+                                AppTextField {
+                                    width: 155px;
+                                    text <=> root.selected-item-label;
+                                    placeholder-text: root.selected-item-action-kind == "peers" ? "(Optional)" : "Tile label";
+                                    edited(val) => { root.set-item-label(val); }
+                                }
+                            }
+
+                            PropertyRow {
+                                label: "Subtitle";
+
+                                AppTextField {
+                                    width: 155px;
+                                    text <=> root.selected-item-subtitle;
+                                    placeholder-text: "Optional";
+                                    edited(val) => { root.set-item-subtitle(val); }
+                                }
+                            }
+
+                            if root.selected-item-action-kind == "go" && root.known-peers.length > 0: PropertyRow {
+                                label: "Target Peer";
+
+                                DropdownButton {
+                                    width: 155px;
+                                    text: root.selected-item-peer != "" ? root.selected-item-peer : "Select peer...";
+                                    options: root.known-peers;
+                                    selected(idx) => { root.select-item-peer-index(idx); }
+                                }
+                            }
+
+                            if root.selected-item-action-kind == "go": PropertyRow {
+                                label: "Peer Name";
+
+                                AppTextField {
+                                    width: 155px;
+                                    text <=> root.selected-item-peer;
+                                    placeholder-text: "e.g. windows";
+                                    edited(val) => { root.set-item-peer(val); }
+                                }
+                            }
+
+                            if root.selected-item-action-kind == "keys": VerticalLayout {
+                                spacing: Tokens.spacing-small;
+
+                                Divider { }
+
+                                Text {
+                                    text: "Key Chord (up to 8 keys)";
+                                    color: Tokens.text-secondary-on-surface;
+                                    font-size: Tokens.font-size-small;
+                                }
+
+                                Rectangle {
+                                    background: Tokens.surface-raised;
+                                    border-radius: Tokens.corner-radius;
+                                    border-width: Tokens.border-width;
+                                    border-color: Tokens.border-on-surface;
+
+                                    HorizontalLayout {
+                                        padding: Tokens.spacing-medium;
+
+                                        Text {
+                                            text: root.selected-item-chord-display;
+                                            color: Tokens.text-primary;
+                                            font-size: Tokens.font-size-small;
+                                            font-weight: 600;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                PropertyRow {
+                                    label: "Add Key";
+
+                                    DropdownButton {
+                                        width: 155px;
+                                        text: "Pick key...";
+                                        options: root.chord-key-options;
+                                        selected(idx) => { root.append-item-chord-key-index(idx); }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: Tokens.spacing-small;
+
+                                    AppButton {
+                                        text: "Undo Key";
+                                        clicked => { root.remove-last-item-chord-key(); }
+                                    }
+
+                                    AppButton {
+                                        text: "Clear Keys";
+                                        destructive: true;
+                                        clicked => { root.clear-item-chord-keys(); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

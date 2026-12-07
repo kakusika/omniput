@@ -19,6 +19,9 @@ import {
     LayoutOutputRect,
     ModuleErrorRow,
     ModuleRow,
+    OverlayCanvasItemRow,
+    OverlayCanvasSectionRow,
+    OverlayListRow,
     PeerRow,
     TargetKeyRow,
 } from "./types.slint";
@@ -27,6 +30,7 @@ import { OverviewPage } from "./pages/overview.slint";
 import { LayoutPage } from "./pages/layout.slint";
 import { PairingPage } from "./pages/pairing.slint";
 import { KeymapPage } from "./pages/keymap.slint";
+import { OverlaysPage } from "./pages/overlays.slint";
 import { ModulesPage } from "./pages/modules.slint";
 import { ConfigPage } from "./pages/config.slint";
 
@@ -44,6 +48,9 @@ export {
     LayoutOutputRect,
     ModuleErrorRow,
     ModuleRow,
+    OverlayCanvasItemRow,
+    OverlayCanvasSectionRow,
+    OverlayListRow,
     PeerRow,
     TargetKeyRow,
 }
@@ -74,17 +81,45 @@ export component MainWindow inherits Window {
     in property <string> config-restart-required: "";
     in property <bool> overlay-registered: false;
     in-out property <bool> overlay-enabled-input: true;
-    in-out property <string> overlay-hotkey-input: "ctrl+alt+space";
-    in-out property <string> overlay-style-input: "radial";
-    in-out property <bool> overlay-pinned-enabled-input: false;
-    in-out property <string> overlay-pinned-style-input: "sectioned_grid";
-    in-out property <string> overlay-pinned-anchor-input: "bottom-right";
+    in property <string> overlay-summary-text: "1 overlay configured";
     in property <string> overlay-error-text: "";
     in property <bool> audio-registered: false;
     in-out property <bool> audio-enabled-input: true;
     in-out property <bool> audio-listen-input: true;
     in-out property <bool> audio-send-input: false;
     in property <string> audio-error-text: "";
+
+    // Multi-overlay editor state
+    in property <bool> ov-ed-module-enabled: true;
+    in property <bool> ov-ed-dirty: false;
+    in property <string> ov-ed-status-message: "";
+    in property <string> ov-ed-error-message: "";
+    in property <[OverlayListRow]> ov-ed-overlay-list: [];
+    in property <int> ov-ed-selected-overlay-index: 0;
+    in property <bool> ov-ed-has-selected-overlay: false;
+    in property <string> ov-ed-selected-overlay-title: "";
+    in property <string> ov-ed-selected-overlay-summary: "";
+    in property <[OverlayCanvasSectionRow]> ov-ed-selected-sections: [];
+    in property <int> ov-ed-selected-item-section: -1;
+    in property <int> ov-ed-selected-item-index: -1;
+    in-out property <string> ov-ed-selected-overlay-name: "";
+    in-out property <string> ov-ed-selected-overlay-id: "";
+    in property <bool> ov-ed-selected-overlay-enabled: true;
+    in property <string> ov-ed-selected-overlay-mode: "popup";
+    in property <string> ov-ed-selected-overlay-style: "radial";
+    in-out property <string> ov-ed-selected-overlay-hotkey: "";
+    in property <string> ov-ed-selected-overlay-columns: "3";
+    in property <string> ov-ed-selected-overlay-anchor-label: "Bottom-Right";
+    in-out property <string> ov-ed-selected-overlay-margin: "16";
+    in property <bool> ov-ed-has-selected-item: false;
+    in property <string> ov-ed-selected-item-action-kind: "home";
+    in property <string> ov-ed-selected-item-action-label: "Return Home";
+    in-out property <string> ov-ed-selected-item-label: "";
+    in-out property <string> ov-ed-selected-item-subtitle: "";
+    in-out property <string> ov-ed-selected-item-peer: "";
+    in property <string> ov-ed-selected-item-chord-display: "";
+    in property <[string]> ov-ed-known-peers: [];
+    in property <[string]> ov-ed-chord-key-options: [];
 
     // Models
     in property <[PeerRow]> peers: [];
@@ -163,8 +198,41 @@ export component MainWindow inherits Window {
     callback layout-drag-moved(int, length, length);
     callback layout-drag-dropped(int, length, length);
     callback set-layout-relation(string, string, string);
-    callback save-overlay-config(bool, string, string, bool, string, string);
+    callback toggle-overlay-module-enabled(bool);
     callback save-audio-config(bool, bool, bool);
+    // Overlay editor callbacks
+    callback ov-ed-toggle-module-enabled(bool);
+    callback ov-ed-save-overlays();
+    callback ov-ed-select-overlay(int);
+    callback ov-ed-add-popup-overlay();
+    callback ov-ed-add-pinned-overlay();
+    callback ov-ed-duplicate-selected-overlay();
+    callback ov-ed-delete-selected-overlay();
+    callback ov-ed-add-section();
+    callback ov-ed-rename-section(int, string);
+    callback ov-ed-move-section(int, int);
+    callback ov-ed-delete-section(int);
+    callback ov-ed-add-item(int);
+    callback ov-ed-select-item(int, int);
+    callback ov-ed-move-item(int, int, int);
+    callback ov-ed-delete-item(int, int);
+    callback ov-ed-set-overlay-name(string);
+    callback ov-ed-set-overlay-id(string);
+    callback ov-ed-set-overlay-enabled(bool);
+    callback ov-ed-set-overlay-mode(string);
+    callback ov-ed-set-overlay-style(string);
+    callback ov-ed-set-overlay-hotkey(string);
+    callback ov-ed-set-overlay-columns(int);
+    callback ov-ed-set-overlay-anchor-index(int);
+    callback ov-ed-set-overlay-margin(string);
+    callback ov-ed-set-item-action-kind-index(int);
+    callback ov-ed-set-item-label(string);
+    callback ov-ed-set-item-subtitle(string);
+    callback ov-ed-select-item-peer-index(int);
+    callback ov-ed-set-item-peer(string);
+    callback ov-ed-append-item-chord-key-index(int);
+    callback ov-ed-remove-last-item-chord-key();
+    callback ov-ed-clear-item-chord-keys();
     callback keymap-select-preset(string);
     callback keymap-reload-keyboards();
     callback keymap-select-scope(string);
@@ -230,7 +298,7 @@ export component MainWindow inherits Window {
                     }
 
                     SidebarCategoryList {
-                        categories: ["Overview", "Layout", "Peers & Pairing", "Keymap", "Modules", "Config"];
+                        categories: ["Overview", "Layout", "Peers & Pairing", "Keymap", "Overlays", "Modules", "Config"];
                         current-index <=> root.active-tab;
                     }
 
@@ -382,18 +450,84 @@ export component MainWindow inherits Window {
                         apply-layer-key(layer) => { root.keymap-apply-layer-key(layer); }
                     }
 
-                    // Tab 4: Modules
-                    if root.active-tab == 4: ModulesPage {
+                    // Tab 4: Overlays
+                    if root.active-tab == 4: OverlaysPage {
+                        horizontal-stretch: 1;
+                        vertical-stretch: 1;
+                        daemon-connected: root.daemon-connected;
+                        module-enabled: root.ov-ed-module-enabled;
+                        dirty: root.ov-ed-dirty;
+                        status-message: root.ov-ed-status-message;
+                        error-message: root.ov-ed-error-message;
+                        overlay-list: root.ov-ed-overlay-list;
+                        selected-overlay-index: root.ov-ed-selected-overlay-index;
+                        has-selected-overlay: root.ov-ed-has-selected-overlay;
+                        selected-overlay-title: root.ov-ed-selected-overlay-title;
+                        selected-overlay-summary: root.ov-ed-selected-overlay-summary;
+                        selected-sections: root.ov-ed-selected-sections;
+                        selected-item-section: root.ov-ed-selected-item-section;
+                        selected-item-index: root.ov-ed-selected-item-index;
+                        selected-overlay-name <=> root.ov-ed-selected-overlay-name;
+                        selected-overlay-id <=> root.ov-ed-selected-overlay-id;
+                        selected-overlay-enabled: root.ov-ed-selected-overlay-enabled;
+                        selected-overlay-mode: root.ov-ed-selected-overlay-mode;
+                        selected-overlay-style: root.ov-ed-selected-overlay-style;
+                        selected-overlay-hotkey <=> root.ov-ed-selected-overlay-hotkey;
+                        selected-overlay-columns: root.ov-ed-selected-overlay-columns;
+                        selected-overlay-anchor-label: root.ov-ed-selected-overlay-anchor-label;
+                        selected-overlay-margin <=> root.ov-ed-selected-overlay-margin;
+                        has-selected-item: root.ov-ed-has-selected-item;
+                        selected-item-action-kind: root.ov-ed-selected-item-action-kind;
+                        selected-item-action-label: root.ov-ed-selected-item-action-label;
+                        selected-item-label <=> root.ov-ed-selected-item-label;
+                        selected-item-subtitle <=> root.ov-ed-selected-item-subtitle;
+                        selected-item-peer <=> root.ov-ed-selected-item-peer;
+                        selected-item-chord-display: root.ov-ed-selected-item-chord-display;
+                        known-peers: root.ov-ed-known-peers;
+                        chord-key-options: root.ov-ed-chord-key-options;
+
+                        toggle-module-enabled(val) => { root.ov-ed-toggle-module-enabled(val); }
+                        save-overlays => { root.ov-ed-save-overlays(); }
+                        select-overlay(idx) => { root.ov-ed-select-overlay(idx); }
+                        add-popup-overlay => { root.ov-ed-add-popup-overlay(); }
+                        add-pinned-overlay => { root.ov-ed-add-pinned-overlay(); }
+                        duplicate-selected-overlay => { root.ov-ed-duplicate-selected-overlay(); }
+                        delete-selected-overlay => { root.ov-ed-delete-selected-overlay(); }
+                        add-section => { root.ov-ed-add-section(); }
+                        rename-section(sec, title) => { root.ov-ed-rename-section(sec, title); }
+                        move-section(sec, delta) => { root.ov-ed-move-section(sec, delta); }
+                        delete-section(sec) => { root.ov-ed-delete-section(sec); }
+                        add-item(sec) => { root.ov-ed-add-item(sec); }
+                        select-item(sec, item) => { root.ov-ed-select-item(sec, item); }
+                        move-item(sec, item, delta) => { root.ov-ed-move-item(sec, item, delta); }
+                        delete-item(sec, item) => { root.ov-ed-delete-item(sec, item); }
+                        set-overlay-name(val) => { root.ov-ed-set-overlay-name(val); }
+                        set-overlay-id(val) => { root.ov-ed-set-overlay-id(val); }
+                        set-overlay-enabled(val) => { root.ov-ed-set-overlay-enabled(val); }
+                        set-overlay-mode(val) => { root.ov-ed-set-overlay-mode(val); }
+                        set-overlay-style(val) => { root.ov-ed-set-overlay-style(val); }
+                        set-overlay-hotkey(val) => { root.ov-ed-set-overlay-hotkey(val); }
+                        set-overlay-columns(val) => { root.ov-ed-set-overlay-columns(val); }
+                        set-overlay-anchor-index(idx) => { root.ov-ed-set-overlay-anchor-index(idx); }
+                        set-overlay-margin(val) => { root.ov-ed-set-overlay-margin(val); }
+                        set-item-action-kind-index(idx) => { root.ov-ed-set-item-action-kind-index(idx); }
+                        set-item-label(val) => { root.ov-ed-set-item-label(val); }
+                        set-item-subtitle(val) => { root.ov-ed-set-item-subtitle(val); }
+                        select-item-peer-index(idx) => { root.ov-ed-select-item-peer-index(idx); }
+                        set-item-peer(val) => { root.ov-ed-set-item-peer(val); }
+                        append-item-chord-key-index(idx) => { root.ov-ed-append-item-chord-key-index(idx); }
+                        remove-last-item-chord-key => { root.ov-ed-remove-last-item-chord-key(); }
+                        clear-item-chord-keys => { root.ov-ed-clear-item-chord-keys(); }
+                    }
+
+                    // Tab 5: Modules
+                    if root.active-tab == 5: ModulesPage {
                         horizontal-stretch: 1;
                         vertical-stretch: 1;
                         daemon-connected: root.daemon-connected;
                         overlay-registered: root.overlay-registered;
                         overlay-enabled-input <=> root.overlay-enabled-input;
-                        overlay-hotkey-input <=> root.overlay-hotkey-input;
-                        overlay-style-input <=> root.overlay-style-input;
-                        overlay-pinned-enabled-input <=> root.overlay-pinned-enabled-input;
-                        overlay-pinned-style-input <=> root.overlay-pinned-style-input;
-                        overlay-pinned-anchor-input <=> root.overlay-pinned-anchor-input;
+                        overlay-summary-text: root.overlay-summary-text;
                         overlay-error-text: root.overlay-error-text;
                         audio-registered: root.audio-registered;
                         audio-enabled-input <=> root.audio-enabled-input;
@@ -401,16 +535,19 @@ export component MainWindow inherits Window {
                         audio-send-input <=> root.audio-send-input;
                         audio-error-text: root.audio-error-text;
 
-                        save-overlay-config(enabled, hotkey, style, pinned-enabled, pinned-style, pinned-anchor) => {
-                            root.save-overlay-config(enabled, hotkey, style, pinned-enabled, pinned-style, pinned-anchor);
+                        toggle-overlay-enabled(enabled) => {
+                            root.toggle-overlay-module-enabled(enabled);
+                        }
+                        open-overlay-editor => {
+                            root.active-tab = 4;
                         }
                         save-audio-config(enabled, listen, send) => {
                             root.save-audio-config(enabled, listen, send);
                         }
                     }
 
-                    // Tab 5: Config
-                    if root.active-tab == 5: ConfigPage {
+                    // Tab 6: Config
+                    if root.active-tab == 6: ConfigPage {
                         horizontal-stretch: 1;
                         vertical-stretch: 1;
                         daemon-connected: root.daemon-connected;

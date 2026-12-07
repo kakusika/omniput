@@ -2,11 +2,8 @@ import { ScrollView } from "std-widgets.slint";
 import { Tokens } from "@origiri/tokens.slint";
 import {
     AppButton,
-    AppTextField,
     Badge,
     CollapsibleSection,
-    Divider,
-    DropdownButton,
     PropertyRow,
     ToggleSwitch,
 } from "@origiri/widgets.slint";
@@ -15,11 +12,7 @@ export component ModulesPage inherits ScrollView {
     in property <bool> daemon-connected: false;
     in property <bool> overlay-registered: false;
     in-out property <bool> overlay-enabled-input: true;
-    in-out property <string> overlay-hotkey-input: "ctrl+alt+space";
-    in-out property <string> overlay-style-input: "radial";
-    in-out property <bool> overlay-pinned-enabled-input: false;
-    in-out property <string> overlay-pinned-style-input: "sectioned_grid";
-    in-out property <string> overlay-pinned-anchor-input: "bottom-right";
+    in property <string> overlay-summary-text: "1 overlay configured";
     in property <string> overlay-error-text: "";
     in property <bool> audio-registered: false;
     in-out property <bool> audio-enabled-input: true;
@@ -27,7 +20,8 @@ export component ModulesPage inherits ScrollView {
     in-out property <bool> audio-send-input: false;
     in property <string> audio-error-text: "";
 
-    callback save-overlay-config(bool, string, string, bool, string, string);
+    callback toggle-overlay-enabled(bool);
+    callback open-overlay-editor();
     callback save-audio-config(bool, bool, bool);
 
     VerticalLayout {
@@ -38,6 +32,7 @@ export component ModulesPage inherits ScrollView {
             title: "Overlay";
             show-toggle: true;
             toggle-checked <=> root.overlay-enabled-input;
+            toggle-requested(enabled) => { root.toggle-overlay-enabled(enabled); }
             expanded: true;
 
             PropertyRow {
@@ -50,111 +45,14 @@ export component ModulesPage inherits ScrollView {
             }
 
             PropertyRow {
-                label: "Hotkey";
-                description: "Global shortcut to open the popup overlay";
+                label: "Configured Overlays";
+                description: "Manage popup menus, pinned HUDs, sections, and action tiles";
 
-                AppTextField {
-                    width: 200px;
-                    text <=> root.overlay-hotkey-input;
-                    placeholder-text: "ctrl+alt+space";
-                }
-            }
-
-            PropertyRow {
-                label: "Popup style";
-
-                DropdownButton {
-                    width: 200px;
-                    text: root.overlay-style-input == "grid" ? "Grid" :
-                        root.overlay-style-input == "sectioned_grid" ? "Sectioned Grid" :
-                        "Radial";
-                    options: ["Radial", "Grid", "Sectioned Grid"];
-                    selected(idx) => {
-                        if (idx == 0) {
-                            root.overlay-style-input = "radial";
-                        } else if (idx == 1) {
-                            root.overlay-style-input = "grid";
-                        } else if (idx == 2) {
-                            root.overlay-style-input = "sectioned_grid";
-                        }
-                    }
-                }
-            }
-
-            Divider { }
-
-            PropertyRow {
-                label: "Pinned HUD";
-                description: "Always-visible non-focus-stealing HUD";
-
-                ToggleSwitch {
-                    checked <=> root.overlay-pinned-enabled-input;
-                }
-            }
-
-            PropertyRow {
-                label: "Pinned style";
-                enabled: root.overlay-pinned-enabled-input;
-
-                DropdownButton {
-                    width: 200px;
-                    text: root.overlay-pinned-style-input == "grid" ? "Grid" : "Sectioned Grid";
-                    options: ["Grid", "Sectioned Grid"];
-                    selected(idx) => {
-                        if (idx == 0) {
-                            root.overlay-pinned-style-input = "grid";
-                        } else if (idx == 1) {
-                            root.overlay-pinned-style-input = "sectioned_grid";
-                        }
-                    }
-                }
-            }
-
-            PropertyRow {
-                label: "Pinned anchor";
-                description: "Initial screen corner or edge (double-click HUD grip to reset)";
-                enabled: root.overlay-pinned-enabled-input;
-
-                DropdownButton {
-                    width: 200px;
-                    text: root.overlay-pinned-anchor-input == "top-left" ? "Top-Left" :
-                        root.overlay-pinned-anchor-input == "top-right" ? "Top-Right" :
-                        root.overlay-pinned-anchor-input == "bottom-left" ? "Bottom-Left" :
-                        root.overlay-pinned-anchor-input == "bottom-right" ? "Bottom-Right" :
-                        root.overlay-pinned-anchor-input == "top" ? "Top" :
-                        root.overlay-pinned-anchor-input == "bottom" ? "Bottom" :
-                        root.overlay-pinned-anchor-input == "left" ? "Left" :
-                        root.overlay-pinned-anchor-input == "right" ? "Right" :
-                        "Bottom-Right";
-                    options: [
-                        "Top-Left",
-                        "Top-Right",
-                        "Bottom-Left",
-                        "Bottom-Right",
-                        "Top",
-                        "Bottom",
-                        "Left",
-                        "Right",
-                    ];
-                    selected(idx) => {
-                        if (idx == 0) {
-                            root.overlay-pinned-anchor-input = "top-left";
-                        } else if (idx == 1) {
-                            root.overlay-pinned-anchor-input = "top-right";
-                        } else if (idx == 2) {
-                            root.overlay-pinned-anchor-input = "bottom-left";
-                        } else if (idx == 3) {
-                            root.overlay-pinned-anchor-input = "bottom-right";
-                        } else if (idx == 4) {
-                            root.overlay-pinned-anchor-input = "top";
-                        } else if (idx == 5) {
-                            root.overlay-pinned-anchor-input = "bottom";
-                        } else if (idx == 6) {
-                            root.overlay-pinned-anchor-input = "left";
-                        } else if (idx == 7) {
-                            root.overlay-pinned-anchor-input = "right";
-                        }
-                    }
+                Text {
+                    text: root.overlay-summary-text;
+                    color: Tokens.text-secondary-on-surface;
+                    font-size: Tokens.font-size-normal;
+                    vertical-alignment: center;
                 }
             }
 
@@ -169,19 +67,9 @@ export component ModulesPage inherits ScrollView {
                 alignment: end;
 
                 AppButton {
-                    text: "Save Overlay";
+                    text: "Open Overlay Editor";
                     primary: true;
-                    enabled: root.daemon-connected;
-                    clicked => {
-                        root.save-overlay-config(
-                            root.overlay-enabled-input,
-                            root.overlay-hotkey-input,
-                            root.overlay-style-input,
-                            root.overlay-pinned-enabled-input,
-                            root.overlay-pinned-style-input,
-                            root.overlay-pinned-anchor-input,
-                        );
-                    }
+                    clicked => { root.open-overlay-editor(); }
                 }
             }
         }

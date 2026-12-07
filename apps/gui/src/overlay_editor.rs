@@ -1,0 +1,1727 @@
+//! Multi-overlay editor draft model, legacy config migration, validation, and
+//! `.ctmt` rendering for the `Overlays` page in `omniput-gui`.
+
+use std::collections::HashSet;
+
+use omniput_proto::KeyCode;
+use serde::{Deserialize, Serialize};
+
+/// Default global hotkey for the primary popup overlay.
+pub const DEFAULT_HOTKEY: &str = "ctrl+alt+space";
+
+/// Default synthesized popup overlay ID when migrating a legacy flat config.
+pub const DEFAULT_POPUP_ID: &str = "default-popup";
+
+/// Default synthesized pinned overlay ID when migrating a legacy flat config.
+pub const DEFAULT_PINNED_ID: &str = "default-pinned";
+
+/// Maximum length of an overlay entry `id`.
+pub const MAX_OVERLAY_ID_LEN: usize = 64;
+
+/// Allowed column count range for grid/sectioned-grid layouts.
+pub const MIN_GRID_COLUMNS: u32 = 1;
+pub const MAX_GRID_COLUMNS: u32 = 6;
+
+/// Maximum pinned HUD edge margin in logical pixels.
+pub const MAX_PINNED_MARGIN: u32 = 200;
+
+/// Maximum number of keys in a `keys:...` action chord.
+pub const MAX_CHORD_KEYS: usize = 8;
+
+/// All supported pinned anchor wire values in UI display order.
+pub const ANCHOR_VALUES: &[&str] = &[
+    "top-left",
+    "top-right",
+    "bottom-left",
+    "bottom-right",
+    "top",
+    "bottom",
+    "left",
+    "right",
+];
+
+/// Display labels corresponding 1:1 to [`ANCHOR_VALUES`].
+pub const ANCHOR_LABELS: &[&str] = &[
+    "Top-Left",
+    "Top-Right",
+    "Bottom-Left",
+    "Bottom-Right",
+    "Top",
+    "Bottom",
+    "Left",
+    "Right",
+];
+
+/// Structured kind of an overlay item action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionKind {
+    ReturnHome,
+    OnlinePeers,
+    GoToPeer,
+    ToggleRemap,
+    SendKeys,
+}
+
+impl ActionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReturnHome => "home",
+            Self::OnlinePeers => "peers",
+            Self::GoToPeer => "go",
+            Self::ToggleRemap => "toggle_remap",
+            Self::SendKeys => "keys",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::ReturnHome => "Return Home",
+            Self::OnlinePeers => "Online Peers (Dynamic)",
+            Self::GoToPeer => "Go to Peer",
+            Self::ToggleRemap => "Toggle Remap",
+            Self::SendKeys => "Send Key Chord",
+        }
+    }
+}
+
+/// Parsed representation of an [`OverlayItemDraft::action`] string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedItemAction {
+    pub kind: ActionKind,
+    pub peer: String,
+    pub keys: Vec<String>,
+}
+
+/// Parses an item action string into structured fields for the inspector UI.
+pub fn parse_item_action(action: &str) -> ParsedItemAction {
+    let trimmed = action.trim();
+    if trimmed == "home" {
+        return ParsedItemAction {
+            kind: ActionKind::ReturnHome,
+            peer: String::new(),
+            keys: Vec::new(),
+        };
+    }
+    if trimmed == "peers" {
+        return ParsedItemAction {
+            kind: ActionKind::OnlinePeers,
+            peer: String::new(),
+            keys: Vec::new(),
+        };
+    }
+    if trimmed == "toggle_remap" {
+        return ParsedItemAction {
+            kind: ActionKind::ToggleRemap,
+            peer: String::new(),
+            keys: Vec::new(),
+        };
+    }
+    if let Some(peer) = trimmed.strip_prefix("go:") {
+        return ParsedItemAction {
+            kind: ActionKind::GoToPeer,
+            peer: peer.trim().to_string(),
+            keys: Vec::new(),
+        };
+    }
+    if let Some(chord) = trimmed.strip_prefix("keys:") {
+        let keys = chord
+            .split('+')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        return ParsedItemAction {
+            kind: ActionKind::SendKeys,
+            peer: String::new(),
+            keys,
+        };
+    }
+    ParsedItemAction {
+        kind: ActionKind::ReturnHome,
+        peer: String::new(),
+        keys: Vec::new(),
+    }
+}
+
+/// Formats structured action fields back into the canonical wire string.
+pub fn format_item_action(kind: ActionKind, peer: &str, keys: &[String]) -> String {
+    match kind {
+        ActionKind::ReturnHome => "home".to_string(),
+        ActionKind::OnlinePeers => "peers".to_string(),
+        ActionKind::ToggleRemap => "toggle_remap".to_string(),
+        ActionKind::GoToPeer => format!("go:{}", peer.trim()),
+        ActionKind::SendKeys => format!("keys:{}", keys.join("+")),
+    }
+}
+
+/// Short human-readable badge text describing an item action.
+pub fn format_action_badge(action: &str) -> String {
+    let parsed = parse_item_action(action);
+    match parsed.kind {
+        ActionKind::ReturnHome => "Home".to_string(),
+        ActionKind::OnlinePeers => "Dynamic Peers".to_string(),
+        ActionKind::ToggleRemap => "Toggle Remap".to_string(),
+        ActionKind::GoToPeer => {
+            if parsed.peer.is_empty() {
+                "Go: (unset)".to_string()
+            } else {
+                format!("Go: {}", parsed.peer)
+            }
+        }
+        ActionKind::SendKeys => {
+            if parsed.keys.is_empty() {
+                "Keys: (none)".to_string()
+            } else {
+                parsed.keys.join(" + ")
+            }
+        }
+    }
+}
+
+/// Returns `true` if the action expands dynamically at runtime (`"peers"`).
+pub fn is_dynamic_action(action: &str) -> bool {
+    action.trim() == "peers"
+}
+
+/// Editable draft for a single overlay tile/item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayItemDraft {
+    pub label: String,
+    pub subtitle: String,
+    pub action: String,
+}
+
+/// Editable draft for a section containing ordered items.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlaySectionDraft {
+    pub title: String,
+    pub items: Vec<OverlayItemDraft>,
+}
+
+/// Editable draft for one overlay entry in `overlay.overlays`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayEntryDraft {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub mode: String,
+    pub style: String,
+    pub hotkey: String,
+    pub columns: u32,
+    pub anchor: String,
+    pub margin: u32,
+    pub sections: Vec<OverlaySectionDraft>,
+}
+
+impl OverlayEntryDraft {
+    /// Display name falling back to `id` when `name` is blank.
+    pub fn display_name(&self) -> &str {
+        let trimmed = self.name.trim();
+        if trimmed.is_empty() {
+            &self.id
+        } else {
+            trimmed
+        }
+    }
+
+    /// Compact one-line summary for the overlay list and canvas header.
+    pub fn summary_line(&self) -> String {
+        let style_label = style_display_label(&self.style);
+        if self.mode == "pinned" {
+            let anchor_label = anchor_display_label(&self.anchor);
+            format!("{style_label} · {anchor_label} · {} cols", self.columns)
+        } else {
+            let hk = if self.hotkey.trim().is_empty() {
+                "(no hotkey)"
+            } else {
+                self.hotkey.trim()
+            };
+            if self.style == "radial" {
+                format!("{style_label} · {hk}")
+            } else {
+                format!("{style_label} · {hk} · {} cols", self.columns)
+            }
+        }
+    }
+}
+
+/// Full state for the `Overlays` editor page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayEditorState {
+    pub module_enabled: bool,
+    pub overlays: Vec<OverlayEntryDraft>,
+    pub selected_overlay: usize,
+    pub selected_section: Option<usize>,
+    pub selected_item: Option<(usize, usize)>,
+    pub dirty: bool,
+    pub status_message: String,
+    pub error_message: String,
+}
+
+impl Default for OverlayEditorState {
+    fn default() -> Self {
+        Self {
+            module_enabled: true,
+            overlays: vec![default_popup_entry(
+                DEFAULT_POPUP_ID,
+                "Quick Switch",
+                DEFAULT_HOTKEY,
+                "radial",
+                3,
+                default_builtin_sections(&[]),
+            )],
+            selected_overlay: 0,
+            selected_section: Some(0),
+            selected_item: None,
+            dirty: false,
+            status_message: String::new(),
+            error_message: String::new(),
+        }
+    }
+}
+
+impl OverlayEditorState {
+    /// Loads editor state from the daemon's merged `overlay` cotomet snippet.
+    ///
+    /// - If `overlay.overlays` is non-empty, loads those entries verbatim.
+    /// - Otherwise synthesizes editable `default-popup` (and `default-pinned`
+    ///   when `pinned.enabled` is true) from legacy flat fields.
+    pub fn load_from_merged_ctmt(merged_ctmt: &str) -> Self {
+        let trimmed = merged_ctmt.trim();
+        if trimmed.is_empty() {
+            return Self::default();
+        }
+        let parsed_val = omniput_config::parse_module_section_value("overlay", trimmed)
+            .ok()
+            .or_else(|| {
+                let wrapped = format!("overlay: {trimmed}\n");
+                omniput_config::parse_module_section_value("overlay", &wrapped).ok()
+            });
+        let Some(val) = parsed_val else {
+            return Self::default();
+        };
+        let Ok(raw) = cotomet::from_value::<OverlaySectionRaw>(val) else {
+            return Self::default();
+        };
+
+        let overlays = if !raw.overlays.is_empty() {
+            raw.overlays
+                .into_iter()
+                .map(|entry| {
+                    let mode = normalize_mode(&entry.mode).to_string();
+                    let style = normalize_style_for_mode(&entry.style, &mode).to_string();
+                    let anchor = normalize_anchor(&entry.anchor).to_string();
+                    OverlayEntryDraft {
+                        id: entry.id,
+                        name: entry.name,
+                        enabled: entry.enabled,
+                        mode,
+                        style,
+                        hotkey: entry.hotkey,
+                        columns: entry.columns.clamp(MIN_GRID_COLUMNS, MAX_GRID_COLUMNS),
+                        anchor,
+                        margin: entry.margin.min(MAX_PINNED_MARGIN),
+                        sections: entry
+                            .sections
+                            .into_iter()
+                            .map(OverlaySectionDraft::from_raw)
+                            .collect(),
+                    }
+                })
+                .collect()
+        } else {
+            let extra: Vec<OverlaySectionDraft> = raw
+                .sections
+                .into_iter()
+                .map(OverlaySectionDraft::from_raw)
+                .collect();
+            let sections = default_builtin_sections(&extra);
+            let mut list = vec![default_popup_entry(
+                DEFAULT_POPUP_ID,
+                "Quick Switch",
+                if raw.hotkey.trim().is_empty() {
+                    DEFAULT_HOTKEY
+                } else {
+                    raw.hotkey.trim()
+                },
+                normalize_style_for_mode(&raw.style, "popup"),
+                raw.columns.clamp(MIN_GRID_COLUMNS, MAX_GRID_COLUMNS),
+                sections.clone(),
+            )];
+            if raw.pinned.enabled {
+                list.push(OverlayEntryDraft {
+                    id: DEFAULT_PINNED_ID.to_string(),
+                    name: "Pinned HUD".to_string(),
+                    enabled: true,
+                    mode: "pinned".to_string(),
+                    style: normalize_style_for_mode(&raw.pinned.style, "pinned").to_string(),
+                    hotkey: String::new(),
+                    columns: raw.pinned.columns.clamp(MIN_GRID_COLUMNS, MAX_GRID_COLUMNS),
+                    anchor: normalize_anchor(&raw.pinned.anchor).to_string(),
+                    margin: raw.pinned.margin.min(MAX_PINNED_MARGIN),
+                    sections,
+                });
+            }
+            list
+        };
+
+        let mut state = Self {
+            module_enabled: raw.enabled,
+            overlays,
+            selected_overlay: 0,
+            selected_section: None,
+            selected_item: None,
+            dirty: false,
+            status_message: String::new(),
+            error_message: String::new(),
+        };
+        state.clamp_selection();
+        state
+    }
+
+    /// Syncs from daemon status only when the user has no unsaved edits.
+    ///
+    /// Returns `true` if the state was updated from `merged_ctmt`.
+    pub fn sync_from_daemon_if_clean(&mut self, merged_ctmt: &str) -> bool {
+        if self.dirty {
+            return false;
+        }
+        let prev_overlay_id = self.current_overlay().map(|o| o.id.clone());
+        let prev_section = self.selected_section;
+        let prev_item = self.selected_item;
+        let prev_status = self.status_message.clone();
+
+        let mut next = Self::load_from_merged_ctmt(merged_ctmt);
+        if let Some(id) = prev_overlay_id
+            && let Some(idx) = next.overlays.iter().position(|o| o.id == id)
+        {
+            next.selected_overlay = idx;
+            next.selected_section = prev_section;
+            next.selected_item = prev_item;
+        }
+        next.status_message = prev_status;
+        next.clamp_selection();
+        *self = next;
+        true
+    }
+
+    /// Returns the currently selected overlay entry, if any.
+    pub fn current_overlay(&self) -> Option<&OverlayEntryDraft> {
+        self.overlays.get(self.selected_overlay)
+    }
+
+    /// Returns a mutable reference to the currently selected overlay entry.
+    pub fn current_overlay_mut(&mut self) -> Option<&mut OverlayEntryDraft> {
+        self.overlays.get_mut(self.selected_overlay)
+    }
+
+    /// Returns the currently selected item, if any.
+    pub fn current_item(&self) -> Option<&OverlayItemDraft> {
+        let (sec_idx, item_idx) = self.selected_item?;
+        self.current_overlay()?
+            .sections
+            .get(sec_idx)?
+            .items
+            .get(item_idx)
+    }
+
+    fn current_item_mut(&mut self) -> Option<&mut OverlayItemDraft> {
+        let (sec_idx, item_idx) = self.selected_item?;
+        self.current_overlay_mut()?
+            .sections
+            .get_mut(sec_idx)?
+            .items
+            .get_mut(item_idx)
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.status_message.clear();
+        self.error_message.clear();
+    }
+
+    fn clamp_selection(&mut self) {
+        if self.overlays.is_empty() {
+            self.selected_overlay = 0;
+            self.selected_section = None;
+            self.selected_item = None;
+            return;
+        }
+        if self.selected_overlay >= self.overlays.len() {
+            self.selected_overlay = self.overlays.len() - 1;
+        }
+        let sec_len = self.overlays[self.selected_overlay].sections.len();
+        if sec_len == 0 {
+            self.selected_section = None;
+            self.selected_item = None;
+            return;
+        }
+        if let Some(sec_idx) = self.selected_section
+            && sec_idx >= sec_len
+        {
+            self.selected_section = Some(sec_len - 1);
+        }
+        if let Some((sec_idx, item_idx)) = self.selected_item {
+            if sec_idx >= sec_len {
+                self.selected_item = None;
+            } else {
+                let items_len = self.overlays[self.selected_overlay].sections[sec_idx]
+                    .items
+                    .len();
+                if items_len == 0 {
+                    self.selected_item = None;
+                } else if item_idx >= items_len {
+                    self.selected_item = Some((sec_idx, items_len - 1));
+                }
+            }
+        }
+    }
+
+    fn unique_id(&self, base: &str) -> String {
+        let sanitized = sanitize_overlay_id(base);
+        let prefix = if sanitized.is_empty() {
+            "overlay".to_string()
+        } else {
+            sanitized
+        };
+        if !self.overlays.iter().any(|o| o.id == prefix) {
+            return prefix;
+        }
+        for n in 2..=999 {
+            let candidate = format!("{prefix}-{n}");
+            if !self.overlays.iter().any(|o| o.id == candidate) {
+                return candidate;
+            }
+        }
+        format!("{prefix}-new")
+    }
+
+    fn next_unused_hotkey(&self) -> String {
+        let used: HashSet<String> = self
+            .overlays
+            .iter()
+            .filter(|o| o.mode == "popup")
+            .map(|o| o.hotkey.trim().to_ascii_lowercase())
+            .collect();
+        if !used.contains(DEFAULT_HOTKEY) {
+            return DEFAULT_HOTKEY.to_string();
+        }
+        for n in 1..=9 {
+            let candidate = format!("ctrl+alt+{n}");
+            if !used.contains(&candidate) {
+                return candidate;
+            }
+        }
+        for n in 1..=12 {
+            let candidate = format!("ctrl+alt+f{n}");
+            if !used.contains(&candidate) {
+                return candidate;
+            }
+        }
+        "ctrl+alt+0".to_string()
+    }
+
+    // -- Selection --
+
+    pub fn select_overlay(&mut self, idx: usize) {
+        if idx < self.overlays.len() {
+            self.selected_overlay = idx;
+            self.selected_section = if self.overlays[idx].sections.is_empty() {
+                None
+            } else {
+                Some(0)
+            };
+            self.selected_item = None;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn select_section(&mut self, sec_idx: usize) {
+        if let Some(ov) = self.current_overlay()
+            && sec_idx < ov.sections.len()
+        {
+            self.selected_section = Some(sec_idx);
+        }
+    }
+
+    pub fn select_item(&mut self, sec_idx: usize, item_idx: usize) {
+        if let Some(ov) = self.current_overlay()
+            && let Some(sec) = ov.sections.get(sec_idx)
+            && item_idx < sec.items.len()
+        {
+            self.selected_section = Some(sec_idx);
+            self.selected_item = Some((sec_idx, item_idx));
+        }
+    }
+
+    // -- Module & Overlay CRUD --
+
+    pub fn set_module_enabled(&mut self, enabled: bool) {
+        if self.module_enabled != enabled {
+            self.module_enabled = enabled;
+            self.mark_dirty();
+        }
+    }
+
+    pub fn add_popup_overlay(&mut self) {
+        let id = self.unique_id("popup");
+        let hotkey = self.next_unused_hotkey();
+        let display_num = self.overlays.len() + 1;
+        let entry = default_popup_entry(
+            &id,
+            &format!("Popup {display_num}"),
+            &hotkey,
+            "radial",
+            3,
+            vec![OverlaySectionDraft {
+                title: "Shortcuts".to_string(),
+                items: vec![OverlayItemDraft {
+                    label: "Home".to_string(),
+                    subtitle: String::new(),
+                    action: "home".to_string(),
+                }],
+            }],
+        );
+        self.overlays.push(entry);
+        self.selected_overlay = self.overlays.len() - 1;
+        self.selected_section = Some(0);
+        self.selected_item = Some((0, 0));
+        self.mark_dirty();
+    }
+
+    pub fn add_pinned_overlay(&mut self) {
+        let id = self.unique_id("pinned");
+        let display_num = self.overlays.len() + 1;
+        let entry = OverlayEntryDraft {
+            id,
+            name: format!("Pinned HUD {display_num}"),
+            enabled: true,
+            mode: "pinned".to_string(),
+            style: "sectioned_grid".to_string(),
+            hotkey: String::new(),
+            columns: 2,
+            anchor: "bottom-right".to_string(),
+            margin: 16,
+            sections: vec![OverlaySectionDraft {
+                title: "Quick Actions".to_string(),
+                items: vec![OverlayItemDraft {
+                    label: "Home".to_string(),
+                    subtitle: String::new(),
+                    action: "home".to_string(),
+                }],
+            }],
+        };
+        self.overlays.push(entry);
+        self.selected_overlay = self.overlays.len() - 1;
+        self.selected_section = Some(0);
+        self.selected_item = Some((0, 0));
+        self.mark_dirty();
+    }
+
+    pub fn duplicate_selected_overlay(&mut self) {
+        let Some(orig) = self.current_overlay().cloned() else {
+            return;
+        };
+        let new_id = self.unique_id(&format!("{}-copy", orig.id));
+        let new_hotkey = if orig.mode == "popup" {
+            self.next_unused_hotkey()
+        } else {
+            String::new()
+        };
+        let mut copy = orig;
+        copy.id = new_id;
+        copy.name = format!("{} (Copy)", copy.display_name());
+        copy.hotkey = new_hotkey;
+        let insert_at = self.selected_overlay + 1;
+        self.overlays.insert(insert_at, copy);
+        self.selected_overlay = insert_at;
+        self.selected_item = None;
+        self.clamp_selection();
+        self.mark_dirty();
+    }
+
+    pub fn delete_selected_overlay(&mut self) {
+        if self.selected_overlay < self.overlays.len() {
+            self.overlays.remove(self.selected_overlay);
+            self.selected_item = None;
+            self.clamp_selection();
+            self.mark_dirty();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn move_overlay(&mut self, idx: usize, delta: isize) {
+        let Some(target) = checked_shift(idx, delta, self.overlays.len()) else {
+            return;
+        };
+        self.overlays.swap(idx, target);
+        if self.selected_overlay == idx {
+            self.selected_overlay = target;
+        } else if self.selected_overlay == target {
+            self.selected_overlay = idx;
+        }
+        self.mark_dirty();
+    }
+
+    // -- Section & Item CRUD --
+
+    pub fn add_section(&mut self) {
+        let Some(ov) = self.current_overlay_mut() else {
+            return;
+        };
+        let num = ov.sections.len() + 1;
+        ov.sections.push(OverlaySectionDraft {
+            title: format!("Section {num}"),
+            items: Vec::new(),
+        });
+        self.selected_section = Some(ov.sections.len() - 1);
+        self.selected_item = None;
+        self.mark_dirty();
+    }
+
+    pub fn rename_section(&mut self, sec_idx: usize, title: String) {
+        let Some(ov) = self.current_overlay_mut() else {
+            return;
+        };
+        if let Some(sec) = ov.sections.get_mut(sec_idx)
+            && sec.title != title
+        {
+            sec.title = title;
+            self.mark_dirty();
+        }
+    }
+
+    pub fn move_section(&mut self, sec_idx: usize, delta: isize) {
+        let Some(ov) = self.current_overlay_mut() else {
+            return;
+        };
+        let Some(target) = checked_shift(sec_idx, delta, ov.sections.len()) else {
+            return;
+        };
+        ov.sections.swap(sec_idx, target);
+        if self.selected_section == Some(sec_idx) {
+            self.selected_section = Some(target);
+        } else if self.selected_section == Some(target) {
+            self.selected_section = Some(sec_idx);
+        }
+        if let Some((s, i)) = self.selected_item {
+            if s == sec_idx {
+                self.selected_item = Some((target, i));
+            } else if s == target {
+                self.selected_item = Some((sec_idx, i));
+            }
+        }
+        self.mark_dirty();
+    }
+
+    pub fn delete_section(&mut self, sec_idx: usize) {
+        let Some(ov) = self.current_overlay_mut() else {
+            return;
+        };
+        if sec_idx >= ov.sections.len() {
+            return;
+        }
+        ov.sections.remove(sec_idx);
+        if let Some((s, _)) = self.selected_item {
+            if s == sec_idx {
+                self.selected_item = None;
+            } else if s > sec_idx {
+                self.selected_item = self.selected_item.map(|(sec, it)| (sec - 1, it));
+            }
+        }
+        self.clamp_selection();
+        self.mark_dirty();
+    }
+
+    pub fn add_item(&mut self, sec_idx: usize) {
+        let Some(ov) = self.current_overlay_mut() else {
+            return;
+        };
+        let Some(sec) = ov.sections.get_mut(sec_idx) else {
+            return;
+        };
+        let num = sec.items.len() + 1;
+        sec.items.push(OverlayItemDraft {
+            label: format!("Action {num}"),
+            subtitle: String::new(),
+            action: "home".to_string(),
+        });
+        let item_idx = sec.items.len() - 1;
+        self.selected_section = Some(sec_idx);
+        self.selected_item = Some((sec_idx, item_idx));
+        self.mark_dirty();
+    }
+
+    pub fn move_item(&mut self, sec_idx: usize, item_idx: usize, delta: isize) {
+        let Some(ov) = self.current_overlay_mut() else {
+            return;
+        };
+        let Some(sec) = ov.sections.get_mut(sec_idx) else {
+            return;
+        };
+        let Some(target) = checked_shift(item_idx, delta, sec.items.len()) else {
+            return;
+        };
+        sec.items.swap(item_idx, target);
+        if self.selected_item == Some((sec_idx, item_idx)) {
+            self.selected_item = Some((sec_idx, target));
+        } else if self.selected_item == Some((sec_idx, target)) {
+            self.selected_item = Some((sec_idx, item_idx));
+        }
+        self.mark_dirty();
+    }
+
+    pub fn delete_item(&mut self, sec_idx: usize, item_idx: usize) {
+        let Some(ov) = self.current_overlay_mut() else {
+            return;
+        };
+        let Some(sec) = ov.sections.get_mut(sec_idx) else {
+            return;
+        };
+        if item_idx >= sec.items.len() {
+            return;
+        }
+        sec.items.remove(item_idx);
+        if let Some((s, i)) = self.selected_item
+            && s == sec_idx
+        {
+            if i == item_idx {
+                self.selected_item = None;
+            } else if i > item_idx {
+                self.selected_item = Some((s, i - 1));
+            }
+        }
+        self.clamp_selection();
+        self.mark_dirty();
+    }
+
+    // -- Overlay Inspector Updates --
+
+    pub fn set_overlay_name(&mut self, name: String) {
+        if let Some(ov) = self.current_overlay_mut()
+            && ov.name != name
+        {
+            ov.name = name;
+            self.mark_dirty();
+        }
+    }
+
+    pub fn set_overlay_id(&mut self, raw_id: String) {
+        let sanitized = sanitize_overlay_id(&raw_id);
+        if let Some(ov) = self.current_overlay_mut()
+            && ov.id != sanitized
+        {
+            ov.id = sanitized;
+            self.mark_dirty();
+        }
+    }
+
+    pub fn set_overlay_enabled(&mut self, enabled: bool) {
+        if let Some(ov) = self.current_overlay_mut()
+            && ov.enabled != enabled
+        {
+            ov.enabled = enabled;
+            self.mark_dirty();
+        }
+    }
+
+    pub fn set_overlay_mode(&mut self, mode: &str) {
+        let normalized = normalize_mode(mode);
+        let fallback_hotkey = if normalized == "popup" {
+            Some(self.next_unused_hotkey())
+        } else {
+            None
+        };
+        if let Some(ov) = self.current_overlay_mut()
+            && ov.mode != normalized
+        {
+            ov.mode = normalized.to_string();
+            if normalized == "pinned" && ov.style == "radial" {
+                ov.style = "sectioned_grid".to_string();
+            }
+            if normalized == "popup"
+                && ov.hotkey.trim().is_empty()
+                && let Some(hk) = fallback_hotkey
+            {
+                ov.hotkey = hk;
+            }
+            self.mark_dirty();
+        }
+    }
+
+    pub fn set_overlay_style(&mut self, style: &str) {
+        if let Some(ov) = self.current_overlay_mut() {
+            let normalized = normalize_style_for_mode(style, &ov.mode);
+            if ov.style != normalized {
+                ov.style = normalized.to_string();
+                self.mark_dirty();
+            }
+        }
+    }
+
+    pub fn set_overlay_hotkey(&mut self, hotkey: String) {
+        if let Some(ov) = self.current_overlay_mut()
+            && ov.hotkey != hotkey
+        {
+            ov.hotkey = hotkey;
+            self.mark_dirty();
+        }
+    }
+
+    pub fn set_overlay_columns(&mut self, columns: u32) {
+        let clamped = columns.clamp(MIN_GRID_COLUMNS, MAX_GRID_COLUMNS);
+        if let Some(ov) = self.current_overlay_mut()
+            && ov.columns != clamped
+        {
+            ov.columns = clamped;
+            self.mark_dirty();
+        }
+    }
+
+    pub fn set_overlay_anchor(&mut self, anchor: &str) {
+        let normalized = normalize_anchor(anchor);
+        if let Some(ov) = self.current_overlay_mut()
+            && ov.anchor != normalized
+        {
+            ov.anchor = normalized.to_string();
+            self.mark_dirty();
+        }
+    }
+
+    pub fn set_overlay_margin(&mut self, margin: u32) {
+        let clamped = margin.min(MAX_PINNED_MARGIN);
+        if let Some(ov) = self.current_overlay_mut()
+            && ov.margin != clamped
+        {
+            ov.margin = clamped;
+            self.mark_dirty();
+        }
+    }
+
+    // -- Item Inspector Updates --
+
+    pub fn set_item_label(&mut self, label: String) {
+        if let Some(item) = self.current_item_mut()
+            && item.label != label
+        {
+            item.label = label;
+            self.mark_dirty();
+        }
+    }
+
+    pub fn set_item_subtitle(&mut self, subtitle: String) {
+        if let Some(item) = self.current_item_mut()
+            && item.subtitle != subtitle
+        {
+            item.subtitle = subtitle;
+            self.mark_dirty();
+        }
+    }
+
+    pub fn set_item_action_kind(&mut self, kind: ActionKind, default_peer: Option<&str>) {
+        if let Some(item) = self.current_item_mut() {
+            let parsed = parse_item_action(&item.action);
+            let next_action = match kind {
+                ActionKind::ReturnHome => "home".to_string(),
+                ActionKind::OnlinePeers => "peers".to_string(),
+                ActionKind::ToggleRemap => "toggle_remap".to_string(),
+                ActionKind::GoToPeer => {
+                    let peer = if !parsed.peer.is_empty() {
+                        parsed.peer
+                    } else {
+                        default_peer.unwrap_or("").to_string()
+                    };
+                    format_item_action(ActionKind::GoToPeer, &peer, &[])
+                }
+                ActionKind::SendKeys => {
+                    let keys = if !parsed.keys.is_empty() {
+                        parsed.keys
+                    } else {
+                        vec!["LeftCtrl".to_string(), "C".to_string()]
+                    };
+                    format_item_action(ActionKind::SendKeys, "", &keys)
+                }
+            };
+            if item.action != next_action {
+                item.action = next_action;
+                self.mark_dirty();
+            }
+        }
+    }
+
+    pub fn set_item_peer(&mut self, peer: String) {
+        if let Some(item) = self.current_item_mut() {
+            let next = format_item_action(ActionKind::GoToPeer, &peer, &[]);
+            if item.action != next {
+                item.action = next;
+                self.mark_dirty();
+            }
+        }
+    }
+
+    pub fn append_item_chord_key(&mut self, key: &str) {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(item) = self.current_item_mut() {
+            let mut parsed = parse_item_action(&item.action);
+            if parsed.keys.len() >= MAX_CHORD_KEYS {
+                return;
+            }
+            parsed.keys.push(trimmed.to_string());
+            item.action = format_item_action(ActionKind::SendKeys, "", &parsed.keys);
+            self.mark_dirty();
+        }
+    }
+
+    pub fn remove_last_item_chord_key(&mut self) {
+        if let Some(item) = self.current_item_mut() {
+            let mut parsed = parse_item_action(&item.action);
+            if parsed.keys.pop().is_some() {
+                item.action = format_item_action(ActionKind::SendKeys, "", &parsed.keys);
+                self.mark_dirty();
+            }
+        }
+    }
+
+    pub fn clear_item_chord_keys(&mut self) {
+        if let Some(item) = self.current_item_mut() {
+            let next = format_item_action(ActionKind::SendKeys, "", &[]);
+            if item.action != next {
+                item.action = next;
+                self.mark_dirty();
+            }
+        }
+    }
+
+    // -- Validation & Serialization --
+
+    /// Validates all overlay entries before rendering `.ctmt`.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut seen_ids: HashSet<&str> = HashSet::new();
+        let mut seen_hotkeys: HashSet<String> = HashSet::new();
+
+        for (idx, ov) in self.overlays.iter().enumerate() {
+            let ov_label = if ov.name.trim().is_empty() {
+                format!("Overlay #{}", idx + 1)
+            } else {
+                format!("'{}'", ov.name.trim())
+            };
+
+            if !is_valid_overlay_id(&ov.id) {
+                return Err(format!(
+                    "{ov_label}: ID must be 1..={MAX_OVERLAY_ID_LEN} ASCII alphanumeric, '-', or '_' characters."
+                ));
+            }
+            if !seen_ids.insert(ov.id.as_str()) {
+                return Err(format!("Duplicate overlay ID '{}'.", ov.id));
+            }
+            if !(MIN_GRID_COLUMNS..=MAX_GRID_COLUMNS).contains(&ov.columns) {
+                return Err(format!(
+                    "{ov_label}: columns must be between {MIN_GRID_COLUMNS} and {MAX_GRID_COLUMNS}."
+                ));
+            }
+
+            match ov.mode.as_str() {
+                "popup" => {
+                    let hk = ov.hotkey.trim();
+                    if hk.is_empty() {
+                        return Err(format!("{ov_label}: popup hotkey must not be empty."));
+                    }
+                    let canonical = validate_hotkey_syntax(hk)
+                        .map_err(|err| format!("{ov_label}: {err}"))?;
+                    if ov.enabled && !seen_hotkeys.insert(canonical) {
+                        return Err(format!(
+                            "{ov_label}: duplicate hotkey '{hk}' across enabled popup overlays."
+                        ));
+                    }
+                }
+                "pinned" => {
+                    if ov.style == "radial" {
+                        return Err(format!(
+                            "{ov_label}: pinned overlays cannot use the radial style."
+                        ));
+                    }
+                    if !ANCHOR_VALUES.contains(&ov.anchor.as_str()) {
+                        return Err(format!("{ov_label}: invalid anchor '{}'.", ov.anchor));
+                    }
+                    if ov.margin > MAX_PINNED_MARGIN {
+                        return Err(format!(
+                            "{ov_label}: margin must be at most {MAX_PINNED_MARGIN}px."
+                        ));
+                    }
+                }
+                other => {
+                    return Err(format!("{ov_label}: unknown mode '{other}'."));
+                }
+            }
+
+            for (sec_idx, sec) in ov.sections.iter().enumerate() {
+                for (item_idx, item) in sec.items.iter().enumerate() {
+                    let loc = format!(
+                        "{ov_label} > {} > item #{}",
+                        if sec.title.trim().is_empty() {
+                            format!("Section #{}", sec_idx + 1)
+                        } else {
+                            sec.title.trim().to_string()
+                        },
+                        item_idx + 1
+                    );
+                    validate_item_action(&item.action).map_err(|err| format!("{loc}: {err}"))?;
+                    if item.label.trim().is_empty() && !is_dynamic_action(&item.action) {
+                        return Err(format!("{loc}: label must not be empty."));
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Validates and renders a clean `(...)` cotomet body for `SetModuleConfig("overlay")`.
+    pub fn render_overlay_module_cotomet(
+        &self,
+        _existing_raw: Option<&str>,
+    ) -> Result<String, String> {
+        self.validate()?;
+
+        let overlays_ser: Vec<OverlayEntrySer<'_>> = self
+            .overlays
+            .iter()
+            .map(|ov| {
+                let is_popup = ov.mode == "popup";
+                let sections: Vec<OverlaySectionSer<'_>> = ov
+                    .sections
+                    .iter()
+                    .map(|sec| OverlaySectionSer {
+                        title: sec.title.as_str(),
+                        items: sec
+                            .items
+                            .iter()
+                            .map(|it| {
+                                let sub = it.subtitle.trim();
+                                OverlayItemSer {
+                                    label: it.label.as_str(),
+                                    subtitle: if sub.is_empty() { None } else { Some(sub) },
+                                    action: it.action.trim(),
+                                }
+                            })
+                            .collect(),
+                    })
+                    .collect();
+
+                OverlayEntrySer {
+                    id: ov.id.as_str(),
+                    name: ov.name.as_str(),
+                    enabled: ov.enabled,
+                    mode: ov.mode.as_str(),
+                    style: ov.style.as_str(),
+                    hotkey: if is_popup {
+                        Some(ov.hotkey.trim())
+                    } else {
+                        None
+                    },
+                    columns: ov.columns,
+                    anchor: if is_popup {
+                        None
+                    } else {
+                        Some(ov.anchor.as_str())
+                    },
+                    margin: if is_popup { None } else { Some(ov.margin) },
+                    sections,
+                }
+            })
+            .collect();
+
+        let body = OverlaySectionSerRoot {
+            enabled: self.module_enabled,
+            overlays: overlays_ser,
+        };
+        let value = cotomet::to_value(&body)
+            .map_err(|err| format!("failed to serialize overlay config: {err}"))?;
+        let rendered = omniput_config::render_module_section_value("overlay", &value);
+        Ok(rendered
+            .trim()
+            .strip_prefix("overlay:")
+            .map(str::trim)
+            .unwrap_or_else(|| rendered.trim())
+            .to_string())
+    }
+}
+
+// -- Helpers --
+
+pub fn style_display_label(style: &str) -> &'static str {
+    match style {
+        "radial" => "Radial Wheel",
+        "grid" => "Flat Grid",
+        "sectioned_grid" => "Sectioned Grid",
+        _ => "Radial Wheel",
+    }
+}
+
+pub fn anchor_display_label(anchor: &str) -> &'static str {
+    ANCHOR_VALUES
+        .iter()
+        .position(|a| *a == anchor)
+        .and_then(|idx| ANCHOR_LABELS.get(idx).copied())
+        .unwrap_or("Bottom-Right")
+}
+
+pub fn sanitize_overlay_id(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(MAX_OVERLAY_ID_LEN)
+        .collect()
+}
+
+fn is_valid_overlay_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_OVERLAY_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn normalize_mode(mode: &str) -> &'static str {
+    match mode.trim() {
+        "pinned" => "pinned",
+        _ => "popup",
+    }
+}
+
+fn normalize_style_for_mode(style: &str, mode: &str) -> &'static str {
+    match style.trim() {
+        "grid" => "grid",
+        "sectioned_grid" => "sectioned_grid",
+        "radial" if mode != "pinned" => "radial",
+        _ if mode == "pinned" => "sectioned_grid",
+        _ => "radial",
+    }
+}
+
+fn normalize_anchor(anchor: &str) -> &'static str {
+    ANCHOR_VALUES
+        .iter()
+        .copied()
+        .find(|a| *a == anchor.trim())
+        .unwrap_or("bottom-right")
+}
+
+fn checked_shift(idx: usize, delta: isize, len: usize) -> Option<usize> {
+    if idx >= len || delta == 0 {
+        return None;
+    }
+    let next = idx as isize + delta;
+    if next < 0 || next >= len as isize {
+        return None;
+    }
+    Some(next as usize)
+}
+
+fn default_builtin_sections(extra: &[OverlaySectionDraft]) -> Vec<OverlaySectionDraft> {
+    let mut sections = vec![
+        OverlaySectionDraft {
+            title: "PCs".to_string(),
+            items: vec![
+                OverlayItemDraft {
+                    label: "Home".to_string(),
+                    subtitle: String::new(),
+                    action: "home".to_string(),
+                },
+                OverlayItemDraft {
+                    label: "Online Peers".to_string(),
+                    subtitle: String::new(),
+                    action: "peers".to_string(),
+                },
+            ],
+        },
+        OverlaySectionDraft {
+            title: "Controls".to_string(),
+            items: vec![OverlayItemDraft {
+                label: "Remap".to_string(),
+                subtitle: String::new(),
+                action: "toggle_remap".to_string(),
+            }],
+        },
+    ];
+    sections.extend(extra.iter().cloned());
+    sections
+}
+
+fn default_popup_entry(
+    id: &str,
+    name: &str,
+    hotkey: &str,
+    style: &str,
+    columns: u32,
+    sections: Vec<OverlaySectionDraft>,
+) -> OverlayEntryDraft {
+    OverlayEntryDraft {
+        id: id.to_string(),
+        name: name.to_string(),
+        enabled: true,
+        mode: "popup".to_string(),
+        style: style.to_string(),
+        hotkey: hotkey.to_string(),
+        columns,
+        anchor: "bottom-right".to_string(),
+        margin: 16,
+        sections,
+    }
+}
+
+fn validate_hotkey_syntax(spec: &str) -> Result<String, String> {
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut win = false;
+    let mut primary: Option<String> = None;
+    let mut is_fn_key = false;
+
+    for raw in spec.split('+') {
+        let tok = raw.trim().to_ascii_lowercase();
+        if tok.is_empty() {
+            return Err(format!("empty token in hotkey '{spec}'."));
+        }
+        match tok.as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "alt" => alt = true,
+            "shift" => shift = true,
+            "win" | "super" | "meta" => win = true,
+            _ => {
+                let valid = matches!(tok.as_str(), "space" | "tab" | "esc" | "escape" | "enter" | "return")
+                    || (tok.len() == 1 && tok.as_bytes()[0].is_ascii_alphanumeric())
+                    || (tok.starts_with('f')
+                        && tok[1..].parse::<u8>().ok().is_some_and(|n| (1..=12).contains(&n)));
+                if !valid {
+                    return Err(format!("unknown key '{tok}' in hotkey '{spec}'."));
+                }
+                if tok.starts_with('f') && tok.len() >= 2 {
+                    is_fn_key = true;
+                }
+                let canonical_primary = match tok.as_str() {
+                    "escape" => "esc".to_string(),
+                    "return" => "enter".to_string(),
+                    other => other.to_string(),
+                };
+                if primary.replace(canonical_primary).is_some() {
+                    return Err(format!("multiple primary keys in hotkey '{spec}'."));
+                }
+            }
+        }
+    }
+
+    let primary = primary.ok_or_else(|| format!("missing primary key in hotkey '{spec}'."))?;
+    if !(ctrl || alt || shift || win) && !is_fn_key {
+        return Err(format!(
+            "hotkey '{spec}' must include a modifier (ctrl, alt, shift, win) or be F1-F12."
+        ));
+    }
+
+    let mut parts = Vec::new();
+    if ctrl {
+        parts.push("ctrl");
+    }
+    if alt {
+        parts.push("alt");
+    }
+    if shift {
+        parts.push("shift");
+    }
+    if win {
+        parts.push("win");
+    }
+    parts.push(&primary);
+    Ok(parts.join("+"))
+}
+
+fn validate_item_action(action: &str) -> Result<(), String> {
+    let trimmed = action.trim();
+    if matches!(trimmed, "home" | "peers" | "toggle_remap") {
+        return Ok(());
+    }
+    if let Some(peer) = trimmed.strip_prefix("go:") {
+        if peer.trim().is_empty() {
+            return Err("target peer name must not be empty.".to_string());
+        }
+        return Ok(());
+    }
+    if let Some(chord) = trimmed.strip_prefix("keys:") {
+        let keys: Vec<&str> = chord
+            .split('+')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if keys.is_empty() || keys.len() > MAX_CHORD_KEYS {
+            return Err(format!(
+                "key chord must contain 1 to {MAX_CHORD_KEYS} keys."
+            ));
+        }
+        for (idx, k) in keys.iter().enumerate() {
+            if KeyCode::from_name(k).is_none() {
+                // Safety: do not echo key names into error messages or logs.
+                return Err(format!("unknown key at position {} in key chord.", idx + 1));
+            }
+        }
+        return Ok(());
+    }
+    Err("invalid action specifier.".to_string())
+}
+
+// -- Raw deserialization & serialization structs --
+
+#[derive(Deserialize)]
+struct OverlayItemRaw {
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    subtitle: Option<String>,
+    #[serde(default)]
+    action: String,
+}
+
+#[derive(Deserialize)]
+struct OverlaySectionRawItem {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    items: Vec<OverlayItemRaw>,
+}
+
+impl OverlaySectionDraft {
+    fn from_raw(raw: OverlaySectionRawItem) -> Self {
+        Self {
+            title: raw.title,
+            items: raw
+                .items
+                .into_iter()
+                .map(|it| OverlayItemDraft {
+                    label: it.label,
+                    subtitle: it.subtitle.unwrap_or_default(),
+                    action: it.action,
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct OverlayPinnedRaw {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default = "default_pinned_style")]
+    style: String,
+    #[serde(default = "default_pinned_anchor")]
+    anchor: String,
+    #[serde(default = "default_pinned_margin")]
+    margin: u32,
+    #[serde(default = "default_pinned_columns")]
+    columns: u32,
+}
+
+impl Default for OverlayPinnedRaw {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            style: default_pinned_style(),
+            anchor: default_pinned_anchor(),
+            margin: default_pinned_margin(),
+            columns: default_pinned_columns(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct OverlayEntryRaw {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_mode")]
+    mode: String,
+    #[serde(default = "default_style")]
+    style: String,
+    #[serde(default)]
+    hotkey: String,
+    #[serde(default = "default_columns")]
+    columns: u32,
+    #[serde(default = "default_pinned_anchor")]
+    anchor: String,
+    #[serde(default = "default_pinned_margin")]
+    margin: u32,
+    #[serde(default)]
+    sections: Vec<OverlaySectionRawItem>,
+}
+
+#[derive(Deserialize)]
+struct OverlaySectionRaw {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_hotkey")]
+    hotkey: String,
+    #[serde(default = "default_style")]
+    style: String,
+    #[serde(default = "default_columns")]
+    columns: u32,
+    #[serde(default)]
+    pinned: OverlayPinnedRaw,
+    #[serde(default)]
+    sections: Vec<OverlaySectionRawItem>,
+    #[serde(default)]
+    overlays: Vec<OverlayEntryRaw>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+fn default_hotkey() -> String {
+    DEFAULT_HOTKEY.to_string()
+}
+fn default_mode() -> String {
+    "popup".to_string()
+}
+fn default_style() -> String {
+    "radial".to_string()
+}
+const fn default_columns() -> u32 {
+    3
+}
+fn default_pinned_style() -> String {
+    "sectioned_grid".to_string()
+}
+fn default_pinned_anchor() -> String {
+    "bottom-right".to_string()
+}
+const fn default_pinned_margin() -> u32 {
+    16
+}
+const fn default_pinned_columns() -> u32 {
+    2
+}
+
+#[derive(Serialize)]
+struct OverlayItemSer<'a> {
+    label: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subtitle: Option<&'a str>,
+    action: &'a str,
+}
+
+#[derive(Serialize)]
+struct OverlaySectionSer<'a> {
+    title: &'a str,
+    items: Vec<OverlayItemSer<'a>>,
+}
+
+#[derive(Serialize)]
+struct OverlayEntrySer<'a> {
+    id: &'a str,
+    name: &'a str,
+    enabled: bool,
+    mode: &'a str,
+    style: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hotkey: Option<&'a str>,
+    columns: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anchor: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    margin: Option<u32>,
+    sections: Vec<OverlaySectionSer<'a>>,
+}
+
+#[derive(Serialize)]
+struct OverlaySectionSerRoot<'a> {
+    enabled: bool,
+    overlays: Vec<OverlayEntrySer<'a>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_flat_config_loads_default_popup_and_pinned() {
+        let ctmt = r#"
+overlay: (
+    enabled: true,
+    hotkey: "alt+space",
+    style: "grid",
+    columns: 4,
+    pinned: (
+        enabled: true,
+        style: "sectioned_grid",
+        anchor: "top-left",
+        margin: 24,
+        columns: 2,
+    ),
+    sections: (
+        (
+            title: "Shortcuts",
+            items: (
+                (label: "Copy", action: "keys:LeftCtrl+C"),
+            ),
+        ),
+    ),
+)
+"#;
+        let state = OverlayEditorState::load_from_merged_ctmt(ctmt);
+        assert!(state.module_enabled);
+        assert!(!state.dirty);
+        assert_eq!(state.overlays.len(), 2);
+
+        let popup = &state.overlays[0];
+        assert_eq!(popup.id, DEFAULT_POPUP_ID);
+        assert_eq!(popup.mode, "popup");
+        assert_eq!(popup.style, "grid");
+        assert_eq!(popup.hotkey, "alt+space");
+        assert_eq!(popup.columns, 4);
+        assert_eq!(popup.sections.len(), 3);
+        assert_eq!(popup.sections[0].title, "PCs");
+        assert_eq!(popup.sections[1].title, "Controls");
+        assert_eq!(popup.sections[2].title, "Shortcuts");
+
+        let pinned = &state.overlays[1];
+        assert_eq!(pinned.id, DEFAULT_PINNED_ID);
+        assert_eq!(pinned.mode, "pinned");
+        assert_eq!(pinned.style, "sectioned_grid");
+        assert_eq!(pinned.anchor, "top-left");
+        assert_eq!(pinned.margin, 24);
+        assert_eq!(pinned.columns, 2);
+    }
+
+    #[test]
+    fn multi_overlay_round_trip_render_and_load() {
+        let mut state = OverlayEditorState::default();
+        state.add_pinned_overlay();
+        state.set_overlay_name("Media HUD".to_string());
+        state.set_overlay_anchor("top-right");
+        state.set_overlay_margin(20);
+        state.set_overlay_columns(3);
+        state.select_item(0, 0);
+        state.set_item_label("Copy".to_string());
+        state.set_item_subtitle("Ctrl+C".to_string());
+        state.set_item_action_kind(ActionKind::SendKeys, None);
+
+        let rendered = state
+            .render_overlay_module_cotomet(None)
+            .expect("valid overlay config should render");
+        let reloaded = OverlayEditorState::load_from_merged_ctmt(&rendered);
+
+        assert_eq!(reloaded.module_enabled, state.module_enabled);
+        assert_eq!(reloaded.overlays.len(), 2);
+        assert_eq!(reloaded.overlays[0].id, DEFAULT_POPUP_ID);
+        assert_eq!(reloaded.overlays[1].name, "Media HUD");
+        assert_eq!(reloaded.overlays[1].mode, "pinned");
+        assert_eq!(reloaded.overlays[1].anchor, "top-right");
+        assert_eq!(reloaded.overlays[1].margin, 20);
+        assert_eq!(reloaded.overlays[1].columns, 3);
+        assert_eq!(reloaded.overlays[1].sections[0].items[0].label, "Copy");
+        assert_eq!(reloaded.overlays[1].sections[0].items[0].subtitle, "Ctrl+C");
+        assert_eq!(
+            reloaded.overlays[1].sections[0].items[0].action,
+            "keys:LeftCtrl+C"
+        );
+    }
+
+    #[test]
+    fn add_duplicate_delete_overlays_and_sections_items() {
+        let mut state = OverlayEditorState::default();
+        assert_eq!(state.overlays.len(), 1);
+
+        state.add_popup_overlay();
+        assert_eq!(state.overlays.len(), 2);
+        assert_eq!(state.selected_overlay, 1);
+        assert!(state.dirty);
+
+        state.duplicate_selected_overlay();
+        assert_eq!(state.overlays.len(), 3);
+        assert_eq!(state.selected_overlay, 2);
+        assert_ne!(state.overlays[1].id, state.overlays[2].id);
+        assert_ne!(state.overlays[1].hotkey, state.overlays[2].hotkey);
+
+        state.add_section();
+        let sec_count = state.current_overlay().unwrap().sections.len();
+        assert_eq!(sec_count, 2);
+        state.rename_section(1, "Macros".to_string());
+        state.add_item(1);
+        state.add_item(1);
+        assert_eq!(state.current_overlay().unwrap().sections[1].items.len(), 2);
+
+        state.move_item(1, 1, -1);
+        assert_eq!(state.selected_item, Some((1, 0)));
+
+        state.move_section(1, -1);
+        assert_eq!(state.current_overlay().unwrap().sections[0].title, "Macros");
+        assert_eq!(state.selected_item, Some((0, 0)));
+
+        state.delete_item(0, 0);
+        assert_eq!(state.current_overlay().unwrap().sections[0].items.len(), 1);
+
+        state.delete_section(0);
+        assert_eq!(state.current_overlay().unwrap().sections.len(), 1);
+
+        state.delete_selected_overlay();
+        assert_eq!(state.overlays.len(), 2);
+    }
+
+    #[test]
+    fn action_kind_switching_and_chord_editing() {
+        let mut state = OverlayEditorState::default();
+        state.select_item(0, 0);
+
+        state.set_item_action_kind(ActionKind::OnlinePeers, None);
+        assert_eq!(state.current_item().unwrap().action, "peers");
+
+        state.set_item_action_kind(ActionKind::GoToPeer, Some("windows"));
+        assert_eq!(state.current_item().unwrap().action, "go:windows");
+        state.set_item_peer("linux-box".to_string());
+        assert_eq!(state.current_item().unwrap().action, "go:linux-box");
+
+        state.set_item_action_kind(ActionKind::ToggleRemap, None);
+        assert_eq!(state.current_item().unwrap().action, "toggle_remap");
+
+        state.set_item_action_kind(ActionKind::SendKeys, None);
+        assert_eq!(state.current_item().unwrap().action, "keys:LeftCtrl+C");
+        state.clear_item_chord_keys();
+        state.append_item_chord_key("LeftCtrl");
+        state.append_item_chord_key("LeftShift");
+        state.append_item_chord_key("V");
+        assert_eq!(
+            state.current_item().unwrap().action,
+            "keys:LeftCtrl+LeftShift+V"
+        );
+        state.remove_last_item_chord_key();
+        assert_eq!(
+            state.current_item().unwrap().action,
+            "keys:LeftCtrl+LeftShift"
+        );
+    }
+
+    #[test]
+    fn mode_switch_popup_to_pinned_converts_radial_to_sectioned_grid() {
+        let mut state = OverlayEditorState::default();
+        assert_eq!(state.overlays[0].mode, "popup");
+        assert_eq!(state.overlays[0].style, "radial");
+
+        state.set_overlay_mode("pinned");
+        assert_eq!(state.overlays[0].mode, "pinned");
+        assert_eq!(state.overlays[0].style, "sectioned_grid");
+    }
+
+    #[test]
+    fn dirty_editor_is_not_overwritten_by_daemon_sync() {
+        let mut state = OverlayEditorState::default();
+        state.set_overlay_name("Unsaved Draft".to_string());
+        assert!(state.dirty);
+
+        let updated = state.sync_from_daemon_if_clean("overlay: (enabled: false)");
+        assert!(!updated);
+        assert_eq!(state.overlays[0].name, "Unsaved Draft");
+        assert!(state.module_enabled);
+    }
+}

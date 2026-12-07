@@ -86,3 +86,25 @@ export struct TargetKeyRow {
     label: string,
     is-current: bool,
 }
+
+export struct OverlayListRow {
+    id: string,
+    name: string,
+    mode: string,
+    style: string,
+    summary: string,
+    enabled: bool,
+}
+
+export struct OverlayCanvasItemRow {
+    label: string,
+    subtitle: string,
+    action-badge: string,
+    action-kind: string,
+    is-dynamic: bool,
+}
+
+export struct OverlayCanvasSectionRow {
+    title: string,
+    items: [OverlayCanvasItemRow],
+}

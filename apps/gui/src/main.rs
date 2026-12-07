@@ -5,6 +5,7 @@ mod keymap;
 mod layout;
 mod log;
 mod notify;
+mod overlay_editor;
 mod service_ctl;
 mod single_instance;
 mod state;
@@ -24,7 +25,7 @@ use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, VecMod
 use crate::ipc::{IpcObserver, spawn_ipc_worker};
 use crate::keymap::{
     BaseKeyOverrides, DEFAULT_PRESET_ID, DEFAULT_TAP_HOLD_MS, GuiKeyAction, KeyboardPreset,
-    RemapScope, apply_base_key_overrides, apply_key_action, clear_base_key_override,
+    RemapScope, TARGET_KEYS, apply_base_key_overrides, apply_key_action, clear_base_key_override,
     clear_key_action, clear_layer_rules, clear_scope_actions, collect_scope_layers,
     filter_target_keys, find_preset, format_action_badge, format_action_sub_label,
     has_base_key_override, load_base_key_overrides, load_raw_presets, resolve_keyboards_dir,
@@ -34,10 +35,11 @@ use crate::keymap::{
 use crate::layout::{
     CANVAS_HEIGHT, CANVAS_WIDTH, PositionedNode, compute_layout_positions, infer_drop_relation,
 };
-use crate::state::{
-    FocusTarget, GuiCommand, GuiNotification, GuiState, OverlayConfigUpdate,
-    render_overlay_config_update,
+use crate::overlay_editor::{
+    ANCHOR_VALUES, ActionKind, OverlayEditorState, anchor_display_label,
+    format_action_badge as format_overlay_action_badge, is_dynamic_action, parse_item_action,
 };
+use crate::state::{FocusTarget, GuiCommand, GuiNotification, GuiState};
 use crate::tray::TrayHandle;
 
 const MARKER_MAGIC: [u8; 16] = *b"OMNIPUT_BIN_V1\x00\x01";
@@ -270,7 +272,8 @@ struct GuiObserver {
     tray: TrayHandle,
     pending_pairing_id: Arc<Mutex<Option<u64>>>,
     layout_nodes_cache: Arc<Mutex<Vec<PositionedNode>>>,
-    overlay_raw_cotomet: Arc<Mutex<String>>,
+    overlay_editor: Arc<Mutex<OverlayEditorState>>,
+    known_peers_cache: Arc<Mutex<Vec<String>>>,
     keymap_ui: Arc<Mutex<KeymapUiState>>,
 }
 
@@ -280,9 +283,16 @@ impl IpcObserver for GuiObserver {
         if let Ok(mut guard) = self.pending_pairing_id.lock() {
             *guard = state.pending_pairing.as_ref().map(|p| p.pairing_id);
         }
-        if let Ok(mut guard) = self.overlay_raw_cotomet.lock() {
-            *guard = state.overlay_config.raw_cotomet.clone();
+        let known_peers: Vec<String> = state.peers.iter().map(|p| p.name.clone()).collect();
+        if let Ok(mut guard) = self.known_peers_cache.lock() {
+            *guard = known_peers.clone();
         }
+        let (overlay_snapshot, overlay_synced) = if let Ok(mut guard) = self.overlay_editor.lock() {
+            let synced = guard.sync_from_daemon_if_clean(&state.overlay_config.raw_cotomet);
+            (guard.clone(), synced)
+        } else {
+            (OverlayEditorState::default(), false)
+        };
         let positioned = compute_layout_positions(
             &state.layout_node_inputs(),
             &state.adjacencies,
@@ -311,6 +321,12 @@ impl IpcObserver for GuiObserver {
             if let Some(window) = weak.upgrade() {
                 apply_state_to_window(&window, &snapshot, &positioned);
                 sync_keymap_to_window(&window, &keymap_snapshot);
+                sync_overlay_editor_to_window(
+                    &window,
+                    &overlay_snapshot,
+                    &known_peers,
+                    overlay_synced,
+                );
             }
         });
     }
@@ -391,11 +407,6 @@ fn apply_state_to_window(
         .set_config_restart_required(SharedString::from(state.config.restart_required.join(", ")));
     window.set_overlay_registered(state.overlay_config.registered);
     window.set_overlay_enabled_input(state.overlay_config.enabled);
-    window.set_overlay_hotkey_input(SharedString::from(&state.overlay_config.hotkey));
-    window.set_overlay_style_input(SharedString::from(&state.overlay_config.style));
-    window.set_overlay_pinned_enabled_input(state.overlay_config.pinned_enabled);
-    window.set_overlay_pinned_style_input(SharedString::from(&state.overlay_config.pinned_style));
-    window.set_overlay_pinned_anchor_input(SharedString::from(&state.overlay_config.pinned_anchor));
     window.set_overlay_error_text(SharedString::from(&state.overlay_config.error_text));
     window.set_audio_registered(state.audio_config.registered);
     window.set_audio_enabled_input(state.audio_config.enabled);
@@ -739,6 +750,599 @@ fn sync_keymap_to_window(window: &MainWindow, ui: &KeymapUiState) {
     window.set_keymap_error_text(SharedString::from(error_text));
 }
 
+fn sync_overlay_editor_to_window(
+    window: &MainWindow,
+    editor: &OverlayEditorState,
+    known_peers: &[String],
+    sync_text_inputs: bool,
+) {
+    let count = editor.overlays.len();
+    let summary = if count == 1 {
+        "1 overlay configured".to_string()
+    } else {
+        format!("{count} overlays configured")
+    };
+    window.set_overlay_summary_text(SharedString::from(summary));
+    window.set_ov_ed_module_enabled(editor.module_enabled);
+    window.set_ov_ed_dirty(editor.dirty);
+    window.set_ov_ed_status_message(SharedString::from(&editor.status_message));
+    window.set_ov_ed_error_message(SharedString::from(&editor.error_message));
+
+    let rows: Vec<OverlayListRow> = editor
+        .overlays
+        .iter()
+        .map(|ov| OverlayListRow {
+            id: SharedString::from(&ov.id),
+            name: SharedString::from(ov.display_name()),
+            mode: SharedString::from(&ov.mode),
+            style: SharedString::from(&ov.style),
+            summary: SharedString::from(ov.summary_line()),
+            enabled: ov.enabled,
+        })
+        .collect();
+    window.set_ov_ed_overlay_list(ModelRc::new(VecModel::from(rows)));
+    window.set_ov_ed_selected_overlay_index(editor.selected_overlay as i32);
+
+    let peer_strings: Vec<SharedString> = known_peers.iter().map(SharedString::from).collect();
+    window.set_ov_ed_known_peers(ModelRc::new(VecModel::from(peer_strings)));
+
+    if let Some(ov) = editor.current_overlay() {
+        window.set_ov_ed_has_selected_overlay(true);
+        window.set_ov_ed_selected_overlay_title(SharedString::from(ov.display_name()));
+        let mode_label = if ov.mode == "pinned" { "Pinned" } else { "Popup" };
+        window.set_ov_ed_selected_overlay_summary(SharedString::from(format!(
+            "{mode_label} · {}",
+            ov.summary_line()
+        )));
+
+        let sections: Vec<OverlayCanvasSectionRow> = ov
+            .sections
+            .iter()
+            .map(|sec| {
+                let items: Vec<OverlayCanvasItemRow> = sec
+                    .items
+                    .iter()
+                    .map(|item| {
+                        let parsed = parse_item_action(&item.action);
+                        OverlayCanvasItemRow {
+                            label: SharedString::from(&item.label),
+                            subtitle: SharedString::from(&item.subtitle),
+                            action_badge: SharedString::from(format_overlay_action_badge(
+                                &item.action,
+                            )),
+                            action_kind: SharedString::from(parsed.kind.as_str()),
+                            is_dynamic: is_dynamic_action(&item.action),
+                        }
+                    })
+                    .collect();
+                OverlayCanvasSectionRow {
+                    title: SharedString::from(&sec.title),
+                    items: ModelRc::new(VecModel::from(items)),
+                }
+            })
+            .collect();
+        window.set_ov_ed_selected_sections(ModelRc::new(VecModel::from(sections)));
+
+        window.set_ov_ed_selected_overlay_enabled(ov.enabled);
+        window.set_ov_ed_selected_overlay_mode(SharedString::from(&ov.mode));
+        window.set_ov_ed_selected_overlay_style(SharedString::from(&ov.style));
+        window.set_ov_ed_selected_overlay_columns(SharedString::from(ov.columns.to_string()));
+        window.set_ov_ed_selected_overlay_anchor_label(SharedString::from(anchor_display_label(
+            &ov.anchor,
+        )));
+
+        if sync_text_inputs {
+            window.set_ov_ed_selected_overlay_name(SharedString::from(&ov.name));
+            window.set_ov_ed_selected_overlay_id(SharedString::from(&ov.id));
+            window.set_ov_ed_selected_overlay_hotkey(SharedString::from(&ov.hotkey));
+            window.set_ov_ed_selected_overlay_margin(SharedString::from(ov.margin.to_string()));
+        }
+    } else {
+        window.set_ov_ed_has_selected_overlay(false);
+        window.set_ov_ed_selected_overlay_title(SharedString::new());
+        window.set_ov_ed_selected_overlay_summary(SharedString::new());
+        window.set_ov_ed_selected_sections(ModelRc::new(VecModel::from(Vec::new())));
+    }
+
+    if let (Some((sec_idx, item_idx)), Some(item)) = (editor.selected_item, editor.current_item()) {
+        let parsed = parse_item_action(&item.action);
+        window.set_ov_ed_has_selected_item(true);
+        window.set_ov_ed_selected_item_section(sec_idx as i32);
+        window.set_ov_ed_selected_item_index(item_idx as i32);
+        window.set_ov_ed_selected_item_action_kind(SharedString::from(parsed.kind.as_str()));
+        window.set_ov_ed_selected_item_action_label(SharedString::from(
+            parsed.kind.display_label(),
+        ));
+        let chord_display = if parsed.keys.is_empty() {
+            "(No keys)".to_string()
+        } else {
+            parsed.keys.join(" + ")
+        };
+        window.set_ov_ed_selected_item_chord_display(SharedString::from(chord_display));
+
+        if sync_text_inputs {
+            window.set_ov_ed_selected_item_label(SharedString::from(&item.label));
+            window.set_ov_ed_selected_item_subtitle(SharedString::from(&item.subtitle));
+            window.set_ov_ed_selected_item_peer(SharedString::from(&parsed.peer));
+        }
+    } else {
+        window.set_ov_ed_has_selected_item(false);
+        window.set_ov_ed_selected_item_section(-1);
+        window.set_ov_ed_selected_item_index(-1);
+    }
+}
+
+fn wire_overlay_editor_callbacks(
+    window: &MainWindow,
+    router_tx: &mpsc::Sender<GuiCommand>,
+    overlay_editor: &Arc<Mutex<OverlayEditorState>>,
+    known_peers_cache: &Arc<Mutex<Vec<String>>>,
+) {
+    let chord_options: Vec<SharedString> = TARGET_KEYS
+        .iter()
+        .map(|k| SharedString::from(format!("{} ({})", k.code, k.label)))
+        .collect();
+    window.set_ov_ed_chord_key_options(ModelRc::new(VecModel::from(chord_options)));
+
+    let sync_now = |weak: &slint::Weak<MainWindow>,
+                    ed: &Arc<Mutex<OverlayEditorState>>,
+                    peers: &Arc<Mutex<Vec<String>>>,
+                    sync_text: bool| {
+        let snap = ed.lock().ok().map(|g| g.clone());
+        let peer_list = peers.lock().ok().map(|g| g.clone()).unwrap_or_default();
+        if let (Some(w), Some(s)) = (weak.upgrade(), snap) {
+            sync_overlay_editor_to_window(&w, &s, &peer_list, sync_text);
+        }
+    };
+
+    // ModulesPage quick toggle: updates enabled and saves immediately
+    {
+        let tx = router_tx.clone();
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_toggle_overlay_module_enabled(move |enabled| {
+            let to_send = if let Ok(mut guard) = ed.lock() {
+                guard.set_module_enabled(enabled);
+                match guard.render_overlay_module_cotomet(None) {
+                    Ok(raw_cotomet) => {
+                        guard.dirty = false;
+                        guard.error_message.clear();
+                        guard.status_message = "Saved overlay configuration.".to_string();
+                        Some(raw_cotomet)
+                    }
+                    Err(err) => {
+                        guard.error_message = err;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            sync_now(&weak, &ed, &peers, false);
+            if let Some(raw_cotomet) = to_send {
+                let _ = tx.send(GuiCommand::SetModuleConfig {
+                    module_name: "overlay".to_string(),
+                    raw_cotomet,
+                });
+            }
+        });
+    }
+
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_toggle_module_enabled(move |enabled| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.set_module_enabled(enabled);
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+
+    {
+        let tx = router_tx.clone();
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_save_overlays(move || {
+            let to_send = if let Ok(mut guard) = ed.lock() {
+                match guard.render_overlay_module_cotomet(None) {
+                    Ok(raw_cotomet) => {
+                        guard.dirty = false;
+                        guard.error_message.clear();
+                        guard.status_message = "Saved overlay configuration.".to_string();
+                        Some(raw_cotomet)
+                    }
+                    Err(err) => {
+                        guard.error_message = err;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            sync_now(&weak, &ed, &peers, false);
+            if let Some(raw_cotomet) = to_send {
+                let _ = tx.send(GuiCommand::SetModuleConfig {
+                    module_name: "overlay".to_string(),
+                    raw_cotomet,
+                });
+            }
+        });
+    }
+
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_select_overlay(move |idx| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.select_overlay(idx.max(0) as usize);
+            }
+            sync_now(&weak, &ed, &peers, true);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_add_popup_overlay(move || {
+            if let Ok(mut guard) = ed.lock() {
+                guard.add_popup_overlay();
+            }
+            sync_now(&weak, &ed, &peers, true);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_add_pinned_overlay(move || {
+            if let Ok(mut guard) = ed.lock() {
+                guard.add_pinned_overlay();
+            }
+            sync_now(&weak, &ed, &peers, true);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_duplicate_selected_overlay(move || {
+            if let Ok(mut guard) = ed.lock() {
+                guard.duplicate_selected_overlay();
+            }
+            sync_now(&weak, &ed, &peers, true);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_delete_selected_overlay(move || {
+            if let Ok(mut guard) = ed.lock() {
+                guard.delete_selected_overlay();
+            }
+            sync_now(&weak, &ed, &peers, true);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_add_section(move || {
+            if let Ok(mut guard) = ed.lock() {
+                guard.add_section();
+            }
+            sync_now(&weak, &ed, &peers, true);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let weak = window.as_weak();
+        window.on_ov_ed_rename_section(move |sec_idx, title| {
+            let dirty_and_msgs = if let Ok(mut guard) = ed.lock() {
+                guard.rename_section(sec_idx.max(0) as usize, title.to_string());
+                Some((
+                    guard.dirty,
+                    guard.status_message.clone(),
+                    guard.error_message.clone(),
+                ))
+            } else {
+                None
+            };
+            if let (Some(w), Some((dirty, status, err))) = (weak.upgrade(), dirty_and_msgs) {
+                w.set_ov_ed_dirty(dirty);
+                w.set_ov_ed_status_message(SharedString::from(status));
+                w.set_ov_ed_error_message(SharedString::from(err));
+            }
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_move_section(move |sec_idx, delta| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.move_section(sec_idx.max(0) as usize, delta as isize);
+            }
+            sync_now(&weak, &ed, &peers, true);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_delete_section(move |sec_idx| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.delete_section(sec_idx.max(0) as usize);
+            }
+            sync_now(&weak, &ed, &peers, true);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_add_item(move |sec_idx| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.add_item(sec_idx.max(0) as usize);
+            }
+            sync_now(&weak, &ed, &peers, true);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_select_item(move |sec_idx, item_idx| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.select_item(sec_idx.max(0) as usize, item_idx.max(0) as usize);
+            }
+            sync_now(&weak, &ed, &peers, true);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_move_item(move |sec_idx, item_idx, delta| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.move_item(
+                    sec_idx.max(0) as usize,
+                    item_idx.max(0) as usize,
+                    delta as isize,
+                );
+            }
+            sync_now(&weak, &ed, &peers, true);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_delete_item(move |sec_idx, item_idx| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.delete_item(sec_idx.max(0) as usize, item_idx.max(0) as usize);
+            }
+            sync_now(&weak, &ed, &peers, true);
+        });
+    }
+
+    // Overlay inspector callbacks
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_set_overlay_name(move |val| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.set_overlay_name(val.to_string());
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_set_overlay_id(move |val| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.set_overlay_id(val.to_string());
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_set_overlay_enabled(move |enabled| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.set_overlay_enabled(enabled);
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_set_overlay_mode(move |mode| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.set_overlay_mode(mode.as_str());
+            }
+            sync_now(&weak, &ed, &peers, true);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_set_overlay_style(move |style| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.set_overlay_style(style.as_str());
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_set_overlay_hotkey(move |hotkey| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.set_overlay_hotkey(hotkey.to_string());
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_set_overlay_columns(move |cols| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.set_overlay_columns(cols.max(1) as u32);
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_set_overlay_anchor_index(move |idx| {
+            if let Some(&anchor) = ANCHOR_VALUES.get(idx.max(0) as usize)
+                && let Ok(mut guard) = ed.lock()
+            {
+                guard.set_overlay_anchor(anchor);
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_set_overlay_margin(move |raw| {
+            if let Ok(val) = raw.trim().parse::<u32>()
+                && let Ok(mut guard) = ed.lock()
+            {
+                guard.set_overlay_margin(val);
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+
+    // Item inspector callbacks
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_set_item_action_kind_index(move |idx| {
+            let kind = match idx {
+                0 => ActionKind::ReturnHome,
+                1 => ActionKind::OnlinePeers,
+                2 => ActionKind::GoToPeer,
+                3 => ActionKind::ToggleRemap,
+                _ => ActionKind::SendKeys,
+            };
+            let first_peer = peers.lock().ok().and_then(|p| p.first().cloned());
+            if let Ok(mut guard) = ed.lock() {
+                guard.set_item_action_kind(kind, first_peer.as_deref());
+            }
+            sync_now(&weak, &ed, &peers, true);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_set_item_label(move |val| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.set_item_label(val.to_string());
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_set_item_subtitle(move |val| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.set_item_subtitle(val.to_string());
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_select_item_peer_index(move |idx| {
+            let chosen = peers
+                .lock()
+                .ok()
+                .and_then(|p| p.get(idx.max(0) as usize).cloned());
+            if let Some(peer) = chosen
+                && let Ok(mut guard) = ed.lock()
+            {
+                guard.set_item_peer(peer);
+            }
+            sync_now(&weak, &ed, &peers, true);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_set_item_peer(move |val| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.set_item_peer(val.to_string());
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_append_item_chord_key_index(move |idx| {
+            if let Some(entry) = TARGET_KEYS.get(idx.max(0) as usize)
+                && let Ok(mut guard) = ed.lock()
+            {
+                guard.append_item_chord_key(entry.code);
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_remove_last_item_chord_key(move || {
+            if let Ok(mut guard) = ed.lock() {
+                guard.remove_last_item_chord_key();
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_clear_item_chord_keys(move || {
+            if let Ok(mut guard) = ed.lock() {
+                guard.clear_item_chord_keys();
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     log::init();
 
@@ -752,12 +1356,17 @@ fn main() -> Result<(), slint::PlatformError> {
     let (router_tx, router_rx) = mpsc::channel::<GuiCommand>();
     let pending_pairing_id: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
     let layout_nodes_cache: Arc<Mutex<Vec<PositionedNode>>> = Arc::new(Mutex::new(Vec::new()));
-    let overlay_raw_cotomet: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let overlay_editor: Arc<Mutex<OverlayEditorState>> =
+        Arc::new(Mutex::new(OverlayEditorState::default()));
+    let known_peers_cache: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let keymap_ui: Arc<Mutex<KeymapUiState>> = Arc::new(Mutex::new(KeymapUiState::default()));
 
     if let Ok(guard) = keymap_ui.lock() {
         sync_keymap_to_window(&window, &guard);
         sync_keymap_draft_fields(&window, &guard);
+    }
+    if let Ok(guard) = overlay_editor.lock() {
+        sync_overlay_editor_to_window(&window, &guard, &[], true);
     }
 
     let _instance_guard = match single_instance::acquire(router_tx.clone(), Box::new(|| {})) {
@@ -944,30 +1553,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
-    {
-        let tx = router_tx.clone();
-        let overlay_raw = Arc::clone(&overlay_raw_cotomet);
-        window.on_save_overlay_config(
-            move |enabled, hotkey, style, pinned_enabled, pinned_style, pinned_anchor| {
-                let existing = overlay_raw.lock().map(|g| g.clone()).unwrap_or_default();
-                let raw_cotomet = render_overlay_config_update(
-                    &existing,
-                    &OverlayConfigUpdate {
-                        enabled,
-                        hotkey: hotkey.to_string(),
-                        style: style.to_string(),
-                        pinned_enabled,
-                        pinned_style: pinned_style.to_string(),
-                        pinned_anchor: pinned_anchor.to_string(),
-                    },
-                );
-                let _ = tx.send(GuiCommand::SetModuleConfig {
-                    module_name: "overlay".to_string(),
-                    raw_cotomet,
-                });
-            },
-        );
-    }
+    wire_overlay_editor_callbacks(&window, &router_tx, &overlay_editor, &known_peers_cache);
     {
         let tx = router_tx.clone();
         window.on_save_audio_config(move |enabled, listen, send| {
@@ -1737,7 +2323,8 @@ fn main() -> Result<(), slint::PlatformError> {
         tray: tray.clone(),
         pending_pairing_id,
         layout_nodes_cache,
-        overlay_raw_cotomet,
+        overlay_editor,
+        known_peers_cache,
         keymap_ui,
     };
     let ipc_handle = spawn_ipc_worker(ipc_rx, observer);

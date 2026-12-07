@@ -112,6 +112,7 @@ impl Default for OverlayConfigSummary {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayConfigUpdate {
     pub enabled: bool,
@@ -199,6 +200,7 @@ impl OverlayConfigSummary {
 /// `SetModuleConfig`, preserving any existing untouched fields (such as
 /// `columns`, `pinned.margin`, `pinned.columns`, and custom `sections`) from
 /// `existing_raw_cotomet`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn render_overlay_config_update(
     existing_raw_cotomet: &str,
     update: &OverlayConfigUpdate,
