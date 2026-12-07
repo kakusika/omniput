@@ -3151,8 +3151,7 @@ impl ControlLoop {
                 self.active_user_config = merged.config;
                 self.active_provenance = merged.provenance;
                 self.config_file_exists = true;
-                self.base_files_exist =
-                    self.base_config_paths.iter().map(|p| p.exists()).collect();
+                self.base_files_exist = self.base_config_paths.iter().map(|p| p.exists()).collect();
                 self.config_error = None;
                 self.deliver_module_configs();
                 client.send_response(DaemonResponse {
@@ -3185,8 +3184,9 @@ impl ControlLoop {
                     client.send_error_response(
                         req_id,
                         ErrorResponse {
-                            message: "cannot save remap rules: daemon has no resolvable rules file path"
-                                .to_string(),
+                            message:
+                                "cannot save remap rules: daemon has no resolvable rules file path"
+                                    .to_string(),
                             code: ErrorCode::ConfigPathUnavailable as i32,
                             ..Default::default()
                         },
@@ -3233,13 +3233,11 @@ impl ControlLoop {
                 self.reload_remap_chains();
                 let canonical_rules = ruleset_to_proto(&ruleset);
                 self.broadcast_event(&IpcEvent {
-                    kind: Some(ipc_event::Kind::RemapRulesChanged(
-                        RemapRulesChangedEvent {
-                            rules_path: path_str.clone(),
-                            paused: self.remap_paused,
-                            rules: canonical_rules.clone(),
-                        },
-                    )),
+                    kind: Some(ipc_event::Kind::RemapRulesChanged(RemapRulesChangedEvent {
+                        rules_path: path_str.clone(),
+                        paused: self.remap_paused,
+                        rules: canonical_rules.clone(),
+                    })),
                 });
                 client.send_response(DaemonResponse {
                     request_id: req_id,
@@ -3857,7 +3855,9 @@ impl ControlLoop {
             local_chain: built.local_chain,
             local_remap_keys: built.local_remap_keys,
         });
-        self.capture_ctrl.chains_dirty.store(true, Ordering::Release);
+        self.capture_ctrl
+            .chains_dirty
+            .store(true, Ordering::Release);
         self.capture_ctrl.dirty.store(true, Ordering::Release);
         let _ = self
             .emit_tx
@@ -3893,13 +3893,11 @@ impl ControlLoop {
     fn broadcast_remap_rules_changed(&mut self) {
         let (rules_path, rules) = self.current_primary_rules();
         self.broadcast_event(&IpcEvent {
-            kind: Some(ipc_event::Kind::RemapRulesChanged(
-                RemapRulesChangedEvent {
-                    rules_path,
-                    paused: self.remap_paused,
-                    rules,
-                },
-            )),
+            kind: Some(ipc_event::Kind::RemapRulesChanged(RemapRulesChangedEvent {
+                rules_path,
+                paused: self.remap_paused,
+                rules,
+            })),
         });
     }
 
@@ -5724,7 +5722,12 @@ fn run_capture_thread<C, CF>(
             }
             if let Some(u) = latest {
                 stage_cx.clear();
-                source_pipeline.swap_rules(None, u.source_rules, u.source_per_target, &mut stage_cx);
+                source_pipeline.swap_rules(
+                    None,
+                    u.source_rules,
+                    u.source_per_target,
+                    &mut stage_cx,
+                );
                 flush_local_chain(&mut local_chain, &mut stage_cx, &emit_tx);
                 local_chain = u.local_chain;
                 local_remap_keys = u.local_remap_keys;
@@ -5907,7 +5910,8 @@ fn run_capture_thread<C, CF>(
                 && !ctrl.remap_paused.load(Ordering::Acquire)
                 && let Some(dl) = local_chain.next_deadline()
             {
-                dispatch_timeout = dispatch_timeout.min(dl.saturating_duration_since(Instant::now()));
+                dispatch_timeout =
+                    dispatch_timeout.min(dl.saturating_duration_since(Instant::now()));
             }
             let idle_res = backend.dispatch_idle(Some(dispatch_timeout), &mut |ev| {
                 if ctrl.shutdown.load(Ordering::Acquire) {
@@ -6460,11 +6464,8 @@ fn run_capture_thread<C, CF>(
                     {
                         let st = &mut *st;
                         st.stage_cx.clear();
-                        st.source_pipeline.on_tick(
-                            Some(st.active_name.as_str()),
-                            now,
-                            st.stage_cx,
-                        );
+                        st.source_pipeline
+                            .on_tick(Some(st.active_name.as_str()), now, st.stage_cx);
                         if !st.forward_stage_output(&net_node) {
                             st.local_return = Some(FocusReturnInfo {
                                 reason: FocusReturnReason::CaptureFailed,
@@ -6512,11 +6513,8 @@ fn run_capture_thread<C, CF>(
                     }
 
                     st.stage_cx.clear();
-                    st.source_pipeline.on_event(
-                        Some(st.active_name.as_str()),
-                        raw,
-                        st.stage_cx,
-                    );
+                    st.source_pipeline
+                        .on_event(Some(st.active_name.as_str()), raw, st.stage_cx);
                     let mut idx = 0usize;
                     while idx < st.stage_cx.len() {
                         let ev = st.stage_cx.as_slice()[idx];
@@ -6702,11 +6700,8 @@ fn run_capture_thread<C, CF>(
             thread::sleep(idle_step);
         }
         if local_keys_need_sync
-            && let Err(err) = sync_local_remap_keys(
-                &mut backend,
-                &local_remap_keys,
-                source_pipeline.is_paused(),
-            )
+            && let Err(err) =
+                sync_local_remap_keys(&mut backend, &local_remap_keys, source_pipeline.is_paused())
             && err.is_fatal()
         {
             worker_guard.disarm();

@@ -196,55 +196,56 @@ fn main() {
     let mut capture_stream: Option<audio_io::AudioCapture> = None;
     let tx_seq = Arc::new(AtomicU64::new(1));
 
-    let reconfigure_streams = |cfg: &AudioConfig,
-                               playback: &mut Option<audio_io::AudioPlayback>,
-                               capture: &mut Option<audio_io::AudioCapture>| {
-        *playback = None;
-        *capture = None;
-        if let Ok(mut jb) = jitter.lock() {
-            *jb = JitterBuffer::new(cfg.jitter_frames as usize);
-        }
-        if !cfg.enabled {
-            return;
-        }
-        if cfg.listen {
-            match audio_io::start_playback(cfg, Arc::clone(&jitter)) {
-                Ok(s) => *playback = Some(s),
-                Err(err) => eprintln!("omniput-audio: playback unavailable: {err}"),
+    let reconfigure_streams =
+        |cfg: &AudioConfig,
+         playback: &mut Option<audio_io::AudioPlayback>,
+         capture: &mut Option<audio_io::AudioCapture>| {
+            *playback = None;
+            *capture = None;
+            if let Ok(mut jb) = jitter.lock() {
+                *jb = JitterBuffer::new(cfg.jitter_frames as usize);
             }
-        }
-        if cfg.send {
-            let sock = Arc::clone(&socket);
-            let peers_tx = Arc::clone(&peers);
-            let seq_tx = Arc::clone(&tx_seq);
-            let channels = cfg.channels as u8;
-            match audio_io::start_capture(cfg, move |frame| {
-                let seq = seq_tx.fetch_add(1, Ordering::Relaxed);
-                let targets: Vec<(SocketAddr, [u8; 32])> = {
-                    let g = peers_tx.lock().unwrap();
-                    g.values()
-                        .filter(|p| p.peer_listens)
-                        .filter_map(|p| {
-                            let port = p.udp_port?;
-                            let ip = *p.ips.first()?;
-                            let key = p.key?;
-                            Some((SocketAddr::new(ip, port), key))
-                        })
-                        .collect()
-                };
-                for (addr, key) in targets {
-                    if let Ok(wire) =
-                        seal_audio_packet(&key, AudioCodec::PcmI16Le, channels, seq, &frame)
-                    {
-                        let _ = sock.send_to(&wire, addr);
-                    }
+            if !cfg.enabled {
+                return;
+            }
+            if cfg.listen {
+                match audio_io::start_playback(cfg, Arc::clone(&jitter)) {
+                    Ok(s) => *playback = Some(s),
+                    Err(err) => eprintln!("omniput-audio: playback unavailable: {err}"),
                 }
-            }) {
-                Ok(s) => *capture = Some(s),
-                Err(err) => eprintln!("omniput-audio: capture unavailable: {err}"),
             }
-        }
-    };
+            if cfg.send {
+                let sock = Arc::clone(&socket);
+                let peers_tx = Arc::clone(&peers);
+                let seq_tx = Arc::clone(&tx_seq);
+                let channels = cfg.channels as u8;
+                match audio_io::start_capture(cfg, move |frame| {
+                    let seq = seq_tx.fetch_add(1, Ordering::Relaxed);
+                    let targets: Vec<(SocketAddr, [u8; 32])> = {
+                        let g = peers_tx.lock().unwrap();
+                        g.values()
+                            .filter(|p| p.peer_listens)
+                            .filter_map(|p| {
+                                let port = p.udp_port?;
+                                let ip = *p.ips.first()?;
+                                let key = p.key?;
+                                Some((SocketAddr::new(ip, port), key))
+                            })
+                            .collect()
+                    };
+                    for (addr, key) in targets {
+                        if let Ok(wire) =
+                            seal_audio_packet(&key, AudioCodec::PcmI16Le, channels, seq, &frame)
+                        {
+                            let _ = sock.send_to(&wire, addr);
+                        }
+                    }
+                }) {
+                    Ok(s) => *capture = Some(s),
+                    Err(err) => eprintln!("omniput-audio: capture unavailable: {err}"),
+                }
+            }
+        };
 
     reconfigure_streams(&active_cfg, &mut playback_stream, &mut capture_stream);
 
@@ -276,14 +277,12 @@ fn main() {
             } => {
                 if let Ok(hello) = AudioControlHello::decode(&payload) {
                     let mut g = peers.lock().unwrap();
-                    let entry = g
-                        .entry(peer_fingerprint)
-                        .or_insert(PeerTransport {
-                            ips: Vec::new(),
-                            key: None,
-                            udp_port: None,
-                            peer_listens: false,
-                        });
+                    let entry = g.entry(peer_fingerprint).or_insert(PeerTransport {
+                        ips: Vec::new(),
+                        key: None,
+                        udp_port: None,
+                        peer_listens: false,
+                    });
                     entry.udp_port = Some(hello.udp_port);
                     entry.peer_listens = hello.listen;
                 }

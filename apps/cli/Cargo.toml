@@ -13,10 +13,10 @@ unsafe_code            = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 
 [dependencies]
-clap.workspace           = true
-omniput-config.workspace = true
-omniput-ipc.workspace    = true
-omniput-proto.workspace  = true
+clap           = { workspace = true }
+omniput-config = { workspace = true }
+omniput-ipc    = { workspace = true }
+omniput-proto  = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.101.0", features = [
@@ -31,6 +31,6 @@ windows-sys = { version = "0.101.0", features = [
 ] }
 
 [dev-dependencies]
-omniput-backend.workspace = true
-omniput-core.workspace    = true
-omniput-net.workspace     = true
+omniput-backend = { workspace = true }
+omniput-core    = { workspace = true }
+omniput-net     = { workspace = true }

@@ -78,9 +78,7 @@ impl RawHookEvent {
             Self::ReleaseFence => (TAG_RELEASE_FENCE, 0),
             Self::LocalRemapKey { code, state } => {
                 let pressed_bit = u64::from(state.is_pressed());
-                let w0 = TAG_LOCAL_REMAP_KEY
-                    | (pressed_bit << 8)
-                    | (u64::from(code.raw()) << 16);
+                let w0 = TAG_LOCAL_REMAP_KEY | (pressed_bit << 8) | (u64::from(code.raw()) << 16);
                 (w0, 0)
             }
         }

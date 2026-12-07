@@ -11,7 +11,7 @@ export component PairingModal inherits Rectangle {
 
     background: #000000a0;
 
-    TouchArea {}
+    TouchArea { }
 
     Card {
         raised: true;
@@ -25,12 +25,14 @@ export component PairingModal inherits Rectangle {
             font-size: Tokens.font-size-large;
             font-weight: 700;
         }
+
         Text {
             text: "Peer: " + root.peer-name + " (" + root.addr + ")";
             color: Tokens.text-secondary-on-raised;
             font-size: Tokens.font-size-small;
             wrap: word-wrap;
         }
+
         Rectangle {
             height: 56px;
             background: Tokens.background;
@@ -47,6 +49,7 @@ export component PairingModal inherits Rectangle {
                 vertical-alignment: center;
             }
         }
+
         if root.replaces != "": Text {
             text: "Warning: this replaces existing key(s): " + root.replaces;
             color: Tokens.warning;
@@ -59,6 +62,7 @@ export component PairingModal inherits Rectangle {
             font-size: Tokens.font-size-small;
             wrap: word-wrap;
         }
+
         HorizontalLayout {
             alignment: end;
             spacing: Tokens.spacing-medium;
@@ -67,6 +71,7 @@ export component PairingModal inherits Rectangle {
                 destructive: true;
                 clicked => { root.respond(false); }
             }
+
             AppButton {
                 text: "Accept";
                 primary: true;

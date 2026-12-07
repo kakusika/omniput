@@ -13,24 +13,27 @@ unsafe_code            = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 
 [dependencies]
-cotomet.workspace        = true
-omniput-config.workspace = true
-omniput-ipc.workspace    = true
-omniput-proto.workspace  = true
-origiri.workspace          = true
-origiri-icons.workspace    = true
-origiri-keyboard.workspace = true
-origiri-theme.workspace    = true
-prost.workspace          = true
-serde.workspace          = true
-serde_json.workspace     = true
-slint       = { workspace = true, features = ["backend-winit"] }
-thiserror.workspace     = true
+cotomet          = { workspace = true }
+omniput-config   = { workspace = true }
+omniput-ipc      = { workspace = true }
+omniput-proto    = { workspace = true }
+origiri          = { workspace = true }
+origiri-icons    = { workspace = true }
+origiri-keyboard = { workspace = true }
+origiri-theme    = { workspace = true }
+prost            = { workspace = true }
+serde            = { workspace = true }
+serde_json       = { workspace = true }
+slint            = { workspace = true, features = ["backend-winit"] }
+thiserror        = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ksni        = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+ksni = { version = "0.3", default-features = false, features = [
+  "blocking",
+  "async-io",
+] }
 notify-rust = { version = "4", default-features = false, features = ["z"] }
-rustix      = { version = "1.1.6", features = ["fs"] }
+rustix = { version = "1.1.6", features = ["fs"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.101.0", features = [
@@ -44,5 +47,5 @@ windows-sys = { version = "0.101.0", features = [
 ] }
 
 [build-dependencies]
-origiri-build.workspace = true
-slint-build.workspace   = true
+origiri-build = { workspace = true }
+slint-build   = { workspace = true }

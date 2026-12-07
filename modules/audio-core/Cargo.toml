@@ -8,10 +8,10 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-chacha20poly1305           = "0.11"
-omniput-module-sdk.workspace = true
-serde.workspace              = true
-thiserror.workspace          = true
+chacha20poly1305   = "0.11"
+omniput-module-sdk = { workspace = true }
+serde              = { workspace = true }
+thiserror          = { workspace = true }
 
 [dev-dependencies]
-omniput-config.workspace = true
+omniput-config = { workspace = true }

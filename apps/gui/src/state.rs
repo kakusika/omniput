@@ -320,7 +320,10 @@ pub enum GuiCommand {
     GoPeer(String),
     AcceptPairing,
     StartPairing(String),
-    RespondPairing { pairing_id: u64, accept: bool },
+    RespondPairing {
+        pairing_id: u64,
+        accept: bool,
+    },
     RemovePeer(String),
     SetLayout {
         subject: String,
@@ -467,10 +470,9 @@ impl GuiState {
                     audio_summary.registered = true;
                     if let Some(sec) = &m.config
                         && sec.present
-                        && let Ok(mut map) =
-                            cotomet::from_str::<std::collections::BTreeMap<String, AudioSectionRaw>>(
-                                &sec.merged_ctmt,
-                            )
+                        && let Ok(mut map) = cotomet::from_str::<
+                            std::collections::BTreeMap<String, AudioSectionRaw>,
+                        >(&sec.merged_ctmt)
                         && let Some(au) = map.remove("audio")
                     {
                         audio_summary.enabled = au.enabled;
@@ -505,8 +507,7 @@ impl GuiState {
         self.audio_config = audio_summary;
         if let Some(cfg) = status.config {
             self.unclaimed_modules = cfg.unclaimed_modules;
-            let is_error =
-                ConfigLoadState::try_from(cfg.state) == Ok(ConfigLoadState::Error);
+            let is_error = ConfigLoadState::try_from(cfg.state) == Ok(ConfigLoadState::Error);
             let error_text = cfg
                 .error
                 .map(|e| {
@@ -710,7 +711,13 @@ impl GuiState {
                 let replaces = ev
                     .replaces
                     .iter()
-                    .map(|r| format!("{} ({})", r.name, &r.fingerprint[..r.fingerprint.len().min(8)]))
+                    .map(|r| {
+                        format!(
+                            "{} ({})",
+                            r.name,
+                            &r.fingerprint[..r.fingerprint.len().min(8)]
+                        )
+                    })
                     .collect();
                 self.pending_pairing = Some(PendingPairing {
                     pairing_id: ev.pairing_id,
@@ -1223,7 +1230,11 @@ mod tests {
             })),
         };
         assert!(state.apply_event_at(&down, t0).is_none());
-        assert!(state.flush_pending_disconnects(t0 + Duration::from_millis(500), Duration::from_secs(2)).is_empty());
+        assert!(
+            state
+                .flush_pending_disconnects(t0 + Duration::from_millis(500), Duration::from_secs(2))
+                .is_empty()
+        );
 
         let up = IpcEvent {
             kind: Some(ipc_event::Kind::PeerChanged(PeerChangedEvent {
@@ -1238,14 +1249,20 @@ mod tests {
             .expect("should notify reconnect");
         assert_eq!(note.title, "omniput: Peer Reconnected");
         assert!(note.body.contains("win reconnected"));
-        assert!(state.flush_pending_disconnects(t0 + Duration::from_secs(5), Duration::from_secs(2)).is_empty());
+        assert!(
+            state
+                .flush_pending_disconnects(t0 + Duration::from_secs(5), Duration::from_secs(2))
+                .is_empty()
+        );
 
         // Real disconnect (no reconnect within 2s)
-        assert!(state.apply_event_at(&down, t0 + Duration::from_secs(10)).is_none());
-        let notes = state.flush_pending_disconnects(
-            t0 + Duration::from_secs(12),
-            Duration::from_secs(2),
+        assert!(
+            state
+                .apply_event_at(&down, t0 + Duration::from_secs(10))
+                .is_none()
         );
+        let notes =
+            state.flush_pending_disconnects(t0 + Duration::from_secs(12), Duration::from_secs(2));
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].title, "omniput: Peer Disconnected");
         assert!(notes[0].body.contains("win disconnected"));

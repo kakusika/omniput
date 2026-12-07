@@ -52,7 +52,10 @@ pub fn spawn_ipc_worker<O: IpcObserver>(
                 let sub = match IpcClient::connect(&endpoint).and_then(|c| c.subscribe()) {
                     Ok(sub) => {
                         backoff = INITIAL_BACKOFF;
-                        gui_info!("connected to daemon IPC at {}", endpoint.as_path().display());
+                        gui_info!(
+                            "connected to daemon IPC at {}",
+                            endpoint.as_path().display()
+                        );
                         sub
                     }
                     Err(err) => {
@@ -209,7 +212,9 @@ fn handle_command<O: IpcObserver>(
         GuiCommand::SetModuleConfig {
             module_name,
             raw_cotomet,
-        } => writer.set_module_config(module_name, raw_cotomet).map(|_| ()),
+        } => writer
+            .set_module_config(module_name, raw_cotomet)
+            .map(|_| ()),
         GuiCommand::SetRemapRules(rules) => {
             match writer.set_remap_rules(rules) {
                 Ok(resp) => {
@@ -244,7 +249,10 @@ fn handle_command<O: IpcObserver>(
             }
             return;
         }
-        GuiCommand::StartDaemon | GuiCommand::StopDaemon | GuiCommand::ShowWindow | GuiCommand::Quit => return,
+        GuiCommand::StartDaemon
+        | GuiCommand::StopDaemon
+        | GuiCommand::ShowWindow
+        | GuiCommand::Quit => return,
     };
 
     if let Err(err) = res {

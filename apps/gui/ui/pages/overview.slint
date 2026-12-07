@@ -39,6 +39,7 @@ export component OverviewPage inherits ScrollView {
                         font-size: Tokens.font-size-normal;
                         font-weight: 600;
                     }
+
                     Text {
                         text: root.daemon-connected ? "Focus: " + root.focus-label + (root.listen-addr != "" ? "  |  Listen: " + root.listen-addr : "") : "Waiting for omniput-daemon on local IPC...";
                         color: Tokens.text-secondary-on-surface;
@@ -73,7 +74,8 @@ export component OverviewPage inherits ScrollView {
 
             for peer in root.peers: VerticalLayout {
                 spacing: Tokens.spacing-small;
-                Divider {}
+                Divider { }
+
                 HorizontalLayout {
                     spacing: Tokens.spacing-medium;
                     alignment: space-between;
@@ -89,10 +91,12 @@ export component OverviewPage inherits ScrollView {
                                 font-weight: 600;
                                 vertical-alignment: center;
                             }
+
                             Badge {
                                 text: peer.connected ? "Online" : "Offline";
                                 variant: peer.connected ? "success" : "neutral";
                             }
+
                             if peer.rtt-text != "": Text {
                                 text: peer.rtt-text;
                                 color: Tokens.text-secondary-on-surface;
@@ -100,6 +104,7 @@ export component OverviewPage inherits ScrollView {
                                 vertical-alignment: center;
                             }
                         }
+
                         Text {
                             text: peer.fingerprint-short + (peer.modules-text != "" ? "  |  Modules: " + peer.modules-text : "");
                             color: Tokens.text-secondary-on-surface;
@@ -145,6 +150,7 @@ export component OverviewPage inherits ScrollView {
                     font-size: Tokens.font-size-small;
                     vertical-alignment: center;
                 }
+
                 Badge {
                     text: m.error-count == 0 ? "OK" : m.error-count + " config error(s)";
                     variant: m.error-count == 0 ? "success" : "destructive";
@@ -159,6 +165,7 @@ export component OverviewPage inherits ScrollView {
                 font-size: Tokens.font-size-normal;
                 font-weight: 600;
             }
+
             for note in root.notices: Text {
                 text: "• " + note;
                 color: Tokens.text-secondary-on-surface;

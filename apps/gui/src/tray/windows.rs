@@ -16,8 +16,8 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_GRAYED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
     SetForegroundWindow, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN,
     TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
     WNDCLASSW,
@@ -262,11 +262,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let Some(shared) = TRAY_SHARED.get() else {
         return;
     };
-    let snapshot = shared
-        .state
-        .lock()
-        .map(|s| s.clone())
-        .unwrap_or_default();
+    let snapshot = shared.state.lock().map(|s| s.clone()).unwrap_or_default();
 
     unsafe {
         let menu = CreatePopupMenu();
@@ -322,7 +318,10 @@ unsafe fn show_context_menu(hwnd: HWND) {
         }
 
         let accept_label = if snapshot.pairing_window_open {
-            format!("Accepting Pairing ({}s)", snapshot.pairing_window_remaining_secs)
+            format!(
+                "Accepting Pairing ({}s)",
+                snapshot.pairing_window_remaining_secs
+            )
         } else {
             "Accept Pairing (2m)".to_string()
         };
@@ -332,7 +331,12 @@ unsafe fn show_context_menu(hwnd: HWND) {
             MF_STRING | MF_GRAYED
         };
         let accept_w = to_wide_null(&accept_label);
-        let _ = AppendMenuW(menu, accept_flags, CMD_ACCEPT_PAIRING as usize, accept_w.as_ptr());
+        let _ = AppendMenuW(
+            menu,
+            accept_flags,
+            CMD_ACCEPT_PAIRING as usize,
+            accept_w.as_ptr(),
+        );
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         let show_w = to_wide_null("Show Window");
@@ -345,7 +349,12 @@ unsafe fn show_context_menu(hwnd: HWND) {
             MF_STRING | MF_GRAYED
         };
         let start_w = to_wide_null("Start Daemon");
-        let _ = AppendMenuW(menu, start_flags, CMD_START_DAEMON as usize, start_w.as_ptr());
+        let _ = AppendMenuW(
+            menu,
+            start_flags,
+            CMD_START_DAEMON as usize,
+            start_w.as_ptr(),
+        );
         let stop_flags = if snapshot.connected {
             MF_STRING
         } else {

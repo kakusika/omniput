@@ -8,14 +8,14 @@ license.workspace = true
 unsafe_code = "forbid"
 
 [dependencies]
-clap.workspace                 = true
-omniput-backend.workspace      = true
-omniput-config.workspace       = true
-omniput-core.workspace         = true
-omniput-ipc.workspace          = true
-omniput-proto.workspace        = true
-omniput-remap-engine.workspace = true
-serde.workspace                = true
+clap                 = { workspace = true }
+omniput-backend      = { workspace = true }
+omniput-config       = { workspace = true }
+omniput-core         = { workspace = true }
+omniput-ipc          = { workspace = true }
+omniput-proto        = { workspace = true }
+omniput-remap-engine = { workspace = true }
+serde                = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev       = "0.13.2"

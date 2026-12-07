@@ -10,6 +10,6 @@ pub use config::{
 };
 pub use jitter::JitterBuffer;
 pub use wire::{
-    AUDIO_HEADER_LEN, AudioCodec, AudioControlHello, AudioPacket, AudioWireError, open_audio_packet,
-    seal_audio_packet,
+    AUDIO_HEADER_LEN, AudioCodec, AudioControlHello, AudioPacket, AudioWireError,
+    open_audio_packet, seal_audio_packet,
 };

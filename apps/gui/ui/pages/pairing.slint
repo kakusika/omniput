@@ -37,6 +37,7 @@ export component PairingPage inherits ScrollView {
                         font-size: Tokens.font-size-normal;
                         font-weight: 600;
                     }
+
                     Text {
                         text: root.pairing-window-open
                             ? "Accepting pairing requests (" + root.pairing-window-remaining-secs + "s remaining)"
@@ -62,6 +63,7 @@ export component PairingPage inherits ScrollView {
                 font-size: Tokens.font-size-normal;
                 font-weight: 600;
             }
+
             HorizontalLayout {
                 spacing: Tokens.spacing-medium;
                 AppTextField {
@@ -75,6 +77,7 @@ export component PairingPage inherits ScrollView {
                         }
                     }
                 }
+
                 AppButton {
                     text: "Pair";
                     primary: true;
@@ -100,7 +103,8 @@ export component PairingPage inherits ScrollView {
 
             for d in root.discovered-peers: VerticalLayout {
                 spacing: Tokens.spacing-small;
-                Divider {}
+                Divider { }
+
                 HorizontalLayout {
                     alignment: space-between;
                     spacing: Tokens.spacing-medium;
@@ -115,11 +119,13 @@ export component PairingPage inherits ScrollView {
                                 font-size: Tokens.font-size-normal;
                                 font-weight: 600;
                             }
+
                             if d.trusted: Badge {
                                 text: "Paired";
                                 variant: "success";
                             }
                         }
+
                         Text {
                             text: d.addr;
                             color: Tokens.text-secondary-on-surface;
@@ -147,7 +153,8 @@ export component PairingPage inherits ScrollView {
 
             for peer in root.peers: VerticalLayout {
                 spacing: Tokens.spacing-small;
-                Divider {}
+                Divider { }
+
                 HorizontalLayout {
                     alignment: space-between;
                     spacing: Tokens.spacing-medium;

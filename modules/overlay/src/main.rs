@@ -802,12 +802,7 @@ mod winit_app {
                                 }
                                 if !win32::is_hotkey_held(hk.current_spec()) {
                                     let outcome = session.on_trigger_release();
-                                    s.finish_radial_outcome(
-                                        &rw,
-                                        &gw,
-                                        pinned_weak.clone(),
-                                        outcome,
-                                    );
+                                    s.finish_radial_outcome(&rw, &gw, pinned_weak.clone(), outcome);
                                     return;
                                 }
                             }

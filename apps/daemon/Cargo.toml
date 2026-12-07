@@ -9,11 +9,11 @@ unsafe_code            = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 
 [dependencies]
-clap.workspace           = true
-directories              = "6.0"
-omniput-config.workspace = true
-omniput-core.workspace   = true
-omniput-ipc.workspace    = true
+clap           = { workspace = true }
+directories    = "6.0"
+omniput-config = { workspace = true }
+omniput-core   = { workspace = true }
+omniput-ipc    = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

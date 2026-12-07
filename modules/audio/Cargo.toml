@@ -13,7 +13,7 @@ unsafe_code            = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 
 [dependencies]
-clap.workspace               = true
-cpal                         = "0.15"
-omniput-audio-core.workspace = true
-omniput-module-sdk.workspace = true
+clap               = { workspace = true }
+cpal               = "0.15"
+omniput-audio-core = { workspace = true }
+omniput-module-sdk = { workspace = true }

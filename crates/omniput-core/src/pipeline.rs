@@ -1147,14 +1147,16 @@ fn compile_scope_chain(entries: &[(Option<&str>, &[Action])]) -> StageChain {
                     }
                 }
                 Action::LayerHold { from, layer } => {
-                    if let (Some(lid), Some(&target_lid)) = (layer_id, layer_ids.get(layer.as_str()))
+                    if let (Some(lid), Some(&target_lid)) =
+                        (layer_id, layer_ids.get(layer.as_str()))
                     {
                         keymap.bind(lid, from.code(), KeyBinding::MomentaryLayer(target_lid));
                         has_keymap_bindings = true;
                     }
                 }
                 Action::LayerToggle { from, layer } => {
-                    if let (Some(lid), Some(&target_lid)) = (layer_id, layer_ids.get(layer.as_str()))
+                    if let (Some(lid), Some(&target_lid)) =
+                        (layer_id, layer_ids.get(layer.as_str()))
                     {
                         keymap.bind(lid, from.code(), KeyBinding::ToggleLayer(target_lid));
                         has_keymap_bindings = true;

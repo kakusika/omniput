@@ -739,7 +739,12 @@ mod tests {
         // Space down, H down, H up, Space up — all within 100ms.
         assert!(feed(&mut stage, press(KeyCode::SPACE), t0).is_empty());
         assert!(
-            feed(&mut stage, press(KeyCode::H), t0 + Duration::from_millis(30)).is_empty()
+            feed(
+                &mut stage,
+                press(KeyCode::H),
+                t0 + Duration::from_millis(30)
+            )
+            .is_empty()
         );
         // H release triggers permissive hold: nav activates, H resolves to Left Press + Release.
         assert_eq!(
@@ -784,7 +789,12 @@ mod tests {
         // Space down -> A down -> Space up -> A up (within timeout).
         assert!(feed(&mut stage, press(KeyCode::SPACE), t0).is_empty());
         assert!(
-            feed(&mut stage, press(KeyCode::A), t0 + Duration::from_millis(40)).is_empty()
+            feed(
+                &mut stage,
+                press(KeyCode::A),
+                t0 + Duration::from_millis(40)
+            )
+            .is_empty()
         );
         assert_eq!(
             feed(
@@ -829,7 +839,12 @@ mod tests {
         // Space down -> H down -> timeout -> Space up -> H up.
         assert!(feed(&mut stage, press(KeyCode::SPACE), t0).is_empty());
         assert!(
-            feed(&mut stage, press(KeyCode::H), t0 + Duration::from_millis(50)).is_empty()
+            feed(
+                &mut stage,
+                press(KeyCode::H),
+                t0 + Duration::from_millis(50)
+            )
+            .is_empty()
         );
         assert_eq!(
             tick(&mut stage, t0 + Duration::from_millis(200)),
@@ -1003,11 +1018,20 @@ mod tests {
         assert!(stage.is_layer_active(2));
 
         // D is bound on layer 2 (higher priority than layer 1) -> F.
-        assert_eq!(feed(&mut stage, press(KeyCode::D), t0), vec![press(KeyCode::F)]);
+        assert_eq!(
+            feed(&mut stage, press(KeyCode::D), t0),
+            vec![press(KeyCode::F)]
+        );
         // A is Transparent on layer 2 -> falls through to layer 1 -> C.
-        assert_eq!(feed(&mut stage, press(KeyCode::A), t0), vec![press(KeyCode::C)]);
+        assert_eq!(
+            feed(&mut stage, press(KeyCode::A), t0),
+            vec![press(KeyCode::C)]
+        );
         // Z is unbound everywhere -> falls through to raw physical key Z.
-        assert_eq!(feed(&mut stage, press(KeyCode::Z), t0), vec![press(KeyCode::Z)]);
+        assert_eq!(
+            feed(&mut stage, press(KeyCode::Z), t0),
+            vec![press(KeyCode::Z)]
+        );
     }
 
     #[test]
@@ -1031,7 +1055,11 @@ mod tests {
         // Hold MO(nav), press H (-> Left), and start a pending TapHold on Space.
         feed(&mut stage, press(KeyCode::RIGHT_ALT), t0);
         assert_eq!(
-            feed(&mut stage, press(KeyCode::H), t0 + Duration::from_millis(10)),
+            feed(
+                &mut stage,
+                press(KeyCode::H),
+                t0 + Duration::from_millis(10)
+            ),
             vec![press(KeyCode::LEFT)]
         );
         assert!(
@@ -1093,7 +1121,10 @@ mod tests {
         let t0 = Instant::now();
 
         // Press A before Space, then press Space, then release A, then release Space.
-        assert_eq!(feed(&mut stage, press(KeyCode::A), t0), vec![press(KeyCode::A)]);
+        assert_eq!(
+            feed(&mut stage, press(KeyCode::A), t0),
+            vec![press(KeyCode::A)]
+        );
         assert!(
             feed(
                 &mut stage,
@@ -1140,7 +1171,12 @@ mod tests {
 
         assert!(feed(&mut stage, press(KeyCode::CAPS_LOCK), t0).is_empty());
         assert!(
-            feed(&mut stage, press(KeyCode::C), t0 + Duration::from_millis(30)).is_empty()
+            feed(
+                &mut stage,
+                press(KeyCode::C),
+                t0 + Duration::from_millis(30)
+            )
+            .is_empty()
         );
         assert_eq!(
             feed(

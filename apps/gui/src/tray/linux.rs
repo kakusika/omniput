@@ -61,11 +61,7 @@ impl Tray for OmniputTray {
     fn menu(&self) -> Vec<MenuItem<Self>> {
         use ksni::menu::{StandardItem, SubMenu};
 
-        let snapshot = self
-            .state
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default();
+        let snapshot = self.state.lock().map(|s| s.clone()).unwrap_or_default();
 
         let status_label = snapshot.summary_text();
         let is_remote = matches!(snapshot.focus, FocusTarget::Remote { .. });
@@ -99,7 +95,10 @@ impl Tray for OmniputTray {
         }
 
         let accept_label = if snapshot.pairing_window_open {
-            format!("Accepting Pairing ({}s)", snapshot.pairing_window_remaining_secs)
+            format!(
+                "Accepting Pairing ({}s)",
+                snapshot.pairing_window_remaining_secs
+            )
         } else {
             "Accept Pairing (2m)".to_string()
         };

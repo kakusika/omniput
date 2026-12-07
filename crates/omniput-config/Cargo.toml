@@ -8,8 +8,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-cotomet.workspace       = true
-directories             = "6.0"
-omniput-proto.workspace = true
-serde.workspace         = true
-thiserror.workspace     = true
+cotomet       = { workspace = true }
+directories   = "6.0"
+omniput-proto = { workspace = true }
+serde         = { workspace = true }
+thiserror     = { workspace = true }

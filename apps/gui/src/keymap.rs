@@ -14,9 +14,7 @@ use omniput_proto::ipc_wire::ipc::{
     RemapActionTapHold, RemapCondition, RemapRule, remap_action, remap_action_tap_hold,
     remap_condition,
 };
-use origiri_keyboard::{
-    KeyboardLayout, QmkKeymapJson, parse_info_json, parse_keymap_json,
-};
+use origiri_keyboard::{KeyboardLayout, QmkKeymapJson, parse_info_json, parse_keymap_json};
 
 /// Single physical keycap positioned in key-unit (`u`) coordinates.
 #[derive(Debug, Clone, PartialEq)]
@@ -403,9 +401,7 @@ pub fn resolve_keyboards_dir(rules_path: &str) -> Option<PathBuf> {
 
 fn is_keymap_json_filename(file_name: &str) -> bool {
     let lower = file_name.to_ascii_lowercase();
-    lower == "keymap.json"
-        || lower.ends_with(".keymap.json")
-        || lower == BASE_KEYS_FILENAME
+    lower == "keymap.json" || lower.ends_with(".keymap.json") || lower == BASE_KEYS_FILENAME
 }
 
 fn info_json_stem(path: &Path) -> String {
@@ -708,126 +704,465 @@ pub fn find_preset<'a>(presets: &'a [KeyboardPreset], id: &str) -> &'a KeyboardP
 /// Curated catalog of assignable target keys for the inspector picker.
 pub const TARGET_KEYS: &[TargetKeyDef] = &[
     // Common modifiers & editing keys first for quick discovery
-    TargetKeyDef { code: "Esc", label: "Escape" },
-    TargetKeyDef { code: "Tab", label: "Tab" },
-    TargetKeyDef { code: "CapsLock", label: "Caps Lock" },
-    TargetKeyDef { code: "Backspace", label: "Backspace" },
-    TargetKeyDef { code: "Enter", label: "Enter" },
-    TargetKeyDef { code: "Space", label: "Space" },
-    TargetKeyDef { code: "LeftCtrl", label: "Left Ctrl" },
-    TargetKeyDef { code: "RightCtrl", label: "Right Ctrl" },
-    TargetKeyDef { code: "LeftShift", label: "Left Shift" },
-    TargetKeyDef { code: "RightShift", label: "Right Shift" },
-    TargetKeyDef { code: "LeftAlt", label: "Left Alt" },
-    TargetKeyDef { code: "RightAlt", label: "Right Alt" },
-    TargetKeyDef { code: "LeftMeta", label: "Left Super / Gui" },
-    TargetKeyDef { code: "RightMeta", label: "Right Super / Gui" },
+    TargetKeyDef {
+        code: "Esc",
+        label: "Escape",
+    },
+    TargetKeyDef {
+        code: "Tab",
+        label: "Tab",
+    },
+    TargetKeyDef {
+        code: "CapsLock",
+        label: "Caps Lock",
+    },
+    TargetKeyDef {
+        code: "Backspace",
+        label: "Backspace",
+    },
+    TargetKeyDef {
+        code: "Enter",
+        label: "Enter",
+    },
+    TargetKeyDef {
+        code: "Space",
+        label: "Space",
+    },
+    TargetKeyDef {
+        code: "LeftCtrl",
+        label: "Left Ctrl",
+    },
+    TargetKeyDef {
+        code: "RightCtrl",
+        label: "Right Ctrl",
+    },
+    TargetKeyDef {
+        code: "LeftShift",
+        label: "Left Shift",
+    },
+    TargetKeyDef {
+        code: "RightShift",
+        label: "Right Shift",
+    },
+    TargetKeyDef {
+        code: "LeftAlt",
+        label: "Left Alt",
+    },
+    TargetKeyDef {
+        code: "RightAlt",
+        label: "Right Alt",
+    },
+    TargetKeyDef {
+        code: "LeftMeta",
+        label: "Left Super / Gui",
+    },
+    TargetKeyDef {
+        code: "RightMeta",
+        label: "Right Super / Gui",
+    },
     // Navigation
-    TargetKeyDef { code: "Up", label: "Up Arrow" },
-    TargetKeyDef { code: "Down", label: "Down Arrow" },
-    TargetKeyDef { code: "Left", label: "Left Arrow" },
-    TargetKeyDef { code: "Right", label: "Right Arrow" },
-    TargetKeyDef { code: "Home", label: "Home" },
-    TargetKeyDef { code: "End", label: "End" },
-    TargetKeyDef { code: "PageUp", label: "Page Up" },
-    TargetKeyDef { code: "PageDown", label: "Page Down" },
-    TargetKeyDef { code: "Insert", label: "Insert" },
-    TargetKeyDef { code: "Delete", label: "Delete" },
+    TargetKeyDef {
+        code: "Up",
+        label: "Up Arrow",
+    },
+    TargetKeyDef {
+        code: "Down",
+        label: "Down Arrow",
+    },
+    TargetKeyDef {
+        code: "Left",
+        label: "Left Arrow",
+    },
+    TargetKeyDef {
+        code: "Right",
+        label: "Right Arrow",
+    },
+    TargetKeyDef {
+        code: "Home",
+        label: "Home",
+    },
+    TargetKeyDef {
+        code: "End",
+        label: "End",
+    },
+    TargetKeyDef {
+        code: "PageUp",
+        label: "Page Up",
+    },
+    TargetKeyDef {
+        code: "PageDown",
+        label: "Page Down",
+    },
+    TargetKeyDef {
+        code: "Insert",
+        label: "Insert",
+    },
+    TargetKeyDef {
+        code: "Delete",
+        label: "Delete",
+    },
     // Letters
-    TargetKeyDef { code: "A", label: "A" },
-    TargetKeyDef { code: "B", label: "B" },
-    TargetKeyDef { code: "C", label: "C" },
-    TargetKeyDef { code: "D", label: "D" },
-    TargetKeyDef { code: "E", label: "E" },
-    TargetKeyDef { code: "F", label: "F" },
-    TargetKeyDef { code: "G", label: "G" },
-    TargetKeyDef { code: "H", label: "H" },
-    TargetKeyDef { code: "I", label: "I" },
-    TargetKeyDef { code: "J", label: "J" },
-    TargetKeyDef { code: "K", label: "K" },
-    TargetKeyDef { code: "L", label: "L" },
-    TargetKeyDef { code: "M", label: "M" },
-    TargetKeyDef { code: "N", label: "N" },
-    TargetKeyDef { code: "O", label: "O" },
-    TargetKeyDef { code: "P", label: "P" },
-    TargetKeyDef { code: "Q", label: "Q" },
-    TargetKeyDef { code: "R", label: "R" },
-    TargetKeyDef { code: "S", label: "S" },
-    TargetKeyDef { code: "T", label: "T" },
-    TargetKeyDef { code: "U", label: "U" },
-    TargetKeyDef { code: "V", label: "V" },
-    TargetKeyDef { code: "W", label: "W" },
-    TargetKeyDef { code: "X", label: "X" },
-    TargetKeyDef { code: "Y", label: "Y" },
-    TargetKeyDef { code: "Z", label: "Z" },
+    TargetKeyDef {
+        code: "A",
+        label: "A",
+    },
+    TargetKeyDef {
+        code: "B",
+        label: "B",
+    },
+    TargetKeyDef {
+        code: "C",
+        label: "C",
+    },
+    TargetKeyDef {
+        code: "D",
+        label: "D",
+    },
+    TargetKeyDef {
+        code: "E",
+        label: "E",
+    },
+    TargetKeyDef {
+        code: "F",
+        label: "F",
+    },
+    TargetKeyDef {
+        code: "G",
+        label: "G",
+    },
+    TargetKeyDef {
+        code: "H",
+        label: "H",
+    },
+    TargetKeyDef {
+        code: "I",
+        label: "I",
+    },
+    TargetKeyDef {
+        code: "J",
+        label: "J",
+    },
+    TargetKeyDef {
+        code: "K",
+        label: "K",
+    },
+    TargetKeyDef {
+        code: "L",
+        label: "L",
+    },
+    TargetKeyDef {
+        code: "M",
+        label: "M",
+    },
+    TargetKeyDef {
+        code: "N",
+        label: "N",
+    },
+    TargetKeyDef {
+        code: "O",
+        label: "O",
+    },
+    TargetKeyDef {
+        code: "P",
+        label: "P",
+    },
+    TargetKeyDef {
+        code: "Q",
+        label: "Q",
+    },
+    TargetKeyDef {
+        code: "R",
+        label: "R",
+    },
+    TargetKeyDef {
+        code: "S",
+        label: "S",
+    },
+    TargetKeyDef {
+        code: "T",
+        label: "T",
+    },
+    TargetKeyDef {
+        code: "U",
+        label: "U",
+    },
+    TargetKeyDef {
+        code: "V",
+        label: "V",
+    },
+    TargetKeyDef {
+        code: "W",
+        label: "W",
+    },
+    TargetKeyDef {
+        code: "X",
+        label: "X",
+    },
+    TargetKeyDef {
+        code: "Y",
+        label: "Y",
+    },
+    TargetKeyDef {
+        code: "Z",
+        label: "Z",
+    },
     // Digits
-    TargetKeyDef { code: "Key1", label: "1" },
-    TargetKeyDef { code: "Key2", label: "2" },
-    TargetKeyDef { code: "Key3", label: "3" },
-    TargetKeyDef { code: "Key4", label: "4" },
-    TargetKeyDef { code: "Key5", label: "5" },
-    TargetKeyDef { code: "Key6", label: "6" },
-    TargetKeyDef { code: "Key7", label: "7" },
-    TargetKeyDef { code: "Key8", label: "8" },
-    TargetKeyDef { code: "Key9", label: "9" },
-    TargetKeyDef { code: "Key0", label: "0" },
+    TargetKeyDef {
+        code: "Key1",
+        label: "1",
+    },
+    TargetKeyDef {
+        code: "Key2",
+        label: "2",
+    },
+    TargetKeyDef {
+        code: "Key3",
+        label: "3",
+    },
+    TargetKeyDef {
+        code: "Key4",
+        label: "4",
+    },
+    TargetKeyDef {
+        code: "Key5",
+        label: "5",
+    },
+    TargetKeyDef {
+        code: "Key6",
+        label: "6",
+    },
+    TargetKeyDef {
+        code: "Key7",
+        label: "7",
+    },
+    TargetKeyDef {
+        code: "Key8",
+        label: "8",
+    },
+    TargetKeyDef {
+        code: "Key9",
+        label: "9",
+    },
+    TargetKeyDef {
+        code: "Key0",
+        label: "0",
+    },
     // Symbols
-    TargetKeyDef { code: "Grave", label: "Grave (` / Hankaku)" },
-    TargetKeyDef { code: "Minus", label: "Minus (-)" },
-    TargetKeyDef { code: "Equal", label: "Equal (= / ^)" },
-    TargetKeyDef { code: "LeftBrace", label: "Left Brace ([ / @)" },
-    TargetKeyDef { code: "RightBrace", label: "Right Brace (] / [)" },
-    TargetKeyDef { code: "Backslash", label: "Backslash (\\ / ])" },
-    TargetKeyDef { code: "Semicolon", label: "Semicolon (;)" },
-    TargetKeyDef { code: "Apostrophe", label: "Apostrophe (' / :)" },
-    TargetKeyDef { code: "Comma", label: "Comma (,)" },
-    TargetKeyDef { code: "Dot", label: "Dot (.)" },
-    TargetKeyDef { code: "Slash", label: "Slash (/)" },
+    TargetKeyDef {
+        code: "Grave",
+        label: "Grave (` / Hankaku)",
+    },
+    TargetKeyDef {
+        code: "Minus",
+        label: "Minus (-)",
+    },
+    TargetKeyDef {
+        code: "Equal",
+        label: "Equal (= / ^)",
+    },
+    TargetKeyDef {
+        code: "LeftBrace",
+        label: "Left Brace ([ / @)",
+    },
+    TargetKeyDef {
+        code: "RightBrace",
+        label: "Right Brace (] / [)",
+    },
+    TargetKeyDef {
+        code: "Backslash",
+        label: "Backslash (\\ / ])",
+    },
+    TargetKeyDef {
+        code: "Semicolon",
+        label: "Semicolon (;)",
+    },
+    TargetKeyDef {
+        code: "Apostrophe",
+        label: "Apostrophe (' / :)",
+    },
+    TargetKeyDef {
+        code: "Comma",
+        label: "Comma (,)",
+    },
+    TargetKeyDef {
+        code: "Dot",
+        label: "Dot (.)",
+    },
+    TargetKeyDef {
+        code: "Slash",
+        label: "Slash (/)",
+    },
     // JIS & IME keys
-    TargetKeyDef { code: "Yen", label: "Yen (JIS)" },
-    TargetKeyDef { code: "Ro", label: "Ro (JIS)" },
-    TargetKeyDef { code: "Muhenkan", label: "Muhenkan (JIS)" },
-    TargetKeyDef { code: "Henkan", label: "Henkan (JIS)" },
-    TargetKeyDef { code: "KatakanaHiragana", label: "Katakana / Hiragana (JIS)" },
-    TargetKeyDef { code: "ZenkakuHankaku", label: "Zenkaku / Hankaku" },
-    TargetKeyDef { code: "Katakana", label: "Katakana" },
-    TargetKeyDef { code: "Hiragana", label: "Hiragana" },
+    TargetKeyDef {
+        code: "Yen",
+        label: "Yen (JIS)",
+    },
+    TargetKeyDef {
+        code: "Ro",
+        label: "Ro (JIS)",
+    },
+    TargetKeyDef {
+        code: "Muhenkan",
+        label: "Muhenkan (JIS)",
+    },
+    TargetKeyDef {
+        code: "Henkan",
+        label: "Henkan (JIS)",
+    },
+    TargetKeyDef {
+        code: "KatakanaHiragana",
+        label: "Katakana / Hiragana (JIS)",
+    },
+    TargetKeyDef {
+        code: "ZenkakuHankaku",
+        label: "Zenkaku / Hankaku",
+    },
+    TargetKeyDef {
+        code: "Katakana",
+        label: "Katakana",
+    },
+    TargetKeyDef {
+        code: "Hiragana",
+        label: "Hiragana",
+    },
     // Function keys
-    TargetKeyDef { code: "F1", label: "F1" },
-    TargetKeyDef { code: "F2", label: "F2" },
-    TargetKeyDef { code: "F3", label: "F3" },
-    TargetKeyDef { code: "F4", label: "F4" },
-    TargetKeyDef { code: "F5", label: "F5" },
-    TargetKeyDef { code: "F6", label: "F6" },
-    TargetKeyDef { code: "F7", label: "F7" },
-    TargetKeyDef { code: "F8", label: "F8" },
-    TargetKeyDef { code: "F9", label: "F9" },
-    TargetKeyDef { code: "F10", label: "F10" },
-    TargetKeyDef { code: "F11", label: "F11" },
-    TargetKeyDef { code: "F12", label: "F12" },
-    TargetKeyDef { code: "F13", label: "F13" },
-    TargetKeyDef { code: "F14", label: "F14" },
-    TargetKeyDef { code: "F15", label: "F15" },
-    TargetKeyDef { code: "F16", label: "F16" },
-    TargetKeyDef { code: "F17", label: "F17" },
-    TargetKeyDef { code: "F18", label: "F18" },
-    TargetKeyDef { code: "F19", label: "F19" },
-    TargetKeyDef { code: "F20", label: "F20" },
-    TargetKeyDef { code: "F21", label: "F21" },
-    TargetKeyDef { code: "F22", label: "F22" },
-    TargetKeyDef { code: "F23", label: "F23" },
-    TargetKeyDef { code: "F24", label: "F24" },
+    TargetKeyDef {
+        code: "F1",
+        label: "F1",
+    },
+    TargetKeyDef {
+        code: "F2",
+        label: "F2",
+    },
+    TargetKeyDef {
+        code: "F3",
+        label: "F3",
+    },
+    TargetKeyDef {
+        code: "F4",
+        label: "F4",
+    },
+    TargetKeyDef {
+        code: "F5",
+        label: "F5",
+    },
+    TargetKeyDef {
+        code: "F6",
+        label: "F6",
+    },
+    TargetKeyDef {
+        code: "F7",
+        label: "F7",
+    },
+    TargetKeyDef {
+        code: "F8",
+        label: "F8",
+    },
+    TargetKeyDef {
+        code: "F9",
+        label: "F9",
+    },
+    TargetKeyDef {
+        code: "F10",
+        label: "F10",
+    },
+    TargetKeyDef {
+        code: "F11",
+        label: "F11",
+    },
+    TargetKeyDef {
+        code: "F12",
+        label: "F12",
+    },
+    TargetKeyDef {
+        code: "F13",
+        label: "F13",
+    },
+    TargetKeyDef {
+        code: "F14",
+        label: "F14",
+    },
+    TargetKeyDef {
+        code: "F15",
+        label: "F15",
+    },
+    TargetKeyDef {
+        code: "F16",
+        label: "F16",
+    },
+    TargetKeyDef {
+        code: "F17",
+        label: "F17",
+    },
+    TargetKeyDef {
+        code: "F18",
+        label: "F18",
+    },
+    TargetKeyDef {
+        code: "F19",
+        label: "F19",
+    },
+    TargetKeyDef {
+        code: "F20",
+        label: "F20",
+    },
+    TargetKeyDef {
+        code: "F21",
+        label: "F21",
+    },
+    TargetKeyDef {
+        code: "F22",
+        label: "F22",
+    },
+    TargetKeyDef {
+        code: "F23",
+        label: "F23",
+    },
+    TargetKeyDef {
+        code: "F24",
+        label: "F24",
+    },
     // Media & System
-    TargetKeyDef { code: "Mute", label: "Mute" },
-    TargetKeyDef { code: "VolumeDown", label: "Volume Down" },
-    TargetKeyDef { code: "VolumeUp", label: "Volume Up" },
-    TargetKeyDef { code: "PlayPause", label: "Play / Pause" },
-    TargetKeyDef { code: "NextSong", label: "Next Track" },
-    TargetKeyDef { code: "PreviousSong", label: "Previous Track" },
-    TargetKeyDef { code: "Print", label: "Print Screen" },
-    TargetKeyDef { code: "Pause", label: "Pause" },
-    TargetKeyDef { code: "Menu", label: "Menu" },
-    TargetKeyDef { code: "Compose", label: "Compose" },
+    TargetKeyDef {
+        code: "Mute",
+        label: "Mute",
+    },
+    TargetKeyDef {
+        code: "VolumeDown",
+        label: "Volume Down",
+    },
+    TargetKeyDef {
+        code: "VolumeUp",
+        label: "Volume Up",
+    },
+    TargetKeyDef {
+        code: "PlayPause",
+        label: "Play / Pause",
+    },
+    TargetKeyDef {
+        code: "NextSong",
+        label: "Next Track",
+    },
+    TargetKeyDef {
+        code: "PreviousSong",
+        label: "Previous Track",
+    },
+    TargetKeyDef {
+        code: "Print",
+        label: "Print Screen",
+    },
+    TargetKeyDef {
+        code: "Pause",
+        label: "Pause",
+    },
+    TargetKeyDef {
+        code: "Menu",
+        label: "Menu",
+    },
+    TargetKeyDef {
+        code: "Compose",
+        label: "Compose",
+    },
 ];
 
 /// Filters `TARGET_KEYS` case-insensitively by canonical key code or label.
@@ -1125,9 +1460,7 @@ pub fn apply_key_action(
     from_key: &str,
     action: GuiKeyAction,
 ) -> Vec<RemapRule> {
-    if layer.is_none()
-        && matches!(&action, GuiKeyAction::Remap { to_key } if to_key == from_key)
-    {
+    if layer.is_none() && matches!(&action, GuiKeyAction::Remap { to_key } if to_key == from_key) {
         return clear_key_action(rules, scope, layer, from_key);
     }
 
@@ -1161,9 +1494,7 @@ pub fn clear_key_action(
         let remaining_actions: Vec<RemapAction> = rule
             .actions
             .iter()
-            .filter(|action| {
-                !gui_action_from_proto(action).is_some_and(|(k, _)| k == from_key)
-            })
+            .filter(|action| !gui_action_from_proto(action).is_some_and(|(k, _)| k == from_key))
             .cloned()
             .collect();
 
@@ -1686,11 +2017,8 @@ mod tests {
             }"#,
         )
         .expect("write subdir info.json");
-        fs::write(
-            subdir.join("keymap.json"),
-            r#"{ "layers": [["KC_MPLY"]] }"#,
-        )
-        .expect("write subdir keymap.json");
+        fs::write(subdir.join("keymap.json"), r#"{ "layers": [["KC_MPLY"]] }"#)
+            .expect("write subdir keymap.json");
 
         // 3. Invalid JSON file that must be skipped gracefully
         fs::write(dir.join("broken.json"), "{ not valid json").expect("write broken.json");
@@ -1937,10 +2265,30 @@ mod tests {
         let dir = make_temp_dir("base-keys-roundtrip");
 
         let mut overrides = BaseKeyOverrides::new();
-        assert!(set_base_key_override(&mut overrides, "corne_6col", 0, "Esc"));
-        assert!(set_base_key_override(&mut overrides, "corne_6col", 12, "LeftCtrl"));
-        assert!(set_base_key_override(&mut overrides, "user:custom:layout", 3, "Space"));
-        assert!(!set_base_key_override(&mut overrides, "corne_6col", 5, "NotARealKeyCode"));
+        assert!(set_base_key_override(
+            &mut overrides,
+            "corne_6col",
+            0,
+            "Esc"
+        ));
+        assert!(set_base_key_override(
+            &mut overrides,
+            "corne_6col",
+            12,
+            "LeftCtrl"
+        ));
+        assert!(set_base_key_override(
+            &mut overrides,
+            "user:custom:layout",
+            3,
+            "Space"
+        ));
+        assert!(!set_base_key_override(
+            &mut overrides,
+            "corne_6col",
+            5,
+            "NotARealKeyCode"
+        ));
 
         save_base_key_overrides(&dir, &overrides).expect("save base-keys.json");
 
@@ -2002,8 +2350,18 @@ mod tests {
         }];
 
         let mut overrides = BaseKeyOverrides::new();
-        assert!(set_base_key_override(&mut overrides, "user:test:layout", 0, "A"));
-        assert!(set_base_key_override(&mut overrides, "user:test:layout", 1, "Esc"));
+        assert!(set_base_key_override(
+            &mut overrides,
+            "user:test:layout",
+            0,
+            "A"
+        ));
+        assert!(set_base_key_override(
+            &mut overrides,
+            "user:test:layout",
+            1,
+            "Esc"
+        ));
         assert!(has_base_key_override(&overrides, "user:test:layout", 0));
         assert!(has_base_key_override(&overrides, "user:test:layout", 1));
 
@@ -2015,8 +2373,16 @@ mod tests {
         assert_eq!(applied[0].keys[1].label, "Esc");
 
         // Clearing both overrides and re-applying restores raw defaults
-        assert!(clear_base_key_override(&mut overrides, "user:test:layout", 0));
-        assert!(clear_base_key_override(&mut overrides, "user:test:layout", 1));
+        assert!(clear_base_key_override(
+            &mut overrides,
+            "user:test:layout",
+            0
+        ));
+        assert!(clear_base_key_override(
+            &mut overrides,
+            "user:test:layout",
+            1
+        ));
         assert!(!has_base_key_override(&overrides, "user:test:layout", 0));
         assert!(overrides.is_empty());
 

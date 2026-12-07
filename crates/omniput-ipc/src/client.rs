@@ -18,9 +18,9 @@ use omniput_proto::ipc_wire::ipc::{
     RegisterModuleRequest, RegisterModuleResponse, RemapRule, RemovePeerRequest,
     ReplyModuleConfigValidationRequest, ReportModuleConfigErrorsRequest, RespondPairingRequest,
     SetLayoutRequest, SetLayoutResponse, SetModuleConfigRequest, SetModuleConfigResponse,
-    SetPointerSpeedRequest, SetPointerSpeedResponse, SetRemapPausedRequest,
-    SetRemapPausedResponse, SetRemapRulesRequest, SetRemapRulesResponse, StartPairingRequest,
-    StartPairingResponse, StatusResponse, client_message, daemon_message, daemon_response,
+    SetPointerSpeedRequest, SetPointerSpeedResponse, SetRemapPausedRequest, SetRemapPausedResponse,
+    SetRemapRulesRequest, SetRemapRulesResponse, StartPairingRequest, StartPairingResponse,
+    StatusResponse, client_message, daemon_message, daemon_response,
 };
 
 use crate::endpoint::{AmbiguousTargetCandidate, IpcEndpoint, IpcError};

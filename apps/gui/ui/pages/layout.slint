@@ -31,6 +31,7 @@ export component LayoutPage inherits ScrollView {
                 font-size: Tokens.font-size-normal;
                 font-weight: 600;
             }
+
             Text {
                 text: root.layout-drag-hint;
                 color: Tokens.text-secondary-on-surface;
@@ -84,6 +85,7 @@ export component LayoutPage inherits ScrollView {
                                 horizontal-stretch: 1;
                                 vertical-alignment: center;
                             }
+
                             Badge {
                                 text: node.is-local ? "Local" : (node.connected ? "Online" : "Offline");
                                 variant: node.is-local ? "accent" : (node.connected ? "success" : "neutral");
@@ -149,6 +151,7 @@ export component LayoutPage inherits ScrollView {
                 font-size: Tokens.font-size-normal;
                 font-weight: 600;
             }
+
             HorizontalLayout {
                 spacing: Tokens.spacing-small;
                 AppTextField {
@@ -157,6 +160,7 @@ export component LayoutPage inherits ScrollView {
                     placeholder-text: "Subject PC (e.g. win)";
                     enabled: root.daemon-connected;
                 }
+
                 AppTextField {
                     horizontal-stretch: 1;
                     text <=> root.layout-anchor-input;
@@ -164,6 +168,7 @@ export component LayoutPage inherits ScrollView {
                     enabled: root.daemon-connected;
                 }
             }
+
             HorizontalLayout {
                 spacing: Tokens.spacing-small;
                 AppButton {
@@ -171,16 +176,19 @@ export component LayoutPage inherits ScrollView {
                     enabled: root.daemon-connected && root.layout-subject-input != "" && root.layout-anchor-input != "";
                     clicked => { root.set-layout-relation(root.layout-subject-input, "left-of", root.layout-anchor-input); }
                 }
+
                 AppButton {
                     text: "Right of";
                     enabled: root.daemon-connected && root.layout-subject-input != "" && root.layout-anchor-input != "";
                     clicked => { root.set-layout-relation(root.layout-subject-input, "right-of", root.layout-anchor-input); }
                 }
+
                 AppButton {
                     text: "Above";
                     enabled: root.daemon-connected && root.layout-subject-input != "" && root.layout-anchor-input != "";
                     clicked => { root.set-layout-relation(root.layout-subject-input, "above", root.layout-anchor-input); }
                 }
+
                 AppButton {
                     text: "Below";
                     enabled: root.daemon-connected && root.layout-subject-input != "" && root.layout-anchor-input != "";
@@ -205,7 +213,8 @@ export component LayoutPage inherits ScrollView {
 
             for adj in root.layout-adjacencies: VerticalLayout {
                 spacing: Tokens.spacing-small;
-                Divider {}
+                Divider { }
+
                 HorizontalLayout {
                     spacing: Tokens.spacing-small;
                     Text {
@@ -215,10 +224,12 @@ export component LayoutPage inherits ScrollView {
                         font-weight: 600;
                         vertical-alignment: center;
                     }
+
                     Badge {
                         text: adj.axis-label;
                         variant: "neutral";
                     }
+
                     Text {
                         text: adj.second;
                         color: Tokens.text-primary;

@@ -153,6 +153,7 @@ export component KeymapPage inherits ScrollView {
                             font-size: Tokens.font-size-small;
                             vertical-alignment: center;
                         }
+
                         for preset in root.presets: AppButton {
                             text: preset.name;
                             primary: preset.id == root.active-preset-id;
@@ -172,6 +173,7 @@ export component KeymapPage inherits ScrollView {
                             font-size: Tokens.font-size-small;
                             vertical-alignment: center;
                         }
+
                         for scope in root.scopes: AppButton {
                             text: scope.label;
                             primary: scope.id == root.active-scope-id;
@@ -191,6 +193,7 @@ export component KeymapPage inherits ScrollView {
                             text: root.paused ? "Paused" : "Active";
                             variant: root.paused ? "destructive" : "success";
                         }
+
                         AppButton {
                             text: root.paused ? "Resume" : "Pause";
                             enabled: root.daemon-connected;
@@ -232,6 +235,7 @@ export component KeymapPage inherits ScrollView {
                         text: root.remapped-count + " active on layer";
                         variant: root.remapped-count > 0 ? "accent" : "neutral";
                     }
+
                     if root.total-rules-count > root.remapped-count: Badge {
                         text: root.total-rules-count + " total rules";
                         variant: "neutral";
@@ -252,6 +256,7 @@ export component KeymapPage inherits ScrollView {
                         font-size: Tokens.font-size-small;
                         vertical-alignment: center;
                     }
+
                     for layer in root.layers: AppButton {
                         text: layer.label;
                         primary: layer.id == root.active-layer-id;
@@ -267,11 +272,13 @@ export component KeymapPage inherits ScrollView {
                         text <=> root.new-layer-name;
                         placeholder-text: "e.g. nav";
                     }
+
                     AppButton {
                         text: "+ Add";
                         enabled: root.new-layer-name != "";
                         clicked => { root.add-layer(root.new-layer-name); }
                     }
+
                     if root.active-layer-id != "": AppButton {
                         text: "Delete Layer";
                         destructive: true;
@@ -316,6 +323,7 @@ export component KeymapPage inherits ScrollView {
                             font-weight: 700;
                             vertical-alignment: center;
                         }
+
                         if root.selected-key-code == "": Badge {
                             text: "Unbound";
                             variant: "neutral";
@@ -339,6 +347,7 @@ export component KeymapPage inherits ScrollView {
                             primary: root.learning-base-key;
                             clicked => { root.toggle-learn-base-key(); }
                         }
+
                         AppButton {
                             text: "Reset Base Key";
                             enabled: root.selected-has-base-override;
@@ -378,7 +387,7 @@ export component KeymapPage inherits ScrollView {
                 if root.selected-key-code != "": VerticalLayout {
                     spacing: Tokens.spacing-small;
 
-                    Divider {}
+                    Divider { }
 
                     // Action Mode Selector
                     HorizontalLayout {
@@ -394,21 +403,25 @@ export component KeymapPage inherits ScrollView {
                                 font-weight: 600;
                                 vertical-alignment: center;
                             }
+
                             AppButton {
                                 text: "Remap";
                                 primary: root.action-mode == "remap";
                                 clicked => { root.select-action-mode("remap"); }
                             }
+
                             AppButton {
                                 text: "Tap-Hold";
                                 primary: root.action-mode == "tap-hold";
                                 clicked => { root.select-action-mode("tap-hold"); }
                             }
+
                             AppButton {
                                 text: "MO (Hold)";
                                 primary: root.action-mode == "layer-hold";
                                 clicked => { root.select-action-mode("layer-hold"); }
                             }
+
                             AppButton {
                                 text: "TG (Toggle)";
                                 primary: root.action-mode == "layer-toggle";
@@ -538,18 +551,21 @@ export component KeymapPage inherits ScrollView {
                                 font-size: Tokens.font-size-small;
                                 vertical-alignment: center;
                             }
+
                             AppTextField {
                                 width: 140px;
                                 text <=> root.th-tap-key;
                                 placeholder-text: "e.g. Esc";
                                 enabled: root.daemon-connected;
                             }
+
                             AppButton {
                                 text: "Pick";
                                 primary: root.th-picker-field == "tap";
                                 enabled: root.daemon-connected;
                                 clicked => { root.select-th-picker-field("tap"); }
                             }
+
                             AppButton {
                                 text: "Capture";
                                 enabled: root.daemon-connected;
@@ -562,6 +578,7 @@ export component KeymapPage inherits ScrollView {
                                 font-size: Tokens.font-size-small;
                                 vertical-alignment: center;
                             }
+
                             AppTextField {
                                 width: 76px;
                                 text <=> root.th-ms;
@@ -580,11 +597,13 @@ export component KeymapPage inherits ScrollView {
                                 font-size: Tokens.font-size-small;
                                 vertical-alignment: center;
                             }
+
                             AppButton {
                                 text: "Key";
                                 primary: root.th-hold-kind == "key";
                                 clicked => { root.select-th-hold-kind("key"); }
                             }
+
                             AppButton {
                                 text: "Layer";
                                 primary: root.th-hold-kind == "layer";
@@ -599,12 +618,14 @@ export component KeymapPage inherits ScrollView {
                                     placeholder-text: "e.g. LeftCtrl";
                                     enabled: root.daemon-connected;
                                 }
+
                                 AppButton {
                                     text: "Pick";
                                     primary: root.th-picker-field == "hold";
                                     enabled: root.daemon-connected;
                                     clicked => { root.select-th-picker-field("hold"); }
                                 }
+
                                 AppButton {
                                     text: "Capture";
                                     enabled: root.daemon-connected;
@@ -737,6 +758,7 @@ export component KeymapPage inherits ScrollView {
                                 font-size: Tokens.font-size-small;
                                 vertical-alignment: center;
                             }
+
                             for layer-name in root.named-layers: AppButton {
                                 text: layer-name;
                                 primary: layer-name == root.layer-target;

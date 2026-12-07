@@ -1341,7 +1341,10 @@ pub(crate) fn uninstall_windows_service(
     }
     let gui_task_existed = delete_windows_task_if_present(ctx.runner, WINDOWS_GUI_TASK_NAME)?;
     if gui_task_existed {
-        let _ = writeln!(out, "Removed Task Scheduler task `{WINDOWS_GUI_TASK_NAME}`.");
+        let _ = writeln!(
+            out,
+            "Removed Task Scheduler task `{WINDOWS_GUI_TASK_NAME}`."
+        );
     }
     let clip_task_existed =
         delete_windows_task_if_present(ctx.runner, WINDOWS_CLIPBOARD_TASK_NAME)?;
@@ -1469,11 +1472,13 @@ pub(crate) fn control_windows_service(
                         gui_res.combined_detail()
                     ));
                 }
-                let _ = writeln!(out, "Started Task Scheduler task `{WINDOWS_GUI_TASK_NAME}`.");
+                let _ = writeln!(
+                    out,
+                    "Started Task Scheduler task `{WINDOWS_GUI_TASK_NAME}`."
+                );
             }
             if is_windows_task_registered(ctx.runner, WINDOWS_OVERLAY_TASK_NAME)? {
-                let ov_res =
-                    schtasks_run(ctx.runner, &["/Run", "/TN", WINDOWS_OVERLAY_TASK_NAME])?;
+                let ov_res = schtasks_run(ctx.runner, &["/Run", "/TN", WINDOWS_OVERLAY_TASK_NAME])?;
                 if !ov_res.success() {
                     return Err(format!(
                         "schtasks /Run ({WINDOWS_OVERLAY_TASK_NAME}) failed: {}",
@@ -1490,8 +1495,7 @@ pub(crate) fn control_windows_service(
         ServiceCommand::Stop => {
             let has_overlay = is_windows_task_registered(ctx.runner, WINDOWS_OVERLAY_TASK_NAME)?;
             if has_overlay {
-                let ov_res =
-                    schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_OVERLAY_TASK_NAME])?;
+                let ov_res = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_OVERLAY_TASK_NAME])?;
                 if !ov_res.success() {
                     return Err(format!(
                         "schtasks /End ({WINDOWS_OVERLAY_TASK_NAME}) failed: {}",
@@ -1514,7 +1518,10 @@ pub(crate) fn control_windows_service(
                     ));
                 }
                 wait_if_exe_exists(ctx.waiter, &dst_gui, "omniput-gui.exe", "stop")?;
-                let _ = writeln!(out, "Stopped Task Scheduler task `{WINDOWS_GUI_TASK_NAME}`.");
+                let _ = writeln!(
+                    out,
+                    "Stopped Task Scheduler task `{WINDOWS_GUI_TASK_NAME}`."
+                );
             }
             let has_clipboard =
                 is_windows_task_registered(ctx.runner, WINDOWS_CLIPBOARD_TASK_NAME)?;
@@ -1616,8 +1623,7 @@ pub(crate) fn control_windows_service(
                 );
             }
             if has_overlay {
-                let ov_res =
-                    schtasks_run(ctx.runner, &["/Run", "/TN", WINDOWS_OVERLAY_TASK_NAME])?;
+                let ov_res = schtasks_run(ctx.runner, &["/Run", "/TN", WINDOWS_OVERLAY_TASK_NAME])?;
                 if !ov_res.success() {
                     return Err(format!(
                         "schtasks /Run ({WINDOWS_OVERLAY_TASK_NAME}) failed: {}",
@@ -2068,8 +2074,7 @@ pub(crate) fn control_linux_service(
                 let _ = writeln!(out, "Restarted `{GUI_SYSTEMD_UNIT_NAME}`.");
             }
             if has_overlay {
-                let ov_res =
-                    systemctl_user_run(runner, &["restart", OVERLAY_SYSTEMD_UNIT_NAME])?;
+                let ov_res = systemctl_user_run(runner, &["restart", OVERLAY_SYSTEMD_UNIT_NAME])?;
                 if !ov_res.success() {
                     return Err(format!(
                         "systemctl --user restart {OVERLAY_SYSTEMD_UNIT_NAME} failed: {}",

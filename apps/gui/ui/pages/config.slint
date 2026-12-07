@@ -63,6 +63,7 @@ export component ConfigPage inherits ScrollView {
                         text: root.config-file-exists ? "File Exists" : "Using Defaults";
                         variant: root.config-file-exists ? "success" : "neutral";
                     }
+
                     Badge {
                         text: root.config-is-error ? "Error" : "Loaded";
                         variant: root.config-is-error ? "destructive" : "success";
@@ -165,7 +166,7 @@ export component ConfigPage inherits ScrollView {
                 }
             }
 
-            Divider {}
+            Divider { }
 
             HorizontalLayout {
                 spacing: Tokens.spacing-small;
@@ -215,16 +216,19 @@ export component ConfigPage inherits ScrollView {
                         primary: root.overlay-pinned-anchor-input == "top-left";
                         clicked => { root.overlay-pinned-anchor-input = "top-left"; }
                     }
+
                     AppButton {
                         text: "Top-Right";
                         primary: root.overlay-pinned-anchor-input == "top-right";
                         clicked => { root.overlay-pinned-anchor-input = "top-right"; }
                     }
+
                     AppButton {
                         text: "Bottom-Left";
                         primary: root.overlay-pinned-anchor-input == "bottom-left";
                         clicked => { root.overlay-pinned-anchor-input = "bottom-left"; }
                     }
+
                     AppButton {
                         text: "Bottom-Right";
                         primary: root.overlay-pinned-anchor-input == "bottom-right";
@@ -240,16 +244,19 @@ export component ConfigPage inherits ScrollView {
                         primary: root.overlay-pinned-anchor-input == "top";
                         clicked => { root.overlay-pinned-anchor-input = "top"; }
                     }
+
                     AppButton {
                         text: "Bottom";
                         primary: root.overlay-pinned-anchor-input == "bottom";
                         clicked => { root.overlay-pinned-anchor-input = "bottom"; }
                     }
+
                     AppButton {
                         text: "Left";
                         primary: root.overlay-pinned-anchor-input == "left";
                         clicked => { root.overlay-pinned-anchor-input = "left"; }
                     }
+
                     AppButton {
                         text: "Right";
                         primary: root.overlay-pinned-anchor-input == "right";
@@ -360,7 +367,8 @@ export component ConfigPage inherits ScrollView {
 
             for layer in root.config-base-layers: VerticalLayout {
                 spacing: Tokens.spacing-small;
-                Divider {}
+                Divider { }
+
                 HorizontalLayout {
                     alignment: space-between;
                     spacing: Tokens.spacing-medium;
@@ -371,6 +379,7 @@ export component ConfigPage inherits ScrollView {
                         wrap: word-wrap;
                         horizontal-stretch: 1;
                     }
+
                     Badge {
                         text: layer.file-exists ? "Exists" : "Missing";
                         variant: layer.file-exists ? "success" : "destructive";
@@ -389,13 +398,15 @@ export component ConfigPage inherits ScrollView {
 
             for err in root.config-module-errors: VerticalLayout {
                 spacing: 2px;
-                Divider {}
+                Divider { }
+
                 Text {
                     text: "[" + err.module-name + "] " + err.key-path + ": " + err.message;
                     color: Tokens.destructive;
                     font-size: Tokens.font-size-small;
                     wrap: word-wrap;
                 }
+
                 if err.file-path != "": Text {
                     text: err.file-path;
                     color: Tokens.text-secondary-on-surface;
@@ -421,7 +432,8 @@ export component ConfigPage inherits ScrollView {
 
             for entry in root.config-effective-values: VerticalLayout {
                 spacing: 2px;
-                Divider {}
+                Divider { }
+
                 HorizontalLayout {
                     alignment: space-between;
                     spacing: Tokens.spacing-medium;
@@ -435,6 +447,7 @@ export component ConfigPage inherits ScrollView {
                             font-size: Tokens.font-size-small;
                             wrap: word-wrap;
                         }
+
                         if entry.source-detail != "": Text {
                             text: entry.source-detail;
                             color: Tokens.text-secondary-on-surface;

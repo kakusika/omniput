@@ -175,7 +175,10 @@ mod tests {
             .unwrap()
             .as_nanos();
         env::temp_dir()
-            .join(format!("omniput-overlay-state-{tag}-{}-{stamp}", std::process::id()))
+            .join(format!(
+                "omniput-overlay-state-{tag}-{}-{stamp}",
+                std::process::id()
+            ))
             .join(STATE_FILE_NAME)
     }
 

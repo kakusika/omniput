@@ -334,12 +334,11 @@ mod one_or_many {
                         self.rest.next_value_seed(seed)
                     }
                 }
-                let single = T::deserialize(de::value::MapAccessDeserializer::new(
-                    FirstKeyMapAccess {
+                let single =
+                    T::deserialize(de::value::MapAccessDeserializer::new(FirstKeyMapAccess {
                         first_key: Some(first_key),
                         rest: map,
-                    },
-                ))?;
+                    }))?;
                 Ok(vec![single])
             }
 
@@ -696,7 +695,8 @@ fn validate_layer_name(file: Option<&Path>, rule: &str, name: &str) -> Result<()
         return Err(ConfigError::Validation {
             file: file.map(Path::to_path_buf),
             rule: rule.to_string(),
-            message: "`layer(...)` name must be non-empty without surrounding whitespace".to_string(),
+            message: "`layer(...)` name must be non-empty without surrounding whitespace"
+                .to_string(),
         });
     }
     Ok(())
@@ -891,7 +891,10 @@ nav-arrows: (
             ]
         );
         assert_eq!(rules.rules[3].name, "nav-arrows");
-        assert_eq!(rules.rules[3].rule.when, vec![Condition::Layer("nav".into())]);
+        assert_eq!(
+            rules.rules[3].rule.when,
+            vec![Condition::Layer("nav".into())]
+        );
         assert_eq!(
             rules.rules[3].rule.r#do,
             vec![Action::Remap(KeyName(KeyCode::H), KeyName(KeyCode::LEFT))]
@@ -1118,36 +1121,34 @@ bad: (
     #[test]
     fn validates_layer_names_and_tap_hold_bounds() {
         let valid = RuleSet {
-            rules: vec![
-                NamedRule {
-                    name: "th-min".into(),
-                    rule: Rule {
-                        when: vec![Condition::Layer("nav".into())],
-                        r#do: vec![
-                            Action::TapHold {
-                                from: KeyName(KeyCode::CAPS_LOCK),
-                                tap: KeyName(KeyCode::ESC),
-                                hold: HoldTarget::Key(KeyName(KeyCode::LEFT_CTRL)),
-                                ms: Some(1),
-                            },
-                            Action::TapHold {
-                                from: KeyName(KeyCode::SPACE),
-                                tap: KeyName(KeyCode::SPACE),
-                                hold: HoldTarget::Layer("sym".into()),
-                                ms: Some(MAX_TAP_HOLD_MS),
-                            },
-                            Action::LayerHold {
-                                from: KeyName(KeyCode::RIGHT_ALT),
-                                layer: "nav".into(),
-                            },
-                            Action::LayerToggle {
-                                from: KeyName(KeyCode::SCROLL_LOCK),
-                                layer: "num".into(),
-                            },
-                        ],
-                    },
+            rules: vec![NamedRule {
+                name: "th-min".into(),
+                rule: Rule {
+                    when: vec![Condition::Layer("nav".into())],
+                    r#do: vec![
+                        Action::TapHold {
+                            from: KeyName(KeyCode::CAPS_LOCK),
+                            tap: KeyName(KeyCode::ESC),
+                            hold: HoldTarget::Key(KeyName(KeyCode::LEFT_CTRL)),
+                            ms: Some(1),
+                        },
+                        Action::TapHold {
+                            from: KeyName(KeyCode::SPACE),
+                            tap: KeyName(KeyCode::SPACE),
+                            hold: HoldTarget::Layer("sym".into()),
+                            ms: Some(MAX_TAP_HOLD_MS),
+                        },
+                        Action::LayerHold {
+                            from: KeyName(KeyCode::RIGHT_ALT),
+                            layer: "nav".into(),
+                        },
+                        Action::LayerToggle {
+                            from: KeyName(KeyCode::SCROLL_LOCK),
+                            layer: "num".into(),
+                        },
+                    ],
                 },
-            ],
+            }],
         };
         assert!(validate_ruleset(None, &valid).is_ok());
 

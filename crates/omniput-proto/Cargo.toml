@@ -8,8 +8,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-prost.workspace     = true
-thiserror.workspace = true
+prost     = { workspace = true }
+thiserror = { workspace = true }
 
 [build-dependencies]
-prost-build.workspace = true
+prost-build = { workspace = true }

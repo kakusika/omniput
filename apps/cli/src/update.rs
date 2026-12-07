@@ -1069,8 +1069,7 @@ mod tests {
         assert!(err_missing.contains("omniput-clipboard.exe"));
 
         // With --no-clipboard, 2 binaries in dir or explicit args succeed
-        let b_noclip_dir =
-            resolve_update_bundle(std::slice::from_ref(&dir), true, false).unwrap();
+        let b_noclip_dir = resolve_update_bundle(std::slice::from_ref(&dir), true, false).unwrap();
         assert!(b_noclip_dir.clipboard.is_none());
         let b_noclip_files =
             resolve_update_bundle(&[daemon_path.clone(), cli_path.clone()], true, false).unwrap();
@@ -1094,8 +1093,11 @@ mod tests {
 
         // With --gui, omniput-gui.exe is required and verified
         let gui_path = dir.join("omniput-gui.exe");
-        let gui_bytes =
-            build_synthetic_pe(IMAGE_SUBSYSTEM_WINDOWS_GUI, false, &build_test_marker(b'G', b"0.2.0"));
+        let gui_bytes = build_synthetic_pe(
+            IMAGE_SUBSYSTEM_WINDOWS_GUI,
+            false,
+            &build_test_marker(b'G', b"0.2.0"),
+        );
         assert!(resolve_update_bundle(std::slice::from_ref(&dir), false, true).is_err());
         fs::write(&gui_path, &gui_bytes).unwrap();
         let b_gui = resolve_update_bundle(std::slice::from_ref(&dir), false, true).unwrap();

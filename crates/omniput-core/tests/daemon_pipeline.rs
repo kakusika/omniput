@@ -521,9 +521,11 @@ impl EdgeMonitor for FakeCaptureBackend {
             }
             ControlledState::Local => {
                 self.shared.controlled.store(false, Ordering::Release);
-                self.shared.idle_queue.lock().unwrap().retain(|ev| {
-                    !matches!(ev, IdleEvent::EdgeHit(_) | IdleEvent::CannotInject(_))
-                });
+                self.shared
+                    .idle_queue
+                    .lock()
+                    .unwrap()
+                    .retain(|ev| !matches!(ev, IdleEvent::EdgeHit(_) | IdleEvent::CannotInject(_)));
                 let cur_edge = *self.screen.active_edge.lock().unwrap();
                 if let Some(edge) = cur_edge {
                     self.screen.arm_guard(Some(edge), true);
@@ -5807,7 +5809,8 @@ fn remap_rules_ipc_persistence_hot_reload_and_pause_release_held_keys() {
     let dir = TempDir::new("remap-hot-reload");
     let cfg_a = test_daemon_config(&dir, "laptop");
     let cfg_b = test_daemon_config(&dir, "desktop");
-    let expected_rules_path = omniput_config::default_rules_path(cfg_a.config_path.as_ref().unwrap());
+    let expected_rules_path =
+        omniput_config::default_rules_path(cfg_a.config_path.as_ref().unwrap());
 
     let (mut daemon_a, cap_a, _emit_a) = spawn_test_daemon(cfg_a);
     let (mut daemon_b, _cap_b, emit_b) = spawn_test_daemon(cfg_b);
@@ -5828,7 +5831,10 @@ fn remap_rules_ipc_persistence_hot_reload_and_pause_release_held_keys() {
 
     // 1. GetRemapRules resolves sibling rules.ctmt automatically even when config.ctmt has no rule_files.
     let initial = client_a.get_remap_rules().unwrap();
-    assert_eq!(initial.rules_path, expected_rules_path.display().to_string());
+    assert_eq!(
+        initial.rules_path,
+        expected_rules_path.display().to_string()
+    );
     assert!(!initial.paused);
     assert!(initial.rules.is_empty());
     assert!(!client_a.status().unwrap().remap_paused);
@@ -5846,7 +5852,10 @@ fn remap_rules_ipc_persistence_hot_reload_and_pause_release_held_keys() {
             }],
         }])
         .unwrap_err();
-    assert!(matches!(invalid_err, omniput_ipc::IpcError::ConfigInvalid { .. }));
+    assert!(matches!(
+        invalid_err,
+        omniput_ipc::IpcError::ConfigInvalid { .. }
+    ));
     assert!(!expected_rules_path.exists());
 
     // 3. Enter remote grab on desktop, then SetRemapRules via IPC and verify immediate hot reload.
@@ -5878,7 +5887,10 @@ fn remap_rules_ipc_persistence_hot_reload_and_pause_release_held_keys() {
         },
     ];
     let saved_v1 = client_a.set_remap_rules(rules_v1.clone()).unwrap();
-    assert_eq!(saved_v1.saved_path, expected_rules_path.display().to_string());
+    assert_eq!(
+        saved_v1.saved_path,
+        expected_rules_path.display().to_string()
+    );
     assert_eq!(saved_v1.rules, rules_v1);
     assert!(expected_rules_path.exists());
 
@@ -6221,8 +6233,8 @@ fn local_remap_emits_via_local_inject_hot_reloads_and_pauses_cleanly() {
 #[test]
 fn kvm_destination_tap_hold_layer_permissive_and_timeout_via_emit_tick() {
     use omniput_proto::ipc_wire::ipc::{
-        RemapAction, RemapActionRemap, RemapActionTapHold, RemapCondition, RemapRule,
-        remap_action, remap_action_tap_hold, remap_condition,
+        RemapAction, RemapActionRemap, RemapActionTapHold, RemapCondition, RemapRule, remap_action,
+        remap_action_tap_hold, remap_condition,
     };
 
     let dir = TempDir::new("kvm-taphold-layer");
@@ -6567,7 +6579,9 @@ fn controlled_pc_go_peer_returns_focus_to_controller() {
     assert_eq!(screen_ctrl.cursor(), (960, 540));
 
     let status_ctrl = client_ctrl.status().unwrap();
-    let focus_ctrl = status_ctrl.focus.expect("controller status should have focus");
+    let focus_ctrl = status_ctrl
+        .focus
+        .expect("controller status should have focus");
     assert_eq!(focus_ctrl.kind, FocusKind::Local as i32);
 
     daemon_ctrl.shutdown();

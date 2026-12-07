@@ -476,15 +476,8 @@ impl ShmRing {
                 .map_err(io::Error::other)?;
             mfd.as_file().set_len(byte_len as u64)?;
             let pool = shm.create_pool(mfd.as_file().as_fd(), byte_len, qh, ());
-            let buffer = pool.create_buffer(
-                0,
-                w,
-                h,
-                stride,
-                wl_shm::Format::Argb8888,
-                qh,
-                (kind, idx),
-            );
+            let buffer =
+                pool.create_buffer(0, w, h, stride, wl_shm::Format::Argb8888, qh, (kind, idx));
             pool.destroy();
             Ok(ShmSlot {
                 memfd: mfd,
@@ -508,11 +501,7 @@ impl ShmRing {
         }
     }
 
-    fn present(
-        &mut self,
-        surface: &wl_surface::WlSurface,
-        argb_bytes: &[u8],
-    ) -> io::Result<()> {
+    fn present(&mut self, surface: &wl_surface::WlSurface, argb_bytes: &[u8]) -> io::Result<()> {
         let idx = if !self.slots[0].busy {
             0
         } else if !self.slots[1].busy {
@@ -672,8 +661,12 @@ impl PinnedDragSession {
             self.start_origin.0 + dx.round() as i32,
             self.start_origin.1 + dy.round() as i32,
         );
-        let clamped =
-            clamp_top_left_origin(raw, self.surface_size.0, self.surface_size.1, self.work_area);
+        let clamped = clamp_top_left_origin(
+            raw,
+            self.surface_size.0,
+            self.surface_size.1,
+            self.work_area,
+        );
         if clamped != self.current_origin {
             self.current_origin = clamped;
             Some(clamped)
@@ -721,8 +714,12 @@ struct PinnedSubsurfaceHost {
 
 impl PinnedSubsurfaceHost {
     fn work_area(&self) -> (i32, i32, i32, i32) {
-        query_hyprland_focused_work_area()
-            .unwrap_or((0, 0, self.output_width as i32, self.output_height as i32))
+        query_hyprland_focused_work_area().unwrap_or((
+            0,
+            0,
+            self.output_width as i32,
+            self.output_height as i32,
+        ))
     }
 
     fn resolve_origin(&self) -> (i32, i32) {
@@ -883,10 +880,7 @@ impl WaylandState {
             .compositor
             .as_ref()
             .ok_or("missing Wayland wl_compositor global")?;
-        let shm = self
-            .shm
-            .as_ref()
-            .ok_or("missing Wayland wl_shm global")?;
+        let shm = self.shm.as_ref().ok_or("missing Wayland wl_shm global")?;
         let layer_shell = self
             .layer_shell
             .as_ref()
@@ -969,10 +963,7 @@ impl WaylandState {
             .viewporter
             .as_ref()
             .ok_or("missing Wayland wp_viewporter global")?;
-        let shm = self
-            .shm
-            .as_ref()
-            .ok_or("missing Wayland wl_shm global")?;
+        let shm = self.shm.as_ref().ok_or("missing Wayland wl_shm global")?;
         let layer_shell = self
             .layer_shell
             .as_ref()
@@ -1129,29 +1120,22 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                     ));
                 }
                 "wl_shm" if state.shm.is_none() => {
-                    state.shm = Some(registry.bind::<wl_shm::WlShm, _, _>(
-                        name,
-                        version.min(1),
-                        qh,
-                        (),
-                    ));
+                    state.shm =
+                        Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(1), qh, ()));
                 }
                 "wl_seat" if state.seat.is_none() => {
-                    state.seat = Some(registry.bind::<wl_seat::WlSeat, _, _>(
-                        name,
-                        version.min(7),
-                        qh,
-                        (),
-                    ));
+                    state.seat =
+                        Some(registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(7), qh, ()));
                 }
                 "zwlr_layer_shell_v1" if state.layer_shell.is_none() => {
-                    state.layer_shell =
-                        Some(registry.bind::<zwlr_layer_shell_v1::ZwlrLayerShellV1, _, _>(
+                    state.layer_shell = Some(
+                        registry.bind::<zwlr_layer_shell_v1::ZwlrLayerShellV1, _, _>(
                             name,
                             version.min(4),
                             qh,
                             (),
-                        ));
+                        ),
+                    );
                 }
                 "wp_cursor_shape_manager_v1" if state.cursor_shape_mgr.is_none() => {
                     state.cursor_shape_mgr = Some(
@@ -1656,9 +1640,13 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool, pin_now: bool) {
                     *desired.borrow_mut() = DesiredOpen::Closed;
                     if let Some(action) = action {
                         let sock = wake_sock.clone();
-                        ipc::execute_action_with_callback(c.ipc_override.clone(), action, move || {
-                            let _ = send_control_command(&sock, "refresh");
-                        });
+                        ipc::execute_action_with_callback(
+                            c.ipc_override.clone(),
+                            action,
+                            move || {
+                                let _ = send_control_command(&sock, "refresh");
+                            },
+                        );
                     }
                 }
                 SessionOutcome::Cancel => {
@@ -1807,9 +1795,13 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool, pin_now: bool) {
                                     if let Some(action) = action {
                                         let ipc_ov = controller.borrow().ipc_override.clone();
                                         let sock = sock_path.clone();
-                                        ipc::execute_action_with_callback(ipc_ov, action, move || {
-                                            let _ = send_control_command(&sock, "refresh");
-                                        });
+                                        ipc::execute_action_with_callback(
+                                            ipc_ov,
+                                            action,
+                                            move || {
+                                                let _ = send_control_command(&sock, "refresh");
+                                            },
+                                        );
                                     }
                                 }
                                 SessionOutcome::Cancel => {
@@ -2027,9 +2019,7 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool, pin_now: bool) {
                         }
                     }
                     SurfaceKind::Pinned => {
-                        if !right_click
-                            && let Some(pinned) = state.pinned.as_ref()
-                        {
+                        if !right_click && let Some(pinned) = state.pinned.as_ref() {
                             let pos = LogicalPosition::new(
                                 pinned.hud_pointer_pos.0,
                                 pinned.hud_pointer_pos.1,
@@ -2098,12 +2088,12 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool, pin_now: bool) {
                             }
                             if let Some(pinned) = state.pinned.as_ref() {
                                 let (px, py) = pinned.hud_pointer_pos;
-                                let shape = if is_point_on_tile(&pinned_grid_layout.borrow(), px, py)
-                                {
-                                    CursorShape::Pointer
-                                } else {
-                                    CursorShape::Grab
-                                };
+                                let shape =
+                                    if is_point_on_tile(&pinned_grid_layout.borrow(), px, py) {
+                                        CursorShape::Pointer
+                                    } else {
+                                        CursorShape::Grab
+                                    };
                                 state.set_cursor_shape(shape);
                             }
                         }
@@ -2290,14 +2280,9 @@ fn reconcile_pinned_surface(
     *pinned_grid_layout.borrow_mut() = Some(layout);
 
     if state.pinned.is_none() || *pinned_spec != Some(desired_spec) {
-        if let Err(err) = state.open_pinned_surface(
-            qh,
-            w,
-            h,
-            cfg.pinned.anchor,
-            cfg.pinned.margin,
-            saved_pos,
-        ) {
+        if let Err(err) =
+            state.open_pinned_surface(qh, w, h, cfg.pinned.anchor, cfg.pinned.margin, saved_pos)
+        {
             eprintln!("omniput-overlay: failed to open Wayland pinned HUD surface: {err}");
             *pinned_grid_layout.borrow_mut() = None;
             *pinned_spec = None;
@@ -2631,12 +2616,8 @@ mod tests {
 
     #[test]
     fn pinned_drag_session_applies_threshold_and_clamps_to_work_area() {
-        let mut drag = PinnedDragSession::new(
-            (150.0, 110.0),
-            (100, 100),
-            (45, 0, 1920, 1080),
-            (240, 160),
-        );
+        let mut drag =
+            PinnedDragSession::new((150.0, 110.0), (100, 100), (45, 0, 1920, 1080), (240, 160));
 
         // Motion within 4px threshold does not initiate dragging.
         assert_eq!(drag.step_parent_motion(152.0, 112.0), None);

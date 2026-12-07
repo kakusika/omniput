@@ -70,9 +70,8 @@ pub(crate) fn is_remappable_keyboard_with(name: &str, has_key: impl Fn(u16) -> b
         return false;
     }
 
-    let has_alpha_keyboard = has_key(KeyCode::A.raw())
-        && has_key(KeyCode::Z.raw())
-        && has_key(KeyCode::ENTER.raw());
+    let has_alpha_keyboard =
+        has_key(KeyCode::A.raw()) && has_key(KeyCode::Z.raw()) && has_key(KeyCode::ENTER.raw());
     let has_minimal_keyboard = has_key(KeyCode::ESC.raw())
         && has_key(KeyCode::ENTER.raw())
         && has_key(KeyCode::SPACE.raw());
@@ -252,9 +251,7 @@ pub fn run(options: HostOptions) -> Result<(), String> {
     .map_err(|e| format!("failed to register SIGTERM wake pipe: {e}"))?;
 
     let mut vkbd = VirtualKeyboard::create().map_err(|e| {
-        format!(
-            "failed to create uinput virtual keyboard (ensure /dev/uinput is accessible): {e}"
-        )
+        format!("failed to create uinput virtual keyboard (ensure /dev/uinput is accessible): {e}")
     })?;
 
     let inotify_fd = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)
@@ -483,10 +480,7 @@ fn scan_and_grab_keyboards(devices: &mut Vec<GrabbedDevice>) {
                         | io::ErrorKind::ResourceBusy
                 ) => {}
             Err(err) => {
-                eprintln!(
-                    "omniput-inputd: skipping {}: {err}",
-                    path.display()
-                );
+                eprintln!("omniput-inputd: skipping {}: {err}", path.display());
             }
         }
     }

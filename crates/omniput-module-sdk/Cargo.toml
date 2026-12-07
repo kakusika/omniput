@@ -8,9 +8,9 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-cotomet.workspace        = true
-omniput-config.workspace = true
-omniput-ipc.workspace    = true
-omniput-proto.workspace  = true
-serde.workspace          = true
-thiserror.workspace      = true
+cotomet        = { workspace = true }
+omniput-config = { workspace = true }
+omniput-ipc    = { workspace = true }
+omniput-proto  = { workspace = true }
+serde          = { workspace = true }
+thiserror      = { workspace = true }

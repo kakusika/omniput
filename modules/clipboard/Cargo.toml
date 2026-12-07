@@ -13,12 +13,12 @@ unsafe_code            = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 
 [dependencies]
-clap.workspace                   = true
-image.workspace                  = true
-omniput-clipboard-core.workspace = true
-omniput-config.workspace         = true
-omniput-module-sdk.workspace     = true
-thiserror.workspace              = true
+clap                   = { workspace = true }
+image                  = { workspace = true }
+omniput-clipboard-core = { workspace = true }
+omniput-config         = { workspace = true }
+omniput-module-sdk     = { workspace = true }
+thiserror              = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix                = { version = "1.1.6", features = ["event", "fs", "pipe"] }

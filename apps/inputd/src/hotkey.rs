@@ -353,7 +353,9 @@ fn default_hotkey() -> String {
 ///
 /// - Empty input resolves to the default (`enabled: true, hotkey: "ctrl+alt+space"`).
 /// - `enabled: false` resolves to `Ok(None)`.
-pub fn parse_overlay_config_cotomet(raw_cotomet: &str) -> Result<Option<OverlayHotkeySpec>, String> {
+pub fn parse_overlay_config_cotomet(
+    raw_cotomet: &str,
+) -> Result<Option<OverlayHotkeySpec>, String> {
     let trimmed = raw_cotomet.trim();
     if trimmed.is_empty() {
         return Ok(Some(OverlayHotkeySpec::default()));

@@ -920,10 +920,7 @@ mod tests {
             Some((2, (3200, 720)))
         );
         // No cursor position -> centers on primary monitor.
-        assert_eq!(
-            center_placement_point(&mons, None),
-            Some((1, (960, 540)))
-        );
+        assert_eq!(center_placement_point(&mons, None), Some((1, (960, 540))));
         // Empty monitor list -> None.
         assert_eq!(center_placement_point(&[], None), None);
     }

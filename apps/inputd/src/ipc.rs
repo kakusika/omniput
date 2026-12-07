@@ -26,7 +26,9 @@ use std::time::{Duration, Instant};
 
 use omniput_config::RuleSet;
 use omniput_core::pipeline::proto_to_ruleset;
-use omniput_ipc::{IpcClient, IpcClientWriter, IpcEndpoint, IpcEventReceiver, default_ipc_endpoint};
+use omniput_ipc::{
+    IpcClient, IpcClientWriter, IpcEndpoint, IpcEventReceiver, default_ipc_endpoint,
+};
 use omniput_proto::ipc_wire::ipc::{FocusKind, FocusState, ipc_event};
 
 use crate::hotkey::{OverlayHotkeyEvent, OverlayHotkeySpec, extract_overlay_hotkey_from_status};
@@ -366,9 +368,7 @@ fn run_connected_loop(
                 IpcCommand::Shutdown => return true,
                 IpcCommand::SetRemapPaused(paused) => {
                     if let Err(err) = writer.set_remap_paused(paused) {
-                        eprintln!(
-                            "omniput-inputd: failed to notify daemon of pause state: {err}"
-                        );
+                        eprintln!("omniput-inputd: failed to notify daemon of pause state: {err}");
                         *pending_pause = Some(paused);
                         return false;
                     }

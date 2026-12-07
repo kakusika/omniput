@@ -27,8 +27,8 @@ use crate::keymap::{
     clear_key_action, clear_layer_rules, clear_scope_actions, collect_scope_layers,
     filter_target_keys, find_preset, format_action_badge, format_action_sub_label,
     has_base_key_override, load_base_key_overrides, load_raw_presets, resolve_keyboards_dir,
-    save_base_key_overrides, scope_layer_actions, set_base_key_override,
-    slint_key_to_keycode_name, validate_layer_name,
+    save_base_key_overrides, scope_layer_actions, set_base_key_override, slint_key_to_keycode_name,
+    validate_layer_name,
 };
 use crate::layout::{
     CANVAS_HEIGHT, CANVAS_WIDTH, PositionedNode, compute_layout_positions, infer_drop_relation,
@@ -351,9 +351,7 @@ fn apply_state_to_window(
             fingerprint: SharedString::from(&p.fingerprint),
             fingerprint_short: SharedString::from(short_fp(&p.fingerprint)),
             connected: p.connected,
-            rtt_text: SharedString::from(
-                p.rtt_ms.map(|r| format!("{r} ms")).unwrap_or_default(),
-            ),
+            rtt_text: SharedString::from(p.rtt_ms.map(|r| format!("{r} ms")).unwrap_or_default()),
             modules_text: SharedString::from(p.modules.join(", ")),
         })
         .collect();
@@ -388,9 +386,8 @@ fn apply_state_to_window(
     window.set_config_file_exists(state.config.file_exists);
     window.set_config_is_error(state.config.is_error);
     window.set_config_error_text(SharedString::from(&state.config.error_text));
-    window.set_config_restart_required(SharedString::from(
-        state.config.restart_required.join(", "),
-    ));
+    window
+        .set_config_restart_required(SharedString::from(state.config.restart_required.join(", ")));
     window.set_overlay_registered(state.overlay_config.registered);
     window.set_overlay_enabled_input(state.overlay_config.enabled);
     window.set_overlay_hotkey_input(SharedString::from(&state.overlay_config.hotkey));
@@ -660,14 +657,11 @@ fn sync_keymap_to_window(window: &MainWindow, ui: &KeymapUiState) {
     } else {
         layer_actions.get(selected_code)
     };
-    let selected_action_summary = selected_action
-        .map(format_action_badge)
-        .unwrap_or_default();
+    let selected_action_summary = selected_action.map(format_action_badge).unwrap_or_default();
     let selected_has_base_override = selected_entry
         .is_some_and(|(idx, _)| has_base_key_override(&ui.base_key_overrides, &preset.id, idx));
 
-    let learning_base_key =
-        has_selected_slot && ui.capture_target == CaptureTarget::LearnBaseKey;
+    let learning_base_key = has_selected_slot && ui.capture_target == CaptureTarget::LearnBaseKey;
     let capturing = !selected_code.is_empty()
         && matches!(
             ui.capture_target,
@@ -679,9 +673,7 @@ fn sync_keymap_to_window(window: &MainWindow, ui: &KeymapUiState) {
         CaptureTarget::RemapTarget => {
             format!("Press any key to assign as target for {selected_code} (Esc cancels)...")
         }
-        CaptureTarget::TapHoldTapKey => {
-            "Press any key to set Tap Key (Esc cancels)...".to_string()
-        }
+        CaptureTarget::TapHoldTapKey => "Press any key to set Tap Key (Esc cancels)...".to_string(),
         CaptureTarget::TapHoldHoldKey => {
             "Press any key to set Hold Key (Esc cancels)...".to_string()
         }
@@ -948,10 +940,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let overlay_raw = Arc::clone(&overlay_raw_cotomet);
         window.on_save_overlay_config(
             move |enabled, hotkey, style, pinned_enabled, pinned_style, pinned_anchor| {
-                let existing = overlay_raw
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
+                let existing = overlay_raw.lock().map(|g| g.clone()).unwrap_or_default();
                 let raw_cotomet = render_overlay_config_update(
                     &existing,
                     &OverlayConfigUpdate {
@@ -1393,8 +1382,8 @@ fn main() -> Result<(), slint::PlatformError> {
                         })?;
 
                     if hold_kind == "layer" {
-                        let layer = validate_layer_name(hold_layer.as_str())
-                            .map_err(str::to_string)?;
+                        let layer =
+                            validate_layer_name(hold_layer.as_str()).map_err(str::to_string)?;
                         Ok(GuiKeyAction::TapHoldLayer {
                             tap_key: tap_canonical.to_string(),
                             layer,

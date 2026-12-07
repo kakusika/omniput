@@ -33,10 +33,7 @@ mod platform {
         base.join("omniput").join("omniput-gui.sock")
     }
 
-    pub fn acquire(
-        cmd_tx: CommandSender,
-        on_show: Box<dyn Fn() + Send + Sync>,
-    ) -> Option<Guard> {
+    pub fn acquire(cmd_tx: CommandSender, on_show: Box<dyn Fn() + Send + Sync>) -> Option<Guard> {
         let socket_path = gui_socket_path();
         if let Some(parent) = socket_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -81,9 +78,7 @@ mod platform {
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 mod platform {
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE,
-    };
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
 
@@ -108,10 +103,7 @@ mod platform {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub fn acquire(
-        _cmd_tx: CommandSender,
-        _on_show: Box<dyn Fn() + Send + Sync>,
-    ) -> Option<Guard> {
+    pub fn acquire(_cmd_tx: CommandSender, _on_show: Box<dyn Fn() + Send + Sync>) -> Option<Guard> {
         let name = to_wide_null("Local\\omniput-gui-instance");
         unsafe {
             let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());

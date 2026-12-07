@@ -8,13 +8,13 @@ license.workspace = true
 unsafe_code = "forbid"
 
 [dependencies]
-omniput-backend.workspace      = true
-omniput-config.workspace       = true
-omniput-ipc.workspace          = true
-omniput-net.workspace          = true
-omniput-proto.workspace        = true
-omniput-remap-engine.workspace = true
-thiserror.workspace            = true
+omniput-backend      = { workspace = true }
+omniput-config       = { workspace = true }
+omniput-ipc          = { workspace = true }
+omniput-net          = { workspace = true }
+omniput-proto        = { workspace = true }
+omniput-remap-engine = { workspace = true }
+thiserror            = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 omniput-backend-wayland = { path = "../omniput-backend-wayland" }
@@ -30,5 +30,5 @@ rustix = { version = "1.1.6", features = [
 omniput-backend-windows = { path = "../omniput-backend-windows" }
 
 [dev-dependencies]
-omniput-module-sdk.workspace = true
-serde.workspace              = true
+omniput-module-sdk = { workspace = true }
+serde              = { workspace = true }

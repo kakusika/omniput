@@ -458,7 +458,10 @@ mod tests {
 
     #[test]
     fn parse_hotkey_accepts_modifiers_and_keys() {
-        assert_eq!(parse_hotkey("ctrl+alt+space").unwrap(), HotkeySpec::default());
+        assert_eq!(
+            parse_hotkey("ctrl+alt+space").unwrap(),
+            HotkeySpec::default()
+        );
         assert_eq!(
             parse_hotkey(" Shift + Super + K ").unwrap(),
             HotkeySpec {
@@ -624,8 +627,10 @@ mod tests {
             }],
         });
         let errs3 = validate_overlay_config(&cfg3, "config.ctmt").unwrap_err();
-        assert!(errs3
-            .iter()
-            .any(|e| e.key_path == "overlay.sections[0].items[0].action"));
+        assert!(
+            errs3
+                .iter()
+                .any(|e| e.key_path == "overlay.sections[0].items[0].action")
+        );
     }
 }

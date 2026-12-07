@@ -80,7 +80,11 @@ impl InferredRelation {
     }
 }
 
-pub fn normalize_outputs(outputs: &[OutputRect], box_w: f32, box_h: f32) -> (Vec<NormalizedOutputRect>, String) {
+pub fn normalize_outputs(
+    outputs: &[OutputRect],
+    box_w: f32,
+    box_h: f32,
+) -> (Vec<NormalizedOutputRect>, String) {
     if outputs.is_empty() {
         return (
             vec![NormalizedOutputRect {

@@ -134,8 +134,7 @@ fn compute_grid_layout_with_top_padding(
     top_padding: f32,
 ) -> GridLayout {
     let cols = columns.clamp(1, 6) as usize;
-    let non_empty: Vec<&OverlaySection> =
-        sections.iter().filter(|s| !s.items.is_empty()).collect();
+    let non_empty: Vec<&OverlaySection> = sections.iter().filter(|s| !s.items.is_empty()).collect();
 
     if non_empty.is_empty() {
         let min_w = OUTER_PADDING * 2.0 + TILE_WIDTH;
@@ -151,11 +150,9 @@ fn compute_grid_layout_with_top_padding(
 
     let max_items_in_row = match style {
         OverlayStyle::Grid => non_empty.iter().map(|s| s.items.len()).sum::<usize>(),
-        OverlayStyle::SectionedGrid | OverlayStyle::Radial => non_empty
-            .iter()
-            .map(|s| s.items.len())
-            .max()
-            .unwrap_or(1),
+        OverlayStyle::SectionedGrid | OverlayStyle::Radial => {
+            non_empty.iter().map(|s| s.items.len()).max().unwrap_or(1)
+        }
     };
     let effective_cols = cols.min(max_items_in_row.max(1));
     let content_width =
@@ -191,8 +188,8 @@ fn compute_grid_layout_with_top_padding(
                 }
             }
             let total_rows = tile_index.div_ceil(effective_cols);
-            cursor_y +=
-                (total_rows as f32) * TILE_HEIGHT + ((total_rows.saturating_sub(1)) as f32) * TILE_GAP_Y;
+            cursor_y += (total_rows as f32) * TILE_HEIGHT
+                + ((total_rows.saturating_sub(1)) as f32) * TILE_GAP_Y;
         }
         OverlayStyle::SectionedGrid | OverlayStyle::Radial => {
             let mut tile_index = 0usize;
@@ -412,10 +409,7 @@ mod tests {
             layout.separators[0].y,
             OUTER_PADDING + sec0_h + SEPARATOR_TOP_GAP
         );
-        assert_eq!(
-            layout.headers[1].y,
-            OUTER_PADDING + sec0_h + sep_h
-        );
+        assert_eq!(layout.headers[1].y, OUTER_PADDING + sec0_h + sep_h);
     }
 
     #[test]

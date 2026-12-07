@@ -107,10 +107,8 @@ where
                 for &s in data {
                     accum.push(i16::from_sample(s));
                     if accum.len() >= frame_samples {
-                        let frame = std::mem::replace(
-                            &mut accum,
-                            Vec::with_capacity(frame_samples),
-                        );
+                        let frame =
+                            std::mem::replace(&mut accum, Vec::with_capacity(frame_samples));
                         on_frame(frame);
                     }
                 }

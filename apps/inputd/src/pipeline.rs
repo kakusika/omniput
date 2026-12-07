@@ -347,9 +347,13 @@ mod tests {
         let mut out = Vec::new();
         let t0 = Instant::now();
 
-        engine.update_rules("linux-pc", &simple_remap_ruleset(KeyCode::A, KeyCode::B), |e| {
-            out.push(e);
-        });
+        engine.update_rules(
+            "linux-pc",
+            &simple_remap_ruleset(KeyCode::A, KeyCode::B),
+            |e| {
+                out.push(e);
+            },
+        );
         assert!(out.is_empty());
 
         assert!(
@@ -456,17 +460,25 @@ mod tests {
         let mut out = Vec::new();
         let t0 = Instant::now();
 
-        engine.update_rules("linux-pc", &simple_remap_ruleset(KeyCode::A, KeyCode::B), |e| {
-            out.push(e);
-        });
+        engine.update_rules(
+            "linux-pc",
+            &simple_remap_ruleset(KeyCode::A, KeyCode::B),
+            |e| {
+                out.push(e);
+            },
+        );
         engine.on_raw_key(KeyCode::A, KeyState::Press, t0, |e| out.push(e));
         assert_eq!(out, vec![key_ev(KeyCode::B, KeyState::Press)]);
         out.clear();
 
         // Hot-reload to A -> C while A is still held must release B first.
-        engine.update_rules("linux-pc", &simple_remap_ruleset(KeyCode::A, KeyCode::C), |e| {
-            out.push(e);
-        });
+        engine.update_rules(
+            "linux-pc",
+            &simple_remap_ruleset(KeyCode::A, KeyCode::C),
+            |e| {
+                out.push(e);
+            },
+        );
         assert_eq!(out, vec![key_ev(KeyCode::B, KeyState::Release)]);
     }
 
@@ -476,9 +488,13 @@ mod tests {
         let mut out = Vec::new();
         let t0 = Instant::now();
 
-        engine.update_rules("linux-pc", &simple_remap_ruleset(KeyCode::A, KeyCode::B), |e| {
-            out.push(e);
-        });
+        engine.update_rules(
+            "linux-pc",
+            &simple_remap_ruleset(KeyCode::A, KeyCode::B),
+            |e| {
+                out.push(e);
+            },
+        );
         engine.on_raw_key(KeyCode::A, KeyState::Press, t0, |e| out.push(e));
         out.clear();
 
@@ -756,7 +772,10 @@ mod tests {
             t0 + Duration::from_millis(130),
             |e| out.push(e),
         );
-        assert_eq!(o_paused_rel.overlay_event, Some(OverlayHotkeyEvent::Release));
+        assert_eq!(
+            o_paused_rel.overlay_event,
+            Some(OverlayHotkeyEvent::Release)
+        );
         engine.on_raw_key(
             KeyCode::LEFT_ALT,
             KeyState::Release,
@@ -804,9 +823,13 @@ mod tests {
         let t0 = Instant::now();
 
         engine.set_overlay_hotkey(Some(OverlayHotkeySpec::default()));
-        engine.update_rules("linux-pc", &simple_remap_ruleset(KeyCode::A, KeyCode::B), |e| {
-            out.push(e);
-        });
+        engine.update_rules(
+            "linux-pc",
+            &simple_remap_ruleset(KeyCode::A, KeyCode::B),
+            |e| {
+                out.push(e);
+            },
+        );
         engine.set_focus_local(false, |e| out.push(e));
         assert!(out.is_empty());
 
@@ -885,9 +908,13 @@ mod tests {
         let t0 = Instant::now();
 
         engine.set_overlay_hotkey(Some(OverlayHotkeySpec::default()));
-        engine.update_rules("linux-pc", &simple_remap_ruleset(KeyCode::A, KeyCode::B), |e| {
-            out.push(e);
-        });
+        engine.update_rules(
+            "linux-pc",
+            &simple_remap_ruleset(KeyCode::A, KeyCode::B),
+            |e| {
+                out.push(e);
+            },
+        );
 
         // Hold A locally -> emits B Press.
         engine.on_raw_key(KeyCode::A, KeyState::Press, t0, |e| out.push(e));

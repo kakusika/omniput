@@ -52,7 +52,12 @@ impl GuiLogger {
 #[cfg(target_os = "windows")]
 fn windows_log_path() -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")?;
-    Some(PathBuf::from(base).join("omniput").join("logs").join(LOG_FILE_NAME))
+    Some(
+        PathBuf::from(base)
+            .join("omniput")
+            .join("logs")
+            .join(LOG_FILE_NAME),
+    )
 }
 
 #[cfg(target_os = "windows")]

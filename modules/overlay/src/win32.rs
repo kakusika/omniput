@@ -177,11 +177,7 @@ mod platform {
         let mut pt = POINT { x: 0, y: 0 };
         // SAFETY: `pt` is a valid out-pointer.
         let ok = unsafe { GetCursorPos(&mut pt) };
-        if ok != 0 {
-            Some((pt.x, pt.y))
-        } else {
-            None
-        }
+        if ok != 0 { Some((pt.x, pt.y)) } else { None }
     }
 
     pub fn monitor_work_area(pt: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
@@ -228,8 +224,7 @@ mod platform {
         // SAFETY: `hwnd` is a valid Win32 window handle owned by this thread.
         unsafe {
             let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let next_style =
-                (ex_style | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize);
+            let next_style = (ex_style | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize);
             if next_style != ex_style {
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_style);
             }

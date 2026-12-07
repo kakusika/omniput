@@ -1175,7 +1175,10 @@ mod tests {
     #[test]
     fn virtual_pointer_center_coords_targets_primary_or_first_output_center() {
         // Empty outputs -> normalized (0.5, 0.5).
-        assert_eq!(virtual_pointer_center_coords(&[]), (5_000, 5_000, 10_000, 10_000));
+        assert_eq!(
+            virtual_pointer_center_coords(&[]),
+            (5_000, 5_000, 10_000, 10_000)
+        );
 
         // Single output -> exact midpoint.
         let single = [OutputGeometry {
