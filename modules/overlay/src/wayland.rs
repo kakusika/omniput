@@ -1983,7 +1983,6 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool, pin_now: bool) {
                 &mut popup_active_style,
                 &desired_snapshot,
                 &current_cfg,
-                radial_size,
             );
         }
 
@@ -2002,7 +2001,6 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool, pin_now: bool) {
             &mut popup_active_style,
             &desired_snapshot,
             &current_cfg,
-            radial_size,
         );
 
         if pinned_needs_refresh {
@@ -2300,7 +2298,6 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool, pin_now: bool) {
             &mut popup_active_style,
             &desired_snapshot,
             &current_cfg,
-            radial_size,
         );
 
         // 4. Render Slint software buffers into wl_shm for any open & configured surfaces.
@@ -2351,7 +2348,6 @@ fn reconcile_popup_surface(
     popup_active_style: &mut Option<OverlayStyle>,
     desired: &DesiredOpen,
     cfg: &OverlayConfig,
-    radial_size: u32,
 ) {
     let target_entry = match desired {
         DesiredOpen::Closed => None,
@@ -2393,9 +2389,12 @@ fn reconcile_popup_surface(
         crate::theme::apply_to_window(popup_grid_ui, &resolved_theme);
         match entry.style {
             OverlayStyle::Radial => {
+                let geom = RadialGeometry::from_config(&entry.radial);
+                let radial_size = geom.window_size.round().max(1.0) as u32;
                 let mut c = controller.borrow_mut();
+                c.set_geometry(geom);
                 let items = ipc::load_menu_items_for(c.ipc_override.as_ref(), &entry);
-                let half = (radial_size / 2) as i32;
+                let half = geom.half().round() as i32;
                 let session = match desired {
                     DesiredOpen::Hybrid(_) => RadialSession::open(items, (half, half)),
                     DesiredOpen::Toggle(_) | DesiredOpen::Closed => {

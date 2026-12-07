@@ -32,6 +32,71 @@ pub const MAX_GRID_COLUMNS: u32 = 6;
 /// Maximum allowed pinned margin in logical pixels.
 pub const MAX_PINNED_MARGIN: u32 = 200;
 
+/// Minimum, maximum, and default radial menu geometry in logical pixels.
+pub const MIN_RADIAL_CENTER_RADIUS: u32 = 16;
+pub const MAX_RADIAL_CENTER_RADIUS: u32 = 120;
+pub const DEFAULT_RADIAL_CENTER_RADIUS: u32 = 44;
+
+pub const MIN_RADIAL_INNER_RADIUS: u32 = 20;
+pub const MAX_RADIAL_INNER_RADIUS: u32 = 160;
+pub const DEFAULT_RADIAL_INNER_RADIUS: u32 = 48;
+
+pub const MIN_RADIAL_OUTER_RADIUS: u32 = 80;
+pub const MAX_RADIAL_OUTER_RADIUS: u32 = 300;
+pub const DEFAULT_RADIAL_OUTER_RADIUS: u32 = 170;
+
+/// Minimum radial ring thickness (`outer_radius >= inner_radius + 32`).
+pub const MIN_RADIAL_RING_THICKNESS: u32 = 32;
+
+/// Maximum and default gap between adjacent radial sector wedges in logical pixels.
+pub const MAX_RADIAL_SECTOR_GAP: u32 = 24;
+pub const DEFAULT_RADIAL_SECTOR_GAP: u32 = 4;
+
+/// Configurable polar geometry for a radial wheel overlay in logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RadialOverlayConfig {
+    /// Radius of the center dead-zone circle (`44` by default, `16..=120`).
+    #[serde(default = "default_radial_center_radius")]
+    pub center_radius: u32,
+    /// Inner radius of sector wedges (`48` by default, `20..=160`, `>= center_radius`).
+    #[serde(default = "default_radial_inner_radius")]
+    pub inner_radius: u32,
+    /// Outer radius of sector wedges (`170` by default, `80..=300`, `>= inner_radius + 32`).
+    #[serde(default = "default_radial_outer_radius")]
+    pub outer_radius: u32,
+    /// Physical pixel gap between adjacent sector wedges (`4` by default, `0..=24`).
+    #[serde(default = "default_radial_sector_gap")]
+    pub sector_gap: u32,
+}
+
+impl Default for RadialOverlayConfig {
+    fn default() -> Self {
+        Self {
+            center_radius: DEFAULT_RADIAL_CENTER_RADIUS,
+            inner_radius: DEFAULT_RADIAL_INNER_RADIUS,
+            outer_radius: DEFAULT_RADIAL_OUTER_RADIUS,
+            sector_gap: DEFAULT_RADIAL_SECTOR_GAP,
+        }
+    }
+}
+
+const fn default_radial_center_radius() -> u32 {
+    DEFAULT_RADIAL_CENTER_RADIUS
+}
+
+const fn default_radial_inner_radius() -> u32 {
+    DEFAULT_RADIAL_INNER_RADIUS
+}
+
+const fn default_radial_outer_radius() -> u32 {
+    DEFAULT_RADIAL_OUTER_RADIUS
+}
+
+const fn default_radial_sector_gap() -> u32 {
+    DEFAULT_RADIAL_SECTOR_GAP
+}
+
 /// Display mode for an overlay entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -166,6 +231,9 @@ pub struct OverlayEntryConfig {
     /// Margin from anchored screen edge(s) in logical pixels (used when `mode == Pinned`).
     #[serde(default = "default_pinned_margin")]
     pub margin: u32,
+    /// Polar geometry for radial wheel popups (`style == Radial`).
+    #[serde(default)]
+    pub radial: RadialOverlayConfig,
     /// Ordered sections and items displayed by this overlay.
     #[serde(default)]
     pub sections: Vec<OverlaySectionConfig>,
@@ -187,6 +255,9 @@ pub struct OverlayConfig {
     /// Number of tile columns for grid / sectioned_grid popups (`3` by default, `1..=6`).
     #[serde(default = "default_columns")]
     pub columns: u32,
+    /// Polar geometry for legacy flat radial popup overlays.
+    #[serde(default)]
+    pub radial: RadialOverlayConfig,
     /// Persistent pinned HUD configuration.
     #[serde(default)]
     pub pinned: PinnedOverlayConfig,
@@ -205,6 +276,7 @@ impl Default for OverlayConfig {
             hotkey: default_hotkey(),
             style: OverlayStyle::default(),
             columns: default_columns(),
+            radial: RadialOverlayConfig::default(),
             pinned: PinnedOverlayConfig::default(),
             sections: Vec::new(),
             overlays: Vec::new(),
@@ -269,6 +341,7 @@ impl OverlayConfig {
             columns: self.columns,
             anchor: PinnedAnchor::default(),
             margin: default_pinned_margin(),
+            radial: self.radial,
             sections: sections.clone(),
         }];
 
@@ -283,6 +356,7 @@ impl OverlayConfig {
                 columns: self.pinned.columns,
                 anchor: self.pinned.anchor,
                 margin: self.pinned.margin,
+                radial: RadialOverlayConfig::default(),
                 sections,
             });
         }
@@ -307,6 +381,7 @@ impl OverlayConfig {
             columns: self.pinned.columns,
             anchor: self.pinned.anchor,
             margin: self.pinned.margin,
+            radial: RadialOverlayConfig::default(),
             sections: Self::default_sections(&self.sections),
         }
     }
@@ -518,6 +593,75 @@ fn is_valid_overlay_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+fn validate_radial_config(
+    radial: &RadialOverlayConfig,
+    file: &str,
+    prefix: &str,
+    errors: &mut Vec<ModuleValidationError>,
+) {
+    if !(MIN_RADIAL_CENTER_RADIUS..=MAX_RADIAL_CENTER_RADIUS).contains(&radial.center_radius) {
+        errors.push(ModuleValidationError::new(
+            file.to_string(),
+            format!("{prefix}.center_radius"),
+            format!(
+                "radial center_radius must be between {MIN_RADIAL_CENTER_RADIUS} and {MAX_RADIAL_CENTER_RADIUS} (got {})",
+                radial.center_radius
+            ),
+        ));
+    }
+    if !(MIN_RADIAL_INNER_RADIUS..=MAX_RADIAL_INNER_RADIUS).contains(&radial.inner_radius) {
+        errors.push(ModuleValidationError::new(
+            file.to_string(),
+            format!("{prefix}.inner_radius"),
+            format!(
+                "radial inner_radius must be between {MIN_RADIAL_INNER_RADIUS} and {MAX_RADIAL_INNER_RADIUS} (got {})",
+                radial.inner_radius
+            ),
+        ));
+    }
+    if !(MIN_RADIAL_OUTER_RADIUS..=MAX_RADIAL_OUTER_RADIUS).contains(&radial.outer_radius) {
+        errors.push(ModuleValidationError::new(
+            file.to_string(),
+            format!("{prefix}.outer_radius"),
+            format!(
+                "radial outer_radius must be between {MIN_RADIAL_OUTER_RADIUS} and {MAX_RADIAL_OUTER_RADIUS} (got {})",
+                radial.outer_radius
+            ),
+        ));
+    }
+    if radial.sector_gap > MAX_RADIAL_SECTOR_GAP {
+        errors.push(ModuleValidationError::new(
+            file.to_string(),
+            format!("{prefix}.sector_gap"),
+            format!(
+                "radial sector_gap must be at most {MAX_RADIAL_SECTOR_GAP} (got {})",
+                radial.sector_gap
+            ),
+        ));
+    }
+    if radial.inner_radius < radial.center_radius {
+        errors.push(ModuleValidationError::new(
+            file.to_string(),
+            format!("{prefix}.inner_radius"),
+            format!(
+                "radial inner_radius ({}) must be at least center_radius ({})",
+                radial.inner_radius, radial.center_radius
+            ),
+        ));
+    }
+    let min_outer = radial.inner_radius.saturating_add(MIN_RADIAL_RING_THICKNESS);
+    if radial.outer_radius < min_outer {
+        errors.push(ModuleValidationError::new(
+            file.to_string(),
+            format!("{prefix}.outer_radius"),
+            format!(
+                "radial outer_radius ({}) must be at least inner_radius + {MIN_RADIAL_RING_THICKNESS} ({min_outer})",
+                radial.outer_radius
+            ),
+        ));
+    }
+}
+
 fn validate_sections(
     sections: &[OverlaySectionConfig],
     file: &str,
@@ -637,6 +781,13 @@ pub fn validate_overlay_config(
                 }
             }
 
+            validate_radial_config(
+                &entry.radial,
+                file,
+                &format!("{base}.radial"),
+                &mut errors,
+            );
+
             validate_sections(
                 &entry.sections,
                 file,
@@ -698,6 +849,7 @@ pub fn validate_overlay_config(
             ));
         }
 
+        validate_radial_config(&parsed.radial, file, "overlay.radial", &mut errors);
         validate_sections(&parsed.sections, file, "overlay.sections", &mut errors);
 
         if parsed.enabled
@@ -1086,5 +1238,132 @@ mod tests {
         cfg.enabled = false;
         assert!(cfg.resolved_overlays().is_empty());
         assert!(validate_overlay_config(&cfg, "config.ctmt").unwrap().is_empty());
+    }
+
+    #[test]
+    fn radial_overlay_config_defaults_and_custom_parsing() {
+        let def = RadialOverlayConfig::default();
+        assert_eq!(def.center_radius, DEFAULT_RADIAL_CENTER_RADIUS);
+        assert_eq!(def.inner_radius, DEFAULT_RADIAL_INNER_RADIUS);
+        assert_eq!(def.outer_radius, DEFAULT_RADIAL_OUTER_RADIUS);
+        assert_eq!(def.sector_gap, DEFAULT_RADIAL_SECTOR_GAP);
+
+        // Legacy flat config forwards custom radial geometry to default-popup.
+        let legacy_json = r#"{
+            "enabled": true,
+            "hotkey": "ctrl+alt+space",
+            "radial": {
+                "center_radius": 32,
+                "inner_radius": 40,
+                "outer_radius": 150,
+                "sector_gap": 8
+            }
+        }"#;
+        let legacy: OverlayConfig = serde_json::from_str(legacy_json).unwrap();
+        assert!(validate_overlay_config(&legacy, "config.ctmt").is_ok());
+        let resolved = legacy.resolved_overlays();
+        assert_eq!(resolved[0].radial.center_radius, 32);
+        assert_eq!(resolved[0].radial.inner_radius, 40);
+        assert_eq!(resolved[0].radial.outer_radius, 150);
+        assert_eq!(resolved[0].radial.sector_gap, 8);
+
+        // Multi-overlay entry parses custom radial geometry and zero gap.
+        let multi_json = r#"{
+            "enabled": true,
+            "overlays": [
+                {
+                    "id": "compact-wheel",
+                    "mode": "popup",
+                    "style": "radial",
+                    "hotkey": "ctrl+alt+r",
+                    "radial": {
+                        "center_radius": 24,
+                        "inner_radius": 28,
+                        "outer_radius": 120,
+                        "sector_gap": 0
+                    }
+                }
+            ]
+        }"#;
+        let multi: OverlayConfig = serde_json::from_str(multi_json).unwrap();
+        assert!(validate_overlay_config(&multi, "config.ctmt").is_ok());
+        assert_eq!(multi.overlays[0].radial.center_radius, 24);
+        assert_eq!(multi.overlays[0].radial.inner_radius, 28);
+        assert_eq!(multi.overlays[0].radial.outer_radius, 120);
+        assert_eq!(multi.overlays[0].radial.sector_gap, 0);
+    }
+
+    #[test]
+    fn radial_overlay_config_rejects_invalid_combinations() {
+        // inner < center
+        let mut cfg1 = OverlayConfig::default();
+        cfg1.radial = RadialOverlayConfig {
+            center_radius: 60,
+            inner_radius: 50,
+            outer_radius: 170,
+            sector_gap: 4,
+        };
+        let errs1 = validate_overlay_config(&cfg1, "config.ctmt").unwrap_err();
+        assert!(
+            errs1
+                .iter()
+                .any(|e| e.key_path == "overlay.radial.inner_radius")
+        );
+
+        // outer < inner + 32
+        let mut cfg2 = OverlayConfig::default();
+        cfg2.radial = RadialOverlayConfig {
+            center_radius: 40,
+            inner_radius: 100,
+            outer_radius: 131,
+            sector_gap: 4,
+        };
+        let errs2 = validate_overlay_config(&cfg2, "config.ctmt").unwrap_err();
+        assert!(
+            errs2
+                .iter()
+                .any(|e| e.key_path == "overlay.radial.outer_radius")
+        );
+
+        // Out-of-range bounds and gap in multi-overlay entry
+        let bad_multi = r#"{
+            "enabled": true,
+            "overlays": [
+                {
+                    "id": "bad-radial",
+                    "mode": "popup",
+                    "style": "radial",
+                    "hotkey": "ctrl+alt+r",
+                    "radial": {
+                        "center_radius": 10,
+                        "inner_radius": 180,
+                        "outer_radius": 320,
+                        "sector_gap": 25
+                    }
+                }
+            ]
+        }"#;
+        let parsed: OverlayConfig = serde_json::from_str(bad_multi).unwrap();
+        let errs3 = validate_overlay_config(&parsed, "config.ctmt").unwrap_err();
+        assert!(
+            errs3
+                .iter()
+                .any(|e| e.key_path == "overlay.overlays[0].radial.center_radius")
+        );
+        assert!(
+            errs3
+                .iter()
+                .any(|e| e.key_path == "overlay.overlays[0].radial.inner_radius")
+        );
+        assert!(
+            errs3
+                .iter()
+                .any(|e| e.key_path == "overlay.overlays[0].radial.outer_radius")
+        );
+        assert!(
+            errs3
+                .iter()
+                .any(|e| e.key_path == "overlay.overlays[0].radial.sector_gap")
+        );
     }
 }

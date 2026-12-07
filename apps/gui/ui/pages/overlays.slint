@@ -10,6 +10,7 @@ import {
     Divider,
     DropdownButton,
     IconButton,
+    NumberInput,
     PropertyRow,
     SectionLabel,
     ToggleSwitch,
@@ -49,6 +50,10 @@ export component OverlaysPage inherits Rectangle {
     in property <string> selected-overlay-columns: "3";
     in property <string> selected-overlay-anchor-label: "Bottom-Right";
     in-out property <string> selected-overlay-margin: "16";
+    in property <float> selected-overlay-radial-center-radius: 44;
+    in property <float> selected-overlay-radial-inner-radius: 48;
+    in property <float> selected-overlay-radial-outer-radius: 170;
+    in property <float> selected-overlay-radial-sector-gap: 4;
 
     // Right pane: item inspector
     in property <bool> has-selected-item: false;
@@ -90,6 +95,10 @@ export component OverlaysPage inherits Rectangle {
     callback set-overlay-columns(int);
     callback set-overlay-anchor-index(int);
     callback set-overlay-margin(string);
+    callback set-overlay-radial-center-radius(float);
+    callback set-overlay-radial-inner-radius(float);
+    callback set-overlay-radial-outer-radius(float);
+    callback set-overlay-radial-sector-gap(float);
 
     callback set-item-action-kind-index(int);
     callback set-item-label(string);
@@ -683,6 +692,70 @@ export component OverlaysPage inherits Rectangle {
                                 text: root.selected-overlay-columns;
                                 options: ["1", "2", "3", "4", "5", "6"];
                                 selected(idx) => { root.set-overlay-columns(idx + 1); }
+                            }
+                        }
+
+                        if root.selected-overlay-mode == "popup" && root.selected-overlay-style == "radial": PropertyRow {
+                            label: "Center Radius";
+
+                            NumberInput {
+                                width: 155px;
+                                value: root.selected-overlay-radial-center-radius;
+                                minimum: 16;
+                                maximum: 120;
+                                step: 1;
+                                decimals: 0;
+                                suffix: "px";
+                                label: "Center Radius";
+                                value-changed(val) => { root.set-overlay-radial-center-radius(val); }
+                            }
+                        }
+
+                        if root.selected-overlay-mode == "popup" && root.selected-overlay-style == "radial": PropertyRow {
+                            label: "Inner Radius";
+
+                            NumberInput {
+                                width: 155px;
+                                value: root.selected-overlay-radial-inner-radius;
+                                minimum: 20;
+                                maximum: 160;
+                                step: 1;
+                                decimals: 0;
+                                suffix: "px";
+                                label: "Inner Radius";
+                                value-changed(val) => { root.set-overlay-radial-inner-radius(val); }
+                            }
+                        }
+
+                        if root.selected-overlay-mode == "popup" && root.selected-overlay-style == "radial": PropertyRow {
+                            label: "Outer Radius";
+
+                            NumberInput {
+                                width: 155px;
+                                value: root.selected-overlay-radial-outer-radius;
+                                minimum: 80;
+                                maximum: 300;
+                                step: 1;
+                                decimals: 0;
+                                suffix: "px";
+                                label: "Outer Radius";
+                                value-changed(val) => { root.set-overlay-radial-outer-radius(val); }
+                            }
+                        }
+
+                        if root.selected-overlay-mode == "popup" && root.selected-overlay-style == "radial": PropertyRow {
+                            label: "Sector Gap";
+
+                            NumberInput {
+                                width: 155px;
+                                value: root.selected-overlay-radial-sector-gap;
+                                minimum: 0;
+                                maximum: 24;
+                                step: 1;
+                                decimals: 0;
+                                suffix: "px";
+                                label: "Sector Gap";
+                                value-changed(val) => { root.set-overlay-radial-sector-gap(val); }
                             }
                         }
                     }

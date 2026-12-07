@@ -164,6 +164,10 @@ impl OverlayController {
         }
     }
 
+    pub(crate) fn set_geometry(&mut self, geometry: RadialGeometry) {
+        self.geom = geometry;
+    }
+
     pub(crate) fn on_pointer_moved(&mut self, dx: f32, dy: f32) {
         let geom = self.geom;
         if let Some(session) = self.session.as_mut() {
@@ -190,6 +194,10 @@ impl OverlayController {
     }
 
     pub(crate) fn sync_ui(&self, window: &RadialOverlay) {
+        window.set_canvas_size(self.geom.window_size);
+        window.set_center_radius(self.geom.center_radius);
+        window.set_outer_radius(self.geom.outer_wedge_radius);
+
         let Some(session) = &self.session else {
             return;
         };
@@ -248,7 +256,7 @@ mod winit_app {
     use std::time::{Duration, Instant};
 
     use omniput_ipc::IpcEndpoint;
-    use slint::{ComponentHandle, PhysicalPosition, Timer, TimerMode};
+    use slint::{ComponentHandle, LogicalSize, PhysicalPosition, Timer, TimerMode};
 
     use crate::config::{
         DEFAULT_POPUP_ID, HotkeySpec, OverlayConfig, OverlayEntryConfig, OverlayMode, OverlayStyle,
@@ -258,7 +266,9 @@ mod winit_app {
         GridLayout, clamp_rect_origin, clamp_top_left_origin, compute_grid_layout,
         compute_pinned_grid_layout, compute_pinned_origin,
     };
-    use crate::radial::{MenuMode, RadialSession, SessionOutcome, clamp_window_origin};
+    use crate::radial::{
+        MenuMode, RadialGeometry, RadialSession, SessionOutcome, clamp_window_origin,
+    };
     use crate::state::{self, OverlayState, PinnedPosition};
     use crate::{GridOverlay, OverlayController, RadialOverlay, ipc, sync_grid_ui, win32};
 
@@ -361,9 +371,11 @@ mod winit_app {
 
             match entry.style {
                 OverlayStyle::Radial => {
+                    let geom = RadialGeometry::from_config(&entry.radial);
+                    self.radial.set_geometry(geom);
                     let scale = radial_win.window().scale_factor().max(1.0);
-                    let size_px = (self.radial.geom.window_size * scale).round() as i32;
-                    let half_px = (self.radial.geom.half() * scale).round() as i32;
+                    let size_px = (geom.window_size * scale).round() as i32;
+                    let half_px = (geom.half() * scale).round() as i32;
 
                     let (origin, center) = match win32::monitor_work_area(cursor) {
                         Some(work_area) => clamp_window_origin(cursor, half_px, size_px, work_area),
@@ -377,10 +389,13 @@ mod winit_app {
                     self.active_popup_id = Some(entry.id);
                     self.active_popup_spec = spec;
 
+                    self.radial.sync_ui(radial_win);
+                    radial_win
+                        .window()
+                        .set_size(LogicalSize::new(geom.window_size, geom.window_size));
                     radial_win
                         .window()
                         .set_position(PhysicalPosition::new(origin.0, origin.1));
-                    self.radial.sync_ui(radial_win);
                     let _ = radial_win.show();
                     win32::configure_overlay_window(radial_win.window());
                 }

@@ -11,7 +11,11 @@
 
 use std::f32::consts::{PI, TAU};
 
-use crate::config::OverlayAction;
+use crate::config::{OverlayAction, RadialOverlayConfig};
+
+/// Margin in logical pixels around the outer radial wedge ring on each side of
+/// the square overlay window (`window_size = outer_radius * 2 + margin * 2`).
+pub const RADIAL_WINDOW_MARGIN: f32 = 10.0;
 
 /// Interaction mode of an open radial menu session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,28 +37,41 @@ pub struct MenuItem {
 }
 
 /// Geometry of the circular radial menu in logical pixels.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RadialGeometry {
     pub window_size: f32,
     pub center_radius: f32,
     pub inner_wedge_radius: f32,
     pub outer_wedge_radius: f32,
     pub item_ring_radius: f32,
+    pub sector_gap: f32,
 }
 
 impl Default for RadialGeometry {
     fn default() -> Self {
-        Self {
-            window_size: 360.0,
-            center_radius: 44.0,
-            inner_wedge_radius: 48.0,
-            outer_wedge_radius: 170.0,
-            item_ring_radius: 112.0,
-        }
+        Self::from_config(&RadialOverlayConfig::default())
     }
 }
 
 impl RadialGeometry {
+    /// Builds [`RadialGeometry`] from a validated [`RadialOverlayConfig`].
+    pub fn from_config(cfg: &RadialOverlayConfig) -> Self {
+        let center_radius = cfg.center_radius as f32;
+        let inner_wedge_radius = cfg.inner_radius as f32;
+        let outer_wedge_radius = cfg.outer_radius as f32;
+        let sector_gap = cfg.sector_gap as f32;
+        let item_ring_radius = (inner_wedge_radius + outer_wedge_radius) * 0.5;
+        let window_size = outer_wedge_radius * 2.0 + RADIAL_WINDOW_MARGIN * 2.0;
+        Self {
+            window_size,
+            center_radius,
+            inner_wedge_radius,
+            outer_wedge_radius,
+            item_ring_radius,
+            sector_gap,
+        }
+    }
+
     /// Half of the square window size (center coordinate).
     pub fn half(&self) -> f32 {
         self.window_size * 0.5
@@ -97,11 +114,13 @@ impl RadialGeometry {
     /// Maximum label box width in logical pixels that fits inside a sector
     /// without overlapping neighboring labels.
     pub fn item_label_width(&self, count: usize) -> f32 {
+        let ring_thickness = (self.outer_wedge_radius - self.inner_wedge_radius).max(0.0);
+        let max_width = (ring_thickness - 30.0).clamp(56.0, 120.0);
         if count <= 1 {
-            return 92.0;
+            return max_width;
         }
         let chord = 2.0 * self.item_ring_radius * (PI / (count as f32)).sin();
-        (chord - 8.0).clamp(44.0, 92.0)
+        (chord - self.sector_gap - 8.0).clamp(44.0, max_width)
     }
 
     /// Generates an SVG path string for the annular sector wedge of `index` out of `count`.
@@ -128,10 +147,16 @@ impl RadialGeometry {
 
         let step = TAU / (count as f32);
         let center_angle = (index as f32) * step;
-        // Leave a uniform ~4px physical gap between adjacent sectors so wedges
-        // and selection strokes never overlap.
-        let gap_out = (4.0 / r_out).min(step * 0.15);
-        let gap_in = (4.0 / r_in).min(step * 0.25);
+        // Leave a uniform physical gap between adjacent sectors so wedges and
+        // selection strokes never overlap (or zero inset when sector_gap == 0).
+        let (gap_out, gap_in) = if self.sector_gap <= 0.0 {
+            (0.0, 0.0)
+        } else {
+            (
+                (self.sector_gap / r_out).min(step * 0.15),
+                (self.sector_gap / r_in).min(step * 0.25),
+            )
+        };
         let ao0 = center_angle - (step - gap_out) * 0.5;
         let ao1 = center_angle + (step - gap_out) * 0.5;
         let ai0 = center_angle - (step - gap_in) * 0.5;
@@ -373,5 +398,61 @@ mod tests {
         assert_eq!(s_toggle.on_trigger_release(), SessionOutcome::StayOpen);
         assert_eq!(s_toggle.mode, MenuMode::Toggle);
         assert!(s_toggle.should_close_on_hotkey_trigger());
+    }
+
+    #[test]
+    fn from_config_computes_dynamic_geometry_and_dead_zone() {
+        let cfg = RadialOverlayConfig {
+            center_radius: 64,
+            inner_radius: 72,
+            outer_radius: 220,
+            sector_gap: 10,
+        };
+        let geom = RadialGeometry::from_config(&cfg);
+        assert_eq!(geom.center_radius, 64.0);
+        assert_eq!(geom.inner_wedge_radius, 72.0);
+        assert_eq!(geom.outer_wedge_radius, 220.0);
+        assert_eq!(geom.sector_gap, 10.0);
+        assert_eq!(geom.item_ring_radius, 146.0);
+        assert_eq!(geom.window_size, 220.0 * 2.0 + RADIAL_WINDOW_MARGIN * 2.0);
+        assert_eq!(geom.half(), 230.0);
+
+        // Custom center dead-zone radius applies to hit-testing.
+        assert_eq!(geom.sector_at(0.0, -64.0, 4), None);
+        assert_eq!(geom.sector_at(0.0, -65.0, 4), Some(0));
+        assert_eq!(geom.sector_at(64.0, 0.0, 4), None);
+        assert_eq!(geom.sector_at(65.0, 0.0, 4), Some(1));
+    }
+
+    #[test]
+    fn sector_wedge_svg_respects_custom_and_zero_sector_gap() {
+        let zero_cfg = RadialOverlayConfig {
+            center_radius: 40,
+            inner_radius: 50,
+            outer_radius: 150,
+            sector_gap: 0,
+        };
+        let wide_cfg = RadialOverlayConfig {
+            sector_gap: 16,
+            ..zero_cfg
+        };
+        let g_zero = RadialGeometry::from_config(&zero_cfg);
+        let g_wide = RadialGeometry::from_config(&wide_cfg);
+
+        let p_zero = g_zero.sector_wedge_svg(0, 4);
+        let p_wide = g_wide.sector_wedge_svg(0, 4);
+        assert!(p_zero.contains(" A 150.00 150.00 0 0 1 "));
+        assert!(p_zero.contains(" A 50.00 50.00 0 0 0 "));
+        assert_ne!(p_zero, p_wide);
+
+        // With sector_gap == 0 and 4 sectors, sector 0 starts at -45 deg (top-left).
+        let half = g_zero.half();
+        let expected_ox0 = half + 150.0 * (-PI / 4.0).sin();
+        let expected_oy0 = half - 150.0 * (-PI / 4.0).cos();
+        let expected_prefix = format!("M {expected_ox0:.2} {expected_oy0:.2} ");
+        assert!(
+            p_zero.starts_with(&expected_prefix),
+            "expected zero-gap path to start with '{expected_prefix}', got '{p_zero}'"
+        );
     }
 }

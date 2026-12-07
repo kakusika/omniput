@@ -358,6 +358,7 @@ mod tests {
     use super::*;
     use crate::config::{
         OverlayItemConfig, OverlayMode, OverlaySectionConfig, OverlayStyle, PinnedAnchor,
+        RadialOverlayConfig,
     };
     use omniput_proto::ipc_wire::ipc::FocusState;
 
@@ -372,6 +373,7 @@ mod tests {
             columns: 2,
             anchor: PinnedAnchor::BottomRight,
             margin: 16,
+            radial: RadialOverlayConfig::default(),
             sections: vec![
                 OverlaySectionConfig {
                     title: "Macros".to_string(),

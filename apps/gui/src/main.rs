@@ -830,6 +830,10 @@ fn sync_overlay_editor_to_window(
         window.set_ov_ed_selected_overlay_anchor_label(SharedString::from(anchor_display_label(
             &ov.anchor,
         )));
+        window.set_ov_ed_selected_overlay_radial_center_radius(ov.radial_center_radius as f32);
+        window.set_ov_ed_selected_overlay_radial_inner_radius(ov.radial_inner_radius as f32);
+        window.set_ov_ed_selected_overlay_radial_outer_radius(ov.radial_outer_radius as f32);
+        window.set_ov_ed_selected_overlay_radial_sector_gap(ov.radial_sector_gap as f32);
 
         if sync_text_inputs {
             window.set_ov_ed_selected_overlay_name(SharedString::from(&ov.name));
@@ -1231,6 +1235,50 @@ fn wire_overlay_editor_callbacks(
                 && let Ok(mut guard) = ed.lock()
             {
                 guard.set_overlay_margin(val);
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_set_overlay_radial_center_radius(move |val| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.set_overlay_radial_center_radius(val.round().max(0.0) as u32);
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_set_overlay_radial_inner_radius(move |val| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.set_overlay_radial_inner_radius(val.round().max(0.0) as u32);
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_set_overlay_radial_outer_radius(move |val| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.set_overlay_radial_outer_radius(val.round().max(0.0) as u32);
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_set_overlay_radial_sector_gap(move |val| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.set_overlay_radial_sector_gap(val.round().max(0.0) as u32);
             }
             sync_now(&weak, &ed, &peers, false);
         });

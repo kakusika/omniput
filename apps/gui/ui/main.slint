@@ -111,6 +111,10 @@ export component MainWindow inherits Window {
     in property <string> ov-ed-selected-overlay-columns: "3";
     in property <string> ov-ed-selected-overlay-anchor-label: "Bottom-Right";
     in-out property <string> ov-ed-selected-overlay-margin: "16";
+    in property <float> ov-ed-selected-overlay-radial-center-radius: 44;
+    in property <float> ov-ed-selected-overlay-radial-inner-radius: 48;
+    in property <float> ov-ed-selected-overlay-radial-outer-radius: 170;
+    in property <float> ov-ed-selected-overlay-radial-sector-gap: 4;
     in property <bool> ov-ed-has-selected-item: false;
     in property <string> ov-ed-selected-item-action-kind: "home";
     in property <string> ov-ed-selected-item-action-label: "Return Home";
@@ -225,6 +229,10 @@ export component MainWindow inherits Window {
     callback ov-ed-set-overlay-columns(int);
     callback ov-ed-set-overlay-anchor-index(int);
     callback ov-ed-set-overlay-margin(string);
+    callback ov-ed-set-overlay-radial-center-radius(float);
+    callback ov-ed-set-overlay-radial-inner-radius(float);
+    callback ov-ed-set-overlay-radial-outer-radius(float);
+    callback ov-ed-set-overlay-radial-sector-gap(float);
     callback ov-ed-set-item-action-kind-index(int);
     callback ov-ed-set-item-label(string);
     callback ov-ed-set-item-subtitle(string);
@@ -476,6 +484,10 @@ export component MainWindow inherits Window {
                         selected-overlay-columns: root.ov-ed-selected-overlay-columns;
                         selected-overlay-anchor-label: root.ov-ed-selected-overlay-anchor-label;
                         selected-overlay-margin <=> root.ov-ed-selected-overlay-margin;
+                        selected-overlay-radial-center-radius: root.ov-ed-selected-overlay-radial-center-radius;
+                        selected-overlay-radial-inner-radius: root.ov-ed-selected-overlay-radial-inner-radius;
+                        selected-overlay-radial-outer-radius: root.ov-ed-selected-overlay-radial-outer-radius;
+                        selected-overlay-radial-sector-gap: root.ov-ed-selected-overlay-radial-sector-gap;
                         has-selected-item: root.ov-ed-has-selected-item;
                         selected-item-action-kind: root.ov-ed-selected-item-action-kind;
                         selected-item-action-label: root.ov-ed-selected-item-action-label;
@@ -510,6 +522,10 @@ export component MainWindow inherits Window {
                         set-overlay-columns(val) => { root.ov-ed-set-overlay-columns(val); }
                         set-overlay-anchor-index(idx) => { root.ov-ed-set-overlay-anchor-index(idx); }
                         set-overlay-margin(val) => { root.ov-ed-set-overlay-margin(val); }
+                        set-overlay-radial-center-radius(val) => { root.ov-ed-set-overlay-radial-center-radius(val); }
+                        set-overlay-radial-inner-radius(val) => { root.ov-ed-set-overlay-radial-inner-radius(val); }
+                        set-overlay-radial-outer-radius(val) => { root.ov-ed-set-overlay-radial-outer-radius(val); }
+                        set-overlay-radial-sector-gap(val) => { root.ov-ed-set-overlay-radial-sector-gap(val); }
                         set-item-action-kind-index(idx) => { root.ov-ed-set-item-action-kind-index(idx); }
                         set-item-label(val) => { root.ov-ed-set-item-label(val); }
                         set-item-subtitle(val) => { root.ov-ed-set-item-subtitle(val); }

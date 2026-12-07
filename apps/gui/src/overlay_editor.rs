@@ -25,6 +25,24 @@ pub const MAX_GRID_COLUMNS: u32 = 6;
 /// Maximum pinned HUD edge margin in logical pixels.
 pub const MAX_PINNED_MARGIN: u32 = 200;
 
+/// Minimum, maximum, and default radial wheel geometry in logical pixels.
+pub const MIN_RADIAL_CENTER_RADIUS: u32 = 16;
+pub const MAX_RADIAL_CENTER_RADIUS: u32 = 120;
+pub const DEFAULT_RADIAL_CENTER_RADIUS: u32 = 44;
+
+pub const MIN_RADIAL_INNER_RADIUS: u32 = 20;
+pub const MAX_RADIAL_INNER_RADIUS: u32 = 160;
+pub const DEFAULT_RADIAL_INNER_RADIUS: u32 = 48;
+
+pub const MIN_RADIAL_OUTER_RADIUS: u32 = 80;
+pub const MAX_RADIAL_OUTER_RADIUS: u32 = 300;
+pub const DEFAULT_RADIAL_OUTER_RADIUS: u32 = 170;
+
+pub const MIN_RADIAL_RING_THICKNESS: u32 = 32;
+
+pub const MAX_RADIAL_SECTOR_GAP: u32 = 24;
+pub const DEFAULT_RADIAL_SECTOR_GAP: u32 = 4;
+
 /// Maximum number of keys in a `keys:...` action chord.
 pub const MAX_CHORD_KEYS: usize = 8;
 
@@ -210,6 +228,10 @@ pub struct OverlayEntryDraft {
     pub columns: u32,
     pub anchor: String,
     pub margin: u32,
+    pub radial_center_radius: u32,
+    pub radial_inner_radius: u32,
+    pub radial_outer_radius: u32,
+    pub radial_sector_gap: u32,
     pub sections: Vec<OverlaySectionDraft>,
 }
 
@@ -311,6 +333,7 @@ impl OverlayEditorState {
                     let mode = normalize_mode(&entry.mode).to_string();
                     let style = normalize_style_for_mode(&entry.style, &mode).to_string();
                     let anchor = normalize_anchor(&entry.anchor).to_string();
+                    let (r_center, r_inner, r_outer, r_gap) = normalize_radial(&entry.radial);
                     OverlayEntryDraft {
                         id: entry.id,
                         name: entry.name,
@@ -321,6 +344,10 @@ impl OverlayEditorState {
                         columns: entry.columns.clamp(MIN_GRID_COLUMNS, MAX_GRID_COLUMNS),
                         anchor,
                         margin: entry.margin.min(MAX_PINNED_MARGIN),
+                        radial_center_radius: r_center,
+                        radial_inner_radius: r_inner,
+                        radial_outer_radius: r_outer,
+                        radial_sector_gap: r_gap,
                         sections: entry
                             .sections
                             .into_iter()
@@ -336,7 +363,8 @@ impl OverlayEditorState {
                 .map(OverlaySectionDraft::from_raw)
                 .collect();
             let sections = default_builtin_sections(&extra);
-            let mut list = vec![default_popup_entry(
+            let (r_center, r_inner, r_outer, r_gap) = normalize_radial(&raw.radial);
+            let mut popup = default_popup_entry(
                 DEFAULT_POPUP_ID,
                 "Quick Switch",
                 if raw.hotkey.trim().is_empty() {
@@ -347,7 +375,12 @@ impl OverlayEditorState {
                 normalize_style_for_mode(&raw.style, "popup"),
                 raw.columns.clamp(MIN_GRID_COLUMNS, MAX_GRID_COLUMNS),
                 sections.clone(),
-            )];
+            );
+            popup.radial_center_radius = r_center;
+            popup.radial_inner_radius = r_inner;
+            popup.radial_outer_radius = r_outer;
+            popup.radial_sector_gap = r_gap;
+            let mut list = vec![popup];
             if raw.pinned.enabled {
                 list.push(OverlayEntryDraft {
                     id: DEFAULT_PINNED_ID.to_string(),
@@ -359,6 +392,10 @@ impl OverlayEditorState {
                     columns: raw.pinned.columns.clamp(MIN_GRID_COLUMNS, MAX_GRID_COLUMNS),
                     anchor: normalize_anchor(&raw.pinned.anchor).to_string(),
                     margin: raw.pinned.margin.min(MAX_PINNED_MARGIN),
+                    radial_center_radius: DEFAULT_RADIAL_CENTER_RADIUS,
+                    radial_inner_radius: DEFAULT_RADIAL_INNER_RADIUS,
+                    radial_outer_radius: DEFAULT_RADIAL_OUTER_RADIUS,
+                    radial_sector_gap: DEFAULT_RADIAL_SECTOR_GAP,
                     sections,
                 });
             }
@@ -602,6 +639,10 @@ impl OverlayEditorState {
             columns: 2,
             anchor: "bottom-right".to_string(),
             margin: 16,
+            radial_center_radius: DEFAULT_RADIAL_CENTER_RADIUS,
+            radial_inner_radius: DEFAULT_RADIAL_INNER_RADIUS,
+            radial_outer_radius: DEFAULT_RADIAL_OUTER_RADIUS,
+            radial_sector_gap: DEFAULT_RADIAL_SECTOR_GAP,
             sections: vec![OverlaySectionDraft {
                 title: "Quick Actions".to_string(),
                 items: vec![OverlayItemDraft {
@@ -898,6 +939,83 @@ impl OverlayEditorState {
         }
     }
 
+    pub fn set_overlay_radial_center_radius(&mut self, val: u32) {
+        let center = val.clamp(MIN_RADIAL_CENTER_RADIUS, MAX_RADIAL_CENTER_RADIUS);
+        if let Some(ov) = self.current_overlay_mut() {
+            let mut inner = ov.radial_inner_radius;
+            if inner < center {
+                inner = center.clamp(MIN_RADIAL_INNER_RADIUS, MAX_RADIAL_INNER_RADIUS);
+            }
+            let mut outer = ov.radial_outer_radius;
+            let min_outer = inner.saturating_add(MIN_RADIAL_RING_THICKNESS);
+            if outer < min_outer {
+                outer = min_outer.clamp(MIN_RADIAL_OUTER_RADIUS, MAX_RADIAL_OUTER_RADIUS);
+            }
+            if ov.radial_center_radius != center
+                || ov.radial_inner_radius != inner
+                || ov.radial_outer_radius != outer
+            {
+                ov.radial_center_radius = center;
+                ov.radial_inner_radius = inner;
+                ov.radial_outer_radius = outer;
+                self.mark_dirty();
+            }
+        }
+    }
+
+    pub fn set_overlay_radial_inner_radius(&mut self, val: u32) {
+        let inner = val.clamp(MIN_RADIAL_INNER_RADIUS, MAX_RADIAL_INNER_RADIUS);
+        if let Some(ov) = self.current_overlay_mut() {
+            let center = ov.radial_center_radius.min(inner);
+            let mut outer = ov.radial_outer_radius;
+            let min_outer = inner.saturating_add(MIN_RADIAL_RING_THICKNESS);
+            if outer < min_outer {
+                outer = min_outer.clamp(MIN_RADIAL_OUTER_RADIUS, MAX_RADIAL_OUTER_RADIUS);
+            }
+            if ov.radial_center_radius != center
+                || ov.radial_inner_radius != inner
+                || ov.radial_outer_radius != outer
+            {
+                ov.radial_center_radius = center;
+                ov.radial_inner_radius = inner;
+                ov.radial_outer_radius = outer;
+                self.mark_dirty();
+            }
+        }
+    }
+
+    pub fn set_overlay_radial_outer_radius(&mut self, val: u32) {
+        let outer = val.clamp(MIN_RADIAL_OUTER_RADIUS, MAX_RADIAL_OUTER_RADIUS);
+        if let Some(ov) = self.current_overlay_mut() {
+            let mut inner = ov.radial_inner_radius;
+            if outer < inner.saturating_add(MIN_RADIAL_RING_THICKNESS) {
+                inner = outer
+                    .saturating_sub(MIN_RADIAL_RING_THICKNESS)
+                    .clamp(MIN_RADIAL_INNER_RADIUS, MAX_RADIAL_INNER_RADIUS);
+            }
+            let center = ov.radial_center_radius.min(inner);
+            if ov.radial_center_radius != center
+                || ov.radial_inner_radius != inner
+                || ov.radial_outer_radius != outer
+            {
+                ov.radial_center_radius = center;
+                ov.radial_inner_radius = inner;
+                ov.radial_outer_radius = outer;
+                self.mark_dirty();
+            }
+        }
+    }
+
+    pub fn set_overlay_radial_sector_gap(&mut self, val: u32) {
+        let gap = val.min(MAX_RADIAL_SECTOR_GAP);
+        if let Some(ov) = self.current_overlay_mut()
+            && ov.radial_sector_gap != gap
+        {
+            ov.radial_sector_gap = gap;
+            self.mark_dirty();
+        }
+    }
+
     // -- Item Inspector Updates --
 
     pub fn set_item_label(&mut self, label: String) {
@@ -1057,6 +1175,48 @@ impl OverlayEditorState {
                 }
             }
 
+            if !(MIN_RADIAL_CENTER_RADIUS..=MAX_RADIAL_CENTER_RADIUS)
+                .contains(&ov.radial_center_radius)
+            {
+                return Err(format!(
+                    "{ov_label}: radial center radius must be between {MIN_RADIAL_CENTER_RADIUS} and {MAX_RADIAL_CENTER_RADIUS}px."
+                ));
+            }
+            if !(MIN_RADIAL_INNER_RADIUS..=MAX_RADIAL_INNER_RADIUS)
+                .contains(&ov.radial_inner_radius)
+            {
+                return Err(format!(
+                    "{ov_label}: radial inner radius must be between {MIN_RADIAL_INNER_RADIUS} and {MAX_RADIAL_INNER_RADIUS}px."
+                ));
+            }
+            if !(MIN_RADIAL_OUTER_RADIUS..=MAX_RADIAL_OUTER_RADIUS)
+                .contains(&ov.radial_outer_radius)
+            {
+                return Err(format!(
+                    "{ov_label}: radial outer radius must be between {MIN_RADIAL_OUTER_RADIUS} and {MAX_RADIAL_OUTER_RADIUS}px."
+                ));
+            }
+            if ov.radial_sector_gap > MAX_RADIAL_SECTOR_GAP {
+                return Err(format!(
+                    "{ov_label}: radial sector gap must be at most {MAX_RADIAL_SECTOR_GAP}px."
+                ));
+            }
+            if ov.radial_inner_radius < ov.radial_center_radius {
+                return Err(format!(
+                    "{ov_label}: radial inner radius ({}) must be at least center radius ({}).",
+                    ov.radial_inner_radius, ov.radial_center_radius
+                ));
+            }
+            let min_outer = ov
+                .radial_inner_radius
+                .saturating_add(MIN_RADIAL_RING_THICKNESS);
+            if ov.radial_outer_radius < min_outer {
+                return Err(format!(
+                    "{ov_label}: radial outer radius ({}) must be at least inner radius + {MIN_RADIAL_RING_THICKNESS} ({min_outer}).",
+                    ov.radial_outer_radius
+                ));
+            }
+
             for (sec_idx, sec) in ov.sections.iter().enumerate() {
                 for (item_idx, item) in sec.items.iter().enumerate() {
                     let loc = format!(
@@ -1129,6 +1289,16 @@ impl OverlayEditorState {
                         Some(ov.anchor.as_str())
                     },
                     margin: if is_popup { None } else { Some(ov.margin) },
+                    radial: if is_popup && ov.style == "radial" {
+                        Some(OverlayRadialSer {
+                            center_radius: ov.radial_center_radius,
+                            inner_radius: ov.radial_inner_radius,
+                            outer_radius: ov.radial_outer_radius,
+                            sector_gap: ov.radial_sector_gap,
+                        })
+                    } else {
+                        None
+                    },
                     sections,
                 }
             })
@@ -1268,8 +1438,30 @@ fn default_popup_entry(
         columns,
         anchor: "bottom-right".to_string(),
         margin: 16,
+        radial_center_radius: DEFAULT_RADIAL_CENTER_RADIUS,
+        radial_inner_radius: DEFAULT_RADIAL_INNER_RADIUS,
+        radial_outer_radius: DEFAULT_RADIAL_OUTER_RADIUS,
+        radial_sector_gap: DEFAULT_RADIAL_SECTOR_GAP,
         sections,
     }
+}
+
+fn normalize_radial(raw: &OverlayRadialRaw) -> (u32, u32, u32, u32) {
+    let center = raw
+        .center_radius
+        .clamp(MIN_RADIAL_CENTER_RADIUS, MAX_RADIAL_CENTER_RADIUS);
+    let inner = raw
+        .inner_radius
+        .clamp(MIN_RADIAL_INNER_RADIUS, MAX_RADIAL_INNER_RADIUS)
+        .max(center);
+    let min_outer = inner.saturating_add(MIN_RADIAL_RING_THICKNESS);
+    let outer = raw
+        .outer_radius
+        .clamp(MIN_RADIAL_OUTER_RADIUS, MAX_RADIAL_OUTER_RADIUS)
+        .max(min_outer)
+        .min(MAX_RADIAL_OUTER_RADIUS);
+    let gap = raw.sector_gap.min(MAX_RADIAL_SECTOR_GAP);
+    (center, inner, outer, gap)
 }
 
 fn validate_hotkey_syntax(spec: &str) -> Result<String, String> {
@@ -1434,6 +1626,29 @@ impl Default for OverlayPinnedRaw {
 }
 
 #[derive(Deserialize)]
+struct OverlayRadialRaw {
+    #[serde(default = "default_radial_center_radius")]
+    center_radius: u32,
+    #[serde(default = "default_radial_inner_radius")]
+    inner_radius: u32,
+    #[serde(default = "default_radial_outer_radius")]
+    outer_radius: u32,
+    #[serde(default = "default_radial_sector_gap")]
+    sector_gap: u32,
+}
+
+impl Default for OverlayRadialRaw {
+    fn default() -> Self {
+        Self {
+            center_radius: DEFAULT_RADIAL_CENTER_RADIUS,
+            inner_radius: DEFAULT_RADIAL_INNER_RADIUS,
+            outer_radius: DEFAULT_RADIAL_OUTER_RADIUS,
+            sector_gap: DEFAULT_RADIAL_SECTOR_GAP,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct OverlayEntryRaw {
     #[serde(default)]
     id: String,
@@ -1454,6 +1669,8 @@ struct OverlayEntryRaw {
     #[serde(default = "default_pinned_margin")]
     margin: u32,
     #[serde(default)]
+    radial: OverlayRadialRaw,
+    #[serde(default)]
     sections: Vec<OverlaySectionRawItem>,
 }
 
@@ -1467,6 +1684,8 @@ struct OverlaySectionRaw {
     style: String,
     #[serde(default = "default_columns")]
     columns: u32,
+    #[serde(default)]
+    radial: OverlayRadialRaw,
     #[serde(default)]
     pinned: OverlayPinnedRaw,
     #[serde(default)]
@@ -1502,6 +1721,26 @@ const fn default_pinned_margin() -> u32 {
 const fn default_pinned_columns() -> u32 {
     2
 }
+const fn default_radial_center_radius() -> u32 {
+    DEFAULT_RADIAL_CENTER_RADIUS
+}
+const fn default_radial_inner_radius() -> u32 {
+    DEFAULT_RADIAL_INNER_RADIUS
+}
+const fn default_radial_outer_radius() -> u32 {
+    DEFAULT_RADIAL_OUTER_RADIUS
+}
+const fn default_radial_sector_gap() -> u32 {
+    DEFAULT_RADIAL_SECTOR_GAP
+}
+
+#[derive(Serialize)]
+struct OverlayRadialSer {
+    center_radius: u32,
+    inner_radius: u32,
+    outer_radius: u32,
+    sector_gap: u32,
+}
 
 #[derive(Serialize)]
 struct OverlayItemSer<'a> {
@@ -1531,6 +1770,8 @@ struct OverlayEntrySer<'a> {
     anchor: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     margin: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    radial: Option<OverlayRadialSer>,
     sections: Vec<OverlaySectionSer<'a>>,
 }
 
@@ -1723,5 +1964,62 @@ overlay: (
         assert!(!updated);
         assert_eq!(state.overlays[0].name, "Unsaved Draft");
         assert!(state.module_enabled);
+    }
+
+    #[test]
+    fn radial_geometry_round_trip_and_auto_clamping_setters() {
+        let mut state = OverlayEditorState::default();
+
+        // Increasing center_radius above inner_radius bumps inner_radius and outer_radius if needed.
+        state.set_overlay_radial_outer_radius(100);
+        assert_eq!(state.overlays[0].radial_outer_radius, 100);
+        assert_eq!(state.overlays[0].radial_inner_radius, 48);
+
+        state.set_overlay_radial_center_radius(80);
+        assert_eq!(state.overlays[0].radial_center_radius, 80);
+        assert_eq!(state.overlays[0].radial_inner_radius, 80);
+        assert_eq!(
+            state.overlays[0].radial_outer_radius,
+            80 + MIN_RADIAL_RING_THICKNESS
+        );
+
+        // Decreasing inner_radius below center_radius pulls center_radius down.
+        state.set_overlay_radial_inner_radius(50);
+        assert_eq!(state.overlays[0].radial_inner_radius, 50);
+        assert_eq!(state.overlays[0].radial_center_radius, 50);
+
+        // Decreasing outer_radius below inner + 32 pulls inner and center down.
+        state.set_overlay_radial_outer_radius(80);
+        assert_eq!(state.overlays[0].radial_outer_radius, 80);
+        assert_eq!(state.overlays[0].radial_inner_radius, 48);
+        assert_eq!(state.overlays[0].radial_center_radius, 48);
+
+        // Custom valid values round-trip cleanly through cotomet.
+        state.set_overlay_radial_center_radius(36);
+        state.set_overlay_radial_inner_radius(42);
+        state.set_overlay_radial_outer_radius(200);
+        state.set_overlay_radial_sector_gap(8);
+
+        let rendered = state
+            .render_overlay_module_cotomet(None)
+            .expect("valid radial geometry should render");
+        assert!(rendered.contains("center_radius: 36"));
+        assert!(rendered.contains("inner_radius: 42"));
+        assert!(rendered.contains("outer_radius: 200"));
+        assert!(rendered.contains("sector_gap: 8"));
+
+        let reloaded = OverlayEditorState::load_from_merged_ctmt(&rendered);
+        assert_eq!(reloaded.overlays[0].radial_center_radius, 36);
+        assert_eq!(reloaded.overlays[0].radial_inner_radius, 42);
+        assert_eq!(reloaded.overlays[0].radial_outer_radius, 200);
+        assert_eq!(reloaded.overlays[0].radial_sector_gap, 8);
+
+        // Direct invalid mutations are caught by validate().
+        let mut invalid = reloaded;
+        invalid.overlays[0].radial_inner_radius = 30; // < center_radius (36)
+        assert!(invalid.render_overlay_module_cotomet(None).is_err());
+
+        invalid.overlays[0].radial_inner_radius = 180; // > MAX_RADIAL_INNER_RADIUS
+        assert!(invalid.render_overlay_module_cotomet(None).is_err());
     }
 }
