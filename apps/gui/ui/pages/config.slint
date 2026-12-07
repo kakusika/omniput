@@ -1,0 +1,457 @@
+import { ScrollView } from "std-widgets.slint";
+import { Tokens } from "@origiri/tokens.slint";
+import {
+    AppButton,
+    AppTextField,
+    Badge,
+    Card,
+    Divider,
+} from "@origiri/widgets.slint";
+import {
+    ConfigLayerRow,
+    EffectiveConfigRow,
+    ModuleErrorRow,
+} from "../types.slint";
+
+export component ConfigPage inherits ScrollView {
+    in property <bool> daemon-connected: false;
+    in property <string> config-file-path: "";
+    in property <bool> config-file-exists: false;
+    in property <bool> config-is-error: false;
+    in property <string> config-error-text: "";
+    in property <string> config-restart-required: "";
+    in property <string> unclaimed-text: "";
+    in property <bool> overlay-registered: false;
+    in-out property <bool> overlay-enabled-input: true;
+    in-out property <string> overlay-hotkey-input: "ctrl+alt+space";
+    in-out property <string> overlay-style-input: "radial";
+    in-out property <bool> overlay-pinned-enabled-input: false;
+    in-out property <string> overlay-pinned-style-input: "sectioned_grid";
+    in-out property <string> overlay-pinned-anchor-input: "bottom-right";
+    in property <string> overlay-error-text: "";
+    in property <bool> audio-registered: false;
+    in-out property <bool> audio-enabled-input: true;
+    in-out property <bool> audio-listen-input: true;
+    in-out property <bool> audio-send-input: false;
+    in property <string> audio-error-text: "";
+    in property <[ConfigLayerRow]> config-base-layers: [];
+    in property <[EffectiveConfigRow]> config-effective-values: [];
+    in property <[ModuleErrorRow]> config-module-errors: [];
+
+    callback save-overlay-config(bool, string, string, bool, string, string);
+    callback save-audio-config(bool, bool, bool);
+
+    VerticalLayout {
+        spacing: Tokens.spacing-medium;
+
+        Card {
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: Tokens.spacing-medium;
+
+                Text {
+                    text: "Configuration Status";
+                    color: Tokens.text-primary;
+                    font-size: Tokens.font-size-normal;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                HorizontalLayout {
+                    spacing: Tokens.spacing-small;
+                    Badge {
+                        text: root.config-file-exists ? "File Exists" : "Using Defaults";
+                        variant: root.config-file-exists ? "success" : "neutral";
+                    }
+                    Badge {
+                        text: root.config-is-error ? "Error" : "Loaded";
+                        variant: root.config-is-error ? "destructive" : "success";
+                    }
+                }
+            }
+
+            Text {
+                text: root.config-file-path != "" ? "Top config: " + root.config-file-path : "Top config path unavailable";
+                color: Tokens.text-secondary-on-surface;
+                font-size: Tokens.font-size-small;
+                wrap: word-wrap;
+            }
+
+            if root.config-error-text != "": Text {
+                text: "Error: " + root.config-error-text;
+                color: Tokens.destructive;
+                font-size: Tokens.font-size-small;
+                wrap: word-wrap;
+            }
+
+            if root.config-restart-required != "": Text {
+                text: "Restart required for: " + root.config-restart-required;
+                color: Tokens.warning;
+                font-size: Tokens.font-size-small;
+                wrap: word-wrap;
+            }
+
+            if root.unclaimed-text != "": Text {
+                text: "Unclaimed module sections: " + root.unclaimed-text;
+                color: Tokens.warning;
+                font-size: Tokens.font-size-small;
+                wrap: word-wrap;
+            }
+        }
+
+        Card {
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: Tokens.spacing-medium;
+
+                Text {
+                    text: "Overlay Settings";
+                    color: Tokens.text-primary;
+                    font-size: Tokens.font-size-normal;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                Badge {
+                    text: root.overlay-registered ? "Connected" : "Not Running";
+                    variant: root.overlay-registered ? "success" : "neutral";
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Tokens.spacing-small;
+
+                AppButton {
+                    text: root.overlay-enabled-input ? "Enabled" : "Disabled";
+                    primary: root.overlay-enabled-input;
+                    clicked => {
+                        root.overlay-enabled-input = !root.overlay-enabled-input;
+                    }
+                }
+
+                AppTextField {
+                    text <=> root.overlay-hotkey-input;
+                    placeholder-text: "ctrl+alt+space";
+                    horizontal-stretch: 1;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Tokens.spacing-small;
+
+                Text {
+                    text: "Popup style:";
+                    color: Tokens.text-secondary-on-surface;
+                    font-size: Tokens.font-size-small;
+                    vertical-alignment: center;
+                }
+
+                AppButton {
+                    text: "Radial";
+                    primary: root.overlay-style-input == "radial";
+                    clicked => { root.overlay-style-input = "radial"; }
+                }
+
+                AppButton {
+                    text: "Grid";
+                    primary: root.overlay-style-input == "grid";
+                    clicked => { root.overlay-style-input = "grid"; }
+                }
+
+                AppButton {
+                    text: "Sectioned Grid";
+                    primary: root.overlay-style-input == "sectioned_grid";
+                    clicked => { root.overlay-style-input = "sectioned_grid"; }
+                }
+            }
+
+            Divider {}
+
+            HorizontalLayout {
+                spacing: Tokens.spacing-small;
+
+                AppButton {
+                    text: root.overlay-pinned-enabled-input ? "Pinned HUD: Enabled" : "Pinned HUD: Disabled";
+                    primary: root.overlay-pinned-enabled-input;
+                    clicked => {
+                        root.overlay-pinned-enabled-input = !root.overlay-pinned-enabled-input;
+                    }
+                }
+
+                Text {
+                    text: "Style:";
+                    color: Tokens.text-secondary-on-surface;
+                    font-size: Tokens.font-size-small;
+                    vertical-alignment: center;
+                }
+
+                AppButton {
+                    text: "Grid";
+                    primary: root.overlay-pinned-style-input == "grid";
+                    clicked => { root.overlay-pinned-style-input = "grid"; }
+                }
+
+                AppButton {
+                    text: "Sectioned Grid";
+                    primary: root.overlay-pinned-style-input == "sectioned_grid";
+                    clicked => { root.overlay-pinned-style-input = "sectioned_grid"; }
+                }
+            }
+
+            VerticalLayout {
+                spacing: Tokens.spacing-small;
+
+                Text {
+                    text: "Pinned anchor:";
+                    color: Tokens.text-secondary-on-surface;
+                    font-size: Tokens.font-size-small;
+                }
+
+                HorizontalLayout {
+                    spacing: Tokens.spacing-small;
+
+                    AppButton {
+                        text: "Top-Left";
+                        primary: root.overlay-pinned-anchor-input == "top-left";
+                        clicked => { root.overlay-pinned-anchor-input = "top-left"; }
+                    }
+                    AppButton {
+                        text: "Top-Right";
+                        primary: root.overlay-pinned-anchor-input == "top-right";
+                        clicked => { root.overlay-pinned-anchor-input = "top-right"; }
+                    }
+                    AppButton {
+                        text: "Bottom-Left";
+                        primary: root.overlay-pinned-anchor-input == "bottom-left";
+                        clicked => { root.overlay-pinned-anchor-input = "bottom-left"; }
+                    }
+                    AppButton {
+                        text: "Bottom-Right";
+                        primary: root.overlay-pinned-anchor-input == "bottom-right";
+                        clicked => { root.overlay-pinned-anchor-input = "bottom-right"; }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: Tokens.spacing-small;
+
+                    AppButton {
+                        text: "Top";
+                        primary: root.overlay-pinned-anchor-input == "top";
+                        clicked => { root.overlay-pinned-anchor-input = "top"; }
+                    }
+                    AppButton {
+                        text: "Bottom";
+                        primary: root.overlay-pinned-anchor-input == "bottom";
+                        clicked => { root.overlay-pinned-anchor-input = "bottom"; }
+                    }
+                    AppButton {
+                        text: "Left";
+                        primary: root.overlay-pinned-anchor-input == "left";
+                        clicked => { root.overlay-pinned-anchor-input = "left"; }
+                    }
+                    AppButton {
+                        text: "Right";
+                        primary: root.overlay-pinned-anchor-input == "right";
+                        clicked => { root.overlay-pinned-anchor-input = "right"; }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+
+                AppButton {
+                    text: "Save";
+                    primary: true;
+                    enabled: root.daemon-connected;
+                    clicked => {
+                        root.save-overlay-config(
+                            root.overlay-enabled-input,
+                            root.overlay-hotkey-input,
+                            root.overlay-style-input,
+                            root.overlay-pinned-enabled-input,
+                            root.overlay-pinned-style-input,
+                            root.overlay-pinned-anchor-input,
+                        );
+                    }
+                }
+            }
+
+            if root.overlay-error-text != "": Text {
+                text: "Overlay error: " + root.overlay-error-text;
+                color: Tokens.destructive;
+                font-size: Tokens.font-size-small;
+                wrap: word-wrap;
+            }
+        }
+
+        Card {
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: Tokens.spacing-medium;
+
+                Text {
+                    text: "Audio Settings";
+                    color: Tokens.text-primary;
+                    font-size: Tokens.font-size-normal;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                Badge {
+                    text: root.audio-registered ? "Connected" : "Not Running";
+                    variant: root.audio-registered ? "success" : "neutral";
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Tokens.spacing-small;
+
+                AppButton {
+                    text: root.audio-enabled-input ? "Enabled" : "Disabled";
+                    primary: root.audio-enabled-input;
+                    clicked => {
+                        root.audio-enabled-input = !root.audio-enabled-input;
+                    }
+                }
+
+                AppButton {
+                    text: root.audio-listen-input ? "Listen: ON" : "Listen: OFF";
+                    primary: root.audio-listen-input;
+                    clicked => {
+                        root.audio-listen-input = !root.audio-listen-input;
+                    }
+                }
+
+                AppButton {
+                    text: root.audio-send-input ? "Send: ON" : "Send: OFF";
+                    primary: root.audio-send-input;
+                    clicked => {
+                        root.audio-send-input = !root.audio-send-input;
+                    }
+                }
+
+                AppButton {
+                    text: "Save";
+                    primary: true;
+                    enabled: root.daemon-connected;
+                    clicked => {
+                        root.save-audio-config(root.audio-enabled-input, root.audio-listen-input, root.audio-send-input);
+                    }
+                }
+            }
+
+            if root.audio-error-text != "": Text {
+                text: "Audio error: " + root.audio-error-text;
+                color: Tokens.destructive;
+                font-size: Tokens.font-size-small;
+                wrap: word-wrap;
+            }
+        }
+
+        if root.config-base-layers.length > 0: Card {
+            Text {
+                text: "Read-only Base Layers";
+                color: Tokens.text-primary;
+                font-size: Tokens.font-size-normal;
+                font-weight: 600;
+            }
+
+            for layer in root.config-base-layers: VerticalLayout {
+                spacing: Tokens.spacing-small;
+                Divider {}
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: Tokens.spacing-medium;
+                    Text {
+                        text: layer.file-path;
+                        color: Tokens.text-primary;
+                        font-size: Tokens.font-size-small;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                    }
+                    Badge {
+                        text: layer.file-exists ? "Exists" : "Missing";
+                        variant: layer.file-exists ? "success" : "destructive";
+                    }
+                }
+            }
+        }
+
+        if root.config-module-errors.length > 0: Card {
+            Text {
+                text: "Module Config Errors";
+                color: Tokens.destructive;
+                font-size: Tokens.font-size-normal;
+                font-weight: 600;
+            }
+
+            for err in root.config-module-errors: VerticalLayout {
+                spacing: 2px;
+                Divider {}
+                Text {
+                    text: "[" + err.module-name + "] " + err.key-path + ": " + err.message;
+                    color: Tokens.destructive;
+                    font-size: Tokens.font-size-small;
+                    wrap: word-wrap;
+                }
+                if err.file-path != "": Text {
+                    text: err.file-path;
+                    color: Tokens.text-secondary-on-surface;
+                    font-size: Tokens.font-size-small;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        Card {
+            Text {
+                text: "Effective Settings";
+                color: Tokens.text-primary;
+                font-size: Tokens.font-size-normal;
+                font-weight: 600;
+            }
+
+            if root.config-effective-values.length == 0: Text {
+                text: root.daemon-connected ? "No effective settings reported." : "Connect to omniput-daemon to inspect settings.";
+                color: Tokens.text-secondary-on-surface;
+                font-size: Tokens.font-size-small;
+            }
+
+            for entry in root.config-effective-values: VerticalLayout {
+                spacing: 2px;
+                Divider {}
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: Tokens.spacing-medium;
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: entry.key + " = " + entry.value;
+                            color: Tokens.text-primary;
+                            font-size: Tokens.font-size-small;
+                            wrap: word-wrap;
+                        }
+                        if entry.source-detail != "": Text {
+                            text: entry.source-detail;
+                            color: Tokens.text-secondary-on-surface;
+                            font-size: Tokens.font-size-small;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    Badge {
+                        text: entry.source-label;
+                        variant: entry.source-label == "config" ? "accent" :
+                            entry.source-label == "base" ? "success" :
+                            entry.source-label == "runtime" ? "destructive" :
+                            "neutral";
+                    }
+                }
+            }
+        }
+    }
+}

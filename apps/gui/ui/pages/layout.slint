@@ -1,0 +1,233 @@
+import { ScrollView } from "std-widgets.slint";
+import { Tokens } from "@origiri/tokens.slint";
+import {
+    AppButton,
+    AppTextField,
+    Badge,
+    Card,
+    Divider,
+} from "@origiri/widgets.slint";
+import { LayoutAdjacencyRow, LayoutNodeRow } from "../types.slint";
+
+export component LayoutPage inherits ScrollView {
+    in property <bool> daemon-connected: false;
+    in property <string> layout-drag-hint: "Drag any PC near another PC to place it, or enter names below.";
+    in-out property <string> layout-subject-input: "";
+    in-out property <string> layout-anchor-input: "";
+    in property <[LayoutNodeRow]> layout-nodes: [];
+    in property <[LayoutAdjacencyRow]> layout-adjacencies: [];
+
+    callback layout-drag-moved(int, length, length);
+    callback layout-drag-dropped(int, length, length);
+    callback set-layout-relation(string, string, string);
+
+    VerticalLayout {
+        spacing: Tokens.spacing-medium;
+
+        Card {
+            Text {
+                text: "Screen Layout Canvas";
+                color: Tokens.text-primary;
+                font-size: Tokens.font-size-normal;
+                font-weight: 600;
+            }
+            Text {
+                text: root.layout-drag-hint;
+                color: Tokens.text-secondary-on-surface;
+                font-size: Tokens.font-size-small;
+                wrap: word-wrap;
+            }
+
+            canvas := Rectangle {
+                height: 300px;
+                background: Tokens.background;
+                border-radius: Tokens.corner-radius;
+                border-width: Tokens.border-width;
+                border-color: Tokens.border-on-surface;
+                clip: true;
+
+                if root.layout-nodes.length == 0: Text {
+                    text: root.daemon-connected ? "No PCs available." : "Connect to omniput-daemon to view layout.";
+                    color: Tokens.text-secondary;
+                    font-size: Tokens.font-size-small;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                for node[idx] in root.layout-nodes: Rectangle {
+                    property <length> drag-dx: 0px;
+                    property <length> drag-dy: 0px;
+                    property <bool> dragging: false;
+
+                    width: 152px;
+                    height: 96px;
+                    x: clamp(node.x + drag-dx, 4px, canvas.width - self.width - 4px);
+                    y: clamp(node.y + drag-dy, 4px, canvas.height - self.height - 4px);
+                    border-radius: Tokens.corner-radius;
+                    border-width: dragging ? 2px : Tokens.border-width;
+                    border-color: dragging ? Tokens.accent : (node.is-local ? Tokens.accent-strong-on-surface : Tokens.border-on-raised);
+                    background: node.is-local ? Tokens.surface-raised : Tokens.surface;
+
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 4px;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            spacing: 4px;
+                            Text {
+                                text: node.name;
+                                color: Tokens.text-primary;
+                                font-size: Tokens.font-size-small;
+                                font-weight: 700;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                            }
+                            Badge {
+                                text: node.is-local ? "Local" : (node.connected ? "Online" : "Offline");
+                                variant: node.is-local ? "accent" : (node.connected ? "success" : "neutral");
+                            }
+                        }
+
+                        Rectangle {
+                            height: 38px;
+                            background: Tokens.background;
+                            border-radius: 3px;
+                            border-width: 1px;
+                            border-color: Tokens.border;
+
+                            for out in node.outputs: Rectangle {
+                                x: out.x;
+                                y: out.y;
+                                width: out.width;
+                                height: out.height;
+                                border-radius: 2px;
+                                border-width: 1px;
+                                border-color: out.primary ? Tokens.accent : Tokens.border-hover-on-surface;
+                                background: out.primary ? Tokens.accent-soft : Tokens.surface-raised;
+                            }
+                        }
+
+                        Text {
+                            text: node.resolution-text;
+                            color: Tokens.text-secondary-on-surface;
+                            font-size: 11px;
+                            horizontal-alignment: center;
+                        }
+                    }
+
+                    touch := TouchArea {
+                        mouse-cursor: dragging ? grabbing : grab;
+                        moved => {
+                            if (self.pressed) {
+                                dragging = true;
+                                drag-dx = self.mouse-x - self.pressed-x;
+                                drag-dy = self.mouse-y - self.pressed-y;
+                                root.layout-drag-moved(idx, clamp(node.x + drag-dx, 4px, canvas.width - 156px), clamp(node.y + drag-dy, 4px, canvas.height - 100px));
+                            }
+                        }
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.up && dragging) {
+                                let final_x = clamp(node.x + drag-dx, 4px, canvas.width - 156px);
+                                let final_y = clamp(node.y + drag-dy, 4px, canvas.height - 100px);
+                                dragging = false;
+                                drag-dx = 0px;
+                                drag-dy = 0px;
+                                root.layout-drag-dropped(idx, final_x, final_y);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Card {
+            Text {
+                text: "Set Relative Position";
+                color: Tokens.text-primary;
+                font-size: Tokens.font-size-normal;
+                font-weight: 600;
+            }
+            HorizontalLayout {
+                spacing: Tokens.spacing-small;
+                AppTextField {
+                    horizontal-stretch: 1;
+                    text <=> root.layout-subject-input;
+                    placeholder-text: "Subject PC (e.g. win)";
+                    enabled: root.daemon-connected;
+                }
+                AppTextField {
+                    horizontal-stretch: 1;
+                    text <=> root.layout-anchor-input;
+                    placeholder-text: "Anchor PC (e.g. hypr)";
+                    enabled: root.daemon-connected;
+                }
+            }
+            HorizontalLayout {
+                spacing: Tokens.spacing-small;
+                AppButton {
+                    text: "Left of";
+                    enabled: root.daemon-connected && root.layout-subject-input != "" && root.layout-anchor-input != "";
+                    clicked => { root.set-layout-relation(root.layout-subject-input, "left-of", root.layout-anchor-input); }
+                }
+                AppButton {
+                    text: "Right of";
+                    enabled: root.daemon-connected && root.layout-subject-input != "" && root.layout-anchor-input != "";
+                    clicked => { root.set-layout-relation(root.layout-subject-input, "right-of", root.layout-anchor-input); }
+                }
+                AppButton {
+                    text: "Above";
+                    enabled: root.daemon-connected && root.layout-subject-input != "" && root.layout-anchor-input != "";
+                    clicked => { root.set-layout-relation(root.layout-subject-input, "above", root.layout-anchor-input); }
+                }
+                AppButton {
+                    text: "Below";
+                    enabled: root.daemon-connected && root.layout-subject-input != "" && root.layout-anchor-input != "";
+                    clicked => { root.set-layout-relation(root.layout-subject-input, "below", root.layout-anchor-input); }
+                }
+            }
+        }
+
+        Card {
+            Text {
+                text: "Active Adjacencies";
+                color: Tokens.text-primary;
+                font-size: Tokens.font-size-normal;
+                font-weight: 600;
+            }
+
+            if root.layout-adjacencies.length == 0: Text {
+                text: "No adjacencies configured yet.";
+                color: Tokens.text-secondary-on-surface;
+                font-size: Tokens.font-size-small;
+            }
+
+            for adj in root.layout-adjacencies: VerticalLayout {
+                spacing: Tokens.spacing-small;
+                Divider {}
+                HorizontalLayout {
+                    spacing: Tokens.spacing-small;
+                    Text {
+                        text: adj.first;
+                        color: Tokens.text-primary;
+                        font-size: Tokens.font-size-small;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    Badge {
+                        text: adj.axis-label;
+                        variant: "neutral";
+                    }
+                    Text {
+                        text: adj.second;
+                        color: Tokens.text-primary;
+                        font-size: Tokens.font-size-small;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}

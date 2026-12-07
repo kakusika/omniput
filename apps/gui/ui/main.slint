@@ -1,89 +1,48 @@
-import { ScrollView } from "std-widgets.slint";
 import { Tokens } from "@origiri/tokens.slint";
-
-export { Tokens }
 import {
     AppButton,
-    AppTextField,
     Badge,
-    Card,
-    Divider,
     TabBar,
 } from "@origiri/widgets.slint";
 import {
+    ConfigLayerRow,
+    DiscoveredRow,
+    EffectiveConfigRow,
     KeyboardKey,
     KeymapLayerRow,
-    KeymapTab,
     KeymapPresetRow,
     KeymapScopeRow,
+    LayoutAdjacencyRow,
+    LayoutNodeRow,
+    LayoutOutputRect,
+    ModuleErrorRow,
+    ModuleRow,
+    PeerRow,
     TargetKeyRow,
-} from "./keymap.slint";
+} from "./types.slint";
+import { PairingModal } from "./components/pairing_modal.slint";
+import { OverviewPage } from "./pages/overview.slint";
+import { LayoutPage } from "./pages/layout.slint";
+import { PairingPage } from "./pages/pairing.slint";
+import { ConfigPage } from "./pages/config.slint";
+import { KeymapPage } from "./pages/keymap.slint";
 
-export { KeyboardKey, KeymapLayerRow, KeymapPresetRow, KeymapScopeRow, TargetKeyRow }
-
-export struct PeerRow {
-    name: string,
-    fingerprint: string,
-    fingerprint-short: string,
-    connected: bool,
-    rtt-text: string,
-    modules-text: string,
-}
-
-export struct DiscoveredRow {
-    name: string,
-    addr: string,
-    trusted: bool,
-}
-
-export struct ModuleRow {
-    name: string,
-    protocol-version: int,
-    error-count: int,
-}
-
-export struct ConfigLayerRow {
-    file-path: string,
-    file-exists: bool,
-}
-
-export struct EffectiveConfigRow {
-    key: string,
-    value: string,
-    source-label: string,
-    source-detail: string,
-}
-
-export struct ModuleErrorRow {
-    module-name: string,
-    file-path: string,
-    key-path: string,
-    message: string,
-}
-
-export struct LayoutOutputRect {
-    x: length,
-    y: length,
-    width: length,
-    height: length,
-    primary: bool,
-}
-
-export struct LayoutNodeRow {
-    name: string,
-    fingerprint: string,
-    is-local: bool,
-    connected: bool,
-    x: length,
-    y: length,
-    resolution-text: string,
-    outputs: [LayoutOutputRect],
-}
-
-export struct LayoutAdjacencyRow {
-    first: string,
-    axis-label: string,
-    second: string,
+export {
+    Tokens,
+    ConfigLayerRow,
+    DiscoveredRow,
+    EffectiveConfigRow,
+    KeyboardKey,
+    KeymapLayerRow,
+    KeymapPresetRow,
+    KeymapScopeRow,
+    LayoutAdjacencyRow,
+    LayoutNodeRow,
+    LayoutOutputRect,
+    ModuleErrorRow,
+    ModuleRow,
+    PeerRow,
+    TargetKeyRow,
 }
 
 export component MainWindow inherits Window {
@@ -270,947 +229,90 @@ export component MainWindow inherits Window {
         }
 
         // Tab 0: Overview
-        if root.active-tab == 0: ScrollView {
+        if root.active-tab == 0: OverviewPage {
             vertical-stretch: 1;
+            daemon-connected: root.daemon-connected;
+            local-name: root.local-name;
+            local-fingerprint-short: root.local-fingerprint-short;
+            listen-addr: root.listen-addr;
+            focus-label: root.focus-label;
+            is-remote: root.is-remote;
+            unclaimed-text: root.unclaimed-text;
+            peers: root.peers;
+            local-modules: root.local-modules;
+            notices: root.notices;
 
-            VerticalLayout {
-                spacing: Tokens.spacing-medium;
-
-                Card {
-                    HorizontalLayout {
-                        alignment: space-between;
-                        spacing: Tokens.spacing-medium;
-
-                        VerticalLayout {
-                            spacing: Tokens.spacing-small;
-                            Text {
-                                text: root.daemon-connected ? "This PC: " + root.local-name + " (" + root.local-fingerprint-short + ")" : "Daemon is not running";
-                                color: Tokens.text-primary;
-                                font-size: Tokens.font-size-normal;
-                                font-weight: 600;
-                            }
-                            Text {
-                                text: root.daemon-connected ? "Focus: " + root.focus-label + (root.listen-addr != "" ? "  |  Listen: " + root.listen-addr : "") : "Waiting for omniput-daemon on local IPC...";
-                                color: Tokens.text-secondary-on-surface;
-                                font-size: Tokens.font-size-small;
-                            }
-                        }
-
-                        if root.is-remote: AppButton {
-                            text: "Return Home";
-                            primary: true;
-                            clicked => { root.return-home(); }
-                        }
-                    }
-                }
-
-                Card {
-                    HorizontalLayout {
-                        alignment: space-between;
-                        Text {
-                            text: "Trusted Peers";
-                            color: Tokens.text-primary;
-                            font-size: Tokens.font-size-normal;
-                            font-weight: 600;
-                        }
-                    }
-
-                    if root.peers.length == 0: Text {
-                        text: "No paired peers yet. Open \"Peers & Pairing\" to add a PC.";
-                        color: Tokens.text-secondary-on-surface;
-                        font-size: Tokens.font-size-small;
-                    }
-
-                    for peer in root.peers: VerticalLayout {
-                        spacing: Tokens.spacing-small;
-                        Divider {}
-                        HorizontalLayout {
-                            spacing: Tokens.spacing-medium;
-                            alignment: space-between;
-
-                            VerticalLayout {
-                                spacing: 2px;
-                                HorizontalLayout {
-                                    spacing: Tokens.spacing-small;
-                                    Text {
-                                        text: peer.name;
-                                        color: Tokens.text-primary;
-                                        font-size: Tokens.font-size-normal;
-                                        font-weight: 600;
-                                        vertical-alignment: center;
-                                    }
-                                    Badge {
-                                        text: peer.connected ? "Online" : "Offline";
-                                        variant: peer.connected ? "success" : "neutral";
-                                    }
-                                    if peer.rtt-text != "": Text {
-                                        text: peer.rtt-text;
-                                        color: Tokens.text-secondary-on-surface;
-                                        font-size: Tokens.font-size-small;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                                Text {
-                                    text: peer.fingerprint-short + (peer.modules-text != "" ? "  |  Modules: " + peer.modules-text : "");
-                                    color: Tokens.text-secondary-on-surface;
-                                    font-size: Tokens.font-size-small;
-                                }
-                            }
-
-                            AppButton {
-                                text: "Go";
-                                primary: true;
-                                enabled: root.daemon-connected && peer.connected;
-                                clicked => { root.go-peer(peer.fingerprint); }
-                            }
-                        }
-                    }
-                }
-
-                Card {
-                    Text {
-                        text: "Local Modules";
-                        color: Tokens.text-primary;
-                        font-size: Tokens.font-size-normal;
-                        font-weight: 600;
-                    }
-
-                    if root.unclaimed-text != "": Text {
-                        text: "Unclaimed config sections: " + root.unclaimed-text;
-                        color: Tokens.warning;
-                        font-size: Tokens.font-size-small;
-                    }
-
-                    if root.local-modules.length == 0: Text {
-                        text: "No external modules registered.";
-                        color: Tokens.text-secondary-on-surface;
-                        font-size: Tokens.font-size-small;
-                    }
-
-                    for m in root.local-modules: HorizontalLayout {
-                        spacing: Tokens.spacing-small;
-                        Text {
-                            text: m.name + " (v" + m.protocol-version + ")";
-                            color: Tokens.text-primary;
-                            font-size: Tokens.font-size-small;
-                            vertical-alignment: center;
-                        }
-                        Badge {
-                            text: m.error-count == 0 ? "OK" : m.error-count + " config error(s)";
-                            variant: m.error-count == 0 ? "success" : "destructive";
-                        }
-                    }
-                }
-
-                if root.notices.length > 0: Card {
-                    Text {
-                        text: "Recent Notices";
-                        color: Tokens.text-primary;
-                        font-size: Tokens.font-size-normal;
-                        font-weight: 600;
-                    }
-                    for note in root.notices: Text {
-                        text: "• " + note;
-                        color: Tokens.text-secondary-on-surface;
-                        font-size: Tokens.font-size-small;
-                        wrap: word-wrap;
-                    }
-                }
-            }
+            return-home => { root.return-home(); }
+            go-peer(fp) => { root.go-peer(fp); }
         }
 
         // Tab 1: Layout
-        if root.active-tab == 1: ScrollView {
+        if root.active-tab == 1: LayoutPage {
             vertical-stretch: 1;
+            daemon-connected: root.daemon-connected;
+            layout-drag-hint: root.layout-drag-hint;
+            layout-subject-input <=> root.layout-subject-input;
+            layout-anchor-input <=> root.layout-anchor-input;
+            layout-nodes: root.layout-nodes;
+            layout-adjacencies: root.layout-adjacencies;
 
-            VerticalLayout {
-                spacing: Tokens.spacing-medium;
-
-                Card {
-                    Text {
-                        text: "Screen Layout Canvas";
-                        color: Tokens.text-primary;
-                        font-size: Tokens.font-size-normal;
-                        font-weight: 600;
-                    }
-                    Text {
-                        text: root.layout-drag-hint;
-                        color: Tokens.text-secondary-on-surface;
-                        font-size: Tokens.font-size-small;
-                        wrap: word-wrap;
-                    }
-
-                    canvas := Rectangle {
-                        height: 300px;
-                        background: Tokens.background;
-                        border-radius: Tokens.corner-radius;
-                        border-width: Tokens.border-width;
-                        border-color: Tokens.border-on-surface;
-                        clip: true;
-
-                        if root.layout-nodes.length == 0: Text {
-                            text: root.daemon-connected ? "No PCs available." : "Connect to omniput-daemon to view layout.";
-                            color: Tokens.text-secondary;
-                            font-size: Tokens.font-size-small;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-
-                        for node[idx] in root.layout-nodes: Rectangle {
-                            property <length> drag-dx: 0px;
-                            property <length> drag-dy: 0px;
-                            property <bool> dragging: false;
-
-                            width: 152px;
-                            height: 96px;
-                            x: clamp(node.x + drag-dx, 4px, canvas.width - self.width - 4px);
-                            y: clamp(node.y + drag-dy, 4px, canvas.height - self.height - 4px);
-                            border-radius: Tokens.corner-radius;
-                            border-width: dragging ? 2px : Tokens.border-width;
-                            border-color: dragging ? Tokens.accent : (node.is-local ? Tokens.accent-strong-on-surface : Tokens.border-on-raised);
-                            background: node.is-local ? Tokens.surface-raised : Tokens.surface;
-
-                            VerticalLayout {
-                                padding: 8px;
-                                spacing: 4px;
-
-                                HorizontalLayout {
-                                    alignment: space-between;
-                                    spacing: 4px;
-                                    Text {
-                                        text: node.name;
-                                        color: Tokens.text-primary;
-                                        font-size: Tokens.font-size-small;
-                                        font-weight: 700;
-                                        overflow: elide;
-                                        horizontal-stretch: 1;
-                                        vertical-alignment: center;
-                                    }
-                                    Badge {
-                                        text: node.is-local ? "Local" : (node.connected ? "Online" : "Offline");
-                                        variant: node.is-local ? "accent" : (node.connected ? "success" : "neutral");
-                                    }
-                                }
-
-                                Rectangle {
-                                    height: 38px;
-                                    background: Tokens.background;
-                                    border-radius: 3px;
-                                    border-width: 1px;
-                                    border-color: Tokens.border;
-
-                                    for out in node.outputs: Rectangle {
-                                        x: out.x;
-                                        y: out.y;
-                                        width: out.width;
-                                        height: out.height;
-                                        border-radius: 2px;
-                                        border-width: 1px;
-                                        border-color: out.primary ? Tokens.accent : Tokens.border-hover-on-surface;
-                                        background: out.primary ? Tokens.accent-soft : Tokens.surface-raised;
-                                    }
-                                }
-
-                                Text {
-                                    text: node.resolution-text;
-                                    color: Tokens.text-secondary-on-surface;
-                                    font-size: 11px;
-                                    horizontal-alignment: center;
-                                }
-                            }
-
-                            touch := TouchArea {
-                                mouse-cursor: dragging ? grabbing : grab;
-                                moved => {
-                                    if (self.pressed) {
-                                        dragging = true;
-                                        drag-dx = self.mouse-x - self.pressed-x;
-                                        drag-dy = self.mouse-y - self.pressed-y;
-                                        root.layout-drag-moved(idx, clamp(node.x + drag-dx, 4px, canvas.width - 156px), clamp(node.y + drag-dy, 4px, canvas.height - 100px));
-                                    }
-                                }
-                                pointer-event(ev) => {
-                                    if (ev.kind == PointerEventKind.up && dragging) {
-                                        let final_x = clamp(node.x + drag-dx, 4px, canvas.width - 156px);
-                                        let final_y = clamp(node.y + drag-dy, 4px, canvas.height - 100px);
-                                        dragging = false;
-                                        drag-dx = 0px;
-                                        drag-dy = 0px;
-                                        root.layout-drag-dropped(idx, final_x, final_y);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Card {
-                    Text {
-                        text: "Set Relative Position";
-                        color: Tokens.text-primary;
-                        font-size: Tokens.font-size-normal;
-                        font-weight: 600;
-                    }
-                    HorizontalLayout {
-                        spacing: Tokens.spacing-small;
-                        AppTextField {
-                            horizontal-stretch: 1;
-                            text <=> root.layout-subject-input;
-                            placeholder-text: "Subject PC (e.g. win)";
-                            enabled: root.daemon-connected;
-                        }
-                        AppTextField {
-                            horizontal-stretch: 1;
-                            text <=> root.layout-anchor-input;
-                            placeholder-text: "Anchor PC (e.g. hypr)";
-                            enabled: root.daemon-connected;
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: Tokens.spacing-small;
-                        AppButton {
-                            text: "Left of";
-                            enabled: root.daemon-connected && root.layout-subject-input != "" && root.layout-anchor-input != "";
-                            clicked => { root.set-layout-relation(root.layout-subject-input, "left-of", root.layout-anchor-input); }
-                        }
-                        AppButton {
-                            text: "Right of";
-                            enabled: root.daemon-connected && root.layout-subject-input != "" && root.layout-anchor-input != "";
-                            clicked => { root.set-layout-relation(root.layout-subject-input, "right-of", root.layout-anchor-input); }
-                        }
-                        AppButton {
-                            text: "Above";
-                            enabled: root.daemon-connected && root.layout-subject-input != "" && root.layout-anchor-input != "";
-                            clicked => { root.set-layout-relation(root.layout-subject-input, "above", root.layout-anchor-input); }
-                        }
-                        AppButton {
-                            text: "Below";
-                            enabled: root.daemon-connected && root.layout-subject-input != "" && root.layout-anchor-input != "";
-                            clicked => { root.set-layout-relation(root.layout-subject-input, "below", root.layout-anchor-input); }
-                        }
-                    }
-                }
-
-                Card {
-                    Text {
-                        text: "Active Adjacencies";
-                        color: Tokens.text-primary;
-                        font-size: Tokens.font-size-normal;
-                        font-weight: 600;
-                    }
-
-                    if root.layout-adjacencies.length == 0: Text {
-                        text: "No adjacencies configured yet.";
-                        color: Tokens.text-secondary-on-surface;
-                        font-size: Tokens.font-size-small;
-                    }
-
-                    for adj in root.layout-adjacencies: VerticalLayout {
-                        spacing: Tokens.spacing-small;
-                        Divider {}
-                        HorizontalLayout {
-                            spacing: Tokens.spacing-small;
-                            Text {
-                                text: adj.first;
-                                color: Tokens.text-primary;
-                                font-size: Tokens.font-size-small;
-                                font-weight: 600;
-                                vertical-alignment: center;
-                            }
-                            Badge {
-                                text: adj.axis-label;
-                                variant: "neutral";
-                            }
-                            Text {
-                                text: adj.second;
-                                color: Tokens.text-primary;
-                                font-size: Tokens.font-size-small;
-                                font-weight: 600;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-                }
-            }
+            layout-drag-moved(idx, x, y) => { root.layout-drag-moved(idx, x, y); }
+            layout-drag-dropped(idx, x, y) => { root.layout-drag-dropped(idx, x, y); }
+            set-layout-relation(subject, rel, anchor) => { root.set-layout-relation(subject, rel, anchor); }
         }
 
         // Tab 2: Peers & Pairing
-        if root.active-tab == 2: ScrollView {
+        if root.active-tab == 2: PairingPage {
             vertical-stretch: 1;
+            daemon-connected: root.daemon-connected;
+            pairing-window-open: root.pairing-window-open;
+            pairing-window-remaining-secs: root.pairing-window-remaining-secs;
+            pair-target-input <=> root.pair-target-input;
+            discovered-peers: root.discovered-peers;
+            peers: root.peers;
 
-            VerticalLayout {
-                spacing: Tokens.spacing-medium;
-
-                Card {
-                    HorizontalLayout {
-                        alignment: space-between;
-                        spacing: Tokens.spacing-medium;
-
-                        VerticalLayout {
-                            spacing: 2px;
-                            Text {
-                                text: "Incoming Pairing Window";
-                                color: Tokens.text-primary;
-                                font-size: Tokens.font-size-normal;
-                                font-weight: 600;
-                            }
-                            Text {
-                                text: root.pairing-window-open
-                                    ? "Accepting pairing requests (" + root.pairing-window-remaining-secs + "s remaining)"
-                                    : "Closed. Open for 2 minutes to let another PC pair with this one.";
-                                color: Tokens.text-secondary-on-surface;
-                                font-size: Tokens.font-size-small;
-                            }
-                        }
-
-                        AppButton {
-                            text: root.pairing-window-open ? "Listening..." : "Accept Pairing (2m)";
-                            primary: !root.pairing-window-open;
-                            enabled: root.daemon-connected && !root.pairing-window-open;
-                            clicked => { root.accept-pairing(); }
-                        }
-                    }
-                }
-
-                Card {
-                    Text {
-                        text: "Pair with Address or Name";
-                        color: Tokens.text-primary;
-                        font-size: Tokens.font-size-normal;
-                        font-weight: 600;
-                    }
-                    HorizontalLayout {
-                        spacing: Tokens.spacing-medium;
-                        AppTextField {
-                            horizontal-stretch: 1;
-                            text <=> root.pair-target-input;
-                            placeholder-text: "e.g. 192.168.1.20:24950 or desktop";
-                            enabled: root.daemon-connected;
-                            accepted => {
-                                if (root.pair-target-input != "") {
-                                    root.start-pairing(root.pair-target-input);
-                                }
-                            }
-                        }
-                        AppButton {
-                            text: "Pair";
-                            primary: true;
-                            enabled: root.daemon-connected && root.pair-target-input != "";
-                            clicked => { root.start-pairing(root.pair-target-input); }
-                        }
-                    }
-                }
-
-                Card {
-                    Text {
-                        text: "Discovered on Network (mDNS)";
-                        color: Tokens.text-primary;
-                        font-size: Tokens.font-size-normal;
-                        font-weight: 600;
-                    }
-
-                    if root.discovered-peers.length == 0: Text {
-                        text: "No peers discovered yet.";
-                        color: Tokens.text-secondary-on-surface;
-                        font-size: Tokens.font-size-small;
-                    }
-
-                    for d in root.discovered-peers: VerticalLayout {
-                        spacing: Tokens.spacing-small;
-                        Divider {}
-                        HorizontalLayout {
-                            alignment: space-between;
-                            spacing: Tokens.spacing-medium;
-
-                            VerticalLayout {
-                                spacing: 2px;
-                                HorizontalLayout {
-                                    spacing: Tokens.spacing-small;
-                                    Text {
-                                        text: d.name;
-                                        color: Tokens.text-primary;
-                                        font-size: Tokens.font-size-normal;
-                                        font-weight: 600;
-                                    }
-                                    if d.trusted: Badge {
-                                        text: "Paired";
-                                        variant: "success";
-                                    }
-                                }
-                                Text {
-                                    text: d.addr;
-                                    color: Tokens.text-secondary-on-surface;
-                                    font-size: Tokens.font-size-small;
-                                }
-                            }
-
-                            if !d.trusted: AppButton {
-                                text: "Pair";
-                                primary: true;
-                                enabled: root.daemon-connected;
-                                clicked => { root.start-pairing(d.addr); }
-                            }
-                        }
-                    }
-                }
-
-                if root.peers.length > 0: Card {
-                    Text {
-                        text: "Manage Trusted Peers";
-                        color: Tokens.text-primary;
-                        font-size: Tokens.font-size-normal;
-                        font-weight: 600;
-                    }
-
-                    for peer in root.peers: VerticalLayout {
-                        spacing: Tokens.spacing-small;
-                        Divider {}
-                        HorizontalLayout {
-                            alignment: space-between;
-                            spacing: Tokens.spacing-medium;
-
-                            VerticalLayout {
-                                spacing: 2px;
-                                Text {
-                                    text: peer.name + " (" + peer.fingerprint-short + ")";
-                                    color: Tokens.text-primary;
-                                    font-size: Tokens.font-size-normal;
-                                }
-                            }
-
-                            AppButton {
-                                text: "Remove";
-                                destructive: true;
-                                enabled: root.daemon-connected;
-                                clicked => { root.remove-peer(peer.fingerprint); }
-                            }
-                        }
-                    }
-                }
-            }
+            accept-pairing => { root.accept-pairing(); }
+            start-pairing(target) => { root.start-pairing(target); }
+            remove-peer(fp) => { root.remove-peer(fp); }
         }
 
         // Tab 3: Config
-        if root.active-tab == 3: ScrollView {
+        if root.active-tab == 3: ConfigPage {
             vertical-stretch: 1;
+            daemon-connected: root.daemon-connected;
+            config-file-path: root.config-file-path;
+            config-file-exists: root.config-file-exists;
+            config-is-error: root.config-is-error;
+            config-error-text: root.config-error-text;
+            config-restart-required: root.config-restart-required;
+            unclaimed-text: root.unclaimed-text;
+            overlay-registered: root.overlay-registered;
+            overlay-enabled-input <=> root.overlay-enabled-input;
+            overlay-hotkey-input <=> root.overlay-hotkey-input;
+            overlay-style-input <=> root.overlay-style-input;
+            overlay-pinned-enabled-input <=> root.overlay-pinned-enabled-input;
+            overlay-pinned-style-input <=> root.overlay-pinned-style-input;
+            overlay-pinned-anchor-input <=> root.overlay-pinned-anchor-input;
+            overlay-error-text: root.overlay-error-text;
+            audio-registered: root.audio-registered;
+            audio-enabled-input <=> root.audio-enabled-input;
+            audio-listen-input <=> root.audio-listen-input;
+            audio-send-input <=> root.audio-send-input;
+            audio-error-text: root.audio-error-text;
+            config-base-layers: root.config-base-layers;
+            config-effective-values: root.config-effective-values;
+            config-module-errors: root.config-module-errors;
 
-            VerticalLayout {
-                spacing: Tokens.spacing-medium;
-
-                Card {
-                    HorizontalLayout {
-                        alignment: space-between;
-                        spacing: Tokens.spacing-medium;
-
-                        Text {
-                            text: "Configuration Status";
-                            color: Tokens.text-primary;
-                            font-size: Tokens.font-size-normal;
-                            font-weight: 600;
-                            vertical-alignment: center;
-                        }
-
-                        HorizontalLayout {
-                            spacing: Tokens.spacing-small;
-                            Badge {
-                                text: root.config-file-exists ? "File Exists" : "Using Defaults";
-                                variant: root.config-file-exists ? "success" : "neutral";
-                            }
-                            Badge {
-                                text: root.config-is-error ? "Error" : "Loaded";
-                                variant: root.config-is-error ? "destructive" : "success";
-                            }
-                        }
-                    }
-
-                    Text {
-                        text: root.config-file-path != "" ? "Top config: " + root.config-file-path : "Top config path unavailable";
-                        color: Tokens.text-secondary-on-surface;
-                        font-size: Tokens.font-size-small;
-                        wrap: word-wrap;
-                    }
-
-                    if root.config-error-text != "": Text {
-                        text: "Error: " + root.config-error-text;
-                        color: Tokens.destructive;
-                        font-size: Tokens.font-size-small;
-                        wrap: word-wrap;
-                    }
-
-                    if root.config-restart-required != "": Text {
-                        text: "Restart required for: " + root.config-restart-required;
-                        color: Tokens.warning;
-                        font-size: Tokens.font-size-small;
-                        wrap: word-wrap;
-                    }
-
-                    if root.unclaimed-text != "": Text {
-                        text: "Unclaimed module sections: " + root.unclaimed-text;
-                        color: Tokens.warning;
-                        font-size: Tokens.font-size-small;
-                        wrap: word-wrap;
-                    }
-                }
-
-                Card {
-                    HorizontalLayout {
-                        alignment: space-between;
-                        spacing: Tokens.spacing-medium;
-
-                        Text {
-                            text: "Overlay Settings";
-                            color: Tokens.text-primary;
-                            font-size: Tokens.font-size-normal;
-                            font-weight: 600;
-                            vertical-alignment: center;
-                        }
-
-                        Badge {
-                            text: root.overlay-registered ? "Connected" : "Not Running";
-                            variant: root.overlay-registered ? "success" : "neutral";
-                        }
-                    }
-
-                    HorizontalLayout {
-                        spacing: Tokens.spacing-small;
-
-                        AppButton {
-                            text: root.overlay-enabled-input ? "Enabled" : "Disabled";
-                            primary: root.overlay-enabled-input;
-                            clicked => {
-                                root.overlay-enabled-input = !root.overlay-enabled-input;
-                            }
-                        }
-
-                        AppTextField {
-                            text <=> root.overlay-hotkey-input;
-                            placeholder-text: "ctrl+alt+space";
-                            horizontal-stretch: 1;
-                        }
-                    }
-
-                    HorizontalLayout {
-                        spacing: Tokens.spacing-small;
-
-                        Text {
-                            text: "Popup style:";
-                            color: Tokens.text-secondary-on-surface;
-                            font-size: Tokens.font-size-small;
-                            vertical-alignment: center;
-                        }
-
-                        AppButton {
-                            text: "Radial";
-                            primary: root.overlay-style-input == "radial";
-                            clicked => { root.overlay-style-input = "radial"; }
-                        }
-
-                        AppButton {
-                            text: "Grid";
-                            primary: root.overlay-style-input == "grid";
-                            clicked => { root.overlay-style-input = "grid"; }
-                        }
-
-                        AppButton {
-                            text: "Sectioned Grid";
-                            primary: root.overlay-style-input == "sectioned_grid";
-                            clicked => { root.overlay-style-input = "sectioned_grid"; }
-                        }
-                    }
-
-                    Divider {}
-
-                    HorizontalLayout {
-                        spacing: Tokens.spacing-small;
-
-                        AppButton {
-                            text: root.overlay-pinned-enabled-input ? "Pinned HUD: Enabled" : "Pinned HUD: Disabled";
-                            primary: root.overlay-pinned-enabled-input;
-                            clicked => {
-                                root.overlay-pinned-enabled-input = !root.overlay-pinned-enabled-input;
-                            }
-                        }
-
-                        Text {
-                            text: "Style:";
-                            color: Tokens.text-secondary-on-surface;
-                            font-size: Tokens.font-size-small;
-                            vertical-alignment: center;
-                        }
-
-                        AppButton {
-                            text: "Grid";
-                            primary: root.overlay-pinned-style-input == "grid";
-                            clicked => { root.overlay-pinned-style-input = "grid"; }
-                        }
-
-                        AppButton {
-                            text: "Sectioned Grid";
-                            primary: root.overlay-pinned-style-input == "sectioned_grid";
-                            clicked => { root.overlay-pinned-style-input = "sectioned_grid"; }
-                        }
-                    }
-
-                    VerticalLayout {
-                        spacing: Tokens.spacing-small;
-
-                        Text {
-                            text: "Pinned anchor:";
-                            color: Tokens.text-secondary-on-surface;
-                            font-size: Tokens.font-size-small;
-                        }
-
-                        HorizontalLayout {
-                            spacing: Tokens.spacing-small;
-
-                            AppButton {
-                                text: "Top-Left";
-                                primary: root.overlay-pinned-anchor-input == "top-left";
-                                clicked => { root.overlay-pinned-anchor-input = "top-left"; }
-                            }
-                            AppButton {
-                                text: "Top-Right";
-                                primary: root.overlay-pinned-anchor-input == "top-right";
-                                clicked => { root.overlay-pinned-anchor-input = "top-right"; }
-                            }
-                            AppButton {
-                                text: "Bottom-Left";
-                                primary: root.overlay-pinned-anchor-input == "bottom-left";
-                                clicked => { root.overlay-pinned-anchor-input = "bottom-left"; }
-                            }
-                            AppButton {
-                                text: "Bottom-Right";
-                                primary: root.overlay-pinned-anchor-input == "bottom-right";
-                                clicked => { root.overlay-pinned-anchor-input = "bottom-right"; }
-                            }
-                        }
-
-                        HorizontalLayout {
-                            spacing: Tokens.spacing-small;
-
-                            AppButton {
-                                text: "Top";
-                                primary: root.overlay-pinned-anchor-input == "top";
-                                clicked => { root.overlay-pinned-anchor-input = "top"; }
-                            }
-                            AppButton {
-                                text: "Bottom";
-                                primary: root.overlay-pinned-anchor-input == "bottom";
-                                clicked => { root.overlay-pinned-anchor-input = "bottom"; }
-                            }
-                            AppButton {
-                                text: "Left";
-                                primary: root.overlay-pinned-anchor-input == "left";
-                                clicked => { root.overlay-pinned-anchor-input = "left"; }
-                            }
-                            AppButton {
-                                text: "Right";
-                                primary: root.overlay-pinned-anchor-input == "right";
-                                clicked => { root.overlay-pinned-anchor-input = "right"; }
-                            }
-                        }
-                    }
-
-                    HorizontalLayout {
-                        alignment: end;
-
-                        AppButton {
-                            text: "Save";
-                            primary: true;
-                            enabled: root.daemon-connected;
-                            clicked => {
-                                root.save-overlay-config(
-                                    root.overlay-enabled-input,
-                                    root.overlay-hotkey-input,
-                                    root.overlay-style-input,
-                                    root.overlay-pinned-enabled-input,
-                                    root.overlay-pinned-style-input,
-                                    root.overlay-pinned-anchor-input,
-                                );
-                            }
-                        }
-                    }
-
-                    if root.overlay-error-text != "": Text {
-                        text: "Overlay error: " + root.overlay-error-text;
-                        color: Tokens.destructive;
-                        font-size: Tokens.font-size-small;
-                        wrap: word-wrap;
-                    }
-                }
-
-                Card {
-                    HorizontalLayout {
-                        alignment: space-between;
-                        spacing: Tokens.spacing-medium;
-
-                        Text {
-                            text: "Audio Settings";
-                            color: Tokens.text-primary;
-                            font-size: Tokens.font-size-normal;
-                            font-weight: 600;
-                            vertical-alignment: center;
-                        }
-
-                        Badge {
-                            text: root.audio-registered ? "Connected" : "Not Running";
-                            variant: root.audio-registered ? "success" : "neutral";
-                        }
-                    }
-
-                    HorizontalLayout {
-                        spacing: Tokens.spacing-small;
-
-                        AppButton {
-                            text: root.audio-enabled-input ? "Enabled" : "Disabled";
-                            primary: root.audio-enabled-input;
-                            clicked => {
-                                root.audio-enabled-input = !root.audio-enabled-input;
-                            }
-                        }
-
-                        AppButton {
-                            text: root.audio-listen-input ? "Listen: ON" : "Listen: OFF";
-                            primary: root.audio-listen-input;
-                            clicked => {
-                                root.audio-listen-input = !root.audio-listen-input;
-                            }
-                        }
-
-                        AppButton {
-                            text: root.audio-send-input ? "Send: ON" : "Send: OFF";
-                            primary: root.audio-send-input;
-                            clicked => {
-                                root.audio-send-input = !root.audio-send-input;
-                            }
-                        }
-
-                        AppButton {
-                            text: "Save";
-                            primary: true;
-                            enabled: root.daemon-connected;
-                            clicked => {
-                                root.save-audio-config(root.audio-enabled-input, root.audio-listen-input, root.audio-send-input);
-                            }
-                        }
-                    }
-
-                    if root.audio-error-text != "": Text {
-                        text: "Audio error: " + root.audio-error-text;
-                        color: Tokens.destructive;
-                        font-size: Tokens.font-size-small;
-                        wrap: word-wrap;
-                    }
-                }
-
-                if root.config-base-layers.length > 0: Card {
-                    Text {
-                        text: "Read-only Base Layers";
-                        color: Tokens.text-primary;
-                        font-size: Tokens.font-size-normal;
-                        font-weight: 600;
-                    }
-
-                    for layer in root.config-base-layers: VerticalLayout {
-                        spacing: Tokens.spacing-small;
-                        Divider {}
-                        HorizontalLayout {
-                            alignment: space-between;
-                            spacing: Tokens.spacing-medium;
-                            Text {
-                                text: layer.file-path;
-                                color: Tokens.text-primary;
-                                font-size: Tokens.font-size-small;
-                                wrap: word-wrap;
-                                horizontal-stretch: 1;
-                            }
-                            Badge {
-                                text: layer.file-exists ? "Exists" : "Missing";
-                                variant: layer.file-exists ? "success" : "destructive";
-                            }
-                        }
-                    }
-                }
-
-                if root.config-module-errors.length > 0: Card {
-                    Text {
-                        text: "Module Config Errors";
-                        color: Tokens.destructive;
-                        font-size: Tokens.font-size-normal;
-                        font-weight: 600;
-                    }
-
-                    for err in root.config-module-errors: VerticalLayout {
-                        spacing: 2px;
-                        Divider {}
-                        Text {
-                            text: "[" + err.module-name + "] " + err.key-path + ": " + err.message;
-                            color: Tokens.destructive;
-                            font-size: Tokens.font-size-small;
-                            wrap: word-wrap;
-                        }
-                        if err.file-path != "": Text {
-                            text: err.file-path;
-                            color: Tokens.text-secondary-on-surface;
-                            font-size: Tokens.font-size-small;
-                            wrap: word-wrap;
-                        }
-                    }
-                }
-
-                Card {
-                    Text {
-                        text: "Effective Settings";
-                        color: Tokens.text-primary;
-                        font-size: Tokens.font-size-normal;
-                        font-weight: 600;
-                    }
-
-                    if root.config-effective-values.length == 0: Text {
-                        text: root.daemon-connected ? "No effective settings reported." : "Connect to omniput-daemon to inspect settings.";
-                        color: Tokens.text-secondary-on-surface;
-                        font-size: Tokens.font-size-small;
-                    }
-
-                    for entry in root.config-effective-values: VerticalLayout {
-                        spacing: 2px;
-                        Divider {}
-                        HorizontalLayout {
-                            alignment: space-between;
-                            spacing: Tokens.spacing-medium;
-
-                            VerticalLayout {
-                                spacing: 2px;
-                                horizontal-stretch: 1;
-                                Text {
-                                    text: entry.key + " = " + entry.value;
-                                    color: Tokens.text-primary;
-                                    font-size: Tokens.font-size-small;
-                                    wrap: word-wrap;
-                                }
-                                if entry.source-detail != "": Text {
-                                    text: entry.source-detail;
-                                    color: Tokens.text-secondary-on-surface;
-                                    font-size: Tokens.font-size-small;
-                                    wrap: word-wrap;
-                                }
-                            }
-
-                            Badge {
-                                text: entry.source-label;
-                                variant: entry.source-label == "config" ? "accent" :
-                                    entry.source-label == "base" ? "success" :
-                                    entry.source-label == "runtime" ? "destructive" :
-                                    "neutral";
-                            }
-                        }
-                    }
-                }
+            save-overlay-config(enabled, hotkey, style, pinned-enabled, pinned-style, pinned-anchor) => {
+                root.save-overlay-config(enabled, hotkey, style, pinned-enabled, pinned-style, pinned-anchor);
+            }
+            save-audio-config(enabled, listen, send) => {
+                root.save-audio-config(enabled, listen, send);
             }
         }
 
         // Tab 4: Keymap
-        if root.active-tab == 4: KeymapTab {
+        if root.active-tab == 4: KeymapPage {
             vertical-stretch: 1;
             daemon-connected: root.daemon-connected;
             presets: root.keymap-presets;
@@ -1281,71 +383,11 @@ export component MainWindow inherits Window {
     }
 
     // Pairing confirmation modal overlay
-    if root.has-pending-pairing: Rectangle {
-        background: #000000a0;
-
-        TouchArea {}
-
-        Card {
-            raised: true;
-            width: min(440px, parent.width - 48px);
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-
-            Text {
-                text: "Confirm Pairing Code";
-                color: Tokens.text-primary;
-                font-size: Tokens.font-size-large;
-                font-weight: 700;
-            }
-            Text {
-                text: "Peer: " + root.pending-peer-name + " (" + root.pending-addr + ")";
-                color: Tokens.text-secondary-on-raised;
-                font-size: Tokens.font-size-small;
-                wrap: word-wrap;
-            }
-            Rectangle {
-                height: 56px;
-                background: Tokens.background;
-                border-radius: Tokens.corner-radius;
-                border-width: Tokens.border-width;
-                border-color: Tokens.border-on-raised;
-
-                Text {
-                    text: root.pending-code;
-                    color: Tokens.text-primary;
-                    font-size: 26px;
-                    font-weight: 700;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-            }
-            if root.pending-replaces != "": Text {
-                text: "Warning: this replaces existing key(s): " + root.pending-replaces;
-                color: Tokens.warning;
-                font-size: Tokens.font-size-small;
-                wrap: word-wrap;
-            }
-            Text {
-                text: "Verify this 6-digit code matches the other PC before accepting.";
-                color: Tokens.text-secondary-on-raised;
-                font-size: Tokens.font-size-small;
-                wrap: word-wrap;
-            }
-            HorizontalLayout {
-                alignment: end;
-                spacing: Tokens.spacing-medium;
-                AppButton {
-                    text: "Reject";
-                    destructive: true;
-                    clicked => { root.respond-pairing(false); }
-                }
-                AppButton {
-                    text: "Accept";
-                    primary: true;
-                    clicked => { root.respond-pairing(true); }
-                }
-            }
-        }
+    if root.has-pending-pairing: PairingModal {
+        peer-name: root.pending-peer-name;
+        addr: root.pending-addr;
+        code: root.pending-code;
+        replaces: root.pending-replaces;
+        respond(accepted) => { root.respond-pairing(accepted); }
     }
 }

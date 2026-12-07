@@ -1,0 +1,170 @@
+import { ScrollView } from "std-widgets.slint";
+import { Tokens } from "@origiri/tokens.slint";
+import {
+    AppButton,
+    Badge,
+    Card,
+    Divider,
+} from "@origiri/widgets.slint";
+import { ModuleRow, PeerRow } from "../types.slint";
+
+export component OverviewPage inherits ScrollView {
+    in property <bool> daemon-connected: false;
+    in property <string> local-name: "";
+    in property <string> local-fingerprint-short: "";
+    in property <string> listen-addr: "";
+    in property <string> focus-label: "Disconnected";
+    in property <bool> is-remote: false;
+    in property <string> unclaimed-text: "";
+    in property <[PeerRow]> peers: [];
+    in property <[ModuleRow]> local-modules: [];
+    in property <[string]> notices: [];
+
+    callback return-home();
+    callback go-peer(string);
+
+    VerticalLayout {
+        spacing: Tokens.spacing-medium;
+
+        Card {
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: Tokens.spacing-medium;
+
+                VerticalLayout {
+                    spacing: Tokens.spacing-small;
+                    Text {
+                        text: root.daemon-connected ? "This PC: " + root.local-name + " (" + root.local-fingerprint-short + ")" : "Daemon is not running";
+                        color: Tokens.text-primary;
+                        font-size: Tokens.font-size-normal;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: root.daemon-connected ? "Focus: " + root.focus-label + (root.listen-addr != "" ? "  |  Listen: " + root.listen-addr : "") : "Waiting for omniput-daemon on local IPC...";
+                        color: Tokens.text-secondary-on-surface;
+                        font-size: Tokens.font-size-small;
+                    }
+                }
+
+                if root.is-remote: AppButton {
+                    text: "Return Home";
+                    primary: true;
+                    clicked => { root.return-home(); }
+                }
+            }
+        }
+
+        Card {
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "Trusted Peers";
+                    color: Tokens.text-primary;
+                    font-size: Tokens.font-size-normal;
+                    font-weight: 600;
+                }
+            }
+
+            if root.peers.length == 0: Text {
+                text: "No paired peers yet. Open \"Peers & Pairing\" to add a PC.";
+                color: Tokens.text-secondary-on-surface;
+                font-size: Tokens.font-size-small;
+            }
+
+            for peer in root.peers: VerticalLayout {
+                spacing: Tokens.spacing-small;
+                Divider {}
+                HorizontalLayout {
+                    spacing: Tokens.spacing-medium;
+                    alignment: space-between;
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        HorizontalLayout {
+                            spacing: Tokens.spacing-small;
+                            Text {
+                                text: peer.name;
+                                color: Tokens.text-primary;
+                                font-size: Tokens.font-size-normal;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            Badge {
+                                text: peer.connected ? "Online" : "Offline";
+                                variant: peer.connected ? "success" : "neutral";
+                            }
+                            if peer.rtt-text != "": Text {
+                                text: peer.rtt-text;
+                                color: Tokens.text-secondary-on-surface;
+                                font-size: Tokens.font-size-small;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Text {
+                            text: peer.fingerprint-short + (peer.modules-text != "" ? "  |  Modules: " + peer.modules-text : "");
+                            color: Tokens.text-secondary-on-surface;
+                            font-size: Tokens.font-size-small;
+                        }
+                    }
+
+                    AppButton {
+                        text: "Go";
+                        primary: true;
+                        enabled: root.daemon-connected && peer.connected;
+                        clicked => { root.go-peer(peer.fingerprint); }
+                    }
+                }
+            }
+        }
+
+        Card {
+            Text {
+                text: "Local Modules";
+                color: Tokens.text-primary;
+                font-size: Tokens.font-size-normal;
+                font-weight: 600;
+            }
+
+            if root.unclaimed-text != "": Text {
+                text: "Unclaimed config sections: " + root.unclaimed-text;
+                color: Tokens.warning;
+                font-size: Tokens.font-size-small;
+            }
+
+            if root.local-modules.length == 0: Text {
+                text: "No external modules registered.";
+                color: Tokens.text-secondary-on-surface;
+                font-size: Tokens.font-size-small;
+            }
+
+            for m in root.local-modules: HorizontalLayout {
+                spacing: Tokens.spacing-small;
+                Text {
+                    text: m.name + " (v" + m.protocol-version + ")";
+                    color: Tokens.text-primary;
+                    font-size: Tokens.font-size-small;
+                    vertical-alignment: center;
+                }
+                Badge {
+                    text: m.error-count == 0 ? "OK" : m.error-count + " config error(s)";
+                    variant: m.error-count == 0 ? "success" : "destructive";
+                }
+            }
+        }
+
+        if root.notices.length > 0: Card {
+            Text {
+                text: "Recent Notices";
+                color: Tokens.text-primary;
+                font-size: Tokens.font-size-normal;
+                font-weight: 600;
+            }
+            for note in root.notices: Text {
+                text: "• " + note;
+                color: Tokens.text-secondary-on-surface;
+                font-size: Tokens.font-size-small;
+                wrap: word-wrap;
+            }
+        }
+    }
+}

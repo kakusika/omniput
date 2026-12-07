@@ -1,0 +1,89 @@
+import { KeyboardKey } from "@origiri-keyboard/keyboard_view.slint";
+
+export { KeyboardKey }
+
+export struct PeerRow {
+    name: string,
+    fingerprint: string,
+    fingerprint-short: string,
+    connected: bool,
+    rtt-text: string,
+    modules-text: string,
+}
+
+export struct DiscoveredRow {
+    name: string,
+    addr: string,
+    trusted: bool,
+}
+
+export struct ModuleRow {
+    name: string,
+    protocol-version: int,
+    error-count: int,
+}
+
+export struct ConfigLayerRow {
+    file-path: string,
+    file-exists: bool,
+}
+
+export struct EffectiveConfigRow {
+    key: string,
+    value: string,
+    source-label: string,
+    source-detail: string,
+}
+
+export struct ModuleErrorRow {
+    module-name: string,
+    file-path: string,
+    key-path: string,
+    message: string,
+}
+
+export struct LayoutOutputRect {
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+    primary: bool,
+}
+
+export struct LayoutNodeRow {
+    name: string,
+    fingerprint: string,
+    is-local: bool,
+    connected: bool,
+    x: length,
+    y: length,
+    resolution-text: string,
+    outputs: [LayoutOutputRect],
+}
+
+export struct LayoutAdjacencyRow {
+    first: string,
+    axis-label: string,
+    second: string,
+}
+
+export struct KeymapPresetRow {
+    id: string,
+    name: string,
+}
+
+export struct KeymapScopeRow {
+    id: string,
+    label: string,
+}
+
+export struct KeymapLayerRow {
+    id: string,
+    label: string,
+}
+
+export struct TargetKeyRow {
+    code: string,
+    label: string,
+    is-current: bool,
+}

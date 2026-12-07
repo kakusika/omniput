@@ -1,0 +1,77 @@
+import { Tokens } from "@origiri/tokens.slint";
+import { AppButton, Card } from "@origiri/widgets.slint";
+
+export component PairingModal inherits Rectangle {
+    in property <string> peer-name: "";
+    in property <string> addr: "";
+    in property <string> code: "";
+    in property <string> replaces: "";
+
+    callback respond(bool);
+
+    background: #000000a0;
+
+    TouchArea {}
+
+    Card {
+        raised: true;
+        width: min(440px, parent.width - 48px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+
+        Text {
+            text: "Confirm Pairing Code";
+            color: Tokens.text-primary;
+            font-size: Tokens.font-size-large;
+            font-weight: 700;
+        }
+        Text {
+            text: "Peer: " + root.peer-name + " (" + root.addr + ")";
+            color: Tokens.text-secondary-on-raised;
+            font-size: Tokens.font-size-small;
+            wrap: word-wrap;
+        }
+        Rectangle {
+            height: 56px;
+            background: Tokens.background;
+            border-radius: Tokens.corner-radius;
+            border-width: Tokens.border-width;
+            border-color: Tokens.border-on-raised;
+
+            Text {
+                text: root.code;
+                color: Tokens.text-primary;
+                font-size: 26px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        if root.replaces != "": Text {
+            text: "Warning: this replaces existing key(s): " + root.replaces;
+            color: Tokens.warning;
+            font-size: Tokens.font-size-small;
+            wrap: word-wrap;
+        }
+        Text {
+            text: "Verify this 6-digit code matches the other PC before accepting.";
+            color: Tokens.text-secondary-on-raised;
+            font-size: Tokens.font-size-small;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: Tokens.spacing-medium;
+            AppButton {
+                text: "Reject";
+                destructive: true;
+                clicked => { root.respond(false); }
+            }
+            AppButton {
+                text: "Accept";
+                primary: true;
+                clicked => { root.respond(true); }
+            }
+        }
+    }
+}

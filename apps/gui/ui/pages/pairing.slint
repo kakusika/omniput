@@ -1,0 +1,174 @@
+import { ScrollView } from "std-widgets.slint";
+import { Tokens } from "@origiri/tokens.slint";
+import {
+    AppButton,
+    AppTextField,
+    Badge,
+    Card,
+    Divider,
+} from "@origiri/widgets.slint";
+import { DiscoveredRow, PeerRow } from "../types.slint";
+
+export component PairingPage inherits ScrollView {
+    in property <bool> daemon-connected: false;
+    in property <bool> pairing-window-open: false;
+    in property <int> pairing-window-remaining-secs: 0;
+    in-out property <string> pair-target-input: "";
+    in property <[DiscoveredRow]> discovered-peers: [];
+    in property <[PeerRow]> peers: [];
+
+    callback accept-pairing();
+    callback start-pairing(string);
+    callback remove-peer(string);
+
+    VerticalLayout {
+        spacing: Tokens.spacing-medium;
+
+        Card {
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: Tokens.spacing-medium;
+
+                VerticalLayout {
+                    spacing: 2px;
+                    Text {
+                        text: "Incoming Pairing Window";
+                        color: Tokens.text-primary;
+                        font-size: Tokens.font-size-normal;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: root.pairing-window-open
+                            ? "Accepting pairing requests (" + root.pairing-window-remaining-secs + "s remaining)"
+                            : "Closed. Open for 2 minutes to let another PC pair with this one.";
+                        color: Tokens.text-secondary-on-surface;
+                        font-size: Tokens.font-size-small;
+                    }
+                }
+
+                AppButton {
+                    text: root.pairing-window-open ? "Listening..." : "Accept Pairing (2m)";
+                    primary: !root.pairing-window-open;
+                    enabled: root.daemon-connected && !root.pairing-window-open;
+                    clicked => { root.accept-pairing(); }
+                }
+            }
+        }
+
+        Card {
+            Text {
+                text: "Pair with Address or Name";
+                color: Tokens.text-primary;
+                font-size: Tokens.font-size-normal;
+                font-weight: 600;
+            }
+            HorizontalLayout {
+                spacing: Tokens.spacing-medium;
+                AppTextField {
+                    horizontal-stretch: 1;
+                    text <=> root.pair-target-input;
+                    placeholder-text: "e.g. 192.168.1.20:24950 or desktop";
+                    enabled: root.daemon-connected;
+                    accepted => {
+                        if (root.pair-target-input != "") {
+                            root.start-pairing(root.pair-target-input);
+                        }
+                    }
+                }
+                AppButton {
+                    text: "Pair";
+                    primary: true;
+                    enabled: root.daemon-connected && root.pair-target-input != "";
+                    clicked => { root.start-pairing(root.pair-target-input); }
+                }
+            }
+        }
+
+        Card {
+            Text {
+                text: "Discovered on Network (mDNS)";
+                color: Tokens.text-primary;
+                font-size: Tokens.font-size-normal;
+                font-weight: 600;
+            }
+
+            if root.discovered-peers.length == 0: Text {
+                text: "No peers discovered yet.";
+                color: Tokens.text-secondary-on-surface;
+                font-size: Tokens.font-size-small;
+            }
+
+            for d in root.discovered-peers: VerticalLayout {
+                spacing: Tokens.spacing-small;
+                Divider {}
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: Tokens.spacing-medium;
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        HorizontalLayout {
+                            spacing: Tokens.spacing-small;
+                            Text {
+                                text: d.name;
+                                color: Tokens.text-primary;
+                                font-size: Tokens.font-size-normal;
+                                font-weight: 600;
+                            }
+                            if d.trusted: Badge {
+                                text: "Paired";
+                                variant: "success";
+                            }
+                        }
+                        Text {
+                            text: d.addr;
+                            color: Tokens.text-secondary-on-surface;
+                            font-size: Tokens.font-size-small;
+                        }
+                    }
+
+                    if !d.trusted: AppButton {
+                        text: "Pair";
+                        primary: true;
+                        enabled: root.daemon-connected;
+                        clicked => { root.start-pairing(d.addr); }
+                    }
+                }
+            }
+        }
+
+        if root.peers.length > 0: Card {
+            Text {
+                text: "Manage Trusted Peers";
+                color: Tokens.text-primary;
+                font-size: Tokens.font-size-normal;
+                font-weight: 600;
+            }
+
+            for peer in root.peers: VerticalLayout {
+                spacing: Tokens.spacing-small;
+                Divider {}
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: Tokens.spacing-medium;
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text {
+                            text: peer.name + " (" + peer.fingerprint-short + ")";
+                            color: Tokens.text-primary;
+                            font-size: Tokens.font-size-normal;
+                        }
+                    }
+
+                    AppButton {
+                        text: "Remove";
+                        destructive: true;
+                        enabled: root.daemon-connected;
+                        clicked => { root.remove-peer(peer.fingerprint); }
+                    }
+                }
+            }
+        }
+    }
+}

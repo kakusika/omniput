@@ -7,32 +7,16 @@ import {
     Card,
     Divider,
 } from "@origiri/widgets.slint";
-import { KeyboardKey, KeyboardView } from "@origiri-keyboard/keyboard_view.slint";
+import { KeyboardView } from "@origiri-keyboard/keyboard_view.slint";
+import {
+    KeyboardKey,
+    KeymapLayerRow,
+    KeymapPresetRow,
+    KeymapScopeRow,
+    TargetKeyRow,
+} from "../types.slint";
 
-export { KeyboardKey }
-
-export struct KeymapPresetRow {
-    id: string,
-    name: string,
-}
-
-export struct KeymapScopeRow {
-    id: string,
-    label: string,
-}
-
-export struct KeymapLayerRow {
-    id: string,
-    label: string,
-}
-
-export struct TargetKeyRow {
-    code: string,
-    label: string,
-    is-current: bool,
-}
-
-export component KeymapTab inherits ScrollView {
+export component KeymapPage inherits ScrollView {
     in property <bool> daemon-connected: false;
 
     // Preset & scope models
