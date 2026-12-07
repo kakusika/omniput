@@ -18,7 +18,6 @@ omniput-config   = { workspace = true }
 omniput-ipc      = { workspace = true }
 omniput-proto    = { workspace = true }
 origiri          = { workspace = true }
-origiri-icons    = { workspace = true }
 origiri-keyboard = { workspace = true }
 origiri-theme    = { workspace = true }
 prost            = { workspace = true }
