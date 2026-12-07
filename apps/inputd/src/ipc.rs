@@ -31,7 +31,9 @@ use omniput_ipc::{
 };
 use omniput_proto::ipc_wire::ipc::{FocusKind, FocusState, ipc_event};
 
-use crate::hotkey::{OverlayHotkeyEvent, OverlayHotkeySpec, extract_overlay_hotkey_from_status};
+use crate::hotkey::{
+    OverlayHotkeyBinding, OverlayHotkeyEvent, extract_overlay_hotkeys_from_status,
+};
 
 const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(15);
@@ -61,20 +63,23 @@ pub struct IpcRulesSnapshot {
 pub enum IpcUpdate {
     /// Updated remap ruleset and pause state.
     Rules(IpcRulesSnapshot),
-    /// Updated `omniput-overlay` global hotkey (`None` when absent or disabled).
-    OverlayHotkey(Option<OverlayHotkeySpec>),
+    /// Updated `omniput-overlay` global hotkey bindings (empty when absent or disabled).
+    OverlayHotkeys(Vec<OverlayHotkeyBinding>),
     /// Whether `omniput-daemon` focus is currently local (`true`) or controlling
     /// a remote peer (`false`).
     FocusLocal(bool),
 }
 
 /// Commands sent from the input loop to the IPC supervisor thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcCommand {
     /// Notify `omniput-daemon` to change remap pause state (e.g. emergency trip).
     SetRemapPaused(bool),
-    /// Send `"press\n"` or `"release\n"` to `omniput-overlay`'s local Unix control socket.
-    OverlayEvent(OverlayHotkeyEvent),
+    /// Send `"press <id>\n"` or `"release <id>\n"` to `omniput-overlay`'s local Unix control socket.
+    OverlayEvent {
+        id: Arc<str>,
+        event: OverlayHotkeyEvent,
+    },
     /// Terminate the IPC supervisor thread cleanly.
     Shutdown,
 }
@@ -123,11 +128,11 @@ impl IpcSupervisorHandle {
         let _ = self.cmd_tx.send(IpcCommand::SetRemapPaused(true));
     }
 
-    /// Requests that the background IPC thread send `"press\n"` or `"release\n"`
-    /// to `omniput-overlay`'s local Unix control socket without blocking the
-    /// input hot path.
-    pub fn trigger_overlay_event(&self, event: OverlayHotkeyEvent) {
-        let _ = self.cmd_tx.send(IpcCommand::OverlayEvent(event));
+    /// Requests that the background IPC thread send `"press <id>\n"` or
+    /// `"release <id>\n"` to `omniput-overlay`'s local Unix control socket
+    /// without blocking the input hot path.
+    pub fn trigger_overlay_event(&self, id: Arc<str>, event: OverlayHotkeyEvent) {
+        let _ = self.cmd_tx.send(IpcCommand::OverlayEvent { id, event });
     }
 
     /// Stops the IPC supervisor thread and waits for it to exit.
@@ -248,9 +253,9 @@ fn run_supervisor(
         // Push overlay hotkey config and current focus state as soon as `status()`
         // succeeds so overlay triggering and remote passthrough still work even if
         // an older daemon rejects `get_remap_rules`.
-        let overlay_hotkey = extract_overlay_hotkey_from_status(&status);
+        let overlay_hotkeys = extract_overlay_hotkeys_from_status(&status);
         if update_tx
-            .send(IpcUpdate::OverlayHotkey(overlay_hotkey))
+            .send(IpcUpdate::OverlayHotkeys(overlay_hotkeys))
             .is_err()
         {
             return;
@@ -373,8 +378,8 @@ fn run_connected_loop(
                         return false;
                     }
                 }
-                IpcCommand::OverlayEvent(event) => {
-                    dispatch_overlay_event(event);
+                IpcCommand::OverlayEvent { id, event } => {
+                    dispatch_overlay_event(&id, event);
                 }
             }
         }
@@ -413,9 +418,9 @@ fn run_connected_loop(
                 }
                 Some(ipc_event::Kind::ConfigReloaded(_)) => match writer.status() {
                     Ok(status) => {
-                        let overlay_hotkey = extract_overlay_hotkey_from_status(&status);
+                        let overlay_hotkeys = extract_overlay_hotkeys_from_status(&status);
                         if update_tx
-                            .send(IpcUpdate::OverlayHotkey(overlay_hotkey))
+                            .send(IpcUpdate::OverlayHotkeys(overlay_hotkeys))
                             .is_err()
                         {
                             return true;
@@ -459,7 +464,7 @@ fn drain_offline_commands(
         match cmd {
             IpcCommand::Shutdown => return true,
             IpcCommand::SetRemapPaused(paused) => *pending_pause = Some(paused),
-            IpcCommand::OverlayEvent(event) => dispatch_overlay_event(event),
+            IpcCommand::OverlayEvent { id, event } => dispatch_overlay_event(&id, event),
         }
     }
     false
@@ -484,7 +489,7 @@ fn sleep_with_commands(
         match cmd_rx.recv_timeout(slice) {
             Ok(IpcCommand::Shutdown) => return true,
             Ok(IpcCommand::SetRemapPaused(paused)) => *pending_pause = Some(paused),
-            Ok(IpcCommand::OverlayEvent(event)) => dispatch_overlay_event(event),
+            Ok(IpcCommand::OverlayEvent { id, event }) => dispatch_overlay_event(&id, event),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return true,
         }
@@ -512,16 +517,22 @@ fn overlay_toggle_socket_path() -> std::path::PathBuf {
 }
 
 /// Connects to `omniput-overlay`'s local Unix control socket and writes
-/// `"press\n"` or `"release\n"` with a short I/O timeout so this background
-/// thread never stalls.
+/// `"press <id>\n"` or `"release <id>\n"` (or bare `"press\n"` / `"release\n"`
+/// when `id` is empty) with a short I/O timeout so this background thread never
+/// stalls.
 #[cfg(unix)]
-fn dispatch_overlay_event(event: OverlayHotkeyEvent) {
+fn dispatch_overlay_event(id: &str, event: OverlayHotkeyEvent) {
     use std::io::Write;
     use std::os::unix::net::UnixStream;
 
-    let payload: &[u8] = match event {
-        OverlayHotkeyEvent::Press => b"press\n",
-        OverlayHotkeyEvent::Release => b"release\n",
+    let verb = match event {
+        OverlayHotkeyEvent::Press => "press",
+        OverlayHotkeyEvent::Release => "release",
+    };
+    let payload = if id.is_empty() {
+        format!("{verb}\n")
+    } else {
+        format!("{verb} {id}\n")
     };
 
     let path = overlay_toggle_socket_path();
@@ -529,7 +540,7 @@ fn dispatch_overlay_event(event: OverlayHotkeyEvent) {
         let mut stream = UnixStream::connect(&path)?;
         let _ = stream.set_read_timeout(Some(OVERLAY_TOGGLE_TIMEOUT));
         let _ = stream.set_write_timeout(Some(OVERLAY_TOGGLE_TIMEOUT));
-        stream.write_all(payload)?;
+        stream.write_all(payload.as_bytes())?;
         stream.flush()
     })();
     if let Err(err) = res {
@@ -541,7 +552,7 @@ fn dispatch_overlay_event(event: OverlayHotkeyEvent) {
 }
 
 #[cfg(not(unix))]
-fn dispatch_overlay_event(_event: OverlayHotkeyEvent) {}
+fn dispatch_overlay_event(_id: &str, _event: OverlayHotkeyEvent) {}
 
 #[cfg(test)]
 mod tests {

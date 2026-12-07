@@ -15,6 +15,7 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use omniput_backend::GuardVerdict;
@@ -25,7 +26,7 @@ use omniput_proto::{Event, KeyCode, KeyState};
 use omniput_remap_engine::{FocusChange, Stage, StageChain, StageCx};
 
 use crate::hotkey::{
-    OverlayHotkeyDetector, OverlayHotkeyEvent, OverlayHotkeyOutcome, OverlayHotkeySpec,
+    OverlayHotkeyBinding, OverlayHotkeyDetector, OverlayHotkeyEvent, OverlayHotkeyOutcome,
 };
 
 /// Outcome of processing a single raw physical key transition in [`InputdEngine`].
@@ -33,9 +34,9 @@ use crate::hotkey::{
 pub struct KeyProcessOutcome {
     /// `true` if the pre-stage emergency escape guard tripped on this event.
     pub emergency_tripped: bool,
-    /// `Some(event)` if the configured `omniput-overlay` global hotkey pressed
-    /// or released on this event.
-    pub overlay_event: Option<OverlayHotkeyEvent>,
+    /// `Some((binding_idx, event))` if a configured `omniput-overlay` global
+    /// hotkey pressed or released on this event.
+    pub overlay_event: Option<(usize, OverlayHotkeyEvent)>,
 }
 
 /// Pure local remap engine wrapping the pre-stage raw emergency guard, the
@@ -104,11 +105,17 @@ impl InputdEngine {
         }
     }
 
-    /// Updates the active `omniput-overlay` global hotkey specification.
+    /// Updates the active `omniput-overlay` global hotkey bindings.
     ///
-    /// Pass `None` when `omniput-overlay` is not registered or is disabled.
-    pub fn set_overlay_hotkey(&mut self, spec: Option<OverlayHotkeySpec>) {
-        self.overlay_hotkey.set_spec(spec);
+    /// Pass an empty `Vec` when `omniput-overlay` is not registered or is disabled.
+    pub fn set_overlay_hotkeys(&mut self, bindings: Vec<OverlayHotkeyBinding>) {
+        self.overlay_hotkey.set_bindings(bindings);
+    }
+
+    /// Returns the pre-allocated overlay `id` for `binding_idx`, if valid.
+    #[must_use]
+    pub fn overlay_hotkey_id(&self, binding_idx: usize) -> Option<&Arc<str>> {
+        self.overlay_hotkey.binding_id(binding_idx)
     }
 
     /// Returns whether remapping is currently paused (either explicitly via IPC
@@ -175,20 +182,20 @@ impl InputdEngine {
         // remapping is paused, without leaking the trigger key to apps.
         let mut overlay_event = None;
         match self.overlay_hotkey.on_key(code, state) {
-            OverlayHotkeyOutcome::FirePressAndSuppress => {
+            OverlayHotkeyOutcome::FirePressAndSuppress(idx) => {
                 return KeyProcessOutcome {
                     emergency_tripped: false,
-                    overlay_event: Some(OverlayHotkeyEvent::Press),
+                    overlay_event: Some((idx, OverlayHotkeyEvent::Press)),
                 };
             }
-            OverlayHotkeyOutcome::FireReleaseAndSuppress => {
+            OverlayHotkeyOutcome::FireReleaseAndSuppress(idx) => {
                 return KeyProcessOutcome {
                     emergency_tripped: false,
-                    overlay_event: Some(OverlayHotkeyEvent::Release),
+                    overlay_event: Some((idx, OverlayHotkeyEvent::Release)),
                 };
             }
-            OverlayHotkeyOutcome::FireReleaseAndPass => {
-                overlay_event = Some(OverlayHotkeyEvent::Release);
+            OverlayHotkeyOutcome::FireReleaseAndPass(idx) => {
+                overlay_event = Some((idx, OverlayHotkeyEvent::Release));
             }
             OverlayHotkeyOutcome::SuppressRelease => {
                 return KeyProcessOutcome::default();
@@ -632,7 +639,7 @@ mod tests {
         let mut out = Vec::new();
         let t0 = Instant::now();
 
-        engine.set_overlay_hotkey(Some(OverlayHotkeySpec::default()));
+        engine.set_overlay_hotkeys(vec![OverlayHotkeyBinding::default()]);
 
         // Press Ctrl+Alt+Space: modifiers pass through, Space press & release are suppressed,
         // emitting Press on trigger press and Release on trigger release.
@@ -651,7 +658,10 @@ mod tests {
             t0 + Duration::from_millis(20),
             |e| out.push(e),
         );
-        assert_eq!(o_space_press.overlay_event, Some(OverlayHotkeyEvent::Press));
+        assert_eq!(
+            o_space_press.overlay_event,
+            Some((0, OverlayHotkeyEvent::Press))
+        );
         assert!(!o_space_press.emergency_tripped);
 
         let o_space_rel = engine.on_raw_key(
@@ -660,7 +670,10 @@ mod tests {
             t0 + Duration::from_millis(30),
             |e| out.push(e),
         );
-        assert_eq!(o_space_rel.overlay_event, Some(OverlayHotkeyEvent::Release));
+        assert_eq!(
+            o_space_rel.overlay_event,
+            Some((0, OverlayHotkeyEvent::Release))
+        );
 
         let o_alt_rel = engine.on_raw_key(
             KeyCode::LEFT_ALT,
@@ -710,14 +723,17 @@ mod tests {
             t0 + Duration::from_millis(70),
             |e| out.push(e),
         );
-        assert_eq!(o_press2.overlay_event, Some(OverlayHotkeyEvent::Press));
+        assert_eq!(o_press2.overlay_event, Some((0, OverlayHotkeyEvent::Press)));
         let o_mod_rel = engine.on_raw_key(
             KeyCode::LEFT_ALT,
             KeyState::Release,
             t0 + Duration::from_millis(75),
             |e| out.push(e),
         );
-        assert_eq!(o_mod_rel.overlay_event, Some(OverlayHotkeyEvent::Release));
+        assert_eq!(
+            o_mod_rel.overlay_event,
+            Some((0, OverlayHotkeyEvent::Release))
+        );
         let o_space_rel2 = engine.on_raw_key(
             KeyCode::SPACE,
             KeyState::Release,
@@ -764,7 +780,10 @@ mod tests {
             t0 + Duration::from_millis(120),
             |e| out.push(e),
         );
-        assert_eq!(o_paused.overlay_event, Some(OverlayHotkeyEvent::Press));
+        assert_eq!(
+            o_paused.overlay_event,
+            Some((0, OverlayHotkeyEvent::Press))
+        );
         assert!(!out.contains(&key_ev(KeyCode::SPACE, KeyState::Press)));
         let o_paused_rel = engine.on_raw_key(
             KeyCode::SPACE,
@@ -774,7 +793,7 @@ mod tests {
         );
         assert_eq!(
             o_paused_rel.overlay_event,
-            Some(OverlayHotkeyEvent::Release)
+            Some((0, OverlayHotkeyEvent::Release))
         );
         engine.on_raw_key(
             KeyCode::LEFT_ALT,
@@ -822,7 +841,7 @@ mod tests {
         let mut out = Vec::new();
         let t0 = Instant::now();
 
-        engine.set_overlay_hotkey(Some(OverlayHotkeySpec::default()));
+        engine.set_overlay_hotkeys(vec![OverlayHotkeyBinding::default()]);
         engine.update_rules(
             "linux-pc",
             &simple_remap_ruleset(KeyCode::A, KeyCode::B),
@@ -907,7 +926,7 @@ mod tests {
         let mut out = Vec::new();
         let t0 = Instant::now();
 
-        engine.set_overlay_hotkey(Some(OverlayHotkeySpec::default()));
+        engine.set_overlay_hotkeys(vec![OverlayHotkeyBinding::default()]);
         engine.update_rules(
             "linux-pc",
             &simple_remap_ruleset(KeyCode::A, KeyCode::B),

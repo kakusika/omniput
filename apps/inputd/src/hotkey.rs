@@ -6,6 +6,8 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use std::sync::Arc;
+
 use omniput_config::{cotomet, parse_module_section_value};
 use omniput_proto::ipc_wire::ipc::StatusResponse;
 use omniput_proto::{KeyCode, KeyState};
@@ -17,6 +19,9 @@ pub const OVERLAY_MODULE_NAME: &str = "overlay";
 /// Default global hotkey chord when `overlay` is registered without an explicit
 /// `hotkey` override.
 pub const DEFAULT_OVERLAY_HOTKEY: &str = "ctrl+alt+space";
+
+/// Default synthesized popup overlay ID for legacy flat configurations.
+pub const DEFAULT_POPUP_ID: &str = "default-popup";
 
 /// Logical modifier bitmask flags for [`OverlayHotkeySpec::mods`].
 pub const MOD_CTRL: u8 = 1 << 0;
@@ -52,6 +57,22 @@ impl Default for OverlayHotkeySpec {
     }
 }
 
+/// Pre-allocated binding pairing an overlay entry `id` with its [`OverlayHotkeySpec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayHotkeyBinding {
+    pub id: Arc<str>,
+    pub spec: OverlayHotkeySpec,
+}
+
+impl Default for OverlayHotkeyBinding {
+    fn default() -> Self {
+        Self {
+            id: Arc::from(DEFAULT_POPUP_ID),
+            spec: OverlayHotkeySpec::default(),
+        }
+    }
+}
+
 /// High-level overlay hotkey transition emitted off the input hot path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayHotkeyEvent {
@@ -68,17 +89,19 @@ pub enum OverlayHotkeyEvent {
 pub enum OverlayHotkeyOutcome {
     /// Not a suppressed overlay trigger; forward normally.
     Pass,
-    /// Configured overlay hotkey matched on press; emit [`OverlayHotkeyEvent::Press`]
-    /// off the hot path and suppress this key press from downstream stages/`uinput`.
-    FirePressAndSuppress,
-    /// Suppressed trigger key was released while the hotkey chord was active;
-    /// emit [`OverlayHotkeyEvent::Release`] off the hot path and suppress this
-    /// key release from downstream stages/`uinput`.
-    FireReleaseAndSuppress,
-    /// A required modifier was released while the hotkey chord was active;
-    /// emit [`OverlayHotkeyEvent::Release`] off the hot path immediately, while
-    /// forwarding the modifier release normally so the modifier never sticks down.
-    FireReleaseAndPass,
+    /// Configured overlay hotkey at binding index matched on press; emit
+    /// [`OverlayHotkeyEvent::Press`] off the hot path and suppress this key
+    /// press from downstream stages/`uinput`.
+    FirePressAndSuppress(usize),
+    /// Suppressed trigger key was released while the hotkey chord at binding
+    /// index was active; emit [`OverlayHotkeyEvent::Release`] off the hot path
+    /// and suppress this key release from downstream stages/`uinput`.
+    FireReleaseAndSuppress(usize),
+    /// A required modifier was released while the hotkey chord at binding index
+    /// was active; emit [`OverlayHotkeyEvent::Release`] off the hot path
+    /// immediately, while forwarding the modifier release normally so the
+    /// modifier never sticks down.
+    FireReleaseAndPass(usize),
     /// Matching release for a previously suppressed trigger key whose hotkey
     /// release was already emitted (e.g. when a modifier was released first);
     /// suppress without emitting a duplicate release event.
@@ -87,40 +110,47 @@ pub enum OverlayHotkeyOutcome {
 
 /// Allocation-free physical hotkey detector for `omniput-overlay`.
 ///
-/// Tracks left and right physical modifiers independently in a single `u8`
-/// bitmask so releasing one Ctrl while the other remains held keeps Ctrl active.
+/// Supports multiple concurrent popup hotkey bindings (pre-allocated on config
+/// reload) and tracks left and right physical modifiers independently in a
+/// single `u8` bitmask so releasing one Ctrl while the other remains held keeps
+/// Ctrl active.
 #[derive(Debug, Clone, Default)]
 pub struct OverlayHotkeyDetector {
-    spec: Option<OverlayHotkeySpec>,
+    bindings: Vec<OverlayHotkeyBinding>,
     held_phys: u8,
-    suppressed_trigger: Option<KeyCode>,
-    hotkey_active: bool,
+    suppressed_trigger: Option<(usize, KeyCode)>,
+    active_binding: Option<usize>,
 }
 
 impl OverlayHotkeyDetector {
-    /// Creates a detector with no active hotkey until configured from daemon status.
+    /// Creates a detector with no active hotkeys until configured from daemon status.
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            spec: None,
+            bindings: Vec::new(),
             held_phys: 0,
             suppressed_trigger: None,
-            hotkey_active: false,
+            active_binding: None,
         }
     }
 
-    /// Returns the currently configured hotkey spec, if enabled.
+    /// Returns the currently configured hotkey bindings.
     #[cfg(test)]
     #[must_use]
-    pub const fn spec(&self) -> Option<OverlayHotkeySpec> {
-        self.spec
+    pub fn bindings(&self) -> &[OverlayHotkeyBinding] {
+        &self.bindings
     }
 
-    /// Updates the active hotkey specification, resetting tracked state if the
-    /// specification changed.
-    pub fn set_spec(&mut self, spec: Option<OverlayHotkeySpec>) {
-        if self.spec != spec {
-            self.spec = spec;
+    /// Returns the pre-allocated overlay `id` for `binding_idx`, if valid.
+    #[must_use]
+    pub fn binding_id(&self, binding_idx: usize) -> Option<&Arc<str>> {
+        self.bindings.get(binding_idx).map(|b| &b.id)
+    }
+
+    /// Replaces the active hotkey bindings, resetting tracked state if changed.
+    pub fn set_bindings(&mut self, bindings: Vec<OverlayHotkeyBinding>) {
+        if self.bindings != bindings {
+            self.bindings = bindings;
             self.reset();
         }
     }
@@ -129,7 +159,7 @@ impl OverlayHotkeyDetector {
     pub fn reset(&mut self) {
         self.held_phys = 0;
         self.suppressed_trigger = None;
-        self.hotkey_active = false;
+        self.active_binding = None;
     }
 
     /// Evaluates a single raw physical key press or release with zero
@@ -147,39 +177,44 @@ impl OverlayHotkeyDetector {
             false
         };
 
-        if state == KeyState::Release && self.suppressed_trigger == Some(code) {
+        if state == KeyState::Release
+            && let Some((idx, suppressed_code)) = self.suppressed_trigger
+            && suppressed_code == code
+        {
             self.suppressed_trigger = None;
-            if self.hotkey_active {
-                self.hotkey_active = false;
-                return OverlayHotkeyOutcome::FireReleaseAndSuppress;
+            if self.active_binding == Some(idx) {
+                self.active_binding = None;
+                return OverlayHotkeyOutcome::FireReleaseAndSuppress(idx);
             }
             return OverlayHotkeyOutcome::SuppressRelease;
         }
 
-        let Some(spec) = self.spec else {
+        if self.bindings.is_empty() {
             return OverlayHotkeyOutcome::Pass;
-        };
+        }
 
         // If a required modifier is released while the chord is still active
         // (trigger key still held), emit Release immediately while letting the
         // modifier Release pass through to uinput so it never sticks down.
         if is_modifier
             && state == KeyState::Release
-            && self.hotkey_active
-            && (active_logical_mods(self.held_phys) & spec.mods) != spec.mods
+            && let Some(idx) = self.active_binding
+            && let Some(binding) = self.bindings.get(idx)
+            && (active_logical_mods(self.held_phys) & binding.spec.mods) != binding.spec.mods
         {
-            self.hotkey_active = false;
-            return OverlayHotkeyOutcome::FireReleaseAndPass;
+            self.active_binding = None;
+            return OverlayHotkeyOutcome::FireReleaseAndPass(idx);
         }
 
-        if state == KeyState::Press
-            && code == spec.key
-            && active_logical_mods(self.held_phys) == spec.mods
-            && self.suppressed_trigger.is_none()
-        {
-            self.suppressed_trigger = Some(code);
-            self.hotkey_active = true;
-            return OverlayHotkeyOutcome::FirePressAndSuppress;
+        if state == KeyState::Press && self.suppressed_trigger.is_none() {
+            let logical = active_logical_mods(self.held_phys);
+            for (idx, binding) in self.bindings.iter().enumerate() {
+                if code == binding.spec.key && logical == binding.spec.mods {
+                    self.suppressed_trigger = Some((idx, code));
+                    self.active_binding = Some(idx);
+                    return OverlayHotkeyOutcome::FirePressAndSuppress(idx);
+                }
+            }
         }
 
         OverlayHotkeyOutcome::Pass
@@ -331,12 +366,25 @@ fn parse_primary_key(tok: &str) -> Option<KeyCode> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+struct OverlayEntryModuleConfig {
+    #[serde(default)]
+    id: String,
+    #[serde(default = "default_enabled")]
+    enabled: bool,
+    #[serde(default = "default_mode")]
+    mode: String,
+    #[serde(default)]
+    hotkey: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct OverlayModuleConfig {
     #[serde(default = "default_enabled")]
     enabled: bool,
     #[serde(default = "default_hotkey")]
     hotkey: String,
+    #[serde(default)]
+    overlays: Vec<OverlayEntryModuleConfig>,
 }
 
 const fn default_enabled() -> bool {
@@ -347,18 +395,23 @@ fn default_hotkey() -> String {
     DEFAULT_OVERLAY_HOTKEY.to_string()
 }
 
+fn default_mode() -> String {
+    "popup".to_string()
+}
+
 /// Parses an `overlay` module `.ctmt` snippet (either wrapped as
-/// `overlay: (enabled: ..., hotkey: ...)` or as bare fields) into an optional
-/// [`OverlayHotkeySpec`].
+/// `overlay: (...)` or as bare fields) into the list of enabled popup
+/// [`OverlayHotkeyBinding`]s.
 ///
-/// - Empty input resolves to the default (`enabled: true, hotkey: "ctrl+alt+space"`).
-/// - `enabled: false` resolves to `Ok(None)`.
+/// - Empty input resolves to the legacy default (`"default-popup"` -> `"ctrl+alt+space"`).
+/// - `enabled: false` resolves to an empty `Vec`.
+/// - Non-empty `overlays:` extracts all enabled `mode == "popup"` entries.
 pub fn parse_overlay_config_cotomet(
     raw_cotomet: &str,
-) -> Result<Option<OverlayHotkeySpec>, String> {
+) -> Result<Vec<OverlayHotkeyBinding>, String> {
     let trimmed = raw_cotomet.trim();
     if trimmed.is_empty() {
-        return Ok(Some(OverlayHotkeySpec::default()));
+        return Ok(vec![OverlayHotkeyBinding::default()]);
     }
 
     let value = match parse_module_section_value(OVERLAY_MODULE_NAME, trimmed) {
@@ -372,36 +425,62 @@ pub fn parse_overlay_config_cotomet(
         .map_err(|err| format!("invalid overlay module config: {err}"))?;
 
     if !cfg.enabled {
-        return Ok(None);
+        return Ok(Vec::new());
     }
 
-    parse_hotkey_spec(&cfg.hotkey).map(Some)
+    if !cfg.overlays.is_empty() {
+        let mut bindings = Vec::new();
+        for entry in cfg.overlays {
+            if !entry.enabled || entry.mode.trim() != "popup" {
+                continue;
+            }
+            let id = entry.id.trim();
+            if id.is_empty() {
+                continue;
+            }
+            let spec = parse_hotkey_spec(&entry.hotkey)?;
+            bindings.push(OverlayHotkeyBinding {
+                id: Arc::from(id),
+                spec,
+            });
+        }
+        return Ok(bindings);
+    }
+
+    let spec = parse_hotkey_spec(&cfg.hotkey)?;
+    Ok(vec![OverlayHotkeyBinding {
+        id: Arc::from(DEFAULT_POPUP_ID),
+        spec,
+    }])
 }
 
-/// Extracts the effective `overlay` hotkey specification from a daemon
+/// Extracts all effective `overlay` popup hotkey bindings from a daemon
 /// [`StatusResponse`].
 ///
-/// Returns `None` when the `overlay` module is not currently registered or when
-/// `overlay.enabled` is `false`.
+/// Returns an empty `Vec` when the `overlay` module is not currently registered
+/// or when `overlay.enabled` is `false`.
 #[must_use]
-pub fn extract_overlay_hotkey_from_status(status: &StatusResponse) -> Option<OverlayHotkeySpec> {
-    let module = status
+pub fn extract_overlay_hotkeys_from_status(status: &StatusResponse) -> Vec<OverlayHotkeyBinding> {
+    let Some(module) = status
         .local_modules
         .iter()
-        .find(|m| m.name == OVERLAY_MODULE_NAME)?;
+        .find(|m| m.name == OVERLAY_MODULE_NAME)
+    else {
+        return Vec::new();
+    };
 
     let Some(cfg) = module.config.as_ref() else {
-        return Some(OverlayHotkeySpec::default());
+        return vec![OverlayHotkeyBinding::default()];
     };
     if !cfg.present || cfg.merged_ctmt.trim().is_empty() {
-        return Some(OverlayHotkeySpec::default());
+        return vec![OverlayHotkeyBinding::default()];
     }
 
     match parse_overlay_config_cotomet(&cfg.merged_ctmt) {
-        Ok(spec) => spec,
+        Ok(bindings) => bindings,
         Err(err) => {
             eprintln!("omniput-inputd: ignoring invalid overlay module config: {err}");
-            None
+            Vec::new()
         }
     }
 }
@@ -464,50 +543,84 @@ mod tests {
 
     #[test]
     fn parses_overlay_cotomet_configs() {
-        // Empty config falls back to default (enabled: true, ctrl+alt+space).
+        // Empty config falls back to default (enabled: true, default-popup -> ctrl+alt+space).
         assert_eq!(
             parse_overlay_config_cotomet("").unwrap(),
-            Some(OverlayHotkeySpec::default())
+            vec![OverlayHotkeyBinding::default()]
         );
 
-        // Disabled overlay module returns None.
+        // Disabled overlay module returns empty vec.
         assert_eq!(
             parse_overlay_config_cotomet("overlay: (enabled: false, hotkey: \"ctrl+alt+space\")")
                 .unwrap(),
-            None
+            Vec::new()
         );
 
         // Custom hotkey wrapped in overlay: (...) section.
         assert_eq!(
             parse_overlay_config_cotomet("overlay: (enabled: true, hotkey: \"super+shift+f1\")")
                 .unwrap(),
-            Some(OverlayHotkeySpec {
-                mods: MOD_META | MOD_SHIFT,
-                key: KeyCode::F1,
-            })
+            vec![OverlayHotkeyBinding {
+                id: Arc::from(DEFAULT_POPUP_ID),
+                spec: OverlayHotkeySpec {
+                    mods: MOD_META | MOD_SHIFT,
+                    key: KeyCode::F1,
+                },
+            }]
         );
 
         // Custom hotkey without explicit `enabled` defaults to enabled = true.
         assert_eq!(
             parse_overlay_config_cotomet("overlay: (hotkey: \"win+tab\")").unwrap(),
-            Some(OverlayHotkeySpec {
-                mods: MOD_META,
-                key: KeyCode::TAB,
-            })
+            vec![OverlayHotkeyBinding {
+                id: Arc::from(DEFAULT_POPUP_ID),
+                spec: OverlayHotkeySpec {
+                    mods: MOD_META,
+                    key: KeyCode::TAB,
+                },
+            }]
         );
 
         // Bare fields without outer `overlay:` wrapper also parse cleanly.
         assert_eq!(
             parse_overlay_config_cotomet("enabled: false").unwrap(),
-            None
+            Vec::new()
+        );
+
+        // Multi-overlay config extracts only enabled popup entries and skips pinned/disabled.
+        let multi = r#"overlay: (
+            enabled: true,
+            overlays: (
+                (id: "quick", mode: "popup", style: "radial", hotkey: "ctrl+alt+space"),
+                (id: "macros", mode: "popup", style: "grid", hotkey: "ctrl+alt+m"),
+                (id: "disabled-pop", enabled: false, mode: "popup", hotkey: "ctrl+alt+x"),
+                (id: "hud", mode: "pinned", style: "sectioned_grid", anchor: "top-right")
+            )
+        )"#;
+        let parsed = parse_overlay_config_cotomet(multi).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                OverlayHotkeyBinding {
+                    id: Arc::from("quick"),
+                    spec: OverlayHotkeySpec::default(),
+                },
+                OverlayHotkeyBinding {
+                    id: Arc::from("macros"),
+                    spec: OverlayHotkeySpec {
+                        mods: MOD_CTRL | MOD_ALT,
+                        key: KeyCode::M,
+                    },
+                },
+            ]
         );
     }
 
     #[test]
-    fn extracts_overlay_hotkey_from_daemon_status() {
-        // Absent overlay module disables hotkey.
+    fn extracts_overlay_hotkeys_from_daemon_status() {
+        // Absent overlay module disables hotkeys.
         let empty = StatusResponse::default();
-        assert_eq!(extract_overlay_hotkey_from_status(&empty), None);
+        assert!(extract_overlay_hotkeys_from_status(&empty).is_empty());
 
         // Registered overlay module without config section uses default hotkey.
         let registered_default = StatusResponse {
@@ -520,8 +633,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            extract_overlay_hotkey_from_status(&registered_default),
-            Some(OverlayHotkeySpec::default())
+            extract_overlay_hotkeys_from_status(&registered_default),
+            vec![OverlayHotkeyBinding::default()]
         );
 
         // Registered overlay module with custom config section.
@@ -540,18 +653,21 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            extract_overlay_hotkey_from_status(&registered_custom),
-            Some(OverlayHotkeySpec {
-                mods: MOD_META,
-                key: KeyCode::TAB,
-            })
+            extract_overlay_hotkeys_from_status(&registered_custom),
+            vec![OverlayHotkeyBinding {
+                id: Arc::from(DEFAULT_POPUP_ID),
+                spec: OverlayHotkeySpec {
+                    mods: MOD_META,
+                    key: KeyCode::TAB,
+                },
+            }]
         );
     }
 
     #[test]
     fn detector_fires_for_left_and_right_modifiers_and_suppresses_press_and_release() {
         let mut detector = OverlayHotkeyDetector::new();
-        detector.set_spec(Some(OverlayHotkeySpec::default()));
+        detector.set_bindings(vec![OverlayHotkeyBinding::default()]);
 
         // LeftCtrl + LeftAlt + Space fires Press and suppresses press + release.
         assert_eq!(
@@ -564,7 +680,7 @@ mod tests {
         );
         assert_eq!(
             detector.on_key(KeyCode::SPACE, KeyState::Press),
-            OverlayHotkeyOutcome::FirePressAndSuppress
+            OverlayHotkeyOutcome::FirePressAndSuppress(0)
         );
         // Repeat press while held does not re-fire.
         assert_eq!(
@@ -573,7 +689,7 @@ mod tests {
         );
         assert_eq!(
             detector.on_key(KeyCode::SPACE, KeyState::Release),
-            OverlayHotkeyOutcome::FireReleaseAndSuppress
+            OverlayHotkeyOutcome::FireReleaseAndSuppress(0)
         );
         assert_eq!(
             detector.on_key(KeyCode::LEFT_ALT, KeyState::Release),
@@ -595,18 +711,18 @@ mod tests {
         );
         assert_eq!(
             detector.on_key(KeyCode::SPACE, KeyState::Press),
-            OverlayHotkeyOutcome::FirePressAndSuppress
+            OverlayHotkeyOutcome::FirePressAndSuppress(0)
         );
         assert_eq!(
             detector.on_key(KeyCode::SPACE, KeyState::Release),
-            OverlayHotkeyOutcome::FireReleaseAndSuppress
+            OverlayHotkeyOutcome::FireReleaseAndSuppress(0)
         );
     }
 
     #[test]
     fn detector_emits_release_immediately_when_modifier_released_first_without_duplicate() {
         let mut detector = OverlayHotkeyDetector::new();
-        detector.set_spec(Some(OverlayHotkeySpec::default()));
+        detector.set_bindings(vec![OverlayHotkeyBinding::default()]);
 
         assert_eq!(
             detector.on_key(KeyCode::LEFT_CTRL, KeyState::Press),
@@ -618,14 +734,14 @@ mod tests {
         );
         assert_eq!(
             detector.on_key(KeyCode::SPACE, KeyState::Press),
-            OverlayHotkeyOutcome::FirePressAndSuppress
+            OverlayHotkeyOutcome::FirePressAndSuppress(0)
         );
 
         // Releasing a required modifier before Space emits Release immediately
         // while passing the modifier release through so it does not stick.
         assert_eq!(
             detector.on_key(KeyCode::LEFT_ALT, KeyState::Release),
-            OverlayHotkeyOutcome::FireReleaseAndPass
+            OverlayHotkeyOutcome::FireReleaseAndPass(0)
         );
         // Releasing the other modifier does not emit a second Release.
         assert_eq!(
@@ -641,9 +757,55 @@ mod tests {
     }
 
     #[test]
+    fn detector_distinguishes_multiple_distinct_hotkeys() {
+        let mut detector = OverlayHotkeyDetector::new();
+        detector.set_bindings(vec![
+            OverlayHotkeyBinding {
+                id: Arc::from("quick"),
+                spec: OverlayHotkeySpec::default(),
+            },
+            OverlayHotkeyBinding {
+                id: Arc::from("macros"),
+                spec: OverlayHotkeySpec {
+                    mods: MOD_CTRL | MOD_ALT,
+                    key: KeyCode::M,
+                },
+            },
+        ]);
+
+        assert_eq!(
+            detector.on_key(KeyCode::LEFT_CTRL, KeyState::Press),
+            OverlayHotkeyOutcome::Pass
+        );
+        assert_eq!(
+            detector.on_key(KeyCode::LEFT_ALT, KeyState::Press),
+            OverlayHotkeyOutcome::Pass
+        );
+        assert_eq!(
+            detector.on_key(KeyCode::M, KeyState::Press),
+            OverlayHotkeyOutcome::FirePressAndSuppress(1)
+        );
+        assert_eq!(detector.binding_id(1).map(|s| s.as_ref()), Some("macros"));
+        assert_eq!(
+            detector.on_key(KeyCode::M, KeyState::Release),
+            OverlayHotkeyOutcome::FireReleaseAndSuppress(1)
+        );
+
+        assert_eq!(
+            detector.on_key(KeyCode::SPACE, KeyState::Press),
+            OverlayHotkeyOutcome::FirePressAndSuppress(0)
+        );
+        assert_eq!(detector.binding_id(0).map(|s| s.as_ref()), Some("quick"));
+        assert_eq!(
+            detector.on_key(KeyCode::SPACE, KeyState::Release),
+            OverlayHotkeyOutcome::FireReleaseAndSuppress(0)
+        );
+    }
+
+    #[test]
     fn detector_tracks_left_and_right_modifiers_independently_and_respects_disabled() {
         let mut detector = OverlayHotkeyDetector::new();
-        detector.set_spec(Some(OverlayHotkeySpec::default()));
+        detector.set_bindings(vec![OverlayHotkeyBinding::default()]);
 
         // Hold both LeftCtrl and RightCtrl, release LeftCtrl: Ctrl must remain active.
         assert_eq!(
@@ -664,11 +826,11 @@ mod tests {
         );
         assert_eq!(
             detector.on_key(KeyCode::SPACE, KeyState::Press),
-            OverlayHotkeyOutcome::FirePressAndSuppress
+            OverlayHotkeyOutcome::FirePressAndSuppress(0)
         );
         assert_eq!(
             detector.on_key(KeyCode::SPACE, KeyState::Release),
-            OverlayHotkeyOutcome::FireReleaseAndSuppress
+            OverlayHotkeyOutcome::FireReleaseAndSuppress(0)
         );
 
         // Extra unexpected modifier (Shift) does not match ctrl+alt+space.
@@ -690,8 +852,8 @@ mod tests {
         );
 
         // Disabling clears state and never fires.
-        detector.set_spec(None);
-        assert_eq!(detector.spec(), None);
+        detector.set_bindings(Vec::new());
+        assert!(detector.bindings().is_empty());
         assert_eq!(
             detector.on_key(KeyCode::LEFT_CTRL, KeyState::Press),
             OverlayHotkeyOutcome::Pass

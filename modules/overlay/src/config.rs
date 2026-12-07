@@ -1,6 +1,8 @@
 //! Configuration parsing, hotkey syntax parsing, action parsing, and validation
 //! for the `overlay` module.
 
+use std::collections::HashSet;
+
 use omniput_module_sdk::{ModuleConfigSection, ModuleValidationError};
 use omniput_proto::KeyCode;
 use serde::Deserialize;
@@ -14,12 +16,32 @@ pub const OVERLAY_PROTOCOL_VERSION: u32 = 1;
 /// Default global hotkey used to summon the overlay menu.
 pub const DEFAULT_HOTKEY: &str = "ctrl+alt+space";
 
+/// Default synthesized popup overlay ID for legacy flat configurations.
+pub const DEFAULT_POPUP_ID: &str = "default-popup";
+
+/// Default synthesized pinned overlay ID for legacy flat configurations.
+pub const DEFAULT_PINNED_ID: &str = "default-pinned";
+
+/// Maximum allowed length for an overlay entry `id`.
+pub const MAX_OVERLAY_ID_LEN: usize = 64;
+
 /// Minimum and maximum allowed grid columns.
 pub const MIN_GRID_COLUMNS: u32 = 1;
 pub const MAX_GRID_COLUMNS: u32 = 6;
 
 /// Maximum allowed pinned margin in logical pixels.
 pub const MAX_PINNED_MARGIN: u32 = 200;
+
+/// Display mode for an overlay entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayMode {
+    /// On-demand popup summoned by a global hotkey.
+    #[default]
+    Popup,
+    /// Persistent non-focus-stealing HUD anchored on screen.
+    Pinned,
+}
 
 /// Visual layout style for an overlay surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -94,23 +116,59 @@ const fn default_pinned_columns() -> u32 {
     2
 }
 
-/// Single custom item configured under `overlay.sections`.
+/// Single custom item configured under `overlay.sections` or an overlay entry's `sections`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OverlayItemConfig {
+    #[serde(default)]
     pub label: String,
     #[serde(default)]
     pub subtitle: Option<String>,
     pub action: String,
 }
 
-/// Custom user-defined section under `overlay.sections`.
+/// Custom user-defined section under `overlay.sections` or an overlay entry's `sections`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OverlaySectionConfig {
     pub title: String,
     #[serde(default)]
     pub items: Vec<OverlayItemConfig>,
+}
+
+/// Individual overlay entry in `overlay.overlays`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverlayEntryConfig {
+    /// Unique identifier for this overlay (1..=64 ASCII alphanumeric, `-`, `_`).
+    pub id: String,
+    /// Optional human-readable display name.
+    #[serde(default)]
+    pub name: String,
+    /// Whether this overlay entry is active (`true` by default).
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    /// Display mode (`"popup"` or `"pinned"`).
+    #[serde(default)]
+    pub mode: OverlayMode,
+    /// Visual layout style (`"radial"`, `"grid"`, or `"sectioned_grid"`).
+    #[serde(default)]
+    pub style: OverlayStyle,
+    /// Global hotkey chord (used when `mode == Popup`).
+    #[serde(default)]
+    pub hotkey: String,
+    /// Number of tile columns (`3` by default, `1..=6`).
+    #[serde(default = "default_columns")]
+    pub columns: u32,
+    /// Screen edge or corner anchor (used when `mode == Pinned`).
+    #[serde(default)]
+    pub anchor: PinnedAnchor,
+    /// Margin from anchored screen edge(s) in logical pixels (used when `mode == Pinned`).
+    #[serde(default = "default_pinned_margin")]
+    pub margin: u32,
+    /// Ordered sections and items displayed by this overlay.
+    #[serde(default)]
+    pub sections: Vec<OverlaySectionConfig>,
 }
 
 /// Configuration for the `overlay` section in `config.ctmt`.
@@ -135,6 +193,9 @@ pub struct OverlayConfig {
     /// Additional user-defined action sections (e.g. shortcuts).
     #[serde(default)]
     pub sections: Vec<OverlaySectionConfig>,
+    /// Multi-overlay entries. When non-empty, supersedes the legacy flat fields above.
+    #[serde(default)]
+    pub overlays: Vec<OverlayEntryConfig>,
 }
 
 impl Default for OverlayConfig {
@@ -146,6 +207,107 @@ impl Default for OverlayConfig {
             columns: default_columns(),
             pinned: PinnedOverlayConfig::default(),
             sections: Vec::new(),
+            overlays: Vec::new(),
+        }
+    }
+}
+
+impl OverlayConfig {
+    /// Builds the default built-in `PCs` + `Controls` sections followed by any
+    /// `extra` user-defined sections.
+    pub fn default_sections(extra: &[OverlaySectionConfig]) -> Vec<OverlaySectionConfig> {
+        let mut sections = vec![
+            OverlaySectionConfig {
+                title: "PCs".to_string(),
+                items: vec![
+                    OverlayItemConfig {
+                        label: "Home".to_string(),
+                        subtitle: None,
+                        action: "home".to_string(),
+                    },
+                    OverlayItemConfig {
+                        label: "Online Peers".to_string(),
+                        subtitle: None,
+                        action: "peers".to_string(),
+                    },
+                ],
+            },
+            OverlaySectionConfig {
+                title: "Controls".to_string(),
+                items: vec![OverlayItemConfig {
+                    label: "Remap".to_string(),
+                    subtitle: None,
+                    action: "toggle_remap".to_string(),
+                }],
+            },
+        ];
+        sections.extend(extra.iter().cloned());
+        sections
+    }
+
+    /// Resolves the effective list of [`OverlayEntryConfig`]s.
+    ///
+    /// - When `!self.enabled`, returns an empty `Vec`.
+    /// - When `!self.overlays.is_empty()`, returns `self.overlays.clone()` verbatim.
+    /// - Otherwise synthesizes legacy default popup (and optional pinned HUD) entries.
+    pub fn resolved_overlays(&self) -> Vec<OverlayEntryConfig> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        if !self.overlays.is_empty() {
+            return self.overlays.clone();
+        }
+
+        let sections = Self::default_sections(&self.sections);
+        let mut out = vec![OverlayEntryConfig {
+            id: DEFAULT_POPUP_ID.to_string(),
+            name: "Quick Switch".to_string(),
+            enabled: true,
+            mode: OverlayMode::Popup,
+            style: self.style,
+            hotkey: self.hotkey.clone(),
+            columns: self.columns,
+            anchor: PinnedAnchor::default(),
+            margin: default_pinned_margin(),
+            sections: sections.clone(),
+        }];
+
+        if self.pinned.enabled {
+            out.push(OverlayEntryConfig {
+                id: DEFAULT_PINNED_ID.to_string(),
+                name: "Pinned HUD".to_string(),
+                enabled: true,
+                mode: OverlayMode::Pinned,
+                style: self.pinned.style,
+                hotkey: String::new(),
+                columns: self.pinned.columns,
+                anchor: self.pinned.anchor,
+                margin: self.pinned.margin,
+                sections,
+            });
+        }
+
+        out
+    }
+
+    /// Synthesizes a fallback pinned entry (used by `--pin-now` when no pinned
+    /// overlay is configured in `resolved_overlays()`).
+    pub fn fallback_pinned_entry(&self) -> OverlayEntryConfig {
+        let style = match self.pinned.style {
+            OverlayStyle::Radial => OverlayStyle::SectionedGrid,
+            other => other,
+        };
+        OverlayEntryConfig {
+            id: DEFAULT_PINNED_ID.to_string(),
+            name: "Pinned HUD".to_string(),
+            enabled: true,
+            mode: OverlayMode::Pinned,
+            style,
+            hotkey: String::new(),
+            columns: self.pinned.columns,
+            anchor: self.pinned.anchor,
+            margin: self.pinned.margin,
+            sections: Self::default_sections(&self.sections),
         }
     }
 }
@@ -167,6 +329,8 @@ const fn default_columns() -> u32 {
 pub enum OverlayAction {
     /// Return input focus to the local PC.
     ReturnHome,
+    /// Dynamic slot expanding into all known online/configured peers from daemon status.
+    OnlinePeers,
     /// Move input focus to the named remote peer.
     GoToPeer(String),
     /// Toggle remap paused/active state on `omniput-daemon`.
@@ -183,6 +347,7 @@ pub enum OverlayAction {
 ///
 /// Supported forms:
 /// - `"home"` -> [`OverlayAction::ReturnHome`]
+/// - `"peers"` -> [`OverlayAction::OnlinePeers`]
 /// - `"go:<pc>"` -> [`OverlayAction::GoToPeer`] (non-empty peer name)
 /// - `"toggle_remap"` -> [`OverlayAction::ToggleRemapPaused`]
 /// - `"keys:<Key1>+<Key2>+..."` -> [`OverlayAction::SendKeys`] (1..=8 valid canonical key names)
@@ -190,6 +355,9 @@ pub fn parse_overlay_action(spec: &str) -> Result<OverlayAction, String> {
     let trimmed = spec.trim();
     if trimmed == "home" {
         return Ok(OverlayAction::ReturnHome);
+    }
+    if trimmed == "peers" {
+        return Ok(OverlayAction::OnlinePeers);
     }
     if trimmed == "toggle_remap" {
         return Ok(OverlayAction::ToggleRemapPaused);
@@ -230,13 +398,13 @@ pub fn parse_overlay_action(spec: &str) -> Result<OverlayAction, String> {
         return Ok(OverlayAction::SendKeys(keys));
     }
     Err(
-        "unknown overlay action (expected 'home', 'go:<pc>', 'toggle_remap', or 'keys:<Key1>+...')"
+        "unknown overlay action (expected 'home', 'peers', 'go:<pc>', 'toggle_remap', or 'keys:<Key1>+...')"
             .to_string(),
     )
 }
 
 /// Primary key supported by the overlay hotkey parser.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HotkeyKey {
     Space,
     Tab,
@@ -248,7 +416,7 @@ pub enum HotkeyKey {
 }
 
 /// Parsed global hotkey chord.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HotkeySpec {
     pub ctrl: bool,
     pub alt: bool,
@@ -342,88 +510,205 @@ fn parse_primary_key(tok: &str) -> Option<HotkeyKey> {
     }
 }
 
-/// Validates an already-deserialized [`OverlayConfig`], returning the parsed
-/// [`HotkeySpec`] on success or all validation errors on failure.
-pub fn validate_overlay_config(
-    parsed: &OverlayConfig,
+fn is_valid_overlay_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_OVERLAY_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn validate_sections(
+    sections: &[OverlaySectionConfig],
     file: &str,
-) -> Result<HotkeySpec, Vec<ModuleValidationError>> {
-    let mut errors = Vec::new();
-
-    let hotkey_spec = match parse_hotkey(&parsed.hotkey) {
-        Ok(spec) => Some(spec),
-        Err(err) => {
-            errors.push(ModuleValidationError::new(
-                file.to_string(),
-                "overlay.hotkey",
-                err,
-            ));
-            None
-        }
-    };
-
-    if !(MIN_GRID_COLUMNS..=MAX_GRID_COLUMNS).contains(&parsed.columns) {
-        errors.push(ModuleValidationError::new(
-            file.to_string(),
-            "overlay.columns",
-            format!(
-                "columns must be between {MIN_GRID_COLUMNS} and {MAX_GRID_COLUMNS} (got {})",
-                parsed.columns
-            ),
-        ));
-    }
-
-    if parsed.pinned.style == OverlayStyle::Radial {
-        errors.push(ModuleValidationError::new(
-            file.to_string(),
-            "overlay.pinned.style",
-            "pinned overlay style cannot be 'radial' (use 'grid' or 'sectioned_grid')",
-        ));
-    }
-
-    if parsed.pinned.margin > MAX_PINNED_MARGIN {
-        errors.push(ModuleValidationError::new(
-            file.to_string(),
-            "overlay.pinned.margin",
-            format!(
-                "pinned margin must be at most {MAX_PINNED_MARGIN} (got {})",
-                parsed.pinned.margin
-            ),
-        ));
-    }
-
-    if !(MIN_GRID_COLUMNS..=MAX_GRID_COLUMNS).contains(&parsed.pinned.columns) {
-        errors.push(ModuleValidationError::new(
-            file.to_string(),
-            "overlay.pinned.columns",
-            format!(
-                "pinned columns must be between {MIN_GRID_COLUMNS} and {MAX_GRID_COLUMNS} (got {})",
-                parsed.pinned.columns
-            ),
-        ));
-    }
-
-    for (sec_idx, section) in parsed.sections.iter().enumerate() {
+    prefix: &str,
+    errors: &mut Vec<ModuleValidationError>,
+) {
+    for (sec_idx, section) in sections.iter().enumerate() {
         for (item_idx, item) in section.items.iter().enumerate() {
-            if item.label.trim().is_empty() {
+            let parsed_action = parse_overlay_action(&item.action);
+            let is_peers_slot = matches!(parsed_action, Ok(OverlayAction::OnlinePeers));
+            if item.label.trim().is_empty() && !is_peers_slot {
                 errors.push(ModuleValidationError::new(
                     file.to_string(),
-                    format!("overlay.sections[{sec_idx}].items[{item_idx}].label"),
+                    format!("{prefix}[{sec_idx}].items[{item_idx}].label"),
                     "overlay item label must not be empty",
                 ));
             }
-            if let Err(err) = parse_overlay_action(&item.action) {
+            if let Err(err) = parsed_action {
                 errors.push(ModuleValidationError::new(
                     file.to_string(),
-                    format!("overlay.sections[{sec_idx}].items[{item_idx}].action"),
+                    format!("{prefix}[{sec_idx}].items[{item_idx}].action"),
                     err,
                 ));
             }
         }
     }
+}
+
+/// Validates an already-deserialized [`OverlayConfig`], returning the list of
+/// `(overlay_id, HotkeySpec)` for all enabled popup overlays on success (empty
+/// when `parsed.enabled == false`), or all validation errors on failure.
+pub fn validate_overlay_config(
+    parsed: &OverlayConfig,
+    file: &str,
+) -> Result<Vec<(String, HotkeySpec)>, Vec<ModuleValidationError>> {
+    let mut errors = Vec::new();
+    let mut popup_hotkeys: Vec<(String, HotkeySpec)> = Vec::new();
+
+    if !parsed.overlays.is_empty() {
+        let mut seen_ids: HashSet<&str> = HashSet::new();
+        let mut seen_hotkeys: HashSet<HotkeySpec> = HashSet::new();
+
+        for (idx, entry) in parsed.overlays.iter().enumerate() {
+            let base = format!("overlay.overlays[{idx}]");
+
+            if !is_valid_overlay_id(&entry.id) {
+                errors.push(ModuleValidationError::new(
+                    file.to_string(),
+                    format!("{base}.id"),
+                    format!(
+                        "overlay id must be 1..={MAX_OVERLAY_ID_LEN} ASCII alphanumeric, '-', or '_' characters"
+                    ),
+                ));
+            } else if !seen_ids.insert(entry.id.as_str()) {
+                errors.push(ModuleValidationError::new(
+                    file.to_string(),
+                    format!("{base}.id"),
+                    format!("duplicate overlay id '{}'", entry.id),
+                ));
+            }
+
+            if !(MIN_GRID_COLUMNS..=MAX_GRID_COLUMNS).contains(&entry.columns) {
+                errors.push(ModuleValidationError::new(
+                    file.to_string(),
+                    format!("{base}.columns"),
+                    format!(
+                        "columns must be between {MIN_GRID_COLUMNS} and {MAX_GRID_COLUMNS} (got {})",
+                        entry.columns
+                    ),
+                ));
+            }
+
+            match entry.mode {
+                OverlayMode::Popup => match parse_hotkey(&entry.hotkey) {
+                    Ok(spec) => {
+                        if entry.enabled {
+                            if !seen_hotkeys.insert(spec) {
+                                errors.push(ModuleValidationError::new(
+                                    file.to_string(),
+                                    format!("{base}.hotkey"),
+                                    format!(
+                                        "duplicate hotkey '{}' across enabled popup overlays",
+                                        entry.hotkey
+                                    ),
+                                ));
+                            } else if parsed.enabled {
+                                popup_hotkeys.push((entry.id.clone(), spec));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        errors.push(ModuleValidationError::new(
+                            file.to_string(),
+                            format!("{base}.hotkey"),
+                            err,
+                        ));
+                    }
+                },
+                OverlayMode::Pinned => {
+                    if entry.style == OverlayStyle::Radial {
+                        errors.push(ModuleValidationError::new(
+                            file.to_string(),
+                            format!("{base}.style"),
+                            "pinned overlay style cannot be 'radial' (use 'grid' or 'sectioned_grid')",
+                        ));
+                    }
+                    if entry.margin > MAX_PINNED_MARGIN {
+                        errors.push(ModuleValidationError::new(
+                            file.to_string(),
+                            format!("{base}.margin"),
+                            format!(
+                                "pinned margin must be at most {MAX_PINNED_MARGIN} (got {})",
+                                entry.margin
+                            ),
+                        ));
+                    }
+                }
+            }
+
+            validate_sections(
+                &entry.sections,
+                file,
+                &format!("{base}.sections"),
+                &mut errors,
+            );
+        }
+    } else {
+        let hotkey_spec = match parse_hotkey(&parsed.hotkey) {
+            Ok(spec) => Some(spec),
+            Err(err) => {
+                errors.push(ModuleValidationError::new(
+                    file.to_string(),
+                    "overlay.hotkey",
+                    err,
+                ));
+                None
+            }
+        };
+
+        if !(MIN_GRID_COLUMNS..=MAX_GRID_COLUMNS).contains(&parsed.columns) {
+            errors.push(ModuleValidationError::new(
+                file.to_string(),
+                "overlay.columns",
+                format!(
+                    "columns must be between {MIN_GRID_COLUMNS} and {MAX_GRID_COLUMNS} (got {})",
+                    parsed.columns
+                ),
+            ));
+        }
+
+        if parsed.pinned.style == OverlayStyle::Radial {
+            errors.push(ModuleValidationError::new(
+                file.to_string(),
+                "overlay.pinned.style",
+                "pinned overlay style cannot be 'radial' (use 'grid' or 'sectioned_grid')",
+            ));
+        }
+
+        if parsed.pinned.margin > MAX_PINNED_MARGIN {
+            errors.push(ModuleValidationError::new(
+                file.to_string(),
+                "overlay.pinned.margin",
+                format!(
+                    "pinned margin must be at most {MAX_PINNED_MARGIN} (got {})",
+                    parsed.pinned.margin
+                ),
+            ));
+        }
+
+        if !(MIN_GRID_COLUMNS..=MAX_GRID_COLUMNS).contains(&parsed.pinned.columns) {
+            errors.push(ModuleValidationError::new(
+                file.to_string(),
+                "overlay.pinned.columns",
+                format!(
+                    "pinned columns must be between {MIN_GRID_COLUMNS} and {MAX_GRID_COLUMNS} (got {})",
+                    parsed.pinned.columns
+                ),
+            ));
+        }
+
+        validate_sections(&parsed.sections, file, "overlay.sections", &mut errors);
+
+        if parsed.enabled
+            && let Some(spec) = hotkey_spec
+        {
+            popup_hotkeys.push((DEFAULT_POPUP_ID.to_string(), spec));
+        }
+    }
 
     if errors.is_empty() {
-        Ok(hotkey_spec.unwrap_or_default())
+        Ok(popup_hotkeys)
     } else {
         Err(errors)
     }
@@ -435,21 +720,29 @@ pub fn validate_overlay_config(
 /// with zero validation errors.
 pub fn parse_and_validate_config(
     sec: &ModuleConfigSection,
-) -> Result<(OverlayConfig, HotkeySpec), Vec<ModuleValidationError>> {
+) -> Result<(OverlayConfig, Vec<(String, HotkeySpec)>), Vec<ModuleValidationError>> {
     if !sec.present {
         let cfg = OverlayConfig::default();
-        return Ok((cfg, HotkeySpec::default()));
+        return Ok((
+            cfg,
+            vec![(DEFAULT_POPUP_ID.to_string(), HotkeySpec::default())],
+        ));
     }
     let file = sec.primary_source_file().unwrap_or("").to_string();
     let parsed: OverlayConfig = match sec.deserialize() {
         Ok(Some(v)) => v,
-        Ok(None) => return Ok((OverlayConfig::default(), HotkeySpec::default())),
+        Ok(None) => {
+            return Ok((
+                OverlayConfig::default(),
+                vec![(DEFAULT_POPUP_ID.to_string(), HotkeySpec::default())],
+            ));
+        }
         Err(err) => {
             return Err(vec![ModuleValidationError::new(file, "", err.to_string())]);
         }
     };
-    let spec = validate_overlay_config(&parsed, &file)?;
-    Ok((parsed, spec))
+    let hotkeys = validate_overlay_config(&parsed, &file)?;
+    Ok((parsed, hotkeys))
 }
 
 #[cfg(test)]
@@ -632,5 +925,166 @@ mod tests {
                 .iter()
                 .any(|e| e.key_path == "overlay.sections[0].items[0].action")
         );
+    }
+
+    #[test]
+    fn parse_overlay_action_accepts_peers() {
+        assert_eq!(
+            parse_overlay_action("peers").unwrap(),
+            OverlayAction::OnlinePeers
+        );
+        assert_eq!(
+            parse_overlay_action("  peers  ").unwrap(),
+            OverlayAction::OnlinePeers
+        );
+    }
+
+    #[test]
+    fn multi_overlay_config_parses_and_validates() {
+        let json = r#"{
+            "enabled": true,
+            "overlays": [
+                {
+                    "id": "quick-switch",
+                    "name": "Quick Switch",
+                    "mode": "popup",
+                    "style": "radial",
+                    "hotkey": "ctrl+alt+space",
+                    "sections": [
+                        {
+                            "title": "PCs",
+                            "items": [
+                                {"label": "Home", "action": "home"},
+                                {"action": "peers"}
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "macro-pad",
+                    "name": "Macros",
+                    "mode": "popup",
+                    "style": "grid",
+                    "hotkey": "ctrl+alt+m",
+                    "columns": 2,
+                    "sections": [
+                        {
+                            "title": "Edit",
+                            "items": [
+                                {"label": "Copy", "subtitle": "Ctrl+C", "action": "keys:LeftCtrl+C"}
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "status-hud",
+                    "name": "Status HUD",
+                    "mode": "pinned",
+                    "style": "sectioned_grid",
+                    "anchor": "top-right",
+                    "margin": 12,
+                    "columns": 2,
+                    "sections": [
+                        {
+                            "title": "Controls",
+                            "items": [
+                                {"label": "Remap", "action": "toggle_remap"}
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let cfg: OverlayConfig = serde_json::from_str(json).unwrap();
+        let hotkeys = validate_overlay_config(&cfg, "config.ctmt").unwrap();
+        assert_eq!(hotkeys.len(), 2);
+        assert_eq!(hotkeys[0].0, "quick-switch");
+        assert_eq!(hotkeys[0].1, parse_hotkey("ctrl+alt+space").unwrap());
+        assert_eq!(hotkeys[1].0, "macro-pad");
+        assert_eq!(hotkeys[1].1, parse_hotkey("ctrl+alt+m").unwrap());
+
+        let resolved = cfg.resolved_overlays();
+        assert_eq!(resolved.len(), 3);
+        // Multi-overlay entries keep their own sections verbatim without forced defaults.
+        assert_eq!(resolved[1].sections.len(), 1);
+        assert_eq!(resolved[1].sections[0].title, "Edit");
+    }
+
+    #[test]
+    fn multi_overlay_validation_rejects_duplicate_ids_hotkeys_and_pinned_radial() {
+        let json = r#"{
+            "enabled": true,
+            "overlays": [
+                {
+                    "id": "dup_id",
+                    "mode": "popup",
+                    "hotkey": "ctrl+alt+space"
+                },
+                {
+                    "id": "dup_id",
+                    "mode": "popup",
+                    "hotkey": "ctrl+alt+space"
+                },
+                {
+                    "id": "bad id!",
+                    "mode": "pinned",
+                    "style": "radial",
+                    "margin": 250,
+                    "columns": 9
+                }
+            ]
+        }"#;
+        let cfg: OverlayConfig = serde_json::from_str(json).unwrap();
+        let errs = validate_overlay_config(&cfg, "config.ctmt").unwrap_err();
+        assert!(errs.iter().any(|e| e.key_path == "overlay.overlays[1].id"));
+        assert!(
+            errs.iter()
+                .any(|e| e.key_path == "overlay.overlays[1].hotkey")
+        );
+        assert!(errs.iter().any(|e| e.key_path == "overlay.overlays[2].id"));
+        assert!(
+            errs.iter()
+                .any(|e| e.key_path == "overlay.overlays[2].style")
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.key_path == "overlay.overlays[2].margin")
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.key_path == "overlay.overlays[2].columns")
+        );
+    }
+
+    #[test]
+    fn legacy_resolved_overlays_synthesizes_default_popup_and_pinned() {
+        let mut cfg = OverlayConfig::default();
+        cfg.sections.push(OverlaySectionConfig {
+            title: "Extra".to_string(),
+            items: vec![OverlayItemConfig {
+                label: "Copy".to_string(),
+                subtitle: None,
+                action: "keys:LeftCtrl+C".to_string(),
+            }],
+        });
+
+        let resolved = cfg.resolved_overlays();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].id, DEFAULT_POPUP_ID);
+        assert_eq!(resolved[0].mode, OverlayMode::Popup);
+        assert_eq!(resolved[0].sections.len(), 3);
+        assert_eq!(resolved[0].sections[0].title, "PCs");
+        assert_eq!(resolved[0].sections[1].title, "Controls");
+        assert_eq!(resolved[0].sections[2].title, "Extra");
+
+        cfg.pinned.enabled = true;
+        let resolved_with_pinned = cfg.resolved_overlays();
+        assert_eq!(resolved_with_pinned.len(), 2);
+        assert_eq!(resolved_with_pinned[1].id, DEFAULT_PINNED_ID);
+        assert_eq!(resolved_with_pinned[1].mode, OverlayMode::Pinned);
+
+        cfg.enabled = false;
+        assert!(cfg.resolved_overlays().is_empty());
+        assert!(validate_overlay_config(&cfg, "config.ctmt").unwrap().is_empty());
     }
 }

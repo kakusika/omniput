@@ -38,21 +38,20 @@ mod platform {
     use super::*;
     use crate::config::HotkeyKey;
 
-    const HOTKEY_ID: i32 = 1;
     const WM_APP_RELOAD_HOTKEY: u32 = WM_APP + 1;
 
     #[derive(Clone)]
     pub struct HotkeyHandle {
         thread_id: u32,
-        spec: Arc<Mutex<HotkeySpec>>,
+        hotkeys: Arc<Mutex<Vec<(String, HotkeySpec)>>>,
         enabled: Arc<AtomicBool>,
     }
 
     impl HotkeyHandle {
-        pub fn update(&self, enabled: bool, spec: HotkeySpec) {
+        pub fn update(&self, enabled: bool, hotkeys: Vec<(String, HotkeySpec)>) {
             self.enabled.store(enabled, Ordering::Release);
-            if let Ok(mut guard) = self.spec.lock() {
-                *guard = spec;
+            if let Ok(mut guard) = self.hotkeys.lock() {
+                *guard = hotkeys;
             }
             if self.thread_id != 0 {
                 // SAFETY: `self.thread_id` is the dedicated hotkey message thread ID.
@@ -62,8 +61,11 @@ mod platform {
             }
         }
 
-        pub fn current_spec(&self) -> HotkeySpec {
-            self.spec.lock().map(|g| *g).unwrap_or_default()
+        pub fn spec_for(&self, overlay_id: &str) -> Option<HotkeySpec> {
+            self.hotkeys
+                .lock()
+                .ok()
+                .and_then(|g| g.iter().find(|(id, _)| id == overlay_id).map(|(_, s)| *s))
         }
     }
 
@@ -79,7 +81,7 @@ mod platform {
         }
     }
 
-    fn register_spec(spec: HotkeySpec) {
+    fn register_spec(hotkey_id: i32, overlay_id: &str, spec: HotkeySpec) -> bool {
         let mut mods = MOD_NOREPEAT;
         if spec.ctrl {
             mods |= MOD_CONTROL;
@@ -96,9 +98,32 @@ mod platform {
         let vk = key_to_vk(spec.key);
         // SAFETY: `RegisterHotKey` with null HWND associates the hotkey with the
         // calling thread's message queue.
-        let ok = unsafe { RegisterHotKey(null_mut(), HOTKEY_ID, mods, vk) };
+        let ok = unsafe { RegisterHotKey(null_mut(), hotkey_id, mods, vk) };
         if ok == 0 {
-            eprintln!("omniput-overlay: failed to register hotkey ({spec:?})");
+            eprintln!("omniput-overlay: failed to register hotkey for '{overlay_id}' ({spec:?})");
+            false
+        } else {
+            true
+        }
+    }
+
+    fn register_all(hotkeys: &[(String, HotkeySpec)]) -> Vec<(i32, String)> {
+        let mut registered = Vec::with_capacity(hotkeys.len());
+        for (idx, (overlay_id, spec)) in hotkeys.iter().enumerate() {
+            let hk_id = (idx as i32) + 1;
+            if register_spec(hk_id, overlay_id, *spec) {
+                registered.push((hk_id, overlay_id.clone()));
+            }
+        }
+        registered
+    }
+
+    fn unregister_all(registered: &mut Vec<(i32, String)>) {
+        for (hk_id, _) in registered.drain(..) {
+            // SAFETY: Unregisters hotkey owned by this thread.
+            unsafe {
+                UnregisterHotKey(null_mut(), hk_id);
+            }
         }
     }
 
@@ -113,15 +138,15 @@ mod platform {
 
     pub fn spawn_hotkey_listener<F>(
         initial_enabled: bool,
-        initial_spec: HotkeySpec,
+        initial_hotkeys: Vec<(String, HotkeySpec)>,
         on_trigger: F,
     ) -> HotkeyHandle
     where
-        F: Fn() + Send + 'static,
+        F: Fn(String) + Send + 'static,
     {
-        let spec_arc = Arc::new(Mutex::new(initial_spec));
+        let hotkeys_arc = Arc::new(Mutex::new(initial_hotkeys));
         let enabled_arc = Arc::new(AtomicBool::new(initial_enabled));
-        let spec_thread = Arc::clone(&spec_arc);
+        let hotkeys_thread = Arc::clone(&hotkeys_arc);
         let enabled_thread = Arc::clone(&enabled_arc);
         let (tid_tx, tid_rx) = mpsc::sync_channel(1);
 
@@ -137,38 +162,41 @@ mod platform {
                 };
                 let _ = tid_tx.send(tid);
 
+                let mut registered: Vec<(i32, String)> = Vec::new();
                 if enabled_thread.load(Ordering::Acquire)
-                    && let Ok(guard) = spec_thread.lock()
+                    && let Ok(guard) = hotkeys_thread.lock()
                 {
-                    register_spec(*guard);
+                    registered = register_all(&guard);
                 }
 
                 let mut msg: MSG = unsafe { std::mem::zeroed() };
                 // SAFETY: `GetMessageW` writes into a valid stack `MSG` for this thread's queue.
                 while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
-                    if msg.message == WM_HOTKEY && msg.wParam as i32 == HOTKEY_ID {
-                        if enabled_thread.load(Ordering::Acquire) {
-                            on_trigger();
+                    if msg.message == WM_HOTKEY {
+                        let hk_id = msg.wParam as i32;
+                        if enabled_thread.load(Ordering::Acquire)
+                            && let Some((_, overlay_id)) =
+                                registered.iter().find(|(id, _)| *id == hk_id)
+                        {
+                            on_trigger(overlay_id.clone());
                         }
                     } else if msg.message == WM_APP_RELOAD_HOTKEY {
-                        // SAFETY: Unregisters hotkey owned by this thread before re-registering.
-                        unsafe {
-                            UnregisterHotKey(null_mut(), HOTKEY_ID);
-                        }
+                        unregister_all(&mut registered);
                         if enabled_thread.load(Ordering::Acquire)
-                            && let Ok(guard) = spec_thread.lock()
+                            && let Ok(guard) = hotkeys_thread.lock()
                         {
-                            register_spec(*guard);
+                            registered = register_all(&guard);
                         }
                     }
                 }
+                unregister_all(&mut registered);
             })
             .expect("failed to spawn hotkey thread");
 
         let thread_id = tid_rx.recv().unwrap_or(0);
         HotkeyHandle {
             thread_id,
-            spec: spec_arc,
+            hotkeys: hotkeys_arc,
             enabled: enabled_arc,
         }
     }
@@ -335,33 +363,36 @@ mod platform {
 
     #[derive(Clone)]
     pub struct HotkeyHandle {
-        spec: Arc<Mutex<HotkeySpec>>,
+        hotkeys: Arc<Mutex<Vec<(String, HotkeySpec)>>>,
         enabled: Arc<AtomicBool>,
     }
 
     impl HotkeyHandle {
-        pub fn update(&self, enabled: bool, spec: HotkeySpec) {
+        pub fn update(&self, enabled: bool, hotkeys: Vec<(String, HotkeySpec)>) {
             self.enabled.store(enabled, Ordering::Release);
-            if let Ok(mut guard) = self.spec.lock() {
-                *guard = spec;
+            if let Ok(mut guard) = self.hotkeys.lock() {
+                *guard = hotkeys;
             }
         }
 
-        pub fn current_spec(&self) -> HotkeySpec {
-            self.spec.lock().map(|g| *g).unwrap_or_default()
+        pub fn spec_for(&self, overlay_id: &str) -> Option<HotkeySpec> {
+            self.hotkeys
+                .lock()
+                .ok()
+                .and_then(|g| g.iter().find(|(id, _)| id == overlay_id).map(|(_, s)| *s))
         }
     }
 
     pub fn spawn_hotkey_listener<F>(
         initial_enabled: bool,
-        initial_spec: HotkeySpec,
+        initial_hotkeys: Vec<(String, HotkeySpec)>,
         _on_trigger: F,
     ) -> HotkeyHandle
     where
-        F: Fn() + Send + 'static,
+        F: Fn(String) + Send + 'static,
     {
         HotkeyHandle {
-            spec: Arc::new(Mutex::new(initial_spec)),
+            hotkeys: Arc::new(Mutex::new(initial_hotkeys)),
             enabled: Arc::new(AtomicBool::new(initial_enabled)),
         }
     }
@@ -398,7 +429,7 @@ mod platform {
 }
 
 pub use platform::{
-    configure_overlay_window, configure_pinned_overlay_window, cursor_pos, is_hotkey_held,
-    is_left_mouse_button_down, is_overlay_foreground, monitor_work_area,
+    HotkeyHandle, configure_overlay_window, configure_pinned_overlay_window, cursor_pos,
+    is_hotkey_held, is_left_mouse_button_down, is_overlay_foreground, monitor_work_area,
     move_pinned_overlay_window, primary_monitor_work_area, spawn_hotkey_listener,
 };

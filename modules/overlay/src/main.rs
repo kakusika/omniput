@@ -93,9 +93,9 @@ struct OverlayCli {
     /// Show the persistent non-focus-stealing pinned HUD immediately at startup for testing.
     #[arg(long)]
     pin_now: bool,
-    /// Toggle a running omniput-overlay instance open or closed and exit.
-    #[arg(long)]
-    toggle: bool,
+    /// Toggle a running omniput-overlay instance open or closed (optionally by overlay ID) and exit.
+    #[arg(long, value_name = "ID", num_args = 0..=1, default_missing_value = "")]
+    toggle: Option<String>,
 }
 
 slint::include_modules!();
@@ -242,6 +242,7 @@ impl OverlayController {
 #[cfg(not(target_os = "linux"))]
 mod winit_app {
     use std::cell::RefCell;
+    use std::collections::{BTreeMap, HashSet, VecDeque};
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -249,47 +250,73 @@ mod winit_app {
     use omniput_ipc::IpcEndpoint;
     use slint::{ComponentHandle, PhysicalPosition, Timer, TimerMode};
 
-    use crate::config::{HotkeySpec, OverlayConfig, OverlayStyle};
+    use crate::config::{
+        DEFAULT_POPUP_ID, HotkeySpec, OverlayConfig, OverlayEntryConfig, OverlayMode, OverlayStyle,
+        parse_hotkey,
+    };
     use crate::grid::{
         GridLayout, clamp_rect_origin, clamp_top_left_origin, compute_grid_layout,
         compute_pinned_grid_layout, compute_pinned_origin,
     };
     use crate::radial::{MenuMode, RadialSession, SessionOutcome, clamp_window_origin};
-    use crate::state::{self, PinnedPosition};
+    use crate::state::{self, OverlayState, PinnedPosition};
     use crate::{GridOverlay, OverlayController, RadialOverlay, ipc, sync_grid_ui, win32};
 
     const FOCUS_GRACE_PERIOD: Duration = Duration::from_millis(150);
     const DRAG_THRESHOLD_PX: i32 = 4;
     const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
 
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Debug, Clone)]
     struct Win32PinnedDrag {
+        overlay_id: String,
         start_cursor: (i32, i32),
         start_origin: (i32, i32),
         current_origin: (i32, i32),
         moved_past_threshold: bool,
     }
 
-    fn trigger_pinned_refresh(pinned_weak: slint::Weak<GridOverlay>) {
+    struct PinnedWindowEntry {
+        window: GridOverlay,
+        layout: Option<GridLayout>,
+        visible: bool,
+        origin: (i32, i32),
+        last_grip_click: Option<Instant>,
+    }
+
+    fn trigger_pinned_refresh(refresh_weak: slint::Weak<GridOverlay>) {
         let _ = slint::invoke_from_event_loop(move || {
-            if let Some(pw) = pinned_weak.upgrade() {
-                pw.invoke_refresh_requested();
+            if let Some(gw) = refresh_weak.upgrade() {
+                gw.invoke_refresh_requested();
             }
         });
+    }
+
+    fn resolve_popup_entry(
+        cfg: &OverlayConfig,
+        requested_id: Option<&str>,
+    ) -> Option<OverlayEntryConfig> {
+        let mut popups = cfg
+            .resolved_overlays()
+            .into_iter()
+            .filter(|e| e.enabled && e.mode == OverlayMode::Popup);
+        if let Some(id) = requested_id {
+            popups.find(|e| e.id == id)
+        } else {
+            popups.next()
+        }
     }
 
     struct WinitOverlayState {
         radial: OverlayController,
         config: OverlayConfig,
         pin_now: bool,
+        active_popup_id: Option<String>,
+        active_popup_spec: Option<HotkeySpec>,
         grid_popup_layout: Option<GridLayout>,
         grid_popup_opened_at: Option<Instant>,
-        pinned_layout: Option<GridLayout>,
-        pinned_visible: bool,
-        saved_pinned_pos: Option<PinnedPosition>,
-        pinned_origin: (i32, i32),
+        overlay_state: OverlayState,
+        pinned: BTreeMap<String, PinnedWindowEntry>,
         pinned_drag: Option<Win32PinnedDrag>,
-        last_grip_click: Option<Instant>,
     }
 
     impl WinitOverlayState {
@@ -298,14 +325,13 @@ mod winit_app {
                 radial: OverlayController::new(ipc_override),
                 config: OverlayConfig::default(),
                 pin_now,
+                active_popup_id: None,
+                active_popup_spec: None,
                 grid_popup_layout: None,
                 grid_popup_opened_at: None,
-                pinned_layout: None,
-                pinned_visible: false,
-                saved_pinned_pos: state::load_pinned_position(),
-                pinned_origin: (0, 0),
+                overlay_state: state::load_overlay_state(),
+                pinned: BTreeMap::new(),
                 pinned_drag: None,
-                last_grip_click: None,
             }
         }
 
@@ -313,14 +339,27 @@ mod winit_app {
             self.radial.session.is_some() || self.grid_popup_layout.is_some()
         }
 
-        fn open_popup(&mut self, radial_win: &RadialOverlay, grid_win: &GridOverlay) {
+        fn open_popup(
+            &mut self,
+            radial_win: &RadialOverlay,
+            grid_win: &GridOverlay,
+            requested_id: Option<&str>,
+            hk: &win32::HotkeyHandle,
+        ) {
+            let Some(entry) = resolve_popup_entry(&self.config, requested_id) else {
+                return;
+            };
             self.close_popup(radial_win, grid_win);
             let resolved_theme = crate::theme::resolve_system();
             crate::theme::apply_to_window(radial_win, &resolved_theme);
             crate::theme::apply_to_window(grid_win, &resolved_theme);
             let cursor = win32::cursor_pos().unwrap_or((600, 400));
 
-            match self.config.style {
+            let spec = hk
+                .spec_for(&entry.id)
+                .or_else(|| parse_hotkey(&entry.hotkey).ok());
+
+            match entry.style {
                 OverlayStyle::Radial => {
                     let scale = radial_win.window().scale_factor().max(1.0);
                     let size_px = (self.radial.geom.window_size * scale).round() as i32;
@@ -332,9 +371,11 @@ mod winit_app {
                     };
 
                     let items =
-                        ipc::load_menu_items(self.radial.ipc_override.as_ref(), &self.config);
+                        ipc::load_menu_items_for(self.radial.ipc_override.as_ref(), &entry);
                     self.radial.session = Some(RadialSession::open(items, center));
                     self.radial.opened_at = Some(Instant::now());
+                    self.active_popup_id = Some(entry.id);
+                    self.active_popup_spec = spec;
 
                     radial_win
                         .window()
@@ -345,9 +386,8 @@ mod winit_app {
                 }
                 OverlayStyle::Grid | OverlayStyle::SectionedGrid => {
                     let sections =
-                        ipc::load_overlay_sections(self.radial.ipc_override.as_ref(), &self.config);
-                    let layout =
-                        compute_grid_layout(&sections, self.config.style, self.config.columns);
+                        ipc::load_overlay_sections_for(self.radial.ipc_override.as_ref(), &entry);
+                    let layout = compute_grid_layout(&sections, entry.style, entry.columns);
                     let scale = grid_win.window().scale_factor().max(1.0);
                     let width_px = (layout.width * scale).round() as i32;
                     let height_px = (layout.height * scale).round() as i32;
@@ -368,6 +408,8 @@ mod winit_app {
 
                     self.grid_popup_layout = Some(layout);
                     self.grid_popup_opened_at = Some(Instant::now());
+                    self.active_popup_id = Some(entry.id);
+                    self.active_popup_spec = spec;
                 }
             }
         }
@@ -381,78 +423,27 @@ mod winit_app {
                 self.grid_popup_opened_at = None;
                 let _ = grid_win.hide();
             }
+            self.active_popup_id = None;
+            self.active_popup_spec = None;
         }
 
-        fn sync_pinned(&mut self, pinned_win: &GridOverlay) {
-            let want_pinned = (self.config.enabled && self.config.pinned.enabled) || self.pin_now;
-            if !want_pinned {
-                if self.pinned_visible {
-                    let _ = pinned_win.hide();
-                    self.pinned_visible = false;
-                }
-                self.pinned_layout = None;
-                self.pinned_drag = None;
-                return;
-            }
-            if self.pinned_drag.is_some() {
-                return;
-            }
-
-            let sections =
-                ipc::load_overlay_sections(self.radial.ipc_override.as_ref(), &self.config);
-            let style = match self.config.pinned.style {
-                OverlayStyle::Radial => OverlayStyle::SectionedGrid,
-                other => other,
-            };
-            let layout = compute_pinned_grid_layout(&sections, style, self.config.pinned.columns);
-            sync_grid_ui(pinned_win, &layout, true);
-
-            let scale = pinned_win.window().scale_factor().max(1.0);
-            let width_px = (layout.width * scale).round() as i32;
-            let height_px = (layout.height * scale).round() as i32;
-            let origin = if let Some(saved) = self.saved_pinned_pos {
-                let work_area = win32::monitor_work_area((saved.x, saved.y))
-                    .or_else(win32::primary_monitor_work_area)
-                    .unwrap_or((0, 0, 1920, 1080));
-                clamp_top_left_origin((saved.x, saved.y), width_px, height_px, work_area)
-            } else {
-                let margin_px = (self.config.pinned.margin as f32 * scale).round() as i32;
-                let work_area = win32::primary_monitor_work_area().unwrap_or((0, 0, 1920, 1080));
-                compute_pinned_origin(
-                    work_area,
-                    width_px,
-                    height_px,
-                    self.config.pinned.anchor,
-                    margin_px,
-                )
-            };
-
-            self.pinned_origin = origin;
-            pinned_win
-                .window()
-                .set_position(PhysicalPosition::new(origin.0, origin.1));
-            if !self.pinned_visible {
-                let _ = pinned_win.show();
-                self.pinned_visible = true;
-            }
-            // Non-focus-stealing topmost tool window; never calls SetForegroundWindow.
-            win32::configure_pinned_overlay_window(pinned_win.window(), origin.0, origin.1);
-            self.pinned_layout = Some(layout);
-        }
-
-        fn start_pinned_drag(&mut self) {
+        fn start_pinned_drag(&mut self, overlay_id: &str) {
             let Some(cursor) = win32::cursor_pos() else {
                 return;
             };
+            let Some(entry) = self.pinned.get(overlay_id) else {
+                return;
+            };
             self.pinned_drag = Some(Win32PinnedDrag {
+                overlay_id: overlay_id.to_string(),
                 start_cursor: cursor,
-                start_origin: self.pinned_origin,
-                current_origin: self.pinned_origin,
+                start_origin: entry.origin,
+                current_origin: entry.origin,
                 moved_past_threshold: false,
             });
         }
 
-        fn update_pinned_drag(&mut self, pinned_win: &GridOverlay) {
+        fn update_pinned_drag(&mut self) {
             let Some(drag) = self.pinned_drag.as_mut() else {
                 return;
             };
@@ -470,35 +461,47 @@ mod winit_app {
             let next = (drag.start_origin.0 + dx, drag.start_origin.1 + dy);
             if next != drag.current_origin {
                 drag.current_origin = next;
-                self.pinned_origin = next;
-                win32::move_pinned_overlay_window(pinned_win.window(), next.0, next.1);
+                if let Some(entry) = self.pinned.get_mut(&drag.overlay_id) {
+                    entry.origin = next;
+                    win32::move_pinned_overlay_window(entry.window.window(), next.0, next.1);
+                }
             }
         }
 
-        fn finish_pinned_drag(&mut self, pinned_win: &GridOverlay) {
+        /// Finishes an active pinned HUD drag. Returns `true` if a pinned refresh
+        /// should be triggered (e.g. double-click reset to anchor).
+        fn finish_pinned_drag(&mut self) -> bool {
             let Some(drag) = self.pinned_drag.take() else {
-                return;
+                return false;
             };
             if drag.moved_past_threshold {
                 let pos = PinnedPosition {
                     x: drag.current_origin.0,
                     y: drag.current_origin.1,
                 };
-                self.saved_pinned_pos = Some(pos);
-                state::save_pinned_position(Some(pos));
-                self.last_grip_click = None;
-            } else if self
-                .last_grip_click
-                .is_some_and(|t| t.elapsed() <= DOUBLE_CLICK_WINDOW)
-            {
-                self.last_grip_click = None;
-                if self.saved_pinned_pos.is_some() {
-                    self.saved_pinned_pos = None;
-                    state::save_pinned_position(None);
-                    self.sync_pinned(pinned_win);
+                self.overlay_state.set_pinned_position(&drag.overlay_id, pos);
+                state::save_overlay_state(&self.overlay_state);
+                if let Some(entry) = self.pinned.get_mut(&drag.overlay_id) {
+                    entry.last_grip_click = None;
                 }
+                false
+            } else if let Some(entry) = self.pinned.get_mut(&drag.overlay_id) {
+                if entry
+                    .last_grip_click
+                    .is_some_and(|t| t.elapsed() <= DOUBLE_CLICK_WINDOW)
+                {
+                    entry.last_grip_click = None;
+                    if self.overlay_state.get_pinned_position(&drag.overlay_id).is_some() {
+                        self.overlay_state.remove_pinned_position(&drag.overlay_id);
+                        state::save_overlay_state(&self.overlay_state);
+                        return true;
+                    }
+                } else {
+                    entry.last_grip_click = Some(Instant::now());
+                }
+                false
             } else {
-                self.last_grip_click = Some(Instant::now());
+                false
             }
         }
 
@@ -506,7 +509,7 @@ mod winit_app {
             &mut self,
             radial_win: &RadialOverlay,
             grid_win: &GridOverlay,
-            pinned_weak: slint::Weak<GridOverlay>,
+            refresh_weak: slint::Weak<GridOverlay>,
             outcome: SessionOutcome,
         ) {
             match outcome {
@@ -524,7 +527,7 @@ mod winit_app {
                     if let Some(action) = action {
                         let ep = self.radial.ipc_override.clone();
                         ipc::execute_action_with_callback(ep, action, move || {
-                            trigger_pinned_refresh(pinned_weak);
+                            trigger_pinned_refresh(refresh_weak);
                         });
                     }
                 }
@@ -535,21 +538,236 @@ mod winit_app {
         }
     }
 
+    fn create_pinned_window(
+        state_rc: &Rc<RefCell<WinitOverlayState>>,
+        refresh_weak: &slint::Weak<GridOverlay>,
+        overlay_id: &str,
+    ) -> Result<GridOverlay, slint::PlatformError> {
+        let win = GridOverlay::new()?;
+        let resolved_theme = crate::theme::resolve_system();
+        crate::theme::apply_to_window(&win, &resolved_theme);
+
+        // Tile click: execute action without closing and refresh all pinned HUDs.
+        {
+            let st = Rc::clone(state_rc);
+            let rw = refresh_weak.clone();
+            let id = overlay_id.to_string();
+            win.on_tile_clicked(move |idx| {
+                let (action, ep) = {
+                    let s = st.borrow();
+                    let action = s.pinned.get(&id).and_then(|entry| {
+                        entry
+                            .layout
+                            .as_ref()
+                            .and_then(|l| usize::try_from(idx).ok().and_then(|i| l.action_at(i)))
+                    });
+                    (action, s.radial.ipc_override.clone())
+                };
+                if let Some(action) = action {
+                    let rw_cb = rw.clone();
+                    ipc::execute_action_with_callback(ep, action, move || {
+                        trigger_pinned_refresh(rw_cb);
+                    });
+                }
+            });
+        }
+
+        // Drag callbacks.
+        {
+            let st = Rc::clone(state_rc);
+            let id = overlay_id.to_string();
+            win.on_drag_started(move |_x, _y| {
+                st.borrow_mut().start_pinned_drag(&id);
+            });
+        }
+        {
+            let st = Rc::clone(state_rc);
+            win.on_drag_moved(move |_x, _y| {
+                st.borrow_mut().update_pinned_drag();
+            });
+        }
+        {
+            let st = Rc::clone(state_rc);
+            let rw = refresh_weak.clone();
+            win.on_drag_ended(move || {
+                let needs_refresh = st.borrow_mut().finish_pinned_drag();
+                if needs_refresh {
+                    trigger_pinned_refresh(rw.clone());
+                }
+            });
+        }
+
+        Ok(win)
+    }
+
+    fn sync_pinned(
+        state_rc: &Rc<RefCell<WinitOverlayState>>,
+        refresh_weak: &slint::Weak<GridOverlay>,
+    ) {
+        let (desired_entries, ipc_override) = {
+            let s = state_rc.borrow();
+            let mut entries: Vec<OverlayEntryConfig> = s
+                .config
+                .resolved_overlays()
+                .into_iter()
+                .filter(|e| e.enabled && e.mode == OverlayMode::Pinned)
+                .collect();
+            if entries.is_empty() && s.pin_now {
+                entries.push(s.config.fallback_pinned_entry());
+            }
+            (entries, s.radial.ipc_override.clone())
+        };
+
+        let desired_ids: HashSet<String> = desired_entries.iter().map(|e| e.id.clone()).collect();
+        {
+            let mut s = state_rc.borrow_mut();
+            let stale_ids: Vec<String> = s
+                .pinned
+                .keys()
+                .filter(|id| !desired_ids.contains(*id))
+                .cloned()
+                .collect();
+            for id in stale_ids {
+                if s.pinned_drag
+                    .as_ref()
+                    .is_some_and(|d| d.overlay_id == id)
+                {
+                    s.pinned_drag = None;
+                }
+                if let Some(entry) = s.pinned.remove(&id)
+                    && entry.visible
+                {
+                    let _ = entry.window.hide();
+                }
+            }
+        }
+
+        if desired_entries.is_empty() {
+            return;
+        }
+
+        let status = ipc::fetch_status(ipc_override.as_ref());
+        let resolved_theme = crate::theme::resolve_system();
+
+        for cfg_entry in desired_entries {
+            let is_dragging = state_rc
+                .borrow()
+                .pinned_drag
+                .as_ref()
+                .is_some_and(|d| d.overlay_id == cfg_entry.id);
+            if is_dragging {
+                continue;
+            }
+
+            let needs_create = !state_rc.borrow().pinned.contains_key(&cfg_entry.id);
+            if needs_create {
+                match create_pinned_window(state_rc, refresh_weak, &cfg_entry.id) {
+                    Ok(win) => {
+                        state_rc.borrow_mut().pinned.insert(
+                            cfg_entry.id.clone(),
+                            PinnedWindowEntry {
+                                window: win,
+                                layout: None,
+                                visible: false,
+                                origin: (0, 0),
+                                last_grip_click: None,
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "omniput-overlay: failed to create pinned GridOverlay '{}': {err}",
+                            cfg_entry.id
+                        );
+                        continue;
+                    }
+                }
+            }
+
+            let style = match cfg_entry.style {
+                OverlayStyle::Radial => OverlayStyle::SectionedGrid,
+                other => other,
+            };
+            let sections = ipc::build_overlay_sections(&cfg_entry, status.as_ref());
+            let layout = compute_pinned_grid_layout(&sections, style, cfg_entry.columns);
+
+            let mut s = state_rc.borrow_mut();
+            let saved_pos = s.overlay_state.get_pinned_position(&cfg_entry.id);
+            let Some(entry) = s.pinned.get_mut(&cfg_entry.id) else {
+                continue;
+            };
+            crate::theme::apply_to_window(&entry.window, &resolved_theme);
+            sync_grid_ui(&entry.window, &layout, true);
+
+            let scale = entry.window.window().scale_factor().max(1.0);
+            let width_px = (layout.width * scale).round() as i32;
+            let height_px = (layout.height * scale).round() as i32;
+            let origin = if let Some(saved) = saved_pos {
+                let work_area = win32::monitor_work_area((saved.x, saved.y))
+                    .or_else(win32::primary_monitor_work_area)
+                    .unwrap_or((0, 0, 1920, 1080));
+                clamp_top_left_origin((saved.x, saved.y), width_px, height_px, work_area)
+            } else {
+                let margin_px = (cfg_entry.margin as f32 * scale).round() as i32;
+                let work_area = win32::primary_monitor_work_area().unwrap_or((0, 0, 1920, 1080));
+                compute_pinned_origin(work_area, width_px, height_px, cfg_entry.anchor, margin_px)
+            };
+
+            entry.origin = origin;
+            entry
+                .window
+                .window()
+                .set_position(PhysicalPosition::new(origin.0, origin.1));
+            if !entry.visible {
+                // Apply non-focus-stealing style immediately before showing.
+                win32::configure_pinned_overlay_window(entry.window.window(), origin.0, origin.1);
+                let _ = entry.window.show();
+                entry.visible = true;
+            }
+            // Non-focus-stealing topmost tool window; never calls SetForegroundWindow.
+            win32::configure_pinned_overlay_window(entry.window.window(), origin.0, origin.1);
+            entry.layout = Some(layout);
+        }
+    }
+
     pub(crate) fn run(ipc_override: Option<IpcEndpoint>, open_now: bool, pin_now: bool) {
         let radial_window = RadialOverlay::new().expect("failed to create RadialOverlay");
         let grid_window = GridOverlay::new().expect("failed to create popup GridOverlay");
-        let pinned_window = GridOverlay::new().expect("failed to create pinned GridOverlay");
 
         let resolved_theme = crate::theme::resolve_system();
         crate::theme::apply_to_window(&radial_window, &resolved_theme);
         crate::theme::apply_to_window(&grid_window, &resolved_theme);
-        crate::theme::apply_to_window(&pinned_window, &resolved_theme);
 
         let shared_config = Arc::new(Mutex::new(OverlayConfig::default()));
+        let pending_toggle_ids: Arc<Mutex<VecDeque<String>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
         let state = Rc::new(RefCell::new(WinitOverlayState::new(
             ipc_override.clone(),
             pin_now,
         )));
+
+        // Listen for global hotkeys on Windows.
+        let initial_cfg = OverlayConfig::default();
+        let initial_hotkeys = vec![(DEFAULT_POPUP_ID.to_string(), HotkeySpec::default())];
+        let hotkey_handle = {
+            let weak = radial_window.as_weak();
+            let toggle_ids = Arc::clone(&pending_toggle_ids);
+            win32::spawn_hotkey_listener(
+                initial_cfg.enabled,
+                initial_hotkeys,
+                move |overlay_id| {
+                    if let Ok(mut queue) = toggle_ids.lock() {
+                        queue.push_back(overlay_id);
+                    }
+                    let weak_inner = weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = weak_inner.upgrade() {
+                            w.invoke_toggle_requested();
+                        }
+                    });
+                },
+            )
+        };
 
         // Radial popup callbacks.
         {
@@ -569,7 +787,6 @@ mod winit_app {
             let st = Rc::clone(&state);
             let radial_weak = radial_window.as_weak();
             let grid_weak = grid_window.as_weak();
-            let pinned_weak = pinned_window.as_weak();
             radial_window.on_pointer_clicked(move |dx, dy| {
                 let (Some(rw), Some(gw)) = (radial_weak.upgrade(), grid_weak.upgrade()) else {
                     return;
@@ -582,7 +799,7 @@ mod winit_app {
                     .as_mut()
                     .map(|sess| sess.on_click(dx, dy, &geom))
                     .unwrap_or(SessionOutcome::Cancel);
-                s.finish_radial_outcome(&rw, &gw, pinned_weak.clone(), outcome);
+                s.finish_radial_outcome(&rw, &gw, grid_weak.clone(), outcome);
             });
         }
 
@@ -601,24 +818,36 @@ mod winit_app {
             let st = Rc::clone(&state);
             let radial_weak = radial_window.as_weak();
             let grid_weak = grid_window.as_weak();
+            let toggle_ids = Arc::clone(&pending_toggle_ids);
+            let hk = hotkey_handle.clone();
             radial_window.on_toggle_requested(move || {
                 let (Some(rw), Some(gw)) = (radial_weak.upgrade(), grid_weak.upgrade()) else {
                     return;
                 };
+                let requested_id = toggle_ids.lock().ok().and_then(|mut q| q.pop_front());
                 let mut s = st.borrow_mut();
-                if let Some(session) = s.radial.session.as_ref() {
-                    if session.should_close_on_hotkey_trigger() {
-                        s.close_popup(&rw, &gw);
+                let target_id =
+                    resolve_popup_entry(&s.config, requested_id.as_deref()).map(|e| e.id);
+                let same_popup = requested_id.is_none()
+                    || (target_id.is_some() && s.active_popup_id == target_id);
+
+                if same_popup {
+                    if let Some(session) = s.radial.session.as_ref() {
+                        if session.should_close_on_hotkey_trigger() {
+                            s.close_popup(&rw, &gw);
+                        }
+                        return;
+                    } else if s.grid_popup_layout.is_some() {
+                        if s.grid_popup_opened_at
+                            .is_some_and(|t| t.elapsed() > FOCUS_GRACE_PERIOD)
+                        {
+                            s.close_popup(&rw, &gw);
+                        }
+                        return;
                     }
-                } else if s.grid_popup_layout.is_some() {
-                    if s.grid_popup_opened_at
-                        .is_some_and(|t| t.elapsed() > FOCUS_GRACE_PERIOD)
-                    {
-                        s.close_popup(&rw, &gw);
-                    }
-                } else {
-                    s.open_popup(&rw, &gw);
                 }
+
+                s.open_popup(&rw, &gw, requested_id.as_deref(), &hk);
             });
         }
 
@@ -627,7 +856,6 @@ mod winit_app {
             let st = Rc::clone(&state);
             let radial_weak = radial_window.as_weak();
             let grid_weak = grid_window.as_weak();
-            let pinned_weak = pinned_window.as_weak();
             grid_window.on_tile_clicked(move |idx| {
                 let (Some(rw), Some(gw)) = (radial_weak.upgrade(), grid_weak.upgrade()) else {
                     return;
@@ -643,9 +871,9 @@ mod winit_app {
                     (action, ep)
                 };
                 if let Some(action) = action {
-                    let pw_cb = pinned_weak.clone();
+                    let gw_cb = grid_weak.clone();
                     ipc::execute_action_with_callback(ep, action, move || {
-                        trigger_pinned_refresh(pw_cb);
+                        trigger_pinned_refresh(gw_cb);
                     });
                 }
             });
@@ -662,100 +890,38 @@ mod winit_app {
             });
         }
 
-        // Pinned HUD callbacks: execute action without closing and refresh live state.
-        {
-            let st = Rc::clone(&state);
-            let pinned_weak = pinned_window.as_weak();
-            pinned_window.on_tile_clicked(move |idx| {
-                let (action, ep) = {
-                    let s = st.borrow();
-                    let action = s
-                        .pinned_layout
-                        .as_ref()
-                        .and_then(|l| usize::try_from(idx).ok().and_then(|i| l.action_at(i)));
-                    (action, s.radial.ipc_override.clone())
-                };
-                if let Some(action) = action {
-                    let pw_cb = pinned_weak.clone();
-                    ipc::execute_action_with_callback(ep, action, move || {
-                        trigger_pinned_refresh(pw_cb);
-                    });
-                }
-            });
-        }
-
+        // Central refresh callback hosted on `grid_window` (which lives for the entire app lifetime).
         {
             let st = Rc::clone(&state);
             let cfg_arc = Arc::clone(&shared_config);
             let radial_weak = radial_window.as_weak();
             let grid_weak = grid_window.as_weak();
-            let pinned_weak = pinned_window.as_weak();
-            pinned_window.on_refresh_requested(move || {
+            grid_window.on_refresh_requested(move || {
                 let latest = cfg_arc.lock().map(|g| g.clone()).unwrap_or_default();
-                let mut s = st.borrow_mut();
-                s.config = latest;
-                if !s.config.enabled
-                    && let (Some(rw), Some(gw)) = (radial_weak.upgrade(), grid_weak.upgrade())
                 {
-                    s.close_popup(&rw, &gw);
-                }
-                if let Some(pw) = pinned_weak.upgrade() {
-                    s.sync_pinned(&pw);
-                }
-            });
-        }
-
-        // Pinned HUD drag callbacks (grip bar and non-tile background).
-        {
-            let st = Rc::clone(&state);
-            pinned_window.on_drag_started(move |_x, _y| {
-                st.borrow_mut().start_pinned_drag();
-            });
-        }
-        {
-            let st = Rc::clone(&state);
-            let pinned_weak = pinned_window.as_weak();
-            pinned_window.on_drag_moved(move |_x, _y| {
-                if let Some(pw) = pinned_weak.upgrade() {
-                    st.borrow_mut().update_pinned_drag(&pw);
-                }
-            });
-        }
-        {
-            let st = Rc::clone(&state);
-            let pinned_weak = pinned_window.as_weak();
-            pinned_window.on_drag_ended(move || {
-                if let Some(pw) = pinned_weak.upgrade() {
-                    st.borrow_mut().finish_pinned_drag(&pw);
-                }
-            });
-        }
-
-        // Listen for global hotkey on Windows.
-        let initial_cfg = OverlayConfig::default();
-        let hotkey_handle = {
-            let weak = radial_window.as_weak();
-            win32::spawn_hotkey_listener(initial_cfg.enabled, HotkeySpec::default(), move || {
-                let weak_inner = weak.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(w) = weak_inner.upgrade() {
-                        w.invoke_toggle_requested();
+                    let mut s = st.borrow_mut();
+                    s.config = latest;
+                    if !s.config.enabled
+                        && let (Some(rw), Some(gw)) = (radial_weak.upgrade(), grid_weak.upgrade())
+                    {
+                        s.close_popup(&rw, &gw);
                     }
-                });
-            })
-        };
+                }
+                sync_pinned(&st, &grid_weak);
+            });
+        }
 
         // Connect to omniput-daemon via omniput-module-sdk for `overlay:` config hot-reload.
         {
             let hk = hotkey_handle.clone();
             let cfg_arc = Arc::clone(&shared_config);
-            let pinned_weak = pinned_window.as_weak();
-            ipc::spawn_module_worker(ipc_override, move |cfg, spec| {
-                hk.update(cfg.enabled, spec);
+            let refresh_weak = grid_window.as_weak();
+            ipc::spawn_module_worker(ipc_override, move |cfg, hotkeys| {
+                hk.update(cfg.enabled, hotkeys);
                 if let Ok(mut guard) = cfg_arc.lock() {
                     *guard = cfg;
                 }
-                trigger_pinned_refresh(pinned_weak.clone());
+                trigger_pinned_refresh(refresh_weak.clone());
             });
         }
 
@@ -765,72 +931,84 @@ mod winit_app {
             let st = Rc::clone(&state);
             let radial_weak = radial_window.as_weak();
             let grid_weak = grid_window.as_weak();
-            let pinned_weak = pinned_window.as_weak();
-            let hk = hotkey_handle;
             poll_timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
                 let (Some(rw), Some(gw)) = (radial_weak.upgrade(), grid_weak.upgrade()) else {
                     return;
                 };
-                let mut s = st.borrow_mut();
-
-                if s.pinned_drag.is_some()
-                    && let Some(pw) = pinned_weak.upgrade()
+                let mut needs_pinned_refresh = false;
                 {
-                    if win32::is_left_mouse_button_down() {
-                        s.update_pinned_drag(&pw);
-                    } else {
-                        s.finish_pinned_drag(&pw);
-                    }
-                }
+                    let mut s = st.borrow_mut();
 
-                if !s.is_popup_open() {
-                    return;
-                }
-
-                if s.radial.session.is_some() {
-                    let geom = s.radial.geom;
-                    let opened_at = s.radial.opened_at;
-                    let scale = rw.window().scale_factor().max(1.0);
-                    let mode = s.radial.session.as_ref().unwrap().mode;
-                    match mode {
-                        MenuMode::Pending | MenuMode::Hold => {
-                            if let Some(session) = s.radial.session.as_mut() {
-                                if let Some((cx, cy)) = win32::cursor_pos() {
-                                    let dx = (cx - session.center_screen.0) as f32 / scale;
-                                    let dy = (cy - session.center_screen.1) as f32 / scale;
-                                    session.on_pointer_move(dx, dy, &geom);
-                                }
-                                if !win32::is_hotkey_held(hk.current_spec()) {
-                                    let outcome = session.on_trigger_release();
-                                    s.finish_radial_outcome(&rw, &gw, pinned_weak.clone(), outcome);
-                                    return;
-                                }
-                            }
-                            s.radial.sync_ui(&rw);
-                        }
-                        MenuMode::Toggle => {
-                            if opened_at.is_some_and(|t| t.elapsed() > FOCUS_GRACE_PERIOD)
-                                && !win32::is_overlay_foreground(rw.window())
-                            {
-                                s.close_popup(&rw, &gw);
-                            }
+                    if s.pinned_drag.is_some() {
+                        if win32::is_left_mouse_button_down() {
+                            s.update_pinned_drag();
+                        } else {
+                            needs_pinned_refresh = s.finish_pinned_drag();
                         }
                     }
-                } else if s.grid_popup_layout.is_some()
-                    && s.grid_popup_opened_at
-                        .is_some_and(|t| t.elapsed() > FOCUS_GRACE_PERIOD)
-                    && !win32::is_overlay_foreground(gw.window())
-                {
-                    s.close_popup(&rw, &gw);
+
+                    if s.is_popup_open() {
+                        if s.radial.session.is_some() {
+                            let geom = s.radial.geom;
+                            let opened_at = s.radial.opened_at;
+                            let scale = rw.window().scale_factor().max(1.0);
+                            let mode = s.radial.session.as_ref().unwrap().mode;
+                            let active_spec = s.active_popup_spec.unwrap_or_default();
+                            match mode {
+                                MenuMode::Pending | MenuMode::Hold => {
+                                    let mut finished_outcome = None;
+                                    if let Some(session) = s.radial.session.as_mut() {
+                                        if let Some((cx, cy)) = win32::cursor_pos() {
+                                            let dx = (cx - session.center_screen.0) as f32 / scale;
+                                            let dy = (cy - session.center_screen.1) as f32 / scale;
+                                            session.on_pointer_move(dx, dy, &geom);
+                                        }
+                                        if !win32::is_hotkey_held(active_spec) {
+                                            finished_outcome = Some(session.on_trigger_release());
+                                        }
+                                    }
+                                    if let Some(outcome) = finished_outcome {
+                                        s.finish_radial_outcome(
+                                            &rw,
+                                            &gw,
+                                            grid_weak.clone(),
+                                            outcome,
+                                        );
+                                    } else {
+                                        s.radial.sync_ui(&rw);
+                                    }
+                                }
+                                MenuMode::Toggle => {
+                                    if opened_at
+                                        .is_some_and(|t| t.elapsed() > FOCUS_GRACE_PERIOD)
+                                        && !win32::is_overlay_foreground(rw.window())
+                                    {
+                                        s.close_popup(&rw, &gw);
+                                    }
+                                }
+                            }
+                        } else if s.grid_popup_layout.is_some()
+                            && s.grid_popup_opened_at
+                                .is_some_and(|t| t.elapsed() > FOCUS_GRACE_PERIOD)
+                            && !win32::is_overlay_foreground(gw.window())
+                        {
+                            s.close_popup(&rw, &gw);
+                        }
+                    }
+                }
+                if needs_pinned_refresh {
+                    sync_pinned(&st, &grid_weak);
                 }
             });
         }
 
         if pin_now {
-            state.borrow_mut().sync_pinned(&pinned_window);
+            sync_pinned(&state, &grid_window.as_weak());
         }
         if open_now {
-            state.borrow_mut().open_popup(&radial_window, &grid_window);
+            state
+                .borrow_mut()
+                .open_popup(&radial_window, &grid_window, None, &hotkey_handle);
         }
 
         // Keep the event loop running even while the overlay windows are hidden.
@@ -841,10 +1019,11 @@ mod winit_app {
 fn main() {
     let cli = OverlayCli::parse();
 
-    if cli.toggle {
+    if let Some(ref toggle_id) = cli.toggle {
         #[cfg(target_os = "linux")]
         {
-            if let Err(err) = wayland::send_toggle_to_running_instance() {
+            let target = (!toggle_id.trim().is_empty()).then_some(toggle_id.as_str());
+            if let Err(err) = wayland::send_toggle_to_running_instance(target) {
                 eprintln!(
                     "omniput-overlay: failed to toggle running instance ({}): {err}",
                     wayland::toggle_socket_path().display()
@@ -855,6 +1034,7 @@ fn main() {
         }
         #[cfg(not(target_os = "linux"))]
         {
+            let _ = toggle_id;
             eprintln!("omniput-overlay: --toggle is only supported on Linux Wayland");
             std::process::exit(1);
         }

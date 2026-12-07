@@ -19,6 +19,7 @@ omniput-ipc        = { workspace = true }
 omniput-module-sdk = { workspace = true }
 omniput-proto      = { workspace = true }
 origiri            = { workspace = true }
+origiri-icons      = { workspace = true }
 origiri-theme      = { workspace = true }
 serde              = { workspace = true }
 slint              = { workspace = true, features = ["std"] }

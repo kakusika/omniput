@@ -7,11 +7,11 @@
 
 use omniput_ipc::{IpcClient, IpcEndpoint, default_ipc_endpoint};
 use omniput_module_sdk::{ModuleClient, ModuleEvent, ModuleOptions};
-use omniput_proto::ipc_wire::ipc::FocusKind;
+use omniput_proto::ipc_wire::ipc::{FocusKind, PeerStatus, StatusResponse};
 
 use crate::config::{
-    HotkeySpec, OVERLAY_MODULE_NAME, OVERLAY_PROTOCOL_VERSION, OverlayAction, OverlayConfig,
-    parse_and_validate_config, parse_overlay_action,
+    DEFAULT_POPUP_ID, HotkeySpec, OVERLAY_MODULE_NAME, OVERLAY_PROTOCOL_VERSION, OverlayAction,
+    OverlayConfig, OverlayEntryConfig, parse_and_validate_config, parse_overlay_action,
 };
 use crate::grid::{OverlayItem, OverlaySection};
 use crate::radial::MenuItem;
@@ -27,12 +27,19 @@ fn connect_ipc(override_ep: Option<&IpcEndpoint>) -> Option<IpcClient> {
     IpcClient::connect(&ep).ok()
 }
 
+/// Fetches a single [`StatusResponse`] snapshot from `omniput-daemon`, returning
+/// `None` if the daemon is unreachable.
+pub fn fetch_status(override_ep: Option<&IpcEndpoint>) -> Option<StatusResponse> {
+    let mut client = connect_ipc(override_ep)?;
+    client.status().ok()
+}
+
 /// Spawns a background `omniput-module-sdk` worker that registers `"overlay"`,
 /// validates the `overlay:` config section, and invokes `on_config` on initial
 /// connection and subsequent hot-reloads.
 pub fn spawn_module_worker<F>(override_ep: Option<IpcEndpoint>, on_config: F)
 where
-    F: Fn(OverlayConfig, HotkeySpec) + Send + Sync + 'static,
+    F: Fn(OverlayConfig, Vec<(String, HotkeySpec)>) + Send + Sync + 'static,
 {
     std::thread::Builder::new()
         .name("overlay-module".into())
@@ -51,141 +58,194 @@ where
             };
             while let Ok(ev) = client.recv_event() {
                 if let ModuleEvent::ConfigUpdated(config) = ev
-                    && let Ok((cfg, spec)) = parse_and_validate_config(&config)
+                    && let Ok((cfg, hotkeys)) = parse_and_validate_config(&config)
                 {
-                    on_config(cfg, spec);
+                    on_config(cfg, hotkeys);
                 }
             }
         })
         .expect("failed to spawn overlay module worker");
 }
 
-/// Queries `omniput-daemon` for live PCs, focus, and remap state, then combines
-/// them with custom `cfg.sections` into structured [`OverlaySection`]s.
-///
-/// Falls back to standalone demo sections when `omniput-daemon` is unreachable.
-pub fn load_overlay_sections(
-    override_ep: Option<&IpcEndpoint>,
-    cfg: &OverlayConfig,
-) -> Vec<OverlaySection> {
-    let mut sections = Vec::new();
+fn format_peer_subtitle(peer: &PeerStatus, is_focused: bool) -> String {
+    if is_focused {
+        "Focused".to_string()
+    } else if peer.connected {
+        if peer.has_rtt {
+            format!("Online · {}ms", peer.rtt_ms)
+        } else {
+            "Online".to_string()
+        }
+    } else {
+        "Offline".to_string()
+    }
+}
 
-    if let Some(mut client) = connect_ipc(override_ep)
-        && let Ok(status) = client.status()
-    {
-        let local_focused = status.focus.as_ref().is_none_or(|f| {
+/// Resolves an [`OverlayEntryConfig`]'s configured sections in exact order
+/// against an optional daemon [`StatusResponse`].
+///
+/// Dynamic actions (`"home"`, `"peers"`, `"toggle_remap"`, `"go:<pc>"`) are
+/// hydrated with live focus, connection, RTT, and remap state when `status` is
+/// `Some`, or fall back to standalone demo values when `status` is `None`.
+pub fn build_overlay_sections(
+    entry: &OverlayEntryConfig,
+    status: Option<&StatusResponse>,
+) -> Vec<OverlaySection> {
+    let local_focused = status.is_none_or(|st| {
+        st.focus.as_ref().is_none_or(|f| {
             f.kind == FocusKind::Local as i32 || f.kind == FocusKind::Unspecified as i32
-        });
-        let focused_peer = status
-            .focus
+        })
+    });
+    let focused_peer = status.and_then(|st| {
+        st.focus
             .as_ref()
             .filter(|f| f.kind == FocusKind::Remote as i32)
-            .map(|f| f.peer_name.as_str());
+            .map(|f| f.peer_name.as_str())
+    });
 
-        let mut pc_items = vec![OverlayItem {
-            label: if status.local_name.is_empty() {
-                "Home".to_string()
-            } else {
-                status.local_name
-            },
-            subtitle: if local_focused { "Focused" } else { "Local" }.to_string(),
-            active: local_focused,
-            action: OverlayAction::ReturnHome,
-        }];
+    let mut sections = Vec::with_capacity(entry.sections.len());
 
-        for peer in status.peers {
-            let is_focused = focused_peer == Some(peer.name.as_str());
-            let subtitle = if is_focused {
-                "Focused"
-            } else if peer.connected {
-                "Online"
-            } else {
-                "Offline"
+    for cfg_sec in &entry.sections {
+        let mut items = Vec::with_capacity(cfg_sec.items.len());
+        for cfg_item in &cfg_sec.items {
+            let Ok(action) = parse_overlay_action(&cfg_item.action) else {
+                continue;
             };
-            pc_items.push(OverlayItem {
-                label: peer.name.clone(),
-                subtitle: subtitle.to_string(),
-                active: is_focused,
-                action: OverlayAction::GoToPeer(peer.name),
-            });
-        }
-
-        sections.push(OverlaySection {
-            title: "PCs".to_string(),
-            items: pc_items,
-        });
-
-        sections.push(OverlaySection {
-            title: "Controls".to_string(),
-            items: vec![OverlayItem {
-                label: "Remap".to_string(),
-                subtitle: if status.remap_paused {
-                    "Paused"
-                } else {
-                    "Active"
+            match action {
+                OverlayAction::OnlinePeers => {
+                    if let Some(st) = status {
+                        for peer in &st.peers {
+                            let is_focused = focused_peer == Some(peer.name.as_str());
+                            items.push(OverlayItem {
+                                label: peer.name.clone(),
+                                subtitle: format_peer_subtitle(peer, is_focused),
+                                active: is_focused,
+                                action: OverlayAction::GoToPeer(peer.name.clone()),
+                            });
+                        }
+                    } else {
+                        for (label, id) in [
+                            ("Desktop", "desktop"),
+                            ("Laptop", "laptop"),
+                            ("Work", "work"),
+                        ] {
+                            items.push(OverlayItem {
+                                label: label.to_string(),
+                                subtitle: "Demo".to_string(),
+                                active: false,
+                                action: OverlayAction::Demo(id.to_string()),
+                            });
+                        }
+                    }
                 }
-                .to_string(),
-                active: status.remap_paused,
-                action: OverlayAction::ToggleRemapPaused,
-            }],
-        });
-    } else {
-        // Standalone fallback sections when daemon is unavailable.
-        sections.push(OverlaySection {
-            title: "PCs".to_string(),
-            items: vec![
-                OverlayItem {
-                    label: "Home".into(),
-                    subtitle: "Local".into(),
-                    active: true,
-                    action: OverlayAction::Demo("home".into()),
-                },
-                OverlayItem {
-                    label: "Desktop".into(),
-                    subtitle: "Demo".into(),
-                    active: false,
-                    action: OverlayAction::Demo("desktop".into()),
-                },
-                OverlayItem {
-                    label: "Laptop".into(),
-                    subtitle: "Demo".into(),
-                    active: false,
-                    action: OverlayAction::Demo("laptop".into()),
-                },
-                OverlayItem {
-                    label: "Work".into(),
-                    subtitle: "Demo".into(),
-                    active: false,
-                    action: OverlayAction::Demo("work".into()),
-                },
-            ],
-        });
-        sections.push(OverlaySection {
-            title: "Controls".to_string(),
-            items: vec![OverlayItem {
-                label: "Remap".into(),
-                subtitle: "Active".into(),
-                active: false,
-                action: OverlayAction::Demo("toggle_remap".into()),
-            }],
-        });
-    }
-
-    for custom_sec in &cfg.sections {
-        let mut items = Vec::with_capacity(custom_sec.items.len());
-        for item in &custom_sec.items {
-            if let Ok(action) = parse_overlay_action(&item.action) {
-                items.push(OverlayItem {
-                    label: item.label.clone(),
-                    subtitle: item.subtitle.clone().unwrap_or_default(),
-                    active: false,
-                    action,
-                });
+                OverlayAction::ReturnHome => {
+                    if let Some(st) = status {
+                        let use_local_name = cfg_item.label.trim().is_empty()
+                            || cfg_item.label.eq_ignore_ascii_case("home");
+                        let label = if use_local_name && !st.local_name.is_empty() {
+                            st.local_name.clone()
+                        } else if cfg_item.label.trim().is_empty() {
+                            "Home".to_string()
+                        } else {
+                            cfg_item.label.clone()
+                        };
+                        let subtitle = cfg_item.subtitle.clone().unwrap_or_else(|| {
+                            if local_focused { "Focused" } else { "Local" }.to_string()
+                        });
+                        items.push(OverlayItem {
+                            label,
+                            subtitle,
+                            active: local_focused,
+                            action: OverlayAction::ReturnHome,
+                        });
+                    } else {
+                        items.push(OverlayItem {
+                            label: if cfg_item.label.trim().is_empty() {
+                                "Home".to_string()
+                            } else {
+                                cfg_item.label.clone()
+                            },
+                            subtitle: cfg_item
+                                .subtitle
+                                .clone()
+                                .unwrap_or_else(|| "Local".to_string()),
+                            active: true,
+                            action: OverlayAction::Demo("home".to_string()),
+                        });
+                    }
+                }
+                OverlayAction::ToggleRemapPaused => {
+                    if let Some(st) = status {
+                        let subtitle = cfg_item.subtitle.clone().unwrap_or_else(|| {
+                            if st.remap_paused { "Paused" } else { "Active" }.to_string()
+                        });
+                        items.push(OverlayItem {
+                            label: cfg_item.label.clone(),
+                            subtitle,
+                            active: st.remap_paused,
+                            action: OverlayAction::ToggleRemapPaused,
+                        });
+                    } else {
+                        items.push(OverlayItem {
+                            label: cfg_item.label.clone(),
+                            subtitle: cfg_item
+                                .subtitle
+                                .clone()
+                                .unwrap_or_else(|| "Active".to_string()),
+                            active: false,
+                            action: OverlayAction::Demo("toggle_remap".to_string()),
+                        });
+                    }
+                }
+                OverlayAction::GoToPeer(peer_name) => {
+                    if let Some(st) = status {
+                        let is_focused = focused_peer == Some(peer_name.as_str());
+                        let matched = st.peers.iter().find(|p| p.name == peer_name);
+                        let subtitle = cfg_item.subtitle.clone().unwrap_or_else(|| {
+                            if let Some(peer) = matched {
+                                format_peer_subtitle(peer, is_focused)
+                            } else if is_focused {
+                                "Focused".to_string()
+                            } else {
+                                "Offline".to_string()
+                            }
+                        });
+                        items.push(OverlayItem {
+                            label: cfg_item.label.clone(),
+                            subtitle,
+                            active: is_focused,
+                            action: OverlayAction::GoToPeer(peer_name),
+                        });
+                    } else {
+                        items.push(OverlayItem {
+                            label: cfg_item.label.clone(),
+                            subtitle: cfg_item.subtitle.clone().unwrap_or_default(),
+                            active: false,
+                            action: OverlayAction::GoToPeer(peer_name),
+                        });
+                    }
+                }
+                OverlayAction::SendKeys(keys) => {
+                    items.push(OverlayItem {
+                        label: cfg_item.label.clone(),
+                        subtitle: cfg_item.subtitle.clone().unwrap_or_default(),
+                        active: false,
+                        action: OverlayAction::SendKeys(keys),
+                    });
+                }
+                OverlayAction::Demo(name) => {
+                    items.push(OverlayItem {
+                        label: cfg_item.label.clone(),
+                        subtitle: cfg_item.subtitle.clone().unwrap_or_default(),
+                        active: false,
+                        action: OverlayAction::Demo(name),
+                    });
+                }
             }
         }
         if !items.is_empty() {
             sections.push(OverlaySection {
-                title: custom_sec.title.clone(),
+                title: cfg_sec.title.clone(),
                 items,
             });
         }
@@ -194,13 +254,26 @@ pub fn load_overlay_sections(
     sections
 }
 
-/// Builds flat radial menu items from `"PCs"` plus custom user sections
-/// (capped at [`MAX_RADIAL_ITEMS`] so the radial wheel remains readable).
-pub fn load_menu_items(override_ep: Option<&IpcEndpoint>, cfg: &OverlayConfig) -> Vec<MenuItem> {
-    let sections = load_overlay_sections(override_ep, cfg);
+/// Queries `omniput-daemon` once and builds [`OverlaySection`]s for `entry`.
+pub fn load_overlay_sections_for(
+    override_ep: Option<&IpcEndpoint>,
+    entry: &OverlayEntryConfig,
+) -> Vec<OverlaySection> {
+    let status = fetch_status(override_ep);
+    build_overlay_sections(entry, status.as_ref())
+}
+
+/// Builds flat radial menu items for `entry` (capped at [`MAX_RADIAL_ITEMS`]
+/// so the radial wheel remains readable).
+pub fn load_menu_items_for(
+    override_ep: Option<&IpcEndpoint>,
+    entry: &OverlayEntryConfig,
+) -> Vec<MenuItem> {
+    let sections = load_overlay_sections_for(override_ep, entry);
+    let skip_default_controls = entry.id == DEFAULT_POPUP_ID;
     let mut items = Vec::new();
     for sec in sections {
-        if sec.title == "Controls" {
+        if skip_default_controls && sec.title == "Controls" {
             continue;
         }
         for item in sec.items {
@@ -258,6 +331,7 @@ fn run_action_blocking(override_ep: Option<&IpcEndpoint>, action: OverlayAction)
                 eprintln!("omniput-overlay: inject_key_chord failed: {err}");
             }
         }
+        OverlayAction::OnlinePeers => {}
         OverlayAction::Demo(name) => {
             eprintln!("omniput-overlay: confirmed demo item '{name}'");
         }
@@ -277,4 +351,133 @@ pub fn execute_action_with_callback<F>(
         run_action_blocking(override_ep.as_ref(), action);
         on_done();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{
+        OverlayItemConfig, OverlayMode, OverlaySectionConfig, OverlayStyle, PinnedAnchor,
+    };
+    use omniput_proto::ipc_wire::ipc::FocusState;
+
+    fn sample_entry() -> OverlayEntryConfig {
+        OverlayEntryConfig {
+            id: "custom".to_string(),
+            name: "Custom".to_string(),
+            enabled: true,
+            mode: OverlayMode::Popup,
+            style: OverlayStyle::SectionedGrid,
+            hotkey: "ctrl+alt+1".to_string(),
+            columns: 2,
+            anchor: PinnedAnchor::BottomRight,
+            margin: 16,
+            sections: vec![
+                OverlaySectionConfig {
+                    title: "Macros".to_string(),
+                    items: vec![OverlayItemConfig {
+                        label: "Copy".to_string(),
+                        subtitle: Some("Ctrl+C".to_string()),
+                        action: "keys:LeftCtrl+C".to_string(),
+                    }],
+                },
+                OverlaySectionConfig {
+                    title: "Targets".to_string(),
+                    items: vec![
+                        OverlayItemConfig {
+                            label: "Home".to_string(),
+                            subtitle: None,
+                            action: "home".to_string(),
+                        },
+                        OverlayItemConfig {
+                            label: String::new(),
+                            subtitle: None,
+                            action: "peers".to_string(),
+                        },
+                        OverlayItemConfig {
+                            label: "Remap".to_string(),
+                            subtitle: None,
+                            action: "toggle_remap".to_string(),
+                        },
+                    ],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn build_overlay_sections_expands_peers_and_preserves_order_with_live_status() {
+        let entry = sample_entry();
+        let status = StatusResponse {
+            local_name: "linux-box".to_string(),
+            remap_paused: true,
+            focus: Some(FocusState {
+                kind: FocusKind::Remote as i32,
+                peer_name: "win-pc".to_string(),
+                ..Default::default()
+            }),
+            peers: vec![
+                PeerStatus {
+                    name: "win-pc".to_string(),
+                    connected: true,
+                    has_rtt: true,
+                    rtt_ms: 4,
+                    ..Default::default()
+                },
+                PeerStatus {
+                    name: "mac-mini".to_string(),
+                    connected: true,
+                    has_rtt: true,
+                    rtt_ms: 12,
+                    ..Default::default()
+                },
+                PeerStatus {
+                    name: "offline-box".to_string(),
+                    connected: false,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let sections = build_overlay_sections(&entry, Some(&status));
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].title, "Macros");
+        assert_eq!(sections[0].items.len(), 1);
+        assert_eq!(sections[0].items[0].label, "Copy");
+        assert_eq!(sections[0].items[0].subtitle, "Ctrl+C");
+
+        assert_eq!(sections[1].title, "Targets");
+        // Home + 3 expanded peers + Remap = 5 items in exact order.
+        assert_eq!(sections[1].items.len(), 5);
+        assert_eq!(sections[1].items[0].label, "linux-box");
+        assert_eq!(sections[1].items[0].subtitle, "Local");
+        assert!(!sections[1].items[0].active);
+
+        assert_eq!(sections[1].items[1].label, "win-pc");
+        assert_eq!(sections[1].items[1].subtitle, "Focused");
+        assert!(sections[1].items[1].active);
+
+        assert_eq!(sections[1].items[2].label, "mac-mini");
+        assert_eq!(sections[1].items[2].subtitle, "Online · 12ms");
+        assert!(!sections[1].items[2].active);
+
+        assert_eq!(sections[1].items[3].label, "offline-box");
+        assert_eq!(sections[1].items[3].subtitle, "Offline");
+
+        assert_eq!(sections[1].items[4].label, "Remap");
+        assert_eq!(sections[1].items[4].subtitle, "Paused");
+        assert!(sections[1].items[4].active);
+    }
+
+    #[test]
+    fn build_overlay_sections_falls_back_to_demo_when_offline() {
+        let entry = sample_entry();
+        let sections = build_overlay_sections(&entry, None);
+        assert_eq!(sections.len(), 2);
+        // Home + 3 demo peers + Remap = 5 items.
+        assert_eq!(sections[1].items.len(), 5);
+        assert_eq!(sections[1].items[1].label, "Desktop");
+        assert_eq!(sections[1].items[1].subtitle, "Demo");
+    }
 }

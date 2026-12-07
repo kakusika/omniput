@@ -348,8 +348,8 @@ pub fn run(options: HostOptions) -> Result<(), String> {
                         });
                         engine.set_paused(snapshot.paused, |ev| vkbd.emit_event(ev));
                     }
-                    IpcUpdate::OverlayHotkey(spec) => {
-                        engine.set_overlay_hotkey(spec);
+                    IpcUpdate::OverlayHotkeys(bindings) => {
+                        engine.set_overlay_hotkeys(bindings);
                     }
                     IpcUpdate::FocusLocal(is_local) => {
                         engine.set_focus_local(is_local, |ev| vkbd.emit_event(ev));
@@ -400,8 +400,10 @@ pub fn run(options: HostOptions) -> Result<(), String> {
                                 "omniput-inputd: emergency escape triggered; remapping paused"
                             );
                         }
-                        if let Some(event) = outcome.overlay_event {
-                            ipc_handle.trigger_overlay_event(event);
+                        if let Some((binding_idx, event)) = outcome.overlay_event
+                            && let Some(id) = engine.overlay_hotkey_id(binding_idx)
+                        {
+                            ipc_handle.trigger_overlay_event(Arc::clone(id), event);
                         }
                     }
                 }

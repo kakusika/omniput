@@ -4455,6 +4455,7 @@ dependencies = [
  "omniput-proto",
  "origiri",
  "origiri-build",
+ "origiri-icons",
  "origiri-theme",
  "raw-window-handle",
  "rustix 1.1.6",
