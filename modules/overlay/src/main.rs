@@ -30,11 +30,11 @@ use std::time::Instant;
 
 use clap::Parser;
 use omniput_ipc::IpcEndpoint;
-use slint::{ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::config::OverlayAction;
 use crate::grid::GridLayout;
-use crate::radial::{MenuMode, RadialGeometry, RadialSession, SessionOutcome};
+use crate::radial::{MenuMode, PopupPolarGeometry, RadialSession, SessionOutcome};
 
 const MARKER_MAGIC: [u8; 16] = *b"OMNIPUT_BIN_V1\x00\x01";
 const MARKER_KIND_OVERLAY: u8 = b'O';
@@ -147,8 +147,18 @@ pub(crate) fn sync_grid_ui(window: &GridOverlay, layout: &GridLayout, pinned: bo
     window.set_tiles(ModelRc::new(VecModel::from(tiles)));
 }
 
+fn action_icon(icons: &OverlayActionIcons<'_>, action: &OverlayAction) -> slint::Image {
+    match action {
+        OverlayAction::ReturnHome => icons.get_home(),
+        OverlayAction::OnlinePeers | OverlayAction::GoToPeer(_) => icons.get_peer(),
+        OverlayAction::ToggleRemapPaused => icons.get_remap(),
+        OverlayAction::SendKeys(_) => icons.get_keys(),
+        OverlayAction::Demo(_) => icons.get_demo(),
+    }
+}
+
 pub(crate) struct OverlayController {
-    pub(crate) geom: RadialGeometry,
+    pub(crate) geom: PopupPolarGeometry,
     pub(crate) session: Option<RadialSession>,
     pub(crate) opened_at: Option<Instant>,
     pub(crate) ipc_override: Option<IpcEndpoint>,
@@ -157,22 +167,31 @@ pub(crate) struct OverlayController {
 impl OverlayController {
     pub(crate) fn new(ipc_override: Option<IpcEndpoint>) -> Self {
         Self {
-            geom: RadialGeometry::default(),
+            geom: PopupPolarGeometry::default(),
             session: None,
             opened_at: None,
             ipc_override,
         }
     }
 
-    pub(crate) fn set_geometry(&mut self, geometry: RadialGeometry) {
+    pub(crate) fn set_geometry(&mut self, geometry: PopupPolarGeometry) {
         self.geom = geometry;
     }
 
-    pub(crate) fn on_pointer_moved(&mut self, dx: f32, dy: f32) {
+    pub(crate) fn on_pointer_moved(&mut self, dx: f32, dy: f32) -> bool {
         let geom = self.geom;
         if let Some(session) = self.session.as_mut() {
-            session.on_pointer_move(dx, dy, &geom);
+            session.on_pointer_move(dx, dy, &geom)
+        } else {
+            false
         }
+    }
+
+    pub(crate) fn indicator_arc_svg(&self) -> String {
+        self.session
+            .as_ref()
+            .map(|s| s.indicator_arc_svg(&self.geom))
+            .unwrap_or_default()
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -193,26 +212,41 @@ impl OverlayController {
         Some((outcome, action))
     }
 
+    pub(crate) fn sync_radial_arc(&self, window: &RadialOverlay) {
+        window.set_indicator_arc_path(SharedString::from(self.indicator_arc_svg()));
+    }
+
+    pub(crate) fn sync_pie_arc(&self, window: &PieOverlay) {
+        window.set_indicator_arc_path(SharedString::from(self.indicator_arc_svg()));
+    }
+
     pub(crate) fn sync_ui(&self, window: &RadialOverlay) {
-        window.set_canvas_size(self.geom.window_size);
-        window.set_center_radius(self.geom.center_radius);
-        window.set_outer_radius(self.geom.outer_wedge_radius);
+        let PopupPolarGeometry::Radial(geom) = self.geom else {
+            return;
+        };
+        window.set_canvas_size(geom.window_size);
+        window.set_center_radius(geom.center_radius);
+        window.set_outer_radius(geom.outer_wedge_radius);
+        window.set_indicator_arc_path(SharedString::from(self.indicator_arc_svg()));
 
         let Some(session) = &self.session else {
             return;
         };
         let count = session.items.len();
-        let label_width = self.geom.item_label_width(count);
+        let label_width = geom.item_label_width(count);
+        let icons = window.global::<OverlayActionIcons>();
         let items: Vec<RadialItemData> = session
             .items
             .iter()
             .enumerate()
             .map(|(idx, item)| {
-                let (cx, cy) = self.geom.item_center(idx, count);
-                let wedge_path = self.geom.sector_wedge_svg(idx, count);
+                let (cx, cy) = geom.item_center(idx, count);
+                let wedge_path = geom.sector_wedge_svg(idx, count);
                 RadialItemData {
                     label: SharedString::from(item.label.as_str()),
                     subtitle: SharedString::from(item.subtitle.as_str()),
+                    icon: action_icon(&icons, &item.action),
+                    has_icon: true,
                     cx,
                     cy,
                     label_width,
@@ -227,16 +261,25 @@ impl OverlayController {
             && let Some(item) = session.items.get(idx)
         {
             window.set_has_selection(true);
-            window.set_center_title(SharedString::from(item.label.as_str()));
             let hint = match session.mode {
                 MenuMode::Hold => "Release to go",
                 MenuMode::Toggle | MenuMode::Pending => "Click to go",
             };
+            let hovered_sub = if item.subtitle.is_empty() {
+                hint
+            } else {
+                item.subtitle.as_str()
+            };
+            window.set_hovered_label(SharedString::from(item.label.as_str()));
+            window.set_hovered_subtitle(SharedString::from(hovered_sub));
+            window.set_center_title(SharedString::from("OMNIPUT"));
             window.set_center_hint(SharedString::from(hint));
             return;
         }
 
         window.set_has_selection(false);
+        window.set_hovered_label(SharedString::new());
+        window.set_hovered_subtitle(SharedString::new());
         window.set_center_title(SharedString::from("OMNIPUT"));
         let hint = match session.mode {
             MenuMode::Pending => "Move or release",
@@ -244,6 +287,46 @@ impl OverlayController {
             MenuMode::Toggle => "Click or Esc",
         };
         window.set_center_hint(SharedString::from(hint));
+    }
+
+    pub(crate) fn sync_pie_ui(&self, window: &PieOverlay) {
+        let PopupPolarGeometry::Pie(geom) = self.geom else {
+            return;
+        };
+        let Some(session) = &self.session else {
+            return;
+        };
+        let count = session.items.len();
+        let (cw, ch) = geom.canvas_size_for(count);
+        let centers = geom.item_centers(count);
+
+        window.set_canvas_width(cw);
+        window.set_canvas_height(ch);
+        window.set_center_radius(geom.center_radius);
+        window.set_item_width(geom.item_width);
+        window.set_item_height(geom.item_height);
+        window.set_has_selection(session.selected.is_some());
+        window.set_indicator_arc_path(SharedString::from(self.indicator_arc_svg()));
+
+        let icons = window.global::<OverlayActionIcons>();
+        let items: Vec<PieItemData> = session
+            .items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let (cx, cy) = centers.get(idx).copied().unwrap_or((cw * 0.5, ch * 0.5));
+                PieItemData {
+                    label: SharedString::from(item.label.as_str()),
+                    shortcut: SharedString::from(item.subtitle.as_str()),
+                    icon: action_icon(&icons, &item.action),
+                    has_icon: true,
+                    cx,
+                    cy,
+                    selected: session.selected == Some(idx),
+                }
+            })
+            .collect();
+        window.set_items(ModelRc::new(VecModel::from(items)));
     }
 }
 
@@ -267,10 +350,13 @@ mod winit_app {
         compute_pinned_grid_layout, compute_pinned_origin,
     };
     use crate::radial::{
-        MenuMode, RadialGeometry, RadialSession, SessionOutcome, clamp_window_origin,
+        MenuMode, PopupPolarGeometry, RadialSession, SessionOutcome, clamp_window_origin,
+        pie_geometry_from_config, radial_geometry_from_config,
     };
     use crate::state::{self, OverlayState, PinnedPosition};
-    use crate::{GridOverlay, OverlayController, RadialOverlay, ipc, sync_grid_ui, win32};
+    use crate::{
+        GridOverlay, OverlayController, PieOverlay, RadialOverlay, ipc, sync_grid_ui, win32,
+    };
 
     const FOCUS_GRACE_PERIOD: Duration = Duration::from_millis(150);
     const DRAG_THRESHOLD_PX: i32 = 4;
@@ -352,6 +438,7 @@ mod winit_app {
         fn open_popup(
             &mut self,
             radial_win: &RadialOverlay,
+            pie_win: &PieOverlay,
             grid_win: &GridOverlay,
             requested_id: Option<&str>,
             hk: &win32::HotkeyHandle,
@@ -359,9 +446,10 @@ mod winit_app {
             let Some(entry) = resolve_popup_entry(&self.config, requested_id) else {
                 return;
             };
-            self.close_popup(radial_win, grid_win);
+            self.close_popup(radial_win, pie_win, grid_win);
             let resolved_theme = crate::theme::resolve_system();
             crate::theme::apply_to_window(radial_win, &resolved_theme);
+            crate::theme::apply_to_window(pie_win, &resolved_theme);
             crate::theme::apply_to_window(grid_win, &resolved_theme);
             let cursor = win32::cursor_pos().unwrap_or((600, 400));
 
@@ -371,8 +459,8 @@ mod winit_app {
 
             match entry.style {
                 OverlayStyle::Radial => {
-                    let geom = RadialGeometry::from_config(&entry.radial);
-                    self.radial.set_geometry(geom);
+                    let geom = radial_geometry_from_config(&entry.radial);
+                    self.radial.set_geometry(PopupPolarGeometry::Radial(geom));
                     let scale = radial_win.window().scale_factor().max(1.0);
                     let size_px = (geom.window_size * scale).round() as i32;
                     let half_px = (geom.half() * scale).round() as i32;
@@ -398,6 +486,37 @@ mod winit_app {
                         .set_position(PhysicalPosition::new(origin.0, origin.1));
                     let _ = radial_win.show();
                     win32::configure_overlay_window(radial_win.window());
+                }
+                OverlayStyle::Pie => {
+                    let geom = pie_geometry_from_config(&entry.pie);
+                    let items =
+                        ipc::load_menu_items_for(self.radial.ipc_override.as_ref(), &entry);
+                    let (cw, ch) = geom.canvas_size_for(items.len());
+                    self.radial.set_geometry(PopupPolarGeometry::Pie(geom));
+                    let scale = pie_win.window().scale_factor().max(1.0);
+                    let width_px = (cw * scale).round() as i32;
+                    let height_px = (ch * scale).round() as i32;
+
+                    let origin = match win32::monitor_work_area(cursor) {
+                        Some(work_area) => {
+                            clamp_rect_origin(cursor, width_px, height_px, work_area)
+                        }
+                        None => (cursor.0 - width_px / 2, cursor.1 - height_px / 2),
+                    };
+                    let center = (origin.0 + width_px / 2, origin.1 + height_px / 2);
+
+                    self.radial.session = Some(RadialSession::open(items, center));
+                    self.radial.opened_at = Some(Instant::now());
+                    self.active_popup_id = Some(entry.id);
+                    self.active_popup_spec = spec;
+
+                    self.radial.sync_pie_ui(pie_win);
+                    pie_win.window().set_size(LogicalSize::new(cw, ch));
+                    pie_win
+                        .window()
+                        .set_position(PhysicalPosition::new(origin.0, origin.1));
+                    let _ = pie_win.show();
+                    win32::configure_overlay_window(pie_win.window());
                 }
                 OverlayStyle::Grid | OverlayStyle::SectionedGrid => {
                     let sections =
@@ -429,10 +548,22 @@ mod winit_app {
             }
         }
 
-        fn close_popup(&mut self, radial_win: &RadialOverlay, grid_win: &GridOverlay) {
+        fn close_popup(
+            &mut self,
+            radial_win: &RadialOverlay,
+            pie_win: &PieOverlay,
+            grid_win: &GridOverlay,
+        ) {
             if self.radial.session.take().is_some() {
                 self.radial.opened_at = None;
-                let _ = radial_win.hide();
+                match self.radial.geom {
+                    PopupPolarGeometry::Radial(_) => {
+                        let _ = radial_win.hide();
+                    }
+                    PopupPolarGeometry::Pie(_) => {
+                        let _ = pie_win.hide();
+                    }
+                }
             }
             if self.grid_popup_layout.take().is_some() {
                 self.grid_popup_opened_at = None;
@@ -523,14 +654,16 @@ mod winit_app {
         fn finish_radial_outcome(
             &mut self,
             radial_win: &RadialOverlay,
+            pie_win: &PieOverlay,
             grid_win: &GridOverlay,
             refresh_weak: slint::Weak<GridOverlay>,
             outcome: SessionOutcome,
         ) {
             match outcome {
-                SessionOutcome::StayOpen => {
-                    self.radial.sync_ui(radial_win);
-                }
+                SessionOutcome::StayOpen => match self.radial.geom {
+                    PopupPolarGeometry::Radial(_) => self.radial.sync_ui(radial_win),
+                    PopupPolarGeometry::Pie(_) => self.radial.sync_pie_ui(pie_win),
+                },
                 SessionOutcome::Confirm(idx) => {
                     let action = self
                         .radial
@@ -538,7 +671,7 @@ mod winit_app {
                         .as_ref()
                         .and_then(|s| s.items.get(idx))
                         .map(|item| item.action.clone());
-                    self.close_popup(radial_win, grid_win);
+                    self.close_popup(radial_win, pie_win, grid_win);
                     if let Some(action) = action {
                         let ep = self.radial.ipc_override.clone();
                         ipc::execute_action_with_callback(ep, action, move || {
@@ -547,7 +680,7 @@ mod winit_app {
                     }
                 }
                 SessionOutcome::Cancel => {
-                    self.close_popup(radial_win, grid_win);
+                    self.close_popup(radial_win, pie_win, grid_win);
                 }
             }
         }
@@ -700,7 +833,7 @@ mod winit_app {
             }
 
             let style = match cfg_entry.style {
-                OverlayStyle::Radial => OverlayStyle::SectionedGrid,
+                OverlayStyle::Radial | OverlayStyle::Pie => OverlayStyle::SectionedGrid,
                 other => other,
             };
             let sections = ipc::build_overlay_sections(&cfg_entry, status.as_ref());
@@ -747,10 +880,12 @@ mod winit_app {
 
     pub(crate) fn run(ipc_override: Option<IpcEndpoint>, open_now: bool, pin_now: bool) {
         let radial_window = RadialOverlay::new().expect("failed to create RadialOverlay");
+        let pie_window = PieOverlay::new().expect("failed to create PieOverlay");
         let grid_window = GridOverlay::new().expect("failed to create popup GridOverlay");
 
         let resolved_theme = crate::theme::resolve_system();
         crate::theme::apply_to_window(&radial_window, &resolved_theme);
+        crate::theme::apply_to_window(&pie_window, &resolved_theme);
         crate::theme::apply_to_window(&grid_window, &resolved_theme);
 
         let shared_config = Arc::new(Mutex::new(OverlayConfig::default()));
@@ -793,17 +928,25 @@ mod winit_app {
                     return;
                 };
                 let mut s = st.borrow_mut();
-                s.radial.on_pointer_moved(dx, dy);
-                s.radial.sync_ui(&w);
+                if s.radial.on_pointer_moved(dx, dy) {
+                    s.radial.sync_ui(&w);
+                } else {
+                    s.radial.sync_radial_arc(&w);
+                }
             });
         }
 
         {
             let st = Rc::clone(&state);
             let radial_weak = radial_window.as_weak();
+            let pie_weak = pie_window.as_weak();
             let grid_weak = grid_window.as_weak();
             radial_window.on_pointer_clicked(move |dx, dy| {
-                let (Some(rw), Some(gw)) = (radial_weak.upgrade(), grid_weak.upgrade()) else {
+                let (Some(rw), Some(pw), Some(gw)) = (
+                    radial_weak.upgrade(),
+                    pie_weak.upgrade(),
+                    grid_weak.upgrade(),
+                ) else {
                     return;
                 };
                 let mut s = st.borrow_mut();
@@ -814,17 +957,22 @@ mod winit_app {
                     .as_mut()
                     .map(|sess| sess.on_click(dx, dy, &geom))
                     .unwrap_or(SessionOutcome::Cancel);
-                s.finish_radial_outcome(&rw, &gw, grid_weak.clone(), outcome);
+                s.finish_radial_outcome(&rw, &pw, &gw, grid_weak.clone(), outcome);
             });
         }
 
         {
             let st = Rc::clone(&state);
             let radial_weak = radial_window.as_weak();
+            let pie_weak = pie_window.as_weak();
             let grid_weak = grid_window.as_weak();
             radial_window.on_cancel_requested(move || {
-                if let (Some(rw), Some(gw)) = (radial_weak.upgrade(), grid_weak.upgrade()) {
-                    st.borrow_mut().close_popup(&rw, &gw);
+                if let (Some(rw), Some(pw), Some(gw)) = (
+                    radial_weak.upgrade(),
+                    pie_weak.upgrade(),
+                    grid_weak.upgrade(),
+                ) {
+                    st.borrow_mut().close_popup(&rw, &pw, &gw);
                 }
             });
         }
@@ -832,11 +980,16 @@ mod winit_app {
         {
             let st = Rc::clone(&state);
             let radial_weak = radial_window.as_weak();
+            let pie_weak = pie_window.as_weak();
             let grid_weak = grid_window.as_weak();
             let toggle_ids = Arc::clone(&pending_toggle_ids);
             let hk = hotkey_handle.clone();
             radial_window.on_toggle_requested(move || {
-                let (Some(rw), Some(gw)) = (radial_weak.upgrade(), grid_weak.upgrade()) else {
+                let (Some(rw), Some(pw), Some(gw)) = (
+                    radial_weak.upgrade(),
+                    pie_weak.upgrade(),
+                    grid_weak.upgrade(),
+                ) else {
                     return;
                 };
                 let requested_id = toggle_ids.lock().ok().and_then(|mut q| q.pop_front());
@@ -849,20 +1002,78 @@ mod winit_app {
                 if same_popup {
                     if let Some(session) = s.radial.session.as_ref() {
                         if session.should_close_on_hotkey_trigger() {
-                            s.close_popup(&rw, &gw);
+                            s.close_popup(&rw, &pw, &gw);
                         }
                         return;
                     } else if s.grid_popup_layout.is_some() {
                         if s.grid_popup_opened_at
                             .is_some_and(|t| t.elapsed() > FOCUS_GRACE_PERIOD)
                         {
-                            s.close_popup(&rw, &gw);
+                            s.close_popup(&rw, &pw, &gw);
                         }
                         return;
                     }
                 }
 
-                s.open_popup(&rw, &gw, requested_id.as_deref(), &hk);
+                s.open_popup(&rw, &pw, &gw, requested_id.as_deref(), &hk);
+            });
+        }
+
+        // Pie popup callbacks.
+        {
+            let st = Rc::clone(&state);
+            let weak = pie_window.as_weak();
+            pie_window.on_pointer_moved(move |dx, dy| {
+                let Some(pw) = weak.upgrade() else {
+                    return;
+                };
+                let mut s = st.borrow_mut();
+                if s.radial.on_pointer_moved(dx, dy) {
+                    s.radial.sync_pie_ui(&pw);
+                } else {
+                    s.radial.sync_pie_arc(&pw);
+                }
+            });
+        }
+
+        {
+            let st = Rc::clone(&state);
+            let radial_weak = radial_window.as_weak();
+            let pie_weak = pie_window.as_weak();
+            let grid_weak = grid_window.as_weak();
+            pie_window.on_pointer_clicked(move |dx, dy| {
+                let (Some(rw), Some(pw), Some(gw)) = (
+                    radial_weak.upgrade(),
+                    pie_weak.upgrade(),
+                    grid_weak.upgrade(),
+                ) else {
+                    return;
+                };
+                let mut s = st.borrow_mut();
+                let geom = s.radial.geom;
+                let outcome = s
+                    .radial
+                    .session
+                    .as_mut()
+                    .map(|sess| sess.on_click(dx, dy, &geom))
+                    .unwrap_or(SessionOutcome::Cancel);
+                s.finish_radial_outcome(&rw, &pw, &gw, grid_weak.clone(), outcome);
+            });
+        }
+
+        {
+            let st = Rc::clone(&state);
+            let radial_weak = radial_window.as_weak();
+            let pie_weak = pie_window.as_weak();
+            let grid_weak = grid_window.as_weak();
+            pie_window.on_cancel_requested(move || {
+                if let (Some(rw), Some(pw), Some(gw)) = (
+                    radial_weak.upgrade(),
+                    pie_weak.upgrade(),
+                    grid_weak.upgrade(),
+                ) {
+                    st.borrow_mut().close_popup(&rw, &pw, &gw);
+                }
             });
         }
 
@@ -870,9 +1081,14 @@ mod winit_app {
         {
             let st = Rc::clone(&state);
             let radial_weak = radial_window.as_weak();
+            let pie_weak = pie_window.as_weak();
             let grid_weak = grid_window.as_weak();
             grid_window.on_tile_clicked(move |idx| {
-                let (Some(rw), Some(gw)) = (radial_weak.upgrade(), grid_weak.upgrade()) else {
+                let (Some(rw), Some(pw), Some(gw)) = (
+                    radial_weak.upgrade(),
+                    pie_weak.upgrade(),
+                    grid_weak.upgrade(),
+                ) else {
                     return;
                 };
                 let (action, ep) = {
@@ -882,7 +1098,7 @@ mod winit_app {
                         .as_ref()
                         .and_then(|l| usize::try_from(idx).ok().and_then(|i| l.action_at(i)));
                     let ep = s.radial.ipc_override.clone();
-                    s.close_popup(&rw, &gw);
+                    s.close_popup(&rw, &pw, &gw);
                     (action, ep)
                 };
                 if let Some(action) = action {
@@ -897,10 +1113,15 @@ mod winit_app {
         {
             let st = Rc::clone(&state);
             let radial_weak = radial_window.as_weak();
+            let pie_weak = pie_window.as_weak();
             let grid_weak = grid_window.as_weak();
             grid_window.on_cancel_requested(move || {
-                if let (Some(rw), Some(gw)) = (radial_weak.upgrade(), grid_weak.upgrade()) {
-                    st.borrow_mut().close_popup(&rw, &gw);
+                if let (Some(rw), Some(pw), Some(gw)) = (
+                    radial_weak.upgrade(),
+                    pie_weak.upgrade(),
+                    grid_weak.upgrade(),
+                ) {
+                    st.borrow_mut().close_popup(&rw, &pw, &gw);
                 }
             });
         }
@@ -910,6 +1131,7 @@ mod winit_app {
             let st = Rc::clone(&state);
             let cfg_arc = Arc::clone(&shared_config);
             let radial_weak = radial_window.as_weak();
+            let pie_weak = pie_window.as_weak();
             let grid_weak = grid_window.as_weak();
             grid_window.on_refresh_requested(move || {
                 let latest = cfg_arc.lock().map(|g| g.clone()).unwrap_or_default();
@@ -917,9 +1139,13 @@ mod winit_app {
                     let mut s = st.borrow_mut();
                     s.config = latest;
                     if !s.config.enabled
-                        && let (Some(rw), Some(gw)) = (radial_weak.upgrade(), grid_weak.upgrade())
+                        && let (Some(rw), Some(pw), Some(gw)) = (
+                            radial_weak.upgrade(),
+                            pie_weak.upgrade(),
+                            grid_weak.upgrade(),
+                        )
                     {
-                        s.close_popup(&rw, &gw);
+                        s.close_popup(&rw, &pw, &gw);
                     }
                 }
                 sync_pinned(&st, &grid_weak);
@@ -945,9 +1171,14 @@ mod winit_app {
         {
             let st = Rc::clone(&state);
             let radial_weak = radial_window.as_weak();
+            let pie_weak = pie_window.as_weak();
             let grid_weak = grid_window.as_weak();
             poll_timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
-                let (Some(rw), Some(gw)) = (radial_weak.upgrade(), grid_weak.upgrade()) else {
+                let (Some(rw), Some(pw), Some(gw)) = (
+                    radial_weak.upgrade(),
+                    pie_weak.upgrade(),
+                    grid_weak.upgrade(),
+                ) else {
                     return;
                 };
                 let mut needs_pinned_refresh = false;
@@ -966,17 +1197,24 @@ mod winit_app {
                         if s.radial.session.is_some() {
                             let geom = s.radial.geom;
                             let opened_at = s.radial.opened_at;
-                            let scale = rw.window().scale_factor().max(1.0);
+                            let is_pie = matches!(geom, PopupPolarGeometry::Pie(_));
+                            let scale = if is_pie {
+                                pw.window().scale_factor().max(1.0)
+                            } else {
+                                rw.window().scale_factor().max(1.0)
+                            };
                             let mode = s.radial.session.as_ref().unwrap().mode;
                             let active_spec = s.active_popup_spec.unwrap_or_default();
                             match mode {
                                 MenuMode::Pending | MenuMode::Hold => {
                                     let mut finished_outcome = None;
+                                    let mut selection_changed = false;
                                     if let Some(session) = s.radial.session.as_mut() {
                                         if let Some((cx, cy)) = win32::cursor_pos() {
                                             let dx = (cx - session.center_screen.0) as f32 / scale;
                                             let dy = (cy - session.center_screen.1) as f32 / scale;
-                                            session.on_pointer_move(dx, dy, &geom);
+                                            selection_changed =
+                                                session.on_pointer_move(dx, dy, &geom);
                                         }
                                         if !win32::is_hotkey_held(active_spec) {
                                             finished_outcome = Some(session.on_trigger_release());
@@ -985,20 +1223,34 @@ mod winit_app {
                                     if let Some(outcome) = finished_outcome {
                                         s.finish_radial_outcome(
                                             &rw,
+                                            &pw,
                                             &gw,
                                             grid_weak.clone(),
                                             outcome,
                                         );
-                                    } else {
+                                    } else if is_pie {
+                                        if selection_changed {
+                                            s.radial.sync_pie_ui(&pw);
+                                        } else {
+                                            s.radial.sync_pie_arc(&pw);
+                                        }
+                                    } else if selection_changed {
                                         s.radial.sync_ui(&rw);
+                                    } else {
+                                        s.radial.sync_radial_arc(&rw);
                                     }
                                 }
                                 MenuMode::Toggle => {
+                                    let is_fg = if is_pie {
+                                        win32::is_overlay_foreground(pw.window())
+                                    } else {
+                                        win32::is_overlay_foreground(rw.window())
+                                    };
                                     if opened_at
                                         .is_some_and(|t| t.elapsed() > FOCUS_GRACE_PERIOD)
-                                        && !win32::is_overlay_foreground(rw.window())
+                                        && !is_fg
                                     {
-                                        s.close_popup(&rw, &gw);
+                                        s.close_popup(&rw, &pw, &gw);
                                     }
                                 }
                             }
@@ -1007,7 +1259,7 @@ mod winit_app {
                                 .is_some_and(|t| t.elapsed() > FOCUS_GRACE_PERIOD)
                             && !win32::is_overlay_foreground(gw.window())
                         {
-                            s.close_popup(&rw, &gw);
+                            s.close_popup(&rw, &pw, &gw);
                         }
                     }
                 }
@@ -1021,9 +1273,13 @@ mod winit_app {
             sync_pinned(&state, &grid_window.as_weak());
         }
         if open_now {
-            state
-                .borrow_mut()
-                .open_popup(&radial_window, &grid_window, None, &hotkey_handle);
+            state.borrow_mut().open_popup(
+                &radial_window,
+                &pie_window,
+                &grid_window,
+                None,
+                &hotkey_handle,
+            );
         }
 
         // Keep the event loop running even while the overlay windows are hidden.

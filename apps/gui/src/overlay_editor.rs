@@ -43,6 +43,22 @@ pub const MIN_RADIAL_RING_THICKNESS: u32 = 32;
 pub const MAX_RADIAL_SECTOR_GAP: u32 = 24;
 pub const DEFAULT_RADIAL_SECTOR_GAP: u32 = 4;
 
+/// Minimum, maximum, and default pie menu geometry in logical pixels.
+pub const MIN_PIE_CENTER_RADIUS: u32 = 14;
+pub const MAX_PIE_CENTER_RADIUS: u32 = 60;
+pub const DEFAULT_PIE_CENTER_RADIUS: u32 = 28;
+
+pub const MIN_PIE_ORBIT_RADIUS: u32 = 36;
+pub const MAX_PIE_ORBIT_RADIUS: u32 = 160;
+pub const DEFAULT_PIE_ORBIT_RADIUS: u32 = 84;
+
+pub const MIN_PIE_ITEM_WIDTH: u32 = 84;
+pub const MAX_PIE_ITEM_WIDTH: u32 = 180;
+pub const DEFAULT_PIE_ITEM_WIDTH: u32 = 128;
+
+pub const MAX_PIE_ITEM_GAP: u32 = 20;
+pub const DEFAULT_PIE_ITEM_GAP: u32 = 8;
+
 /// Maximum number of keys in a `keys:...` action chord.
 pub const MAX_CHORD_KEYS: usize = 8;
 
@@ -232,6 +248,10 @@ pub struct OverlayEntryDraft {
     pub radial_inner_radius: u32,
     pub radial_outer_radius: u32,
     pub radial_sector_gap: u32,
+    pub pie_center_radius: u32,
+    pub pie_orbit_radius: u32,
+    pub pie_item_width: u32,
+    pub pie_item_gap: u32,
     pub sections: Vec<OverlaySectionDraft>,
 }
 
@@ -258,7 +278,7 @@ impl OverlayEntryDraft {
             } else {
                 self.hotkey.trim()
             };
-            if self.style == "radial" {
+            if matches!(self.style.as_str(), "radial" | "pie") {
                 format!("{style_label} · {hk}")
             } else {
                 format!("{style_label} · {hk} · {} cols", self.columns)
@@ -334,6 +354,7 @@ impl OverlayEditorState {
                     let style = normalize_style_for_mode(&entry.style, &mode).to_string();
                     let anchor = normalize_anchor(&entry.anchor).to_string();
                     let (r_center, r_inner, r_outer, r_gap) = normalize_radial(&entry.radial);
+                    let (p_center, p_orbit, p_width, p_gap) = normalize_pie(&entry.pie);
                     OverlayEntryDraft {
                         id: entry.id,
                         name: entry.name,
@@ -348,6 +369,10 @@ impl OverlayEditorState {
                         radial_inner_radius: r_inner,
                         radial_outer_radius: r_outer,
                         radial_sector_gap: r_gap,
+                        pie_center_radius: p_center,
+                        pie_orbit_radius: p_orbit,
+                        pie_item_width: p_width,
+                        pie_item_gap: p_gap,
                         sections: entry
                             .sections
                             .into_iter()
@@ -364,6 +389,7 @@ impl OverlayEditorState {
                 .collect();
             let sections = default_builtin_sections(&extra);
             let (r_center, r_inner, r_outer, r_gap) = normalize_radial(&raw.radial);
+            let (p_center, p_orbit, p_width, p_gap) = normalize_pie(&raw.pie);
             let mut popup = default_popup_entry(
                 DEFAULT_POPUP_ID,
                 "Quick Switch",
@@ -380,6 +406,10 @@ impl OverlayEditorState {
             popup.radial_inner_radius = r_inner;
             popup.radial_outer_radius = r_outer;
             popup.radial_sector_gap = r_gap;
+            popup.pie_center_radius = p_center;
+            popup.pie_orbit_radius = p_orbit;
+            popup.pie_item_width = p_width;
+            popup.pie_item_gap = p_gap;
             let mut list = vec![popup];
             if raw.pinned.enabled {
                 list.push(OverlayEntryDraft {
@@ -396,6 +426,10 @@ impl OverlayEditorState {
                     radial_inner_radius: DEFAULT_RADIAL_INNER_RADIUS,
                     radial_outer_radius: DEFAULT_RADIAL_OUTER_RADIUS,
                     radial_sector_gap: DEFAULT_RADIAL_SECTOR_GAP,
+                    pie_center_radius: DEFAULT_PIE_CENTER_RADIUS,
+                    pie_orbit_radius: DEFAULT_PIE_ORBIT_RADIUS,
+                    pie_item_width: DEFAULT_PIE_ITEM_WIDTH,
+                    pie_item_gap: DEFAULT_PIE_ITEM_GAP,
                     sections,
                 });
             }
@@ -643,6 +677,10 @@ impl OverlayEditorState {
             radial_inner_radius: DEFAULT_RADIAL_INNER_RADIUS,
             radial_outer_radius: DEFAULT_RADIAL_OUTER_RADIUS,
             radial_sector_gap: DEFAULT_RADIAL_SECTOR_GAP,
+            pie_center_radius: DEFAULT_PIE_CENTER_RADIUS,
+            pie_orbit_radius: DEFAULT_PIE_ORBIT_RADIUS,
+            pie_item_width: DEFAULT_PIE_ITEM_WIDTH,
+            pie_item_gap: DEFAULT_PIE_ITEM_GAP,
             sections: vec![OverlaySectionDraft {
                 title: "Quick Actions".to_string(),
                 items: vec![OverlayItemDraft {
@@ -877,7 +915,7 @@ impl OverlayEditorState {
             && ov.mode != normalized
         {
             ov.mode = normalized.to_string();
-            if normalized == "pinned" && ov.style == "radial" {
+            if normalized == "pinned" && matches!(ov.style.as_str(), "radial" | "pie") {
                 ov.style = "sectioned_grid".to_string();
             }
             if normalized == "popup"
@@ -1012,6 +1050,46 @@ impl OverlayEditorState {
             && ov.radial_sector_gap != gap
         {
             ov.radial_sector_gap = gap;
+            self.mark_dirty();
+        }
+    }
+
+    pub fn set_overlay_pie_center_radius(&mut self, val: u32) {
+        let center = val.clamp(MIN_PIE_CENTER_RADIUS, MAX_PIE_CENTER_RADIUS);
+        if let Some(ov) = self.current_overlay_mut()
+            && ov.pie_center_radius != center
+        {
+            ov.pie_center_radius = center;
+            self.mark_dirty();
+        }
+    }
+
+    pub fn set_overlay_pie_orbit_radius(&mut self, val: u32) {
+        let orbit = val.clamp(MIN_PIE_ORBIT_RADIUS, MAX_PIE_ORBIT_RADIUS);
+        if let Some(ov) = self.current_overlay_mut()
+            && ov.pie_orbit_radius != orbit
+        {
+            ov.pie_orbit_radius = orbit;
+            self.mark_dirty();
+        }
+    }
+
+    pub fn set_overlay_pie_item_width(&mut self, val: u32) {
+        let width = val.clamp(MIN_PIE_ITEM_WIDTH, MAX_PIE_ITEM_WIDTH);
+        if let Some(ov) = self.current_overlay_mut()
+            && ov.pie_item_width != width
+        {
+            ov.pie_item_width = width;
+            self.mark_dirty();
+        }
+    }
+
+    pub fn set_overlay_pie_item_gap(&mut self, val: u32) {
+        let gap = val.min(MAX_PIE_ITEM_GAP);
+        if let Some(ov) = self.current_overlay_mut()
+            && ov.pie_item_gap != gap
+        {
+            ov.pie_item_gap = gap;
             self.mark_dirty();
         }
     }
@@ -1156,9 +1234,10 @@ impl OverlayEditorState {
                     }
                 }
                 "pinned" => {
-                    if ov.style == "radial" {
+                    if matches!(ov.style.as_str(), "radial" | "pie") {
                         return Err(format!(
-                            "{ov_label}: pinned overlays cannot use the radial style."
+                            "{ov_label}: pinned overlays cannot use the '{}' style.",
+                            ov.style
                         ));
                     }
                     if !ANCHOR_VALUES.contains(&ov.anchor.as_str()) {
@@ -1214,6 +1293,26 @@ impl OverlayEditorState {
                 return Err(format!(
                     "{ov_label}: radial outer radius ({}) must be at least inner radius + {MIN_RADIAL_RING_THICKNESS} ({min_outer}).",
                     ov.radial_outer_radius
+                ));
+            }
+            if !(MIN_PIE_CENTER_RADIUS..=MAX_PIE_CENTER_RADIUS).contains(&ov.pie_center_radius) {
+                return Err(format!(
+                    "{ov_label}: pie center radius must be between {MIN_PIE_CENTER_RADIUS} and {MAX_PIE_CENTER_RADIUS}px."
+                ));
+            }
+            if !(MIN_PIE_ORBIT_RADIUS..=MAX_PIE_ORBIT_RADIUS).contains(&ov.pie_orbit_radius) {
+                return Err(format!(
+                    "{ov_label}: pie orbit radius must be between {MIN_PIE_ORBIT_RADIUS} and {MAX_PIE_ORBIT_RADIUS}px."
+                ));
+            }
+            if !(MIN_PIE_ITEM_WIDTH..=MAX_PIE_ITEM_WIDTH).contains(&ov.pie_item_width) {
+                return Err(format!(
+                    "{ov_label}: pie item width must be between {MIN_PIE_ITEM_WIDTH} and {MAX_PIE_ITEM_WIDTH}px."
+                ));
+            }
+            if ov.pie_item_gap > MAX_PIE_ITEM_GAP {
+                return Err(format!(
+                    "{ov_label}: pie item gap must be at most {MAX_PIE_ITEM_GAP}px."
                 ));
             }
 
@@ -1299,6 +1398,16 @@ impl OverlayEditorState {
                     } else {
                         None
                     },
+                    pie: if is_popup && ov.style == "pie" {
+                        Some(OverlayPieSer {
+                            center_radius: ov.pie_center_radius,
+                            orbit_radius: ov.pie_orbit_radius,
+                            item_width: ov.pie_item_width,
+                            item_gap: ov.pie_item_gap,
+                        })
+                    } else {
+                        None
+                    },
                     sections,
                 }
             })
@@ -1325,6 +1434,7 @@ impl OverlayEditorState {
 pub fn style_display_label(style: &str) -> &'static str {
     match style {
         "radial" => "Radial Wheel",
+        "pie" => "Pie Menu",
         "grid" => "Flat Grid",
         "sectioned_grid" => "Sectioned Grid",
         _ => "Radial Wheel",
@@ -1366,6 +1476,7 @@ fn normalize_style_for_mode(style: &str, mode: &str) -> &'static str {
         "grid" => "grid",
         "sectioned_grid" => "sectioned_grid",
         "radial" if mode != "pinned" => "radial",
+        "pie" if mode != "pinned" => "pie",
         _ if mode == "pinned" => "sectioned_grid",
         _ => "radial",
     }
@@ -1442,6 +1553,10 @@ fn default_popup_entry(
         radial_inner_radius: DEFAULT_RADIAL_INNER_RADIUS,
         radial_outer_radius: DEFAULT_RADIAL_OUTER_RADIUS,
         radial_sector_gap: DEFAULT_RADIAL_SECTOR_GAP,
+        pie_center_radius: DEFAULT_PIE_CENTER_RADIUS,
+        pie_orbit_radius: DEFAULT_PIE_ORBIT_RADIUS,
+        pie_item_width: DEFAULT_PIE_ITEM_WIDTH,
+        pie_item_gap: DEFAULT_PIE_ITEM_GAP,
         sections,
     }
 }
@@ -1462,6 +1577,20 @@ fn normalize_radial(raw: &OverlayRadialRaw) -> (u32, u32, u32, u32) {
         .min(MAX_RADIAL_OUTER_RADIUS);
     let gap = raw.sector_gap.min(MAX_RADIAL_SECTOR_GAP);
     (center, inner, outer, gap)
+}
+
+fn normalize_pie(raw: &OverlayPieRaw) -> (u32, u32, u32, u32) {
+    let center = raw
+        .center_radius
+        .clamp(MIN_PIE_CENTER_RADIUS, MAX_PIE_CENTER_RADIUS);
+    let orbit = raw
+        .orbit_radius
+        .clamp(MIN_PIE_ORBIT_RADIUS, MAX_PIE_ORBIT_RADIUS);
+    let width = raw
+        .item_width
+        .clamp(MIN_PIE_ITEM_WIDTH, MAX_PIE_ITEM_WIDTH);
+    let gap = raw.item_gap.min(MAX_PIE_ITEM_GAP);
+    (center, orbit, width, gap)
 }
 
 fn validate_hotkey_syntax(spec: &str) -> Result<String, String> {
@@ -1649,6 +1778,29 @@ impl Default for OverlayRadialRaw {
 }
 
 #[derive(Deserialize)]
+struct OverlayPieRaw {
+    #[serde(default = "default_pie_center_radius")]
+    center_radius: u32,
+    #[serde(default = "default_pie_orbit_radius")]
+    orbit_radius: u32,
+    #[serde(default = "default_pie_item_width")]
+    item_width: u32,
+    #[serde(default = "default_pie_item_gap")]
+    item_gap: u32,
+}
+
+impl Default for OverlayPieRaw {
+    fn default() -> Self {
+        Self {
+            center_radius: DEFAULT_PIE_CENTER_RADIUS,
+            orbit_radius: DEFAULT_PIE_ORBIT_RADIUS,
+            item_width: DEFAULT_PIE_ITEM_WIDTH,
+            item_gap: DEFAULT_PIE_ITEM_GAP,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct OverlayEntryRaw {
     #[serde(default)]
     id: String,
@@ -1671,6 +1823,8 @@ struct OverlayEntryRaw {
     #[serde(default)]
     radial: OverlayRadialRaw,
     #[serde(default)]
+    pie: OverlayPieRaw,
+    #[serde(default)]
     sections: Vec<OverlaySectionRawItem>,
 }
 
@@ -1686,6 +1840,8 @@ struct OverlaySectionRaw {
     columns: u32,
     #[serde(default)]
     radial: OverlayRadialRaw,
+    #[serde(default)]
+    pie: OverlayPieRaw,
     #[serde(default)]
     pinned: OverlayPinnedRaw,
     #[serde(default)]
@@ -1733,6 +1889,18 @@ const fn default_radial_outer_radius() -> u32 {
 const fn default_radial_sector_gap() -> u32 {
     DEFAULT_RADIAL_SECTOR_GAP
 }
+const fn default_pie_center_radius() -> u32 {
+    DEFAULT_PIE_CENTER_RADIUS
+}
+const fn default_pie_orbit_radius() -> u32 {
+    DEFAULT_PIE_ORBIT_RADIUS
+}
+const fn default_pie_item_width() -> u32 {
+    DEFAULT_PIE_ITEM_WIDTH
+}
+const fn default_pie_item_gap() -> u32 {
+    DEFAULT_PIE_ITEM_GAP
+}
 
 #[derive(Serialize)]
 struct OverlayRadialSer {
@@ -1740,6 +1908,14 @@ struct OverlayRadialSer {
     inner_radius: u32,
     outer_radius: u32,
     sector_gap: u32,
+}
+
+#[derive(Serialize)]
+struct OverlayPieSer {
+    center_radius: u32,
+    orbit_radius: u32,
+    item_width: u32,
+    item_gap: u32,
 }
 
 #[derive(Serialize)]
@@ -1772,6 +1948,8 @@ struct OverlayEntrySer<'a> {
     margin: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     radial: Option<OverlayRadialSer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pie: Option<OverlayPieSer>,
     sections: Vec<OverlaySectionSer<'a>>,
 }
 
@@ -2021,5 +2199,50 @@ overlay: (
 
         invalid.overlays[0].radial_inner_radius = 180; // > MAX_RADIAL_INNER_RADIUS
         assert!(invalid.render_overlay_module_cotomet(None).is_err());
+    }
+
+    #[test]
+    fn pie_style_round_trip_clamping_and_mode_conversion() {
+        let mut state = OverlayEditorState::default();
+        state.set_overlay_style("pie");
+        assert_eq!(state.overlays[0].style, "pie");
+        assert!(state.overlays[0].summary_line().starts_with("Pie Menu · "));
+
+        // Out-of-bounds setter values clamp to valid ranges.
+        state.set_overlay_pie_center_radius(1);
+        assert_eq!(state.overlays[0].pie_center_radius, MIN_PIE_CENTER_RADIUS);
+        state.set_overlay_pie_orbit_radius(999);
+        assert_eq!(state.overlays[0].pie_orbit_radius, MAX_PIE_ORBIT_RADIUS);
+        state.set_overlay_pie_item_width(10);
+        assert_eq!(state.overlays[0].pie_item_width, MIN_PIE_ITEM_WIDTH);
+        state.set_overlay_pie_item_gap(99);
+        assert_eq!(state.overlays[0].pie_item_gap, MAX_PIE_ITEM_GAP);
+
+        // Custom valid values round-trip cleanly through cotomet.
+        state.set_overlay_pie_center_radius(24);
+        state.set_overlay_pie_orbit_radius(92);
+        state.set_overlay_pie_item_width(144);
+        state.set_overlay_pie_item_gap(10);
+
+        let rendered = state
+            .render_overlay_module_cotomet(None)
+            .expect("valid pie geometry should render");
+        assert!(rendered.contains("style: pie"));
+        assert!(rendered.contains("center_radius: 24"));
+        assert!(rendered.contains("orbit_radius: 92"));
+        assert!(rendered.contains("item_width: 144"));
+        assert!(rendered.contains("item_gap: 10"));
+
+        let mut reloaded = OverlayEditorState::load_from_merged_ctmt(&rendered);
+        assert_eq!(reloaded.overlays[0].style, "pie");
+        assert_eq!(reloaded.overlays[0].pie_center_radius, 24);
+        assert_eq!(reloaded.overlays[0].pie_orbit_radius, 92);
+        assert_eq!(reloaded.overlays[0].pie_item_width, 144);
+        assert_eq!(reloaded.overlays[0].pie_item_gap, 10);
+
+        // Switching mode from popup to pinned converts "pie" to "sectioned_grid".
+        reloaded.set_overlay_mode("pinned");
+        assert_eq!(reloaded.overlays[0].mode, "pinned");
+        assert_eq!(reloaded.overlays[0].style, "sectioned_grid");
     }
 }

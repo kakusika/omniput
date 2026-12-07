@@ -115,6 +115,10 @@ export component MainWindow inherits Window {
     in property <float> ov-ed-selected-overlay-radial-inner-radius: 48;
     in property <float> ov-ed-selected-overlay-radial-outer-radius: 170;
     in property <float> ov-ed-selected-overlay-radial-sector-gap: 4;
+    in property <float> ov-ed-selected-overlay-pie-center-radius: 28;
+    in property <float> ov-ed-selected-overlay-pie-orbit-radius: 84;
+    in property <float> ov-ed-selected-overlay-pie-item-width: 128;
+    in property <float> ov-ed-selected-overlay-pie-item-gap: 8;
     in property <bool> ov-ed-has-selected-item: false;
     in property <string> ov-ed-selected-item-action-kind: "home";
     in property <string> ov-ed-selected-item-action-label: "Return Home";
@@ -233,6 +237,10 @@ export component MainWindow inherits Window {
     callback ov-ed-set-overlay-radial-inner-radius(float);
     callback ov-ed-set-overlay-radial-outer-radius(float);
     callback ov-ed-set-overlay-radial-sector-gap(float);
+    callback ov-ed-set-overlay-pie-center-radius(float);
+    callback ov-ed-set-overlay-pie-orbit-radius(float);
+    callback ov-ed-set-overlay-pie-item-width(float);
+    callback ov-ed-set-overlay-pie-item-gap(float);
     callback ov-ed-set-item-action-kind-index(int);
     callback ov-ed-set-item-label(string);
     callback ov-ed-set-item-subtitle(string);
@@ -488,6 +496,10 @@ export component MainWindow inherits Window {
                         selected-overlay-radial-inner-radius: root.ov-ed-selected-overlay-radial-inner-radius;
                         selected-overlay-radial-outer-radius: root.ov-ed-selected-overlay-radial-outer-radius;
                         selected-overlay-radial-sector-gap: root.ov-ed-selected-overlay-radial-sector-gap;
+                        selected-overlay-pie-center-radius: root.ov-ed-selected-overlay-pie-center-radius;
+                        selected-overlay-pie-orbit-radius: root.ov-ed-selected-overlay-pie-orbit-radius;
+                        selected-overlay-pie-item-width: root.ov-ed-selected-overlay-pie-item-width;
+                        selected-overlay-pie-item-gap: root.ov-ed-selected-overlay-pie-item-gap;
                         has-selected-item: root.ov-ed-has-selected-item;
                         selected-item-action-kind: root.ov-ed-selected-item-action-kind;
                         selected-item-action-label: root.ov-ed-selected-item-action-label;
@@ -526,6 +538,10 @@ export component MainWindow inherits Window {
                         set-overlay-radial-inner-radius(val) => { root.ov-ed-set-overlay-radial-inner-radius(val); }
                         set-overlay-radial-outer-radius(val) => { root.ov-ed-set-overlay-radial-outer-radius(val); }
                         set-overlay-radial-sector-gap(val) => { root.ov-ed-set-overlay-radial-sector-gap(val); }
+                        set-overlay-pie-center-radius(val) => { root.ov-ed-set-overlay-pie-center-radius(val); }
+                        set-overlay-pie-orbit-radius(val) => { root.ov-ed-set-overlay-pie-orbit-radius(val); }
+                        set-overlay-pie-item-width(val) => { root.ov-ed-set-overlay-pie-item-width(val); }
+                        set-overlay-pie-item-gap(val) => { root.ov-ed-set-overlay-pie-item-gap(val); }
                         set-item-action-kind-index(idx) => { root.ov-ed-set-item-action-kind-index(idx); }
                         set-item-label(val) => { root.ov-ed-set-item-label(val); }
                         set-item-subtitle(val) => { root.ov-ed-set-item-subtitle(val); }

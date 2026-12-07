@@ -1,0 +1,52 @@
+import { PieMenu, PieItemData } from "@origiri-overlay/pie_menu.slint";
+
+export { PieItemData }
+
+export component PieOverlay inherits Window {
+    width: root.canvas-width;
+    height: root.canvas-height;
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    title: "omniput-overlay";
+
+    in property <[PieItemData]> items: [];
+    in property <bool> has-selection: false;
+    in property <string> indicator-arc-path: "";
+    in property <length> center-radius: 28px;
+    in property <length> item-width: 128px;
+    in property <length> item-height: 34px;
+    in property <length> canvas-width: 456px;
+    in property <length> canvas-height: 268px;
+
+    callback pointer-moved(length, length);
+    callback pointer-clicked(length, length);
+    callback cancel-requested();
+
+    FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.cancel-requested();
+                return accept;
+            }
+            reject
+        }
+
+        PieMenu {
+            items: root.items;
+            has-selection: root.has-selection;
+            indicator-arc-path: root.indicator-arc-path;
+            center-radius: root.center-radius;
+            item-width: root.item-width;
+            item-height: root.item-height;
+            canvas-width: root.canvas-width;
+            canvas-height: root.canvas-height;
+
+            pointer-moved(dx, dy) => { root.pointer-moved(dx, dy); }
+            pointer-clicked(dx, dy) => { root.pointer-clicked(dx, dy); }
+        }
+    }
+}

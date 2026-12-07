@@ -150,7 +150,7 @@ fn compute_grid_layout_with_top_padding(
 
     let max_items_in_row = match style {
         OverlayStyle::Grid => non_empty.iter().map(|s| s.items.len()).sum::<usize>(),
-        OverlayStyle::SectionedGrid | OverlayStyle::Radial => {
+        OverlayStyle::SectionedGrid | OverlayStyle::Radial | OverlayStyle::Pie => {
             non_empty.iter().map(|s| s.items.len()).max().unwrap_or(1)
         }
     };
@@ -191,7 +191,7 @@ fn compute_grid_layout_with_top_padding(
             cursor_y += (total_rows as f32) * TILE_HEIGHT
                 + ((total_rows.saturating_sub(1)) as f32) * TILE_GAP_Y;
         }
-        OverlayStyle::SectionedGrid | OverlayStyle::Radial => {
+        OverlayStyle::SectionedGrid | OverlayStyle::Radial | OverlayStyle::Pie => {
             let mut tile_index = 0usize;
             for (sec_idx, sec) in non_empty.iter().enumerate() {
                 if sec_idx > 0 {

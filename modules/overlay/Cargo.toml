@@ -20,9 +20,10 @@ omniput-module-sdk = { workspace = true }
 omniput-proto      = { workspace = true }
 origiri            = { workspace = true }
 origiri-icons      = { workspace = true }
+origiri-overlay    = { workspace = true }
 origiri-theme      = { workspace = true }
 serde              = { workspace = true }
-slint              = { workspace = true, features = ["std"] }
+slint              = { workspace = true, features = ["std", "backend-winit"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 memfd = "0.6.6"

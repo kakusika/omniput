@@ -357,8 +357,8 @@ pub fn execute_action_with_callback<F>(
 mod tests {
     use super::*;
     use crate::config::{
-        OverlayItemConfig, OverlayMode, OverlaySectionConfig, OverlayStyle, PinnedAnchor,
-        RadialOverlayConfig,
+        OverlayItemConfig, OverlayMode, OverlaySectionConfig, OverlayStyle, PieOverlayConfig,
+        PinnedAnchor, RadialOverlayConfig,
     };
     use omniput_proto::ipc_wire::ipc::FocusState;
 
@@ -374,6 +374,7 @@ mod tests {
             anchor: PinnedAnchor::BottomRight,
             margin: 16,
             radial: RadialOverlayConfig::default(),
+            pie: PieOverlayConfig::default(),
             sections: vec![
                 OverlaySectionConfig {
                     title: "Macros".to_string(),

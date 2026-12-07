@@ -54,6 +54,10 @@ export component OverlaysPage inherits Rectangle {
     in property <float> selected-overlay-radial-inner-radius: 48;
     in property <float> selected-overlay-radial-outer-radius: 170;
     in property <float> selected-overlay-radial-sector-gap: 4;
+    in property <float> selected-overlay-pie-center-radius: 28;
+    in property <float> selected-overlay-pie-orbit-radius: 84;
+    in property <float> selected-overlay-pie-item-width: 128;
+    in property <float> selected-overlay-pie-item-gap: 8;
 
     // Right pane: item inspector
     in property <bool> has-selected-item: false;
@@ -99,6 +103,10 @@ export component OverlaysPage inherits Rectangle {
     callback set-overlay-radial-inner-radius(float);
     callback set-overlay-radial-outer-radius(float);
     callback set-overlay-radial-sector-gap(float);
+    callback set-overlay-pie-center-radius(float);
+    callback set-overlay-pie-orbit-radius(float);
+    callback set-overlay-pie-item-width(float);
+    callback set-overlay-pie-item-gap(float);
 
     callback set-item-action-kind-index(int);
     callback set-item-label(string);
@@ -622,18 +630,21 @@ export component OverlaysPage inherits Rectangle {
 
                             DropdownButton {
                                 width: 155px;
-                                text: root.selected-overlay-style == "grid" ? "Flat Grid" :
+                                text: root.selected-overlay-style == "pie" ? "Pie Menu" :
+                                    root.selected-overlay-style == "grid" ? "Flat Grid" :
                                     root.selected-overlay-style == "sectioned_grid" ? "Sectioned Grid" :
                                     "Radial Wheel";
                                 options: root.selected-overlay-mode == "pinned"
                                     ? ["Flat Grid", "Sectioned Grid"]
-                                    : ["Radial Wheel", "Flat Grid", "Sectioned Grid"];
+                                    : ["Radial Wheel", "Pie Menu", "Flat Grid", "Sectioned Grid"];
                                 selected(idx) => {
                                     if (root.selected-overlay-mode == "pinned") {
                                         root.set-overlay-style(idx == 0 ? "grid" : "sectioned_grid");
                                     } else if (idx == 0) {
                                         root.set-overlay-style("radial");
                                     } else if (idx == 1) {
+                                        root.set-overlay-style("pie");
+                                    } else if (idx == 2) {
                                         root.set-overlay-style("grid");
                                     } else {
                                         root.set-overlay-style("sectioned_grid");
@@ -684,7 +695,7 @@ export component OverlaysPage inherits Rectangle {
                             }
                         }
 
-                        if root.selected-overlay-style != "radial": PropertyRow {
+                        if root.selected-overlay-style != "radial" && root.selected-overlay-style != "pie": PropertyRow {
                             label: "Columns";
 
                             DropdownButton {
@@ -756,6 +767,70 @@ export component OverlaysPage inherits Rectangle {
                                 suffix: "px";
                                 label: "Sector Gap";
                                 value-changed(val) => { root.set-overlay-radial-sector-gap(val); }
+                            }
+                        }
+
+                        if root.selected-overlay-mode == "popup" && root.selected-overlay-style == "pie": PropertyRow {
+                            label: "Center Radius";
+
+                            NumberInput {
+                                width: 155px;
+                                value: root.selected-overlay-pie-center-radius;
+                                minimum: 14;
+                                maximum: 60;
+                                step: 1;
+                                decimals: 0;
+                                suffix: "px";
+                                label: "Center Radius";
+                                value-changed(val) => { root.set-overlay-pie-center-radius(val); }
+                            }
+                        }
+
+                        if root.selected-overlay-mode == "popup" && root.selected-overlay-style == "pie": PropertyRow {
+                            label: "Orbit Radius";
+
+                            NumberInput {
+                                width: 155px;
+                                value: root.selected-overlay-pie-orbit-radius;
+                                minimum: 36;
+                                maximum: 160;
+                                step: 1;
+                                decimals: 0;
+                                suffix: "px";
+                                label: "Orbit Radius";
+                                value-changed(val) => { root.set-overlay-pie-orbit-radius(val); }
+                            }
+                        }
+
+                        if root.selected-overlay-mode == "popup" && root.selected-overlay-style == "pie": PropertyRow {
+                            label: "Item Width";
+
+                            NumberInput {
+                                width: 155px;
+                                value: root.selected-overlay-pie-item-width;
+                                minimum: 84;
+                                maximum: 180;
+                                step: 1;
+                                decimals: 0;
+                                suffix: "px";
+                                label: "Item Width";
+                                value-changed(val) => { root.set-overlay-pie-item-width(val); }
+                            }
+                        }
+
+                        if root.selected-overlay-mode == "popup" && root.selected-overlay-style == "pie": PropertyRow {
+                            label: "Item Gap";
+
+                            NumberInput {
+                                width: 155px;
+                                value: root.selected-overlay-pie-item-gap;
+                                minimum: 0;
+                                maximum: 20;
+                                step: 1;
+                                decimals: 0;
+                                suffix: "px";
+                                label: "Item Gap";
+                                value-changed(val) => { root.set-overlay-pie-item-gap(val); }
                             }
                         }
                     }

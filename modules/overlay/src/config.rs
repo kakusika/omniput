@@ -97,6 +97,68 @@ const fn default_radial_sector_gap() -> u32 {
     DEFAULT_RADIAL_SECTOR_GAP
 }
 
+/// Minimum, maximum, and default pie menu geometry in logical pixels.
+pub const MIN_PIE_CENTER_RADIUS: u32 = 14;
+pub const MAX_PIE_CENTER_RADIUS: u32 = 60;
+pub const DEFAULT_PIE_CENTER_RADIUS: u32 = 28;
+
+pub const MIN_PIE_ORBIT_RADIUS: u32 = 36;
+pub const MAX_PIE_ORBIT_RADIUS: u32 = 160;
+pub const DEFAULT_PIE_ORBIT_RADIUS: u32 = 84;
+
+pub const MIN_PIE_ITEM_WIDTH: u32 = 84;
+pub const MAX_PIE_ITEM_WIDTH: u32 = 180;
+pub const DEFAULT_PIE_ITEM_WIDTH: u32 = 128;
+
+/// Maximum and default minimum gap between adjacent pie cards in logical pixels.
+pub const MAX_PIE_ITEM_GAP: u32 = 20;
+pub const DEFAULT_PIE_ITEM_GAP: u32 = 8;
+
+/// Configurable polar geometry for a pie menu overlay in logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PieOverlayConfig {
+    /// Radius of the center dead-zone hub (`28` by default, `14..=60`).
+    #[serde(default = "default_pie_center_radius")]
+    pub center_radius: u32,
+    /// Inner-edge orbit radius for pie cards (`84` by default, `36..=160`).
+    #[serde(default = "default_pie_orbit_radius")]
+    pub orbit_radius: u32,
+    /// Width of each pie pill card (`128` by default, `84..=180`).
+    #[serde(default = "default_pie_item_width")]
+    pub item_width: u32,
+    /// Minimum pixel gap enforced between adjacent pie cards (`8` by default, `0..=20`).
+    #[serde(default = "default_pie_item_gap")]
+    pub item_gap: u32,
+}
+
+impl Default for PieOverlayConfig {
+    fn default() -> Self {
+        Self {
+            center_radius: DEFAULT_PIE_CENTER_RADIUS,
+            orbit_radius: DEFAULT_PIE_ORBIT_RADIUS,
+            item_width: DEFAULT_PIE_ITEM_WIDTH,
+            item_gap: DEFAULT_PIE_ITEM_GAP,
+        }
+    }
+}
+
+const fn default_pie_center_radius() -> u32 {
+    DEFAULT_PIE_CENTER_RADIUS
+}
+
+const fn default_pie_orbit_radius() -> u32 {
+    DEFAULT_PIE_ORBIT_RADIUS
+}
+
+const fn default_pie_item_width() -> u32 {
+    DEFAULT_PIE_ITEM_WIDTH
+}
+
+const fn default_pie_item_gap() -> u32 {
+    DEFAULT_PIE_ITEM_GAP
+}
+
 /// Display mode for an overlay entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -115,6 +177,8 @@ pub enum OverlayStyle {
     /// Circular radial wheel (popup only).
     #[default]
     Radial,
+    /// Orbiting pill-card pie menu (popup only).
+    Pie,
     /// Flat rectangular tile grid.
     Grid,
     /// Rectangular tile grid grouped by section headers and horizontal separators.
@@ -234,6 +298,9 @@ pub struct OverlayEntryConfig {
     /// Polar geometry for radial wheel popups (`style == Radial`).
     #[serde(default)]
     pub radial: RadialOverlayConfig,
+    /// Polar geometry for pie menu popups (`style == Pie`).
+    #[serde(default)]
+    pub pie: PieOverlayConfig,
     /// Ordered sections and items displayed by this overlay.
     #[serde(default)]
     pub sections: Vec<OverlaySectionConfig>,
@@ -258,6 +325,9 @@ pub struct OverlayConfig {
     /// Polar geometry for legacy flat radial popup overlays.
     #[serde(default)]
     pub radial: RadialOverlayConfig,
+    /// Polar geometry for legacy flat pie popup overlays.
+    #[serde(default)]
+    pub pie: PieOverlayConfig,
     /// Persistent pinned HUD configuration.
     #[serde(default)]
     pub pinned: PinnedOverlayConfig,
@@ -277,6 +347,7 @@ impl Default for OverlayConfig {
             style: OverlayStyle::default(),
             columns: default_columns(),
             radial: RadialOverlayConfig::default(),
+            pie: PieOverlayConfig::default(),
             pinned: PinnedOverlayConfig::default(),
             sections: Vec::new(),
             overlays: Vec::new(),
@@ -342,6 +413,7 @@ impl OverlayConfig {
             anchor: PinnedAnchor::default(),
             margin: default_pinned_margin(),
             radial: self.radial,
+            pie: self.pie,
             sections: sections.clone(),
         }];
 
@@ -357,6 +429,7 @@ impl OverlayConfig {
                 anchor: self.pinned.anchor,
                 margin: self.pinned.margin,
                 radial: RadialOverlayConfig::default(),
+                pie: PieOverlayConfig::default(),
                 sections,
             });
         }
@@ -368,7 +441,7 @@ impl OverlayConfig {
     /// overlay is configured in `resolved_overlays()`).
     pub fn fallback_pinned_entry(&self) -> OverlayEntryConfig {
         let style = match self.pinned.style {
-            OverlayStyle::Radial => OverlayStyle::SectionedGrid,
+            OverlayStyle::Radial | OverlayStyle::Pie => OverlayStyle::SectionedGrid,
             other => other,
         };
         OverlayEntryConfig {
@@ -382,6 +455,7 @@ impl OverlayConfig {
             anchor: self.pinned.anchor,
             margin: self.pinned.margin,
             radial: RadialOverlayConfig::default(),
+            pie: PieOverlayConfig::default(),
             sections: Self::default_sections(&self.sections),
         }
     }
@@ -662,6 +736,54 @@ fn validate_radial_config(
     }
 }
 
+fn validate_pie_config(
+    pie: &PieOverlayConfig,
+    file: &str,
+    prefix: &str,
+    errors: &mut Vec<ModuleValidationError>,
+) {
+    if !(MIN_PIE_CENTER_RADIUS..=MAX_PIE_CENTER_RADIUS).contains(&pie.center_radius) {
+        errors.push(ModuleValidationError::new(
+            file.to_string(),
+            format!("{prefix}.center_radius"),
+            format!(
+                "pie center_radius must be between {MIN_PIE_CENTER_RADIUS} and {MAX_PIE_CENTER_RADIUS} (got {})",
+                pie.center_radius
+            ),
+        ));
+    }
+    if !(MIN_PIE_ORBIT_RADIUS..=MAX_PIE_ORBIT_RADIUS).contains(&pie.orbit_radius) {
+        errors.push(ModuleValidationError::new(
+            file.to_string(),
+            format!("{prefix}.orbit_radius"),
+            format!(
+                "pie orbit_radius must be between {MIN_PIE_ORBIT_RADIUS} and {MAX_PIE_ORBIT_RADIUS} (got {})",
+                pie.orbit_radius
+            ),
+        ));
+    }
+    if !(MIN_PIE_ITEM_WIDTH..=MAX_PIE_ITEM_WIDTH).contains(&pie.item_width) {
+        errors.push(ModuleValidationError::new(
+            file.to_string(),
+            format!("{prefix}.item_width"),
+            format!(
+                "pie item_width must be between {MIN_PIE_ITEM_WIDTH} and {MAX_PIE_ITEM_WIDTH} (got {})",
+                pie.item_width
+            ),
+        ));
+    }
+    if pie.item_gap > MAX_PIE_ITEM_GAP {
+        errors.push(ModuleValidationError::new(
+            file.to_string(),
+            format!("{prefix}.item_gap"),
+            format!(
+                "pie item_gap must be at most {MAX_PIE_ITEM_GAP} (got {})",
+                pie.item_gap
+            ),
+        ));
+    }
+}
+
 fn validate_sections(
     sections: &[OverlaySectionConfig],
     file: &str,
@@ -761,11 +883,11 @@ pub fn validate_overlay_config(
                     }
                 },
                 OverlayMode::Pinned => {
-                    if entry.style == OverlayStyle::Radial {
+                    if matches!(entry.style, OverlayStyle::Radial | OverlayStyle::Pie) {
                         errors.push(ModuleValidationError::new(
                             file.to_string(),
                             format!("{base}.style"),
-                            "pinned overlay style cannot be 'radial' (use 'grid' or 'sectioned_grid')",
+                            "pinned overlay style cannot be 'radial' or 'pie' (use 'grid' or 'sectioned_grid')",
                         ));
                     }
                     if entry.margin > MAX_PINNED_MARGIN {
@@ -787,6 +909,8 @@ pub fn validate_overlay_config(
                 &format!("{base}.radial"),
                 &mut errors,
             );
+
+            validate_pie_config(&entry.pie, file, &format!("{base}.pie"), &mut errors);
 
             validate_sections(
                 &entry.sections,
@@ -819,11 +943,11 @@ pub fn validate_overlay_config(
             ));
         }
 
-        if parsed.pinned.style == OverlayStyle::Radial {
+        if matches!(parsed.pinned.style, OverlayStyle::Radial | OverlayStyle::Pie) {
             errors.push(ModuleValidationError::new(
                 file.to_string(),
                 "overlay.pinned.style",
-                "pinned overlay style cannot be 'radial' (use 'grid' or 'sectioned_grid')",
+                "pinned overlay style cannot be 'radial' or 'pie' (use 'grid' or 'sectioned_grid')",
             ));
         }
 
@@ -850,6 +974,7 @@ pub fn validate_overlay_config(
         }
 
         validate_radial_config(&parsed.radial, file, "overlay.radial", &mut errors);
+        validate_pie_config(&parsed.pie, file, "overlay.pie", &mut errors);
         validate_sections(&parsed.sections, file, "overlay.sections", &mut errors);
 
         if parsed.enabled
@@ -1364,6 +1489,113 @@ mod tests {
             errs3
                 .iter()
                 .any(|e| e.key_path == "overlay.overlays[0].radial.sector_gap")
+        );
+    }
+
+    #[test]
+    fn pie_overlay_config_defaults_and_custom_parsing() {
+        let def = PieOverlayConfig::default();
+        assert_eq!(def.center_radius, DEFAULT_PIE_CENTER_RADIUS);
+        assert_eq!(def.orbit_radius, DEFAULT_PIE_ORBIT_RADIUS);
+        assert_eq!(def.item_width, DEFAULT_PIE_ITEM_WIDTH);
+        assert_eq!(def.item_gap, DEFAULT_PIE_ITEM_GAP);
+
+        // Legacy flat config forwards custom pie geometry to default-popup.
+        let legacy_json = r#"{
+            "enabled": true,
+            "hotkey": "ctrl+alt+space",
+            "style": "pie",
+            "pie": {
+                "center_radius": 20,
+                "orbit_radius": 72,
+                "item_width": 140,
+                "item_gap": 12
+            }
+        }"#;
+        let legacy: OverlayConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.style, OverlayStyle::Pie);
+        assert!(validate_overlay_config(&legacy, "config.ctmt").is_ok());
+        let resolved = legacy.resolved_overlays();
+        assert_eq!(resolved[0].style, OverlayStyle::Pie);
+        assert_eq!(resolved[0].pie.center_radius, 20);
+        assert_eq!(resolved[0].pie.orbit_radius, 72);
+        assert_eq!(resolved[0].pie.item_width, 140);
+        assert_eq!(resolved[0].pie.item_gap, 12);
+
+        // Multi-overlay entry parses custom pie geometry and zero gap.
+        let multi_json = r#"{
+            "enabled": true,
+            "overlays": [
+                {
+                    "id": "quick-pie",
+                    "mode": "popup",
+                    "style": "pie",
+                    "hotkey": "ctrl+alt+p",
+                    "pie": {
+                        "center_radius": 32,
+                        "orbit_radius": 96,
+                        "item_width": 150,
+                        "item_gap": 0
+                    }
+                }
+            ]
+        }"#;
+        let multi: OverlayConfig = serde_json::from_str(multi_json).unwrap();
+        assert!(validate_overlay_config(&multi, "config.ctmt").is_ok());
+        assert_eq!(multi.overlays[0].style, OverlayStyle::Pie);
+        assert_eq!(multi.overlays[0].pie.center_radius, 32);
+        assert_eq!(multi.overlays[0].pie.orbit_radius, 96);
+        assert_eq!(multi.overlays[0].pie.item_width, 150);
+        assert_eq!(multi.overlays[0].pie.item_gap, 0);
+    }
+
+    #[test]
+    fn pie_overlay_config_rejects_out_of_range_and_pinned_pie() {
+        // Legacy pinned.style == pie fails validation.
+        let mut legacy = OverlayConfig::default();
+        legacy.pinned.style = OverlayStyle::Pie;
+        let errs_legacy = validate_overlay_config(&legacy, "config.ctmt").unwrap_err();
+        assert!(
+            errs_legacy
+                .iter()
+                .any(|e| e.key_path == "overlay.pinned.style")
+        );
+
+        // Multi-overlay pinned with style == pie and out-of-range pie bounds.
+        let bad_multi = r#"{
+            "enabled": true,
+            "overlays": [
+                {
+                    "id": "bad-pinned-pie",
+                    "mode": "pinned",
+                    "style": "pie",
+                    "pie": {
+                        "center_radius": 10,
+                        "orbit_radius": 200,
+                        "item_width": 60,
+                        "item_gap": 25
+                    }
+                }
+            ]
+        }"#;
+        let parsed: OverlayConfig = serde_json::from_str(bad_multi).unwrap();
+        let errs = validate_overlay_config(&parsed, "config.ctmt").unwrap_err();
+        assert!(errs.iter().any(|e| e.key_path == "overlay.overlays[0].style"));
+        assert!(
+            errs.iter()
+                .any(|e| e.key_path == "overlay.overlays[0].pie.center_radius")
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.key_path == "overlay.overlays[0].pie.orbit_radius")
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.key_path == "overlay.overlays[0].pie.item_width")
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.key_path == "overlay.overlays[0].pie.item_gap")
         );
     }
 }

@@ -1,6 +1,7 @@
-//! OS-independent radial menu state machine and polar geometry.
+//! OS-independent polar menu state machine and geometry helpers.
 //!
-//! Supports hybrid hold-or-toggle interaction:
+//! Supports hybrid hold-or-toggle interaction for both circular radial wheels
+//! ([`RadialGeometry`]) and orbiting pill-card pie menus ([`PieGeometry`]):
 //! - Opening starts in [`MenuMode::Pending`].
 //! - Moving outside the center dead-zone while the trigger key is still held
 //!   locks into [`MenuMode::Hold`]; releasing the trigger key then confirms
@@ -9,15 +10,97 @@
 //!   into [`MenuMode::Toggle`]; the menu stays open until the user clicks a
 //!   sector (confirm) or clicks the center / cancels.
 
-use std::f32::consts::{PI, TAU};
+#[allow(unused_imports)]
+pub use origiri_overlay::{
+    DEFAULT_COMPACT_LABEL_THRESHOLD, DEFAULT_HUB_RIM_WIDTH, PieGeometry, RADIAL_WINDOW_MARGIN,
+    RadialGeometry,
+};
 
-use crate::config::{OverlayAction, RadialOverlayConfig};
+use crate::config::{OverlayAction, PieOverlayConfig, RadialOverlayConfig};
 
-/// Margin in logical pixels around the outer radial wedge ring on each side of
-/// the square overlay window (`window_size = outer_radius * 2 + margin * 2`).
-pub const RADIAL_WINDOW_MARGIN: f32 = 10.0;
+/// Default logical height of a pie menu pill card.
+pub const DEFAULT_PIE_ITEM_HEIGHT: f32 = 34.0;
 
-/// Interaction mode of an open radial menu session.
+/// Builds [`RadialGeometry`] from a validated [`RadialOverlayConfig`].
+pub fn radial_geometry_from_config(cfg: &RadialOverlayConfig) -> RadialGeometry {
+    RadialGeometry::from_radii(
+        cfg.center_radius as f32,
+        cfg.inner_radius as f32,
+        cfg.outer_radius as f32,
+        cfg.sector_gap as f32,
+    )
+}
+
+/// Builds [`PieGeometry`] from a validated [`PieOverlayConfig`].
+pub fn pie_geometry_from_config(cfg: &PieOverlayConfig) -> PieGeometry {
+    PieGeometry::new(
+        cfg.center_radius as f32,
+        cfg.orbit_radius as f32,
+        cfg.item_width as f32,
+        DEFAULT_PIE_ITEM_HEIGHT,
+    )
+    .with_gap(cfg.item_gap as f32)
+}
+
+/// Polar geometry shared by both circular radial wheels and orbiting pie menus.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PopupPolarGeometry {
+    Radial(RadialGeometry),
+    Pie(PieGeometry),
+}
+
+impl Default for PopupPolarGeometry {
+    fn default() -> Self {
+        Self::Radial(RadialGeometry::default())
+    }
+}
+
+impl PopupPolarGeometry {
+    /// Returns the sector index for pointer offset `(dx, dy)` from the center,
+    /// or `None` if inside the center dead-zone or `count == 0`.
+    pub fn sector_at(&self, dx: f32, dy: f32, count: usize) -> Option<usize> {
+        match self {
+            Self::Radial(g) => g.sector_at(dx, dy, count),
+            Self::Pie(g) => g.sector_at(dx, dy, count),
+        }
+    }
+
+    /// Center dead-zone radius in logical pixels.
+    #[allow(dead_code)]
+    pub fn center_radius(&self) -> f32 {
+        match self {
+            Self::Radial(g) => g.center_radius,
+            Self::Pie(g) => g.center_radius,
+        }
+    }
+
+    /// Logical canvas `(width, height)` for `count` items.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn canvas_size_for(&self, count: usize) -> (f32, f32) {
+        match self {
+            Self::Radial(g) => (g.window_size, g.window_size),
+            Self::Pie(g) => g.canvas_size_for(count),
+        }
+    }
+
+    /// Logical canvas center `(cx, cy)` for `count` items.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn center_for(&self, count: usize) -> (f32, f32) {
+        let (w, h) = self.canvas_size_for(count);
+        (w * 0.5, h * 0.5)
+    }
+
+    /// Generates the continuous pointer-tracking directional rim arc SVG path
+    /// for `(dx, dy)` relative to the hub center.
+    pub fn indicator_arc_svg(&self, dx: f32, dy: f32, count: usize) -> String {
+        match self {
+            Self::Radial(g) => g.indicator_arc_svg(dx, dy, count),
+            Self::Pie(g) => g.indicator_arc_svg_for(dx, dy, count),
+        }
+    }
+}
+
+/// Interaction mode of an open polar menu session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuMode {
     /// Opened with trigger held; waiting for pointer to leave center or key to release.
@@ -28,153 +111,12 @@ pub enum MenuMode {
     Toggle,
 }
 
-/// Single selectable item in the radial wheel.
+/// Single selectable item in a radial or pie menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuItem {
     pub label: String,
     pub subtitle: String,
     pub action: OverlayAction,
-}
-
-/// Geometry of the circular radial menu in logical pixels.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RadialGeometry {
-    pub window_size: f32,
-    pub center_radius: f32,
-    pub inner_wedge_radius: f32,
-    pub outer_wedge_radius: f32,
-    pub item_ring_radius: f32,
-    pub sector_gap: f32,
-}
-
-impl Default for RadialGeometry {
-    fn default() -> Self {
-        Self::from_config(&RadialOverlayConfig::default())
-    }
-}
-
-impl RadialGeometry {
-    /// Builds [`RadialGeometry`] from a validated [`RadialOverlayConfig`].
-    pub fn from_config(cfg: &RadialOverlayConfig) -> Self {
-        let center_radius = cfg.center_radius as f32;
-        let inner_wedge_radius = cfg.inner_radius as f32;
-        let outer_wedge_radius = cfg.outer_radius as f32;
-        let sector_gap = cfg.sector_gap as f32;
-        let item_ring_radius = (inner_wedge_radius + outer_wedge_radius) * 0.5;
-        let window_size = outer_wedge_radius * 2.0 + RADIAL_WINDOW_MARGIN * 2.0;
-        Self {
-            window_size,
-            center_radius,
-            inner_wedge_radius,
-            outer_wedge_radius,
-            item_ring_radius,
-            sector_gap,
-        }
-    }
-
-    /// Half of the square window size (center coordinate).
-    pub fn half(&self) -> f32 {
-        self.window_size * 0.5
-    }
-
-    /// Returns the sector index for pointer offset `(dx, dy)` from the center,
-    /// or `None` if inside the center dead-zone or `count == 0`.
-    ///
-    /// Sector 0 is centered at 12 o'clock (top), increasing clockwise.
-    pub fn sector_at(&self, dx: f32, dy: f32, count: usize) -> Option<usize> {
-        if count == 0 {
-            return None;
-        }
-        let dist_sq = dx * dx + dy * dy;
-        if dist_sq <= self.center_radius * self.center_radius {
-            return None;
-        }
-        let sector_angle = TAU / (count as f32);
-        let mut angle = dx.atan2(-dy);
-        if angle < 0.0 {
-            angle += TAU;
-        }
-        let shifted = (angle + sector_angle * 0.5) % TAU;
-        Some(((shifted / sector_angle).floor() as usize) % count)
-    }
-
-    /// Center `(x, y)` in logical pixels for item `index` out of `count`.
-    pub fn item_center(&self, index: usize, count: usize) -> (f32, f32) {
-        let half = self.half();
-        if count == 0 {
-            return (half, half);
-        }
-        let angle = (index as f32) * (TAU / (count as f32));
-        (
-            half + self.item_ring_radius * angle.sin(),
-            half - self.item_ring_radius * angle.cos(),
-        )
-    }
-
-    /// Maximum label box width in logical pixels that fits inside a sector
-    /// without overlapping neighboring labels.
-    pub fn item_label_width(&self, count: usize) -> f32 {
-        let ring_thickness = (self.outer_wedge_radius - self.inner_wedge_radius).max(0.0);
-        let max_width = (ring_thickness - 30.0).clamp(56.0, 120.0);
-        if count <= 1 {
-            return max_width;
-        }
-        let chord = 2.0 * self.item_ring_radius * (PI / (count as f32)).sin();
-        (chord - self.sector_gap - 8.0).clamp(44.0, max_width)
-    }
-
-    /// Generates an SVG path string for the annular sector wedge of `index` out of `count`.
-    pub fn sector_wedge_svg(&self, index: usize, count: usize) -> String {
-        if count == 0 {
-            return String::new();
-        }
-        let half = self.half();
-        let r_in = self.inner_wedge_radius;
-        let r_out = self.outer_wedge_radius;
-
-        if count == 1 {
-            return format!(
-                "M {half:.2} {top_out:.2} A {r_out:.2} {r_out:.2} 0 1 1 {half:.2} {bot_out:.2} \
-                 A {r_out:.2} {r_out:.2} 0 1 1 {half:.2} {top_out:.2} \
-                 M {half:.2} {top_in:.2} A {r_in:.2} {r_in:.2} 0 1 0 {half:.2} {bot_in:.2} \
-                 A {r_in:.2} {r_in:.2} 0 1 0 {half:.2} {top_in:.2} Z",
-                top_out = half - r_out,
-                bot_out = half + r_out,
-                top_in = half - r_in,
-                bot_in = half + r_in,
-            );
-        }
-
-        let step = TAU / (count as f32);
-        let center_angle = (index as f32) * step;
-        // Leave a uniform physical gap between adjacent sectors so wedges and
-        // selection strokes never overlap (or zero inset when sector_gap == 0).
-        let (gap_out, gap_in) = if self.sector_gap <= 0.0 {
-            (0.0, 0.0)
-        } else {
-            (
-                (self.sector_gap / r_out).min(step * 0.15),
-                (self.sector_gap / r_in).min(step * 0.25),
-            )
-        };
-        let ao0 = center_angle - (step - gap_out) * 0.5;
-        let ao1 = center_angle + (step - gap_out) * 0.5;
-        let ai0 = center_angle - (step - gap_in) * 0.5;
-        let ai1 = center_angle + (step - gap_in) * 0.5;
-        let large_arc_out = usize::from((ao1 - ao0) > PI);
-        let large_arc_in = usize::from((ai1 - ai0) > PI);
-
-        let pt = |r: f32, a: f32| -> (f32, f32) { (half + r * a.sin(), half - r * a.cos()) };
-        let (ox0, oy0) = pt(r_out, ao0);
-        let (ox1, oy1) = pt(r_out, ao1);
-        let (ix1, iy1) = pt(r_in, ai1);
-        let (ix0, iy0) = pt(r_in, ai0);
-
-        format!(
-            "M {ox0:.2} {oy0:.2} A {r_out:.2} {r_out:.2} 0 {large_arc_out} 1 {ox1:.2} {oy1:.2} \
-             L {ix1:.2} {iy1:.2} A {r_in:.2} {r_in:.2} 0 {large_arc_in} 0 {ix0:.2} {iy0:.2} Z"
-        )
-    }
 }
 
 /// Clamps the square overlay window origin inside `work_area = (left, top, right, bottom)`
@@ -197,7 +139,7 @@ pub fn clamp_window_origin(
     )
 }
 
-/// Outcome produced by a radial menu event.
+/// Outcome produced by a polar menu event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionOutcome {
     /// Keep the menu open.
@@ -208,28 +150,30 @@ pub enum SessionOutcome {
     Cancel,
 }
 
-/// State of an active radial menu invocation.
+/// State of an active radial or pie menu invocation.
 #[derive(Debug, Clone)]
 pub struct RadialSession {
     pub mode: MenuMode,
     pub items: Vec<MenuItem>,
     pub selected: Option<usize>,
+    pub pointer_pos: Option<(f32, f32)>,
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub center_screen: (i32, i32),
 }
 
 impl RadialSession {
-    /// Starts a new radial menu session in [`MenuMode::Pending`].
+    /// Starts a new polar menu session in [`MenuMode::Pending`].
     pub fn open(items: Vec<MenuItem>, center_screen: (i32, i32)) -> Self {
         Self {
             mode: MenuMode::Pending,
             items,
             selected: None,
+            pointer_pos: None,
             center_screen,
         }
     }
 
-    /// Starts a new radial menu session directly in [`MenuMode::Toggle`]
+    /// Starts a new polar menu session directly in [`MenuMode::Toggle`]
     /// (used when summoned by a one-shot compositor toggle command).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn open_toggle(items: Vec<MenuItem>, center_screen: (i32, i32)) -> Self {
@@ -237,16 +181,33 @@ impl RadialSession {
             mode: MenuMode::Toggle,
             items,
             selected: None,
+            pointer_pos: None,
             center_screen,
         }
     }
 
-    /// Updates hovered selection from pointer offset `(dx, dy)` relative to center.
-    pub fn on_pointer_move(&mut self, dx: f32, dy: f32, geom: &RadialGeometry) {
+    /// Updates pointer offset `(dx, dy)` relative to center and hovered sector.
+    ///
+    /// Always records `pointer_pos` so callers can update `indicator_arc_path`
+    /// continuously, and returns `true` when the hovered sector index changed.
+    pub fn on_pointer_move(&mut self, dx: f32, dy: f32, geom: &PopupPolarGeometry) -> bool {
+        self.pointer_pos = Some((dx, dy));
         let sector = geom.sector_at(dx, dy, self.items.len());
+        let changed = self.selected != sector;
         self.selected = sector;
         if self.mode == MenuMode::Pending && sector.is_some() {
             self.mode = MenuMode::Hold;
+        }
+        changed
+    }
+
+    /// Computes the directional hub rim arc SVG path for the last pointer
+    /// position, or an empty string if the pointer has not moved or is inside
+    /// the center dead-zone.
+    pub fn indicator_arc_svg(&self, geom: &PopupPolarGeometry) -> String {
+        match self.pointer_pos {
+            Some((dx, dy)) => geom.indicator_arc_svg(dx, dy, self.items.len()),
+            None => String::new(),
         }
     }
 
@@ -278,7 +239,7 @@ impl RadialSession {
     }
 
     /// Handles a primary mouse click at `(dx, dy)` relative to center.
-    pub fn on_click(&mut self, dx: f32, dy: f32, geom: &RadialGeometry) -> SessionOutcome {
+    pub fn on_click(&mut self, dx: f32, dy: f32, geom: &PopupPolarGeometry) -> SessionOutcome {
         match geom.sector_at(dx, dy, self.items.len()) {
             Some(idx) => {
                 self.selected = Some(idx);
@@ -291,7 +252,10 @@ impl RadialSession {
 
 #[cfg(test)]
 mod tests {
+    use std::f32::consts::PI;
+
     use super::*;
+    use crate::OverlayController;
 
     fn sample_items(n: usize) -> Vec<MenuItem> {
         (0..n)
@@ -323,32 +287,32 @@ mod tests {
 
     #[test]
     fn hold_mode_confirms_on_release_and_cancels_if_returned_to_center() {
-        let geom = RadialGeometry::default();
+        let geom = PopupPolarGeometry::default();
         let mut s = RadialSession::open(sample_items(4), (500, 500));
         assert_eq!(s.mode, MenuMode::Pending);
 
-        s.on_pointer_move(100.0, 0.0, &geom);
+        assert!(s.on_pointer_move(100.0, 0.0, &geom));
         assert_eq!(s.mode, MenuMode::Hold);
         assert_eq!(s.selected, Some(1));
         assert_eq!(s.on_trigger_release(), SessionOutcome::Confirm(1));
 
         let mut s2 = RadialSession::open(sample_items(4), (500, 500));
-        s2.on_pointer_move(100.0, 0.0, &geom);
+        assert!(s2.on_pointer_move(100.0, 0.0, &geom));
         assert_eq!(s2.mode, MenuMode::Hold);
-        s2.on_pointer_move(0.0, 0.0, &geom);
+        assert!(s2.on_pointer_move(0.0, 0.0, &geom));
         assert_eq!(s2.selected, None);
         assert_eq!(s2.on_trigger_release(), SessionOutcome::Cancel);
     }
 
     #[test]
     fn toggle_mode_activates_when_released_inside_center() {
-        let geom = RadialGeometry::default();
+        let geom = PopupPolarGeometry::default();
         let mut s = RadialSession::open(sample_items(4), (500, 500));
 
         assert_eq!(s.on_trigger_release(), SessionOutcome::StayOpen);
         assert_eq!(s.mode, MenuMode::Toggle);
 
-        s.on_pointer_move(0.0, 100.0, &geom);
+        assert!(s.on_pointer_move(0.0, 100.0, &geom));
         assert_eq!(s.selected, Some(2));
         assert_eq!(s.on_click(0.0, 100.0, &geom), SessionOutcome::Confirm(2));
         assert_eq!(s.on_click(0.0, 0.0, &geom), SessionOutcome::Cancel);
@@ -385,7 +349,7 @@ mod tests {
 
     #[test]
     fn hotkey_trigger_closes_only_in_toggle_mode() {
-        let geom = RadialGeometry::default();
+        let geom = PopupPolarGeometry::default();
         let mut s = RadialSession::open(sample_items(4), (500, 500));
         assert_eq!(s.mode, MenuMode::Pending);
         assert!(!s.should_close_on_hotkey_trigger());
@@ -408,7 +372,7 @@ mod tests {
             outer_radius: 220,
             sector_gap: 10,
         };
-        let geom = RadialGeometry::from_config(&cfg);
+        let geom = radial_geometry_from_config(&cfg);
         assert_eq!(geom.center_radius, 64.0);
         assert_eq!(geom.inner_wedge_radius, 72.0);
         assert_eq!(geom.outer_wedge_radius, 220.0);
@@ -436,8 +400,8 @@ mod tests {
             sector_gap: 16,
             ..zero_cfg
         };
-        let g_zero = RadialGeometry::from_config(&zero_cfg);
-        let g_wide = RadialGeometry::from_config(&wide_cfg);
+        let g_zero = radial_geometry_from_config(&zero_cfg);
+        let g_wide = radial_geometry_from_config(&wide_cfg);
 
         let p_zero = g_zero.sector_wedge_svg(0, 4);
         let p_wide = g_wide.sector_wedge_svg(0, 4);
@@ -454,5 +418,53 @@ mod tests {
             p_zero.starts_with(&expected_prefix),
             "expected zero-gap path to start with '{expected_prefix}', got '{p_zero}'"
         );
+    }
+
+    #[test]
+    fn pie_controller_tracks_continuous_pointer_arc_and_hover_changes() {
+        let pie_cfg = PieOverlayConfig {
+            center_radius: 24,
+            orbit_radius: 80,
+            item_width: 136,
+            item_gap: 10,
+        };
+        let pie_geom = pie_geometry_from_config(&pie_cfg);
+        assert_eq!(pie_geom.center_radius, 24.0);
+        assert_eq!(pie_geom.orbit_radius, 80.0);
+        assert_eq!(pie_geom.item_width, 136.0);
+        assert_eq!(pie_geom.item_height, DEFAULT_PIE_ITEM_HEIGHT);
+        assert_eq!(pie_geom.item_gap, 10.0);
+
+        let mut ctrl = OverlayController::new(None);
+        ctrl.set_geometry(PopupPolarGeometry::Pie(pie_geom));
+        ctrl.session = Some(RadialSession::open(sample_items(4), (400, 300)));
+
+        // Inside center dead-zone -> no arc, no selection change.
+        assert!(!ctrl.on_pointer_moved(0.0, -24.0));
+        assert!(ctrl.indicator_arc_svg().is_empty());
+
+        // Move north outside dead-zone -> selects sector 0, produces arc.
+        assert!(ctrl.on_pointer_moved(0.0, -80.0));
+        assert_eq!(ctrl.session.as_ref().unwrap().selected, Some(0));
+        let arc_north = ctrl.indicator_arc_svg();
+        assert!(arc_north.starts_with("M "));
+        assert!(arc_north.contains(" A 22.00 22.00 0 0 1 "));
+
+        // Move slightly east within sector 0 -> selection unchanged (returns false),
+        // yet indicator_arc_svg() updates continuously!
+        assert!(!ctrl.on_pointer_moved(15.0, -80.0));
+        assert_eq!(ctrl.session.as_ref().unwrap().selected, Some(0));
+        let arc_slightly_east = ctrl.indicator_arc_svg();
+        assert!(!arc_slightly_east.is_empty());
+        assert_ne!(arc_north, arc_slightly_east);
+
+        // Move east -> selects sector 1 (returns true).
+        assert!(ctrl.on_pointer_moved(80.0, 0.0));
+        assert_eq!(ctrl.session.as_ref().unwrap().selected, Some(1));
+
+        // Return inside center -> clears selection and arc.
+        assert!(ctrl.on_pointer_moved(0.0, 0.0));
+        assert_eq!(ctrl.session.as_ref().unwrap().selected, None);
+        assert!(ctrl.indicator_arc_svg().is_empty());
     }
 }

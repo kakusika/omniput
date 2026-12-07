@@ -78,6 +78,7 @@ origiri = { git = "https://github.com/kakusika/origiri-frameworks.git", package 
 origiri-build = { git = "https://github.com/kakusika/origiri-frameworks.git", package = "origiri-build" }
 origiri-icons = { git = "https://github.com/kakusika/origiri-frameworks.git", package = "origiri-icons" }
 origiri-keyboard = { git = "https://github.com/kakusika/origiri-frameworks.git", package = "origiri-keyboard" }
+origiri-overlay = { git = "https://github.com/kakusika/origiri-frameworks.git", package = "origiri-overlay" }
 origiri-theme = { git = "https://github.com/kakusika/origiri-frameworks.git", package = "origiri-theme", features = [
   "os",
 ] }

@@ -242,7 +242,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
  "x11rb",
 ]
 
@@ -1656,7 +1656,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4456,6 +4456,7 @@ dependencies = [
  "origiri",
  "origiri-build",
  "origiri-icons",
+ "origiri-overlay",
  "origiri-theme",
  "raw-window-handle",
  "rustix 1.1.6",
@@ -4548,12 +4549,12 @@ dependencies = [
 [[package]]
 name = "origiri"
 version = "0.1.0"
-source = "git+https://github.com/kakusika/origiri-frameworks.git#c91a88b40ba4383ea0e468c70faaf22bc2fc5e98"
+source = "git+https://github.com/kakusika/origiri-frameworks.git#fa492c7a302d3b463b8335ac968302fe4c5a3d87"
 
 [[package]]
 name = "origiri-build"
 version = "0.1.0"
-source = "git+https://github.com/kakusika/origiri-frameworks.git#c91a88b40ba4383ea0e468c70faaf22bc2fc5e98"
+source = "git+https://github.com/kakusika/origiri-frameworks.git#fa492c7a302d3b463b8335ac968302fe4c5a3d87"
 dependencies = [
  "slint-build",
 ]
@@ -4561,7 +4562,7 @@ dependencies = [
 [[package]]
 name = "origiri-icons"
 version = "0.1.0"
-source = "git+https://github.com/kakusika/origiri-frameworks.git#c91a88b40ba4383ea0e468c70faaf22bc2fc5e98"
+source = "git+https://github.com/kakusika/origiri-frameworks.git#fa492c7a302d3b463b8335ac968302fe4c5a3d87"
 dependencies = [
  "flate2",
 ]
@@ -4569,16 +4570,21 @@ dependencies = [
 [[package]]
 name = "origiri-keyboard"
 version = "0.1.0"
-source = "git+https://github.com/kakusika/origiri-frameworks.git#c91a88b40ba4383ea0e468c70faaf22bc2fc5e98"
+source = "git+https://github.com/kakusika/origiri-frameworks.git#fa492c7a302d3b463b8335ac968302fe4c5a3d87"
 dependencies = [
  "serde",
  "serde_json",
 ]
 
 [[package]]
+name = "origiri-overlay"
+version = "0.1.0"
+source = "git+https://github.com/kakusika/origiri-frameworks.git#fa492c7a302d3b463b8335ac968302fe4c5a3d87"
+
+[[package]]
 name = "origiri-theme"
 version = "0.1.0"
-source = "git+https://github.com/kakusika/origiri-frameworks.git#c91a88b40ba4383ea0e468c70faaf22bc2fc5e98"
+source = "git+https://github.com/kakusika/origiri-frameworks.git#fa492c7a302d3b463b8335ac968302fe4c5a3d87"
 dependencies = [
  "dark-light",
  "directories",
@@ -5594,7 +5600,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6382,7 +6388,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
