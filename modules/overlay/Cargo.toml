@@ -18,6 +18,8 @@ cotomet.workspace            = true
 omniput-ipc.workspace        = true
 omniput-module-sdk.workspace = true
 omniput-proto.workspace      = true
+origiri.workspace            = true
+origiri-theme.workspace      = true
 serde.workspace              = true
 slint                        = { workspace = true, features = ["std"] }
 
@@ -43,7 +45,8 @@ windows-sys = { version = "0.101.0", features = [
 ] }
 
 [build-dependencies]
-slint-build.workspace = true
+origiri-build.workspace = true
+slint-build.workspace   = true
 
 [dev-dependencies]
 serde_json.workspace = true

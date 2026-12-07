@@ -94,6 +94,16 @@ impl RadialGeometry {
         )
     }
 
+    /// Maximum label box width in logical pixels that fits inside a sector
+    /// without overlapping neighboring labels.
+    pub fn item_label_width(&self, count: usize) -> f32 {
+        if count <= 1 {
+            return 92.0;
+        }
+        let chord = 2.0 * self.item_ring_radius * (PI / (count as f32)).sin();
+        (chord - 8.0).clamp(44.0, 92.0)
+    }
+
     /// Generates an SVG path string for the annular sector wedge of `index` out of `count`.
     pub fn sector_wedge_svg(&self, index: usize, count: usize) -> String {
         if count == 0 {
@@ -118,19 +128,26 @@ impl RadialGeometry {
 
         let step = TAU / (count as f32);
         let center_angle = (index as f32) * step;
-        let a0 = center_angle - step * 0.5;
-        let a1 = center_angle + step * 0.5;
-        let large_arc = usize::from(step > PI);
+        // Leave a uniform ~4px physical gap between adjacent sectors so wedges
+        // and selection strokes never overlap.
+        let gap_out = (4.0 / r_out).min(step * 0.15);
+        let gap_in = (4.0 / r_in).min(step * 0.25);
+        let ao0 = center_angle - (step - gap_out) * 0.5;
+        let ao1 = center_angle + (step - gap_out) * 0.5;
+        let ai0 = center_angle - (step - gap_in) * 0.5;
+        let ai1 = center_angle + (step - gap_in) * 0.5;
+        let large_arc_out = usize::from((ao1 - ao0) > PI);
+        let large_arc_in = usize::from((ai1 - ai0) > PI);
 
         let pt = |r: f32, a: f32| -> (f32, f32) { (half + r * a.sin(), half - r * a.cos()) };
-        let (ox0, oy0) = pt(r_out, a0);
-        let (ox1, oy1) = pt(r_out, a1);
-        let (ix1, iy1) = pt(r_in, a1);
-        let (ix0, iy0) = pt(r_in, a0);
+        let (ox0, oy0) = pt(r_out, ao0);
+        let (ox1, oy1) = pt(r_out, ao1);
+        let (ix1, iy1) = pt(r_in, ai1);
+        let (ix0, iy0) = pt(r_in, ai0);
 
         format!(
-            "M {ox0:.2} {oy0:.2} A {r_out:.2} {r_out:.2} 0 {large_arc} 1 {ox1:.2} {oy1:.2} \
-             L {ix1:.2} {iy1:.2} A {r_in:.2} {r_in:.2} 0 {large_arc} 0 {ix0:.2} {iy0:.2} Z"
+            "M {ox0:.2} {oy0:.2} A {r_out:.2} {r_out:.2} 0 {large_arc_out} 1 {ox1:.2} {oy1:.2} \
+             L {ix1:.2} {iy1:.2} A {r_in:.2} {r_in:.2} 0 {large_arc_in} 0 {ix0:.2} {iy0:.2} Z"
         )
     }
 }
@@ -323,6 +340,11 @@ mod tests {
         let p1 = geom.sector_wedge_svg(0, 1);
         assert!(p1.contains(" A 170.00 170.00 0 1 1 "));
         assert!(p1.ends_with(" Z"));
+
+        // Label width stays 92px for sparse wheels and shrinks to prevent overlap on dense wheels.
+        assert_eq!(geom.item_label_width(4), 92.0);
+        assert!(geom.item_label_width(8) < 85.0);
+        assert!(geom.item_label_width(12) >= 44.0);
     }
 
     #[test]

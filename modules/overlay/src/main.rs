@@ -18,6 +18,7 @@ mod grid;
 mod ipc;
 mod radial;
 mod state;
+mod theme;
 #[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(not(target_os = "linux"))]
@@ -193,6 +194,7 @@ impl OverlayController {
             return;
         };
         let count = session.items.len();
+        let label_width = self.geom.item_label_width(count);
         let items: Vec<RadialItemData> = session
             .items
             .iter()
@@ -205,6 +207,7 @@ impl OverlayController {
                     subtitle: SharedString::from(item.subtitle.as_str()),
                     cx,
                     cy,
+                    label_width,
                     wedge_path: SharedString::from(wedge_path),
                     selected: session.selected == Some(idx),
                 }
@@ -312,6 +315,9 @@ mod winit_app {
 
         fn open_popup(&mut self, radial_win: &RadialOverlay, grid_win: &GridOverlay) {
             self.close_popup(radial_win, grid_win);
+            let resolved_theme = crate::theme::resolve_system();
+            crate::theme::apply_to_window(radial_win, &resolved_theme);
+            crate::theme::apply_to_window(grid_win, &resolved_theme);
             let cursor = win32::cursor_pos().unwrap_or((600, 400));
 
             match self.config.style {
@@ -533,6 +539,11 @@ mod winit_app {
         let radial_window = RadialOverlay::new().expect("failed to create RadialOverlay");
         let grid_window = GridOverlay::new().expect("failed to create popup GridOverlay");
         let pinned_window = GridOverlay::new().expect("failed to create pinned GridOverlay");
+
+        let resolved_theme = crate::theme::resolve_system();
+        crate::theme::apply_to_window(&radial_window, &resolved_theme);
+        crate::theme::apply_to_window(&grid_window, &resolved_theme);
+        crate::theme::apply_to_window(&pinned_window, &resolved_theme);
 
         let shared_config = Arc::new(Mutex::new(OverlayConfig::default()));
         let state = Rc::new(RefCell::new(WinitOverlayState::new(

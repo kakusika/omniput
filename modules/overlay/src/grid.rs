@@ -9,10 +9,10 @@ pub const OUTER_PADDING: f32 = 12.0;
 pub const PINNED_GRIP_HEIGHT: f32 = 18.0;
 /// Gap between the pinned drag-handle grip and the first content row.
 pub const PINNED_GRIP_GAP: f32 = 4.0;
-/// Individual tile width in logical pixels.
-pub const TILE_WIDTH: f32 = 108.0;
-/// Individual tile height in logical pixels.
-pub const TILE_HEIGHT: f32 = 48.0;
+/// Individual tile width in logical pixels (sized for origiri `ActionButton`).
+pub const TILE_WIDTH: f32 = 136.0;
+/// Individual tile height in logical pixels (sized for origiri `ActionButton`).
+pub const TILE_HEIGHT: f32 = 38.0;
 /// Horizontal gap between tiles in logical pixels.
 pub const TILE_GAP_X: f32 = 8.0;
 /// Vertical gap between tiles in logical pixels.

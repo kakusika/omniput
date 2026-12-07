@@ -1,8 +1,11 @@
+import { Tokens } from "@origiri/tokens.slint";
+
 export struct RadialItemData {
     label: string,
     subtitle: string,
     cx: length,
     cy: length,
+    label-width: length,
     wedge-path: string,
     selected: bool,
 }
@@ -44,7 +47,8 @@ export component RadialOverlay inherits Window {
             width: 348px;
             height: 348px;
             border-radius: 174px;
-            background: #02061744;
+            background: Tokens.background;
+            opacity: 0.45;
         }
 
         // Sector wedges drawn with SVG annular paths.
@@ -58,16 +62,16 @@ export component RadialOverlay inherits Window {
             viewbox-width: 360;
             viewbox-height: 360;
             commands: item.wedge-path;
-            fill: item.selected ? #0284c7b8 : #0f172ad4;
-            stroke: item.selected ? #7dd3fc : #ffffff26;
-            stroke-width: item.selected ? 2px : 1px;
+            fill: item.selected ? Tokens.selected-on-surface : Tokens.surface;
+            stroke: item.selected ? Tokens.accent : Tokens.border-on-surface;
+            stroke-width: item.selected ? 2px : Tokens.border-width;
         }
 
         // Labels positioned at each sector's center.
         for item in root.items: Rectangle {
-            x: item.cx - 46px;
+            x: item.cx - item.label-width / 2;
             y: item.cy - 20px;
-            width: 92px;
+            width: item.label-width;
             height: 40px;
             background: transparent;
 
@@ -77,8 +81,8 @@ export component RadialOverlay inherits Window {
 
                 Text {
                     text: item.label;
-                    color: item.selected ? #ffffff : #e2e8f0;
-                    font-size: 13px;
+                    color: item.selected ? Tokens.accent : Tokens.text-primary;
+                    font-size: Tokens.font-size-small;
                     font-weight: item.selected ? 700 : 500;
                     horizontal-alignment: center;
                     overflow: elide;
@@ -86,8 +90,8 @@ export component RadialOverlay inherits Window {
 
                 if item.subtitle != "": Text {
                     text: item.subtitle;
-                    color: item.selected ? #bae6fd : #94a3b8;
-                    font-size: 10px;
+                    color: Tokens.text-secondary-on-surface;
+                    font-size: 11px;
                     horizontal-alignment: center;
                     overflow: elide;
                 }
@@ -101,9 +105,9 @@ export component RadialOverlay inherits Window {
             width: 88px;
             height: 88px;
             border-radius: 44px;
-            background: root.has-selection ? #0c4a6ef5 : #0f172af5;
+            background: root.has-selection ? Tokens.surface-raised : Tokens.background;
             border-width: 2px;
-            border-color: root.has-selection ? #38bdf8 : #ffffff48;
+            border-color: root.has-selection ? Tokens.accent : Tokens.border;
 
             VerticalLayout {
                 alignment: center;
@@ -112,8 +116,8 @@ export component RadialOverlay inherits Window {
 
                 Text {
                     text: root.center-title;
-                    color: #f8fafc;
-                    font-size: 12px;
+                    color: Tokens.text-primary;
+                    font-size: Tokens.font-size-small;
                     font-weight: 700;
                     horizontal-alignment: center;
                     overflow: elide;
@@ -121,8 +125,8 @@ export component RadialOverlay inherits Window {
 
                 Text {
                     text: root.center-hint;
-                    color: #cbd5e1;
-                    font-size: 9px;
+                    color: Tokens.text-secondary;
+                    font-size: 10px;
                     horizontal-alignment: center;
                     overflow: elide;
                 }

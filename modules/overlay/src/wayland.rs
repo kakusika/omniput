@@ -1578,6 +1578,11 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool, pin_now: bool) {
     let popup_grid_ui = GridOverlay::new().expect("failed to create popup GridOverlay");
     let pinned_grid_ui = GridOverlay::new().expect("failed to create pinned GridOverlay");
 
+    let resolved_theme = crate::theme::resolve_system();
+    crate::theme::apply_to_window(&popup_radial_ui, &resolved_theme);
+    crate::theme::apply_to_window(&popup_grid_ui, &resolved_theme);
+    crate::theme::apply_to_window(&pinned_grid_ui, &resolved_theme);
+
     let sock_path = toggle_socket_path();
     let toggle_server = ToggleServer::bind(sock_path.clone()).unwrap_or_else(|err| {
         eprintln!(
@@ -2172,6 +2177,9 @@ fn reconcile_popup_surface(
 ) {
     let want_open = desired != DesiredOpen::Closed;
     if want_open && state.popup.is_none() {
+        let resolved_theme = crate::theme::resolve_system();
+        crate::theme::apply_to_window(popup_radial_ui, &resolved_theme);
+        crate::theme::apply_to_window(popup_grid_ui, &resolved_theme);
         match cfg.style {
             OverlayStyle::Radial => {
                 let mut c = controller.borrow_mut();
