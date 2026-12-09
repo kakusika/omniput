@@ -89,7 +89,6 @@ export component MainWindow inherits Window {
     in property <string> audio-error-text: "";
 
     // Multi-overlay editor state
-    in property <bool> ov-ed-module-enabled: true;
     in property <bool> ov-ed-dirty: false;
     in property <string> ov-ed-status-message: "";
     in property <string> ov-ed-error-message: "";
@@ -215,7 +214,6 @@ export component MainWindow inherits Window {
     callback toggle-overlay-module-enabled(bool);
     callback save-audio-config(bool, bool, bool);
     // Overlay editor callbacks
-    callback ov-ed-toggle-module-enabled(bool);
     callback ov-ed-save-overlays();
     callback ov-ed-select-overlay(int);
     callback ov-ed-add-popup-overlay();
@@ -481,7 +479,7 @@ export component MainWindow inherits Window {
                         horizontal-stretch: 1;
                         vertical-stretch: 1;
                         daemon-connected: root.daemon-connected;
-                        module-enabled: root.ov-ed-module-enabled;
+                        module-enabled: root.overlay-enabled-input;
                         dirty: root.ov-ed-dirty;
                         status-message: root.ov-ed-status-message;
                         error-message: root.ov-ed-error-message;
@@ -527,7 +525,6 @@ export component MainWindow inherits Window {
                         icon-options: root.ov-ed-icon-options;
                         chord-key-options: root.ov-ed-chord-key-options;
 
-                        toggle-module-enabled(val) => { root.ov-ed-toggle-module-enabled(val); }
                         save-overlays => { root.ov-ed-save-overlays(); }
                         select-overlay(idx) => { root.ov-ed-select-overlay(idx); }
                         add-popup-overlay => { root.ov-ed-add-popup-overlay(); }

@@ -307,6 +307,7 @@ struct GuiObserver {
     overlay_editor: Arc<Mutex<OverlayEditorState>>,
     pending_open_overlay: Arc<Mutex<Option<String>>>,
     known_peers_cache: Arc<Mutex<Vec<String>>>,
+    applied_overlay_ctmt: Arc<Mutex<String>>,
     keymap_ui: Arc<Mutex<KeymapUiState>>,
 }
 
@@ -320,8 +321,12 @@ impl IpcObserver for GuiObserver {
         if let Ok(mut guard) = self.known_peers_cache.lock() {
             *guard = known_peers.clone();
         }
+        if let Ok(mut guard) = self.applied_overlay_ctmt.lock() {
+            guard.clone_from(&state.overlay_config.raw_cotomet);
+        }
         let (overlay_snapshot, overlay_synced) = if let Ok(mut guard) = self.overlay_editor.lock() {
             let mut synced = guard.sync_from_daemon_if_clean(&state.overlay_config.raw_cotomet);
+            guard.mirror_applied_module_enabled(state.overlay_config.enabled);
             if let Ok(mut pending) = self.pending_open_overlay.lock()
                 && let Some(target_id) = pending.clone()
                 && guard.select_overlay_by_id(&target_id)
@@ -859,7 +864,6 @@ fn sync_overlay_editor_to_window(
         format!("{count} overlays configured")
     };
     window.set_overlay_summary_text(SharedString::from(summary));
-    window.set_ov_ed_module_enabled(editor.module_enabled);
     window.set_ov_ed_dirty(editor.dirty);
     window.set_ov_ed_status_message(SharedString::from(&editor.status_message));
     window.set_ov_ed_error_message(SharedString::from(&editor.error_message));
@@ -991,6 +995,7 @@ fn wire_overlay_editor_callbacks(
     router_tx: &mpsc::Sender<GuiCommand>,
     overlay_editor: &Arc<Mutex<OverlayEditorState>>,
     known_peers_cache: &Arc<Mutex<Vec<String>>>,
+    applied_overlay_ctmt: &Arc<Mutex<String>>,
 ) {
     let chord_options: Vec<SharedString> = TARGET_KEYS
         .iter()
@@ -1017,49 +1022,32 @@ fn wire_overlay_editor_callbacks(
         }
     };
 
-    // ModulesPage quick toggle: updates enabled and saves immediately
+    // The Modules page switch: saves the applied config with only `enabled`
+    // changed, leaving any unsaved editor edits where they are.
     {
         let tx = router_tx.clone();
         let ed = Arc::clone(overlay_editor);
-        let peers = Arc::clone(known_peers_cache);
+        let applied = Arc::clone(applied_overlay_ctmt);
         let weak = window.as_weak();
         window.on_toggle_overlay_module_enabled(move |enabled| {
-            let to_send = if let Ok(mut guard) = ed.lock() {
-                guard.set_module_enabled(enabled);
-                match guard.render_overlay_module_cotomet(None) {
-                    Ok(raw_cotomet) => {
-                        guard.dirty = false;
-                        guard.error_message.clear();
-                        guard.status_message = "Saved overlay configuration.".to_string();
-                        Some(raw_cotomet)
+            let applied_ctmt = applied.lock().map(|g| g.clone()).unwrap_or_default();
+            match OverlayEditorState::render_applied_with_module_enabled(&applied_ctmt, enabled) {
+                Ok(raw_cotomet) => {
+                    if let Ok(mut guard) = ed.lock() {
+                        guard.mirror_applied_module_enabled(enabled);
                     }
-                    Err(err) => {
-                        guard.error_message = err;
-                        None
+                    let _ = tx.send(GuiCommand::SetModuleConfig {
+                        module_name: "overlay".to_string(),
+                        raw_cotomet,
+                    });
+                }
+                Err(err) => {
+                    if let Some(window) = weak.upgrade() {
+                        window.set_overlay_enabled_input(!enabled);
+                        window.set_overlay_error_text(SharedString::from(err));
                     }
                 }
-            } else {
-                None
-            };
-            sync_now(&weak, &ed, &peers, false);
-            if let Some(raw_cotomet) = to_send {
-                let _ = tx.send(GuiCommand::SetModuleConfig {
-                    module_name: "overlay".to_string(),
-                    raw_cotomet,
-                });
             }
-        });
-    }
-
-    {
-        let ed = Arc::clone(overlay_editor);
-        let peers = Arc::clone(known_peers_cache);
-        let weak = window.as_weak();
-        window.on_ov_ed_toggle_module_enabled(move |enabled| {
-            if let Ok(mut guard) = ed.lock() {
-                guard.set_module_enabled(enabled);
-            }
-            sync_now(&weak, &ed, &peers, false);
         });
     }
 
@@ -1684,6 +1672,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let pending_open_overlay: Arc<Mutex<Option<String>>> =
         Arc::new(Mutex::new(cli.open_overlay.clone()));
     let known_peers_cache: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let applied_overlay_ctmt: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let keymap_ui: Arc<Mutex<KeymapUiState>> = Arc::new(Mutex::new(KeymapUiState::default()));
 
     if let Ok(guard) = keymap_ui.lock() {
@@ -1920,7 +1909,13 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
-    wire_overlay_editor_callbacks(&window, &router_tx, &overlay_editor, &known_peers_cache);
+    wire_overlay_editor_callbacks(
+        &window,
+        &router_tx,
+        &overlay_editor,
+        &known_peers_cache,
+        &applied_overlay_ctmt,
+    );
     {
         let tx = router_tx.clone();
         window.on_save_audio_config(move |enabled, listen, send| {
@@ -2693,6 +2688,7 @@ fn main() -> Result<(), slint::PlatformError> {
         overlay_editor,
         pending_open_overlay,
         known_peers_cache,
+        applied_overlay_ctmt,
         keymap_ui,
     };
     let ipc_handle = spawn_ipc_worker(ipc_rx, observer);

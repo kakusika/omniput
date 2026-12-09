@@ -16,6 +16,7 @@ import { OverlaySectionEditor } from "../components/overlay_section_editor.slint
 
 export component OverlaysPage inherits Rectangle {
     in property <bool> daemon-connected: false;
+    // Whether the overlay module is enabled (switched on the Modules page).
     in property <bool> module-enabled: true;
     in property <bool> dirty: false;
     in property <string> status-message: "";
@@ -71,7 +72,6 @@ export component OverlaysPage inherits Rectangle {
     in property <[string]> chord-key-options: [];
 
     // Callbacks
-    callback toggle-module-enabled(bool);
     callback save-overlays();
 
     callback select-overlay(int);
@@ -148,21 +148,11 @@ export component OverlaysPage inherits Rectangle {
                     vertical-alignment: center;
                 }
 
-                HorizontalLayout {
-                    spacing: Tokens.spacing-small;
-                    alignment: start;
-
-                    Text {
-                        text: "Module";
-                        color: Tokens.text-secondary;
-                        font-size: Tokens.font-size-small;
-                        vertical-alignment: center;
-                    }
-
-                    ToggleSwitch {
-                        checked: root.module-enabled;
-                        toggled(val) => { root.toggle-module-enabled(val); }
-                    }
+                if !root.module-enabled: Text {
+                    text: "Module disabled — enable it on the Modules page";
+                    color: Tokens.warning;
+                    font-size: Tokens.font-size-small;
+                    vertical-alignment: center;
                 }
 
                 if root.dirty: Badge {
@@ -476,7 +466,7 @@ export component OverlaysPage inherits Rectangle {
                                 step: 4;
                                 decimals: 0;
                                 suffix: "px";
-                                label: "Tile Width";
+                                accessible-label: "Tile Width";
                                 value-changed(val) => { root.set-overlay-grid-tile-width(val); }
                             }
                         }
@@ -492,7 +482,7 @@ export component OverlaysPage inherits Rectangle {
                                 step: 2;
                                 decimals: 0;
                                 suffix: "px";
-                                label: "Tile Height";
+                                accessible-label: "Tile Height";
                                 value-changed(val) => { root.set-overlay-grid-tile-height(val); }
                             }
                         }
@@ -517,7 +507,7 @@ export component OverlaysPage inherits Rectangle {
                                 step: 1;
                                 decimals: 0;
                                 suffix: "px";
-                                label: "Center Radius";
+                                accessible-label: "Center Radius";
                                 value-changed(val) => { root.set-overlay-radial-center-radius(val); }
                             }
                         }
@@ -533,7 +523,7 @@ export component OverlaysPage inherits Rectangle {
                                 step: 1;
                                 decimals: 0;
                                 suffix: "px";
-                                label: "Inner Radius";
+                                accessible-label: "Inner Radius";
                                 value-changed(val) => { root.set-overlay-radial-inner-radius(val); }
                             }
                         }
@@ -549,7 +539,7 @@ export component OverlaysPage inherits Rectangle {
                                 step: 1;
                                 decimals: 0;
                                 suffix: "px";
-                                label: "Outer Radius";
+                                accessible-label: "Outer Radius";
                                 value-changed(val) => { root.set-overlay-radial-outer-radius(val); }
                             }
                         }
@@ -565,7 +555,7 @@ export component OverlaysPage inherits Rectangle {
                                 step: 1;
                                 decimals: 0;
                                 suffix: "px";
-                                label: "Sector Gap";
+                                accessible-label: "Sector Gap";
                                 value-changed(val) => { root.set-overlay-radial-sector-gap(val); }
                             }
                         }
@@ -581,7 +571,7 @@ export component OverlaysPage inherits Rectangle {
                                 step: 1;
                                 decimals: 0;
                                 suffix: "px";
-                                label: "Center Radius";
+                                accessible-label: "Center Radius";
                                 value-changed(val) => { root.set-overlay-pie-center-radius(val); }
                             }
                         }
@@ -597,7 +587,7 @@ export component OverlaysPage inherits Rectangle {
                                 step: 1;
                                 decimals: 0;
                                 suffix: "px";
-                                label: "Orbit Radius";
+                                accessible-label: "Orbit Radius";
                                 value-changed(val) => { root.set-overlay-pie-orbit-radius(val); }
                             }
                         }
@@ -613,7 +603,7 @@ export component OverlaysPage inherits Rectangle {
                                 step: 1;
                                 decimals: 0;
                                 suffix: "px";
-                                label: "Item Width";
+                                accessible-label: "Item Width";
                                 value-changed(val) => { root.set-overlay-pie-item-width(val); }
                             }
                         }
@@ -629,7 +619,7 @@ export component OverlaysPage inherits Rectangle {
                                 step: 1;
                                 decimals: 0;
                                 suffix: "px";
-                                label: "Item Gap";
+                                accessible-label: "Item Gap";
                                 value-changed(val) => { root.set-overlay-pie-item-gap(val); }
                             }
                         }

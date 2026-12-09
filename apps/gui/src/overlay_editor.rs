@@ -813,11 +813,24 @@ impl OverlayEditorState {
 
     // -- Module & Overlay CRUD --
 
-    pub fn set_module_enabled(&mut self, enabled: bool) {
-        if self.module_enabled != enabled {
-            self.module_enabled = enabled;
-            self.mark_dirty();
-        }
+    /// Keeps the draft's `module_enabled` in step with the applied config.
+    /// Switching the module on or off is not an edit of the overlays (it
+    /// happens on the Modules page and is saved on its own), so it does not
+    /// mark the draft dirty.
+    pub fn mirror_applied_module_enabled(&mut self, enabled: bool) {
+        self.module_enabled = enabled;
+    }
+
+    /// Renders the applied overlay config (`applied_ctmt`, as the daemon
+    /// reports it) with only `enabled` changed, so switching the module on
+    /// or off never saves unsaved editor edits along with it.
+    pub fn render_applied_with_module_enabled(
+        applied_ctmt: &str,
+        enabled: bool,
+    ) -> Result<String, String> {
+        let mut applied = Self::load_from_merged_ctmt(applied_ctmt);
+        applied.module_enabled = enabled;
+        applied.render_overlay_module_cotomet(None)
     }
 
     pub fn add_popup_overlay(&mut self) {
@@ -2837,5 +2850,27 @@ overlay: (
             .current_overlay()
             .expect("the new overlay is selected");
         assert!(pinned.selector_label().ends_with(" · Pinned"));
+    }
+
+    #[test]
+    fn module_switch_saves_the_applied_config_without_draft_edits() {
+        let applied = OverlayEditorState::default()
+            .render_overlay_module_cotomet(None)
+            .expect("default config renders");
+
+        let mut draft = OverlayEditorState::load_from_merged_ctmt(&applied);
+        draft.set_overlay_name("Unsaved Draft".to_string());
+
+        let saved = OverlayEditorState::render_applied_with_module_enabled(&applied, false)
+            .expect("applied config renders");
+        draft.mirror_applied_module_enabled(false);
+
+        let reloaded = OverlayEditorState::load_from_merged_ctmt(&saved);
+        assert!(!reloaded.module_enabled);
+        assert_ne!(reloaded.overlays[0].name, "Unsaved Draft");
+
+        assert!(!draft.module_enabled);
+        assert!(draft.dirty, "the draft keeps its unsaved edits");
+        assert_eq!(draft.overlays[0].name, "Unsaved Draft");
     }
 }
