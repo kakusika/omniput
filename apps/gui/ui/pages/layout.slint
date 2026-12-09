@@ -4,8 +4,8 @@ import {
     AppButton,
     AppTextField,
     Badge,
-    Card,
     Divider,
+    Section,
 } from "@origiri/widgets.slint";
 import { LayoutAdjacencyRow, LayoutNodeRow } from "../types.slint";
 
@@ -23,14 +23,10 @@ export component LayoutPage inherits ScrollView {
 
     VerticalLayout {
         spacing: Tokens.spacing-medium;
+        alignment: start;
 
-        Card {
-            Text {
-                text: "Screen Layout Canvas";
-                color: Tokens.text-primary;
-                font-size: Tokens.font-size-normal;
-                font-weight: 600;
-            }
+        Section {
+            title: "Screen Layout Canvas";
 
             Text {
                 text: root.layout-drag-hint;
@@ -144,13 +140,8 @@ export component LayoutPage inherits ScrollView {
             }
         }
 
-        Card {
-            Text {
-                text: "Set Relative Position";
-                color: Tokens.text-primary;
-                font-size: Tokens.font-size-normal;
-                font-weight: 600;
-            }
+        Section {
+            title: "Set Relative Position";
 
             HorizontalLayout {
                 spacing: Tokens.spacing-small;
@@ -197,13 +188,8 @@ export component LayoutPage inherits ScrollView {
             }
         }
 
-        Card {
-            Text {
-                text: "Active Adjacencies";
-                color: Tokens.text-primary;
-                font-size: Tokens.font-size-normal;
-                font-weight: 600;
-            }
+        Section {
+            title: "Active Adjacencies";
 
             if root.layout-adjacencies.length == 0: Text {
                 text: "No adjacencies configured yet.";

@@ -864,19 +864,12 @@ fn sync_overlay_editor_to_window(
     window.set_ov_ed_status_message(SharedString::from(&editor.status_message));
     window.set_ov_ed_error_message(SharedString::from(&editor.error_message));
 
-    let rows: Vec<OverlayListRow> = editor
+    let options: Vec<SharedString> = editor
         .overlays
         .iter()
-        .map(|ov| OverlayListRow {
-            id: SharedString::from(&ov.id),
-            name: SharedString::from(ov.display_name()),
-            mode: SharedString::from(&ov.mode),
-            style: SharedString::from(&ov.style),
-            summary: SharedString::from(ov.summary_line()),
-            enabled: ov.enabled,
-        })
+        .map(|ov| SharedString::from(ov.selector_label()))
         .collect();
-    window.set_ov_ed_overlay_list(ModelRc::new(VecModel::from(rows)));
+    window.set_ov_ed_overlay_options(ModelRc::new(VecModel::from(options)));
     window.set_ov_ed_selected_overlay_index(editor.selected_overlay as i32);
 
     let overlay_ids: Vec<SharedString> = editor
@@ -892,12 +885,6 @@ fn sync_overlay_editor_to_window(
 
     if let Some(ov) = editor.current_overlay() {
         window.set_ov_ed_has_selected_overlay(true);
-        window.set_ov_ed_selected_overlay_title(SharedString::from(ov.display_name()));
-        let mode_label = if ov.mode == "pinned" { "Pinned" } else { "Popup" };
-        window.set_ov_ed_selected_overlay_summary(SharedString::from(format!(
-            "{mode_label} · {}",
-            ov.summary_line()
-        )));
 
         let sections: Vec<OverlayCanvasSectionRow> = ov
             .sections
@@ -964,8 +951,6 @@ fn sync_overlay_editor_to_window(
         }
     } else {
         window.set_ov_ed_has_selected_overlay(false);
-        window.set_ov_ed_selected_overlay_title(SharedString::new());
-        window.set_ov_ed_selected_overlay_summary(SharedString::new());
         window.set_ov_ed_selected_sections(ModelRc::new(VecModel::from(Vec::new())));
     }
 

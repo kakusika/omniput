@@ -2,8 +2,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Tokens } from "@origiri/tokens.slint";
 import {
     AppButton,
-    Badge,
-    CollapsibleSection,
+    Section,
     PropertyRow,
     ToggleSwitch,
 } from "@origiri/widgets.slint";
@@ -28,21 +27,18 @@ export component ModulesPage inherits ScrollView {
         spacing: Tokens.spacing-medium;
         alignment: start;
 
-        CollapsibleSection {
+        Section {
             title: "Overlay";
-            show-toggle: true;
-            toggle-checked <=> root.overlay-enabled-input;
-            toggle-requested(enabled) => { root.toggle-overlay-enabled(enabled); }
-            expanded: true;
-
-            PropertyRow {
-                label: "Status";
-
-                Badge {
-                    text: root.overlay-registered ? "Connected" : "Not Running";
-                    variant: root.overlay-registered ? "success" : "neutral";
-                }
-            }
+            badges: [
+                {
+                    text: root.overlay-registered ? "Connected" : "Not Running",
+                    variant: root.overlay-registered ? "success" : "neutral",
+                },
+            ];
+            has-switch: true;
+            switch-checked <=> root.overlay-enabled-input;
+            switch-toggled(enabled) => { root.toggle-overlay-enabled(enabled); }
+            collapsible: true;
 
             PropertyRow {
                 label: "Configured Overlays";
@@ -74,20 +70,17 @@ export component ModulesPage inherits ScrollView {
             }
         }
 
-        CollapsibleSection {
+        Section {
             title: "Audio";
-            show-toggle: true;
-            toggle-checked <=> root.audio-enabled-input;
-            expanded: true;
-
-            PropertyRow {
-                label: "Status";
-
-                Badge {
-                    text: root.audio-registered ? "Connected" : "Not Running";
-                    variant: root.audio-registered ? "success" : "neutral";
-                }
-            }
+            badges: [
+                {
+                    text: root.audio-registered ? "Connected" : "Not Running",
+                    variant: root.audio-registered ? "success" : "neutral",
+                },
+            ];
+            has-switch: true;
+            switch-checked <=> root.audio-enabled-input;
+            collapsible: true;
 
             PropertyRow {
                 label: "Listen";

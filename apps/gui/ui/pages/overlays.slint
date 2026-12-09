@@ -1,25 +1,18 @@
 import { ScrollView } from "std-widgets.slint";
 import { Tokens } from "@origiri/tokens.slint";
-import { Icon, TablerIcons } from "@origiri-icons/icons.slint";
 import {
     AppButton,
     AppTextField,
     Badge,
-    Card,
-    CollapsibleSection,
     Divider,
     DropdownButton,
-    IconButton,
     NumberInput,
     PropertyRow,
-    SectionLabel,
+    Section,
     ToggleSwitch,
 } from "@origiri/widgets.slint";
-import {
-    OverlayCanvasItemRow,
-    OverlayCanvasSectionRow,
-    OverlayListRow,
-} from "../types.slint";
+import { OverlayCanvasSectionRow } from "../types.slint";
+import { OverlaySectionEditor } from "../components/overlay_section_editor.slint";
 
 export component OverlaysPage inherits Rectangle {
     in property <bool> daemon-connected: false;
@@ -28,19 +21,17 @@ export component OverlaysPage inherits Rectangle {
     in property <string> status-message: "";
     in property <string> error-message: "";
 
-    // Left pane: overlay list
-    in property <[OverlayListRow]> overlay-list: [];
+    // Overlay selector: one label per overlay ("Name · Popup").
+    in property <[string]> overlay-options: [];
     in property <int> selected-overlay-index: 0;
     in property <bool> has-selected-overlay: false;
 
-    // Center pane: selected overlay sections & items
-    in property <string> selected-overlay-title: "";
-    in property <string> selected-overlay-summary: "";
+    // Sections & items of the selected overlay
     in property <[OverlayCanvasSectionRow]> selected-sections: [];
     in property <int> selected-item-section: -1;
     in property <int> selected-item-index: -1;
 
-    // Right pane: overlay inspector
+    // Inspector
     in-out property <string> selected-overlay-name: "";
     in-out property <string> selected-overlay-id: "";
     in property <bool> selected-overlay-enabled: true;
@@ -224,136 +215,46 @@ export component OverlaysPage inherits Rectangle {
             }
         }
 
-        // 3-Pane Body
+        // Which overlay is being edited, and adding new ones.
+        HorizontalLayout {
+            spacing: Tokens.spacing-small;
+            alignment: start;
+
+            VerticalLayout {
+                alignment: center;
+
+                DropdownButton {
+                    width: 240px;
+                    text: root.has-selected-overlay ? root.overlay-options[root.selected-overlay-index] : "No overlays";
+                    options: root.overlay-options;
+                    selected(index) => { root.select-overlay(index); }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+
+                AppButton {
+                    text: "+ Popup";
+                    clicked => { root.add-popup-overlay(); }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+
+                AppButton {
+                    text: "+ Pinned";
+                    clicked => { root.add-pinned-overlay(); }
+                }
+            }
+        }
+
         HorizontalLayout {
             vertical-stretch: 1;
             spacing: Tokens.spacing-medium;
 
-            // Left Pane: Overlay List
-            Card {
-                width: 215px;
-                horizontal-stretch: 0;
-                vertical-stretch: 1;
-
-                HorizontalLayout {
-                    alignment: space-between;
-                    spacing: Tokens.spacing-small;
-
-                    SectionLabel {
-                        text: "Overlays";
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: Tokens.spacing-small;
-
-                    AppButton {
-                        text: "+ Popup";
-                        clicked => { root.add-popup-overlay(); }
-                    }
-
-                    AppButton {
-                        text: "+ Pinned";
-                        clicked => { root.add-pinned-overlay(); }
-                    }
-                }
-
-                Divider { }
-
-                ScrollView {
-                    vertical-stretch: 1;
-
-                    VerticalLayout {
-                        spacing: Tokens.spacing-small;
-                        alignment: start;
-
-                        if root.overlay-list.length == 0: Text {
-                            text: "No overlays configured.";
-                            color: Tokens.text-secondary-on-surface;
-                            font-size: Tokens.font-size-small;
-                            wrap: word-wrap;
-                        }
-
-                        for ov[idx] in root.overlay-list: Rectangle {
-                            border-radius: Tokens.corner-radius;
-                            border-width: Tokens.border-width;
-                            border-color: idx == root.selected-overlay-index ? Tokens.accent : Tokens.border-on-surface;
-                            background: idx == root.selected-overlay-index ? Tokens.selected-on-surface :
-                                (ov-ta.has-hover ? Tokens.hover-on-surface : Tokens.surface-raised);
-
-                            ov-ta := TouchArea {
-                                mouse-cursor: MouseCursor.pointer;
-                                clicked => { root.select-overlay(idx); }
-                            }
-
-                            VerticalLayout {
-                                padding-left: Tokens.spacing-medium;
-                                padding-right: Tokens.spacing-medium;
-                                padding-top: Tokens.spacing-small;
-                                padding-bottom: Tokens.spacing-small;
-                                spacing: 2px;
-
-                                HorizontalLayout {
-                                    spacing: Tokens.spacing-small;
-
-                                    Text {
-                                        horizontal-stretch: 1;
-                                        text: ov.name;
-                                        color: ov.enabled ? Tokens.text-primary : Tokens.text-disabled-on-surface;
-                                        font-size: Tokens.font-size-normal;
-                                        font-weight: idx == root.selected-overlay-index ? 600 : 500;
-                                        overflow: elide;
-                                        vertical-alignment: center;
-                                    }
-
-                                    Badge {
-                                        text: ov.mode == "pinned" ? "Pinned" : "Popup";
-                                        variant: ov.mode == "pinned" ? "neutral" : "accent";
-                                    }
-                                }
-
-                                HorizontalLayout {
-                                    spacing: Tokens.spacing-small;
-
-                                    Text {
-                                        horizontal-stretch: 1;
-                                        text: ov.summary;
-                                        color: Tokens.text-secondary-on-surface;
-                                        font-size: Tokens.font-size-small;
-                                        overflow: elide;
-                                    }
-
-                                    if !ov.enabled: Badge {
-                                        text: "Off";
-                                        variant: "neutral";
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Divider { }
-
-                HorizontalLayout {
-                    spacing: Tokens.spacing-small;
-
-                    AppButton {
-                        text: "Duplicate";
-                        enabled: root.has-selected-overlay;
-                        clicked => { root.duplicate-selected-overlay(); }
-                    }
-
-                    AppButton {
-                        text: "Delete";
-                        destructive: true;
-                        enabled: root.has-selected-overlay;
-                        clicked => { root.delete-selected-overlay(); }
-                    }
-                }
-            }
-
-            // Center Pane: Layout Preview & Section/Item Editor
+            // The selected overlay's sections and tiles
             ScrollView {
                 horizontal-stretch: 1;
                 vertical-stretch: 1;
@@ -362,225 +263,47 @@ export component OverlaysPage inherits Rectangle {
                     spacing: Tokens.spacing-medium;
                     alignment: start;
 
-                    if !root.has-selected-overlay: Card {
-                        VerticalLayout {
-                            padding: Tokens.spacing-large;
-                            spacing: Tokens.spacing-small;
-                            alignment: center;
-
-                            Text {
-                                text: "No overlay selected";
-                                color: Tokens.text-primary;
-                                font-size: Tokens.font-size-normal;
-                                font-weight: 600;
-                                horizontal-alignment: center;
-                            }
-
-                            Text {
-                                text: "Create a Popup or Pinned overlay from the left panel to customize its sections and action tiles.";
-                                color: Tokens.text-secondary-on-surface;
-                                font-size: Tokens.font-size-small;
-                                horizontal-alignment: center;
-                                wrap: word-wrap;
-                            }
-                        }
+                    if !root.has-selected-overlay: Text {
+                        text: "No overlays yet. Add a Popup or Pinned overlay to start.";
+                        color: Tokens.text-secondary;
+                        font-size: Tokens.font-size-small;
+                        wrap: word-wrap;
                     }
 
-                    if root.has-selected-overlay: VerticalLayout {
-                        spacing: Tokens.spacing-medium;
+                    if root.has-selected-overlay && root.selected-sections.length == 0: Text {
+                        text: "This overlay has no sections yet.";
+                        color: Tokens.text-secondary;
+                        font-size: Tokens.font-size-small;
+                        wrap: word-wrap;
+                    }
 
-                        // Selected overlay header card
-                        Card {
-                            HorizontalLayout {
-                                spacing: Tokens.spacing-medium;
+                    for sec[sec-index] in root.selected-sections: OverlaySectionEditor {
+                        title: sec.title;
+                        items: sec.items;
+                        index: sec-index;
+                        count: root.selected-sections.length;
+                        selected-item: root.selected-item-section == sec-index ? root.selected-item-index : -1;
+                        renamed(title) => { root.rename-section(sec-index, title); }
+                        moved(delta) => { root.move-section(sec-index, delta); }
+                        add-item => { root.add-item(sec-index); }
+                        deleted => { root.delete-section(sec-index); }
+                        item-selected(item) => { root.select-item(sec-index, item); }
+                        item-moved(item, delta) => { root.move-item(sec-index, item, delta); }
+                        item-deleted(item) => { root.delete-item(sec-index, item); }
+                    }
 
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    spacing: 2px;
+                    if root.has-selected-overlay: HorizontalLayout {
+                        alignment: start;
 
-                                    Text {
-                                        text: root.selected-overlay-title;
-                                        color: Tokens.text-primary;
-                                        font-size: Tokens.font-size-normal;
-                                        font-weight: 700;
-                                        overflow: elide;
-                                    }
-
-                                    Text {
-                                        text: root.selected-overlay-summary;
-                                        color: Tokens.text-secondary-on-surface;
-                                        font-size: Tokens.font-size-small;
-                                        overflow: elide;
-                                    }
-                                }
-
-                                AppButton {
-                                    text: "+ Add Section";
-                                    clicked => { root.add-section(); }
-                                }
-                            }
-                        }
-
-                        if root.selected-sections.length == 0: Card {
-                            Text {
-                                text: "This overlay has no sections yet. Click \"+ Add Section\" to add action tiles.";
-                                color: Tokens.text-secondary-on-surface;
-                                font-size: Tokens.font-size-small;
-                                wrap: word-wrap;
-                            }
-                        }
-
-                        // Section list
-                        for sec[sec_idx] in root.selected-sections: Card {
-                            HorizontalLayout {
-                                spacing: Tokens.spacing-small;
-
-                                AppTextField {
-                                    horizontal-stretch: 1;
-                                    text: sec.title;
-                                    placeholder-text: "Section title";
-                                    edited(val) => { root.rename-section(sec_idx, val); }
-                                }
-
-                                HorizontalLayout {
-                                    horizontal-stretch: 0;
-                                    spacing: Tokens.spacing-small;
-                                    alignment: end;
-
-                                    IconButton {
-                                        icon: TablerIcons.chevron-up;
-                                        accessible-label: "Move section up";
-                                        enabled: sec_idx > 0;
-                                        clicked => { root.move-section(sec_idx, -1); }
-                                    }
-
-                                    IconButton {
-                                        icon: TablerIcons.chevron-down;
-                                        accessible-label: "Move section down";
-                                        enabled: sec_idx + 1 < root.selected-sections.length;
-                                        clicked => { root.move-section(sec_idx, 1); }
-                                    }
-
-                                    IconButton {
-                                        icon: TablerIcons.plus;
-                                        accessible-label: "Add item to section";
-                                        clicked => { root.add-item(sec_idx); }
-                                    }
-
-                                    IconButton {
-                                        icon: TablerIcons.trash;
-                                        icon-color: Tokens.destructive;
-                                        accessible-label: "Delete section";
-                                        clicked => { root.delete-section(sec_idx); }
-                                    }
-                                }
-                            }
-
-                            Divider { }
-
-                            if sec.items.length == 0: Text {
-                                text: "No tiles in this section yet. Click + to add one.";
-                                color: Tokens.text-secondary-on-surface;
-                                font-size: Tokens.font-size-small;
-                            }
-
-                            for item[item_idx] in sec.items: Rectangle {
-                                border-radius: Tokens.corner-radius;
-                                border-width: Tokens.border-width;
-                                border-color: (root.selected-item-section == sec_idx && root.selected-item-index == item_idx)
-                                    ? Tokens.accent : Tokens.border-on-surface;
-                                background: (root.selected-item-section == sec_idx && root.selected-item-index == item_idx)
-                                    ? Tokens.selected-on-surface :
-                                    (tile-ta.has-hover ? Tokens.hover-on-surface : Tokens.surface-raised);
-
-                                tile-ta := TouchArea {
-                                    mouse-cursor: MouseCursor.pointer;
-                                    clicked => { root.select-item(sec_idx, item_idx); }
-                                }
-
-                                HorizontalLayout {
-                                    padding-left: Tokens.spacing-medium;
-                                    padding-right: Tokens.spacing-small;
-                                    padding-top: Tokens.spacing-small;
-                                    padding-bottom: Tokens.spacing-small;
-                                    spacing: Tokens.spacing-medium;
-
-                                    if item.has-icon: VerticalLayout {
-                                        horizontal-stretch: 0;
-                                        alignment: center;
-
-                                        Icon {
-                                            source: item.icon;
-                                            color: (root.selected-item-section == sec_idx && root.selected-item-index == item_idx)
-                                                ? Tokens.accent : Tokens.text-secondary-on-surface;
-                                        }
-                                    }
-
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        spacing: 2px;
-                                        alignment: center;
-
-                                        Text {
-                                            text: item.label != "" ? item.label : (item.is-dynamic ? "Online Peers" : "(Untitled)");
-                                            color: Tokens.text-primary;
-                                            font-size: Tokens.font-size-normal;
-                                            font-weight: 600;
-                                            overflow: elide;
-                                        }
-
-                                        if item.subtitle != "": Text {
-                                            text: item.subtitle;
-                                            color: Tokens.text-secondary-on-surface;
-                                            font-size: Tokens.font-size-small;
-                                            overflow: elide;
-                                        }
-                                    }
-
-                                    VerticalLayout {
-                                        horizontal-stretch: 0;
-                                        alignment: center;
-
-                                        Badge {
-                                            text: item.action-badge;
-                                            variant: item.is-dynamic ? "success" : "neutral";
-                                        }
-                                    }
-
-                                    HorizontalLayout {
-                                        horizontal-stretch: 0;
-                                        spacing: 2px;
-                                        alignment: end;
-
-                                        IconButton {
-                                            icon: TablerIcons.chevron-up;
-                                            accessible-label: "Move item up";
-                                            enabled: item_idx > 0;
-                                            clicked => { root.move-item(sec_idx, item_idx, -1); }
-                                        }
-
-                                        IconButton {
-                                            icon: TablerIcons.chevron-down;
-                                            accessible-label: "Move item down";
-                                            enabled: item_idx + 1 < sec.items.length;
-                                            clicked => { root.move-item(sec_idx, item_idx, 1); }
-                                        }
-
-                                        IconButton {
-                                            icon: TablerIcons.trash;
-                                            icon-color: Tokens.destructive;
-                                            accessible-label: "Delete item";
-                                            clicked => { root.delete-item(sec_idx, item_idx); }
-                                        }
-                                    }
-                                }
-                            }
+                        AppButton {
+                            text: "+ Add Section";
+                            clicked => { root.add-section(); }
                         }
                     }
                 }
             }
 
-            // Right Pane: Overlay & Item Inspector
+            // Inspector
             ScrollView {
                 width: 300px;
                 horizontal-stretch: 0;
@@ -590,9 +313,10 @@ export component OverlaysPage inherits Rectangle {
                     spacing: Tokens.spacing-medium;
                     alignment: start;
 
-                    if root.has-selected-overlay: CollapsibleSection {
+                    if root.has-selected-overlay: Section {
                         title: "Overlay Settings";
-                        expanded: true;
+                        compact: true;
+                        collapsible: true;
 
                         PropertyRow {
                             label: "Name";
@@ -909,11 +633,28 @@ export component OverlaysPage inherits Rectangle {
                                 value-changed(val) => { root.set-overlay-pie-item-gap(val); }
                             }
                         }
+
+                        HorizontalLayout {
+                            spacing: Tokens.spacing-small;
+                            alignment: end;
+
+                            AppButton {
+                                text: "Duplicate";
+                                clicked => { root.duplicate-selected-overlay(); }
+                            }
+
+                            AppButton {
+                                text: "Delete";
+                                destructive: true;
+                                clicked => { root.delete-selected-overlay(); }
+                            }
+                        }
                     }
 
-                    if root.has-selected-overlay: CollapsibleSection {
+                    if root.has-selected-overlay: Section {
                         title: "Selected Item";
-                        expanded: true;
+                        compact: true;
+                        collapsible: true;
 
                         if !root.has-selected-item: Text {
                             text: "Click a tile in the editor to customize its label and action.";

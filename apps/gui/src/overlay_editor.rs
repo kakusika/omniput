@@ -429,23 +429,18 @@ impl OverlayEntryDraft {
         }
     }
 
-    /// Compact one-line summary for the overlay list and canvas header.
-    pub fn summary_line(&self) -> String {
-        let style_label = style_display_label(&self.style);
-        if self.mode == "pinned" {
-            let anchor_label = anchor_display_label(&self.anchor);
-            format!("{style_label} · {anchor_label} · {} cols", self.columns)
+    /// Label in the overlay selector: name and mode, plus "Off" when
+    /// disabled, e.g. "Main Menu · Popup".
+    pub fn selector_label(&self) -> String {
+        let mode = if self.mode == "pinned" {
+            "Pinned"
         } else {
-            let hk = if self.hotkey.trim().is_empty() {
-                "(no hotkey)"
-            } else {
-                self.hotkey.trim()
-            };
-            if matches!(self.style.as_str(), "radial" | "pie") {
-                format!("{style_label} · {hk}")
-            } else {
-                format!("{style_label} · {hk} · {} cols", self.columns)
-            }
+            "Popup"
+        };
+        if self.enabled {
+            format!("{} · {mode}", self.display_name())
+        } else {
+            format!("{} · {mode} · Off", self.display_name())
         }
     }
 }
@@ -1759,16 +1754,6 @@ impl OverlayEditorState {
 
 // -- Helpers --
 
-pub fn style_display_label(style: &str) -> &'static str {
-    match style {
-        "radial" => "Radial Wheel",
-        "pie" => "Pie Menu",
-        "grid" => "Flat Grid",
-        "sectioned_grid" => "Sectioned Grid",
-        _ => "Radial Wheel",
-    }
-}
-
 pub fn anchor_display_label(anchor: &str) -> &'static str {
     ANCHOR_VALUES
         .iter()
@@ -2669,7 +2654,6 @@ overlay: (
         let mut state = OverlayEditorState::default();
         state.set_overlay_style("pie");
         assert_eq!(state.overlays[0].style, "pie");
-        assert!(state.overlays[0].summary_line().starts_with("Pie Menu · "));
 
         // Out-of-bounds setter values clamp to valid ranges.
         state.set_overlay_pie_center_radius(1);
@@ -2834,5 +2818,24 @@ overlay: (
         // Invalid characters in overlay ID fail validation.
         reloaded.overlays[0].sections[0].items[0].action = "toggle_overlay:bad id!".to_string();
         assert!(reloaded.render_overlay_module_cotomet(None).is_err());
+    }
+
+    #[test]
+    fn selector_label_names_mode_and_disabled_state() {
+        let mut state = OverlayEditorState::default();
+        state.set_overlay_name("Main Menu".to_string());
+        assert_eq!(state.overlays[0].selector_label(), "Main Menu · Popup");
+
+        state.set_overlay_enabled(false);
+        assert_eq!(
+            state.overlays[0].selector_label(),
+            "Main Menu · Popup · Off"
+        );
+
+        state.add_pinned_overlay();
+        let pinned = state
+            .current_overlay()
+            .expect("the new overlay is selected");
+        assert!(pinned.selector_label().ends_with(" · Pinned"));
     }
 }

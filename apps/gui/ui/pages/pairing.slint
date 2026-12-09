@@ -4,8 +4,8 @@ import {
     AppButton,
     AppTextField,
     Badge,
-    Card,
     Divider,
+    Section,
 } from "@origiri/widgets.slint";
 import { DiscoveredRow, PeerRow } from "../types.slint";
 
@@ -23,46 +23,41 @@ export component PairingPage inherits ScrollView {
 
     VerticalLayout {
         spacing: Tokens.spacing-medium;
+        alignment: start;
 
-        Card {
+        Section {
+            title: "Incoming Pairing Window";
+
             HorizontalLayout {
                 alignment: space-between;
                 spacing: Tokens.spacing-medium;
 
-                VerticalLayout {
-                    spacing: 2px;
-                    Text {
-                        text: "Incoming Pairing Window";
-                        color: Tokens.text-primary;
-                        font-size: Tokens.font-size-normal;
-                        font-weight: 600;
-                    }
-
-                    Text {
-                        text: root.pairing-window-open
-                            ? "Accepting pairing requests (" + root.pairing-window-remaining-secs + "s remaining)"
-                            : "Closed. Open for 2 minutes to let another PC pair with this one.";
-                        color: Tokens.text-secondary-on-surface;
-                        font-size: Tokens.font-size-small;
-                    }
+                Text {
+                    text: root.pairing-window-open
+                        ? "Accepting pairing requests (" + root.pairing-window-remaining-secs + "s remaining)"
+                        : "Closed. Open for 2 minutes to let another PC pair with this one.";
+                    color: Tokens.text-secondary-on-surface;
+                    font-size: Tokens.font-size-small;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
                 }
 
-                AppButton {
-                    text: root.pairing-window-open ? "Listening..." : "Accept Pairing (2m)";
-                    primary: !root.pairing-window-open;
-                    enabled: root.daemon-connected && !root.pairing-window-open;
-                    clicked => { root.accept-pairing(); }
+                VerticalLayout {
+                    alignment: center;
+
+                    AppButton {
+                        text: root.pairing-window-open ? "Listening..." : "Accept Pairing (2m)";
+                        primary: !root.pairing-window-open;
+                        enabled: root.daemon-connected && !root.pairing-window-open;
+                        clicked => { root.accept-pairing(); }
+                    }
                 }
             }
         }
 
-        Card {
-            Text {
-                text: "Pair with Address or Name";
-                color: Tokens.text-primary;
-                font-size: Tokens.font-size-normal;
-                font-weight: 600;
-            }
+        Section {
+            title: "Pair with Address or Name";
 
             HorizontalLayout {
                 spacing: Tokens.spacing-medium;
@@ -87,13 +82,8 @@ export component PairingPage inherits ScrollView {
             }
         }
 
-        Card {
-            Text {
-                text: "Discovered on Network (mDNS)";
-                color: Tokens.text-primary;
-                font-size: Tokens.font-size-normal;
-                font-weight: 600;
-            }
+        Section {
+            title: "Discovered on Network (mDNS)";
 
             if root.discovered-peers.length == 0: Text {
                 text: "No peers discovered yet.";
@@ -143,13 +133,8 @@ export component PairingPage inherits ScrollView {
             }
         }
 
-        if root.peers.length > 0: Card {
-            Text {
-                text: "Manage Trusted Peers";
-                color: Tokens.text-primary;
-                font-size: Tokens.font-size-normal;
-                font-weight: 600;
-            }
+        if root.peers.length > 0: Section {
+            title: "Manage Trusted Peers";
 
             for peer in root.peers: VerticalLayout {
                 spacing: Tokens.spacing-small;

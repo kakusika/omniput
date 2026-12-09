@@ -1,0 +1,200 @@
+import { Tokens } from "@origiri/tokens.slint";
+import { Icon, TablerIcons } from "@origiri-icons/icons.slint";
+import { AppTextField, Badge, IconButton } from "@origiri/widgets.slint";
+import { OverlayCanvasItemRow } from "../types.slint";
+
+// One section of an overlay in the overlay editor: its title edited in
+// place, controls to reorder, extend and delete it, and its action tiles.
+//
+// Not an origiri `Section`, whose title is a label: here the title is the
+// thing being edited. The frame, inset and header height follow `Section`'s
+// default geometry so it sits in line with Sections elsewhere in the app.
+export component OverlaySectionEditor inherits Rectangle {
+    in property <string> title;
+    in property <[OverlayCanvasItemRow]> items;
+    // Position among the overlay's sections, for the move buttons.
+    in property <int> index;
+    in property <int> count;
+    // Index of the selected tile within this section, or -1.
+    in property <int> selected-item: -1;
+
+    callback renamed(string);
+    // -1 moves up, 1 down.
+    callback moved(int);
+    callback add-item();
+    callback deleted();
+    callback item-selected(int);
+    callback item-moved(int, int);
+    callback item-deleted(int);
+
+    property <length> inset: Tokens.spacing-large;
+    property <length> header-height: Tokens.target-min + 2 * Tokens.spacing-medium;
+
+    background: Tokens.surface;
+    border-radius: Tokens.corner-radius;
+    border-width: Tokens.border-width;
+    border-color: Tokens.border-on-surface;
+
+    VerticalLayout {
+        padding-left: root.inset;
+        padding-right: root.inset;
+        padding-bottom: root.inset;
+        spacing: Tokens.spacing-medium;
+
+        HorizontalLayout {
+            height: root.header-height;
+            spacing: Tokens.spacing-small;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+
+                AppTextField {
+                    text: root.title;
+                    placeholder-text: "Section title";
+                    edited(val) => { root.renamed(val); }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+
+                IconButton {
+                    icon: TablerIcons.chevron-up;
+                    accessible-label: "Move section up";
+                    enabled: root.index > 0;
+                    clicked => { root.moved(-1); }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+
+                IconButton {
+                    icon: TablerIcons.chevron-down;
+                    accessible-label: "Move section down";
+                    enabled: root.index + 1 < root.count;
+                    clicked => { root.moved(1); }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+
+                IconButton {
+                    icon: TablerIcons.plus;
+                    accessible-label: "Add item to section";
+                    clicked => { root.add-item(); }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+
+                IconButton {
+                    icon: TablerIcons.trash;
+                    icon-color: Tokens.destructive;
+                    accessible-label: "Delete section";
+                    clicked => { root.deleted(); }
+                }
+            }
+        }
+
+        if root.items.length == 0: Text {
+            text: "No tiles in this section yet. Click + to add one.";
+            color: Tokens.text-secondary-on-surface;
+            font-size: Tokens.font-size-small;
+        }
+
+        for item[item-index] in root.items: tile := Rectangle {
+            property <bool> selected: item-index == root.selected-item;
+
+            border-radius: Tokens.corner-radius;
+            border-width: Tokens.border-width;
+            border-color: self.selected ? Tokens.accent : Tokens.border-on-surface;
+            background: self.selected ? Tokens.selected-on-surface :
+                (tile-touch.has-hover ? Tokens.hover-on-surface : Tokens.surface-raised);
+
+            tile-touch := TouchArea {
+                mouse-cursor: MouseCursor.pointer;
+                clicked => { root.item-selected(item-index); }
+            }
+
+            HorizontalLayout {
+                padding-left: Tokens.spacing-medium;
+                padding-right: Tokens.spacing-small;
+                padding-top: Tokens.spacing-small;
+                padding-bottom: Tokens.spacing-small;
+                spacing: Tokens.spacing-medium;
+
+                if item.has-icon: VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+
+                    Icon {
+                        source: item.icon;
+                        color: tile.selected ? Tokens.accent : Tokens.text-secondary-on-surface;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    alignment: center;
+
+                    Text {
+                        text: item.label != "" ? item.label : (item.is-dynamic ? "Online Peers" : "(Untitled)");
+                        color: Tokens.text-primary;
+                        font-size: Tokens.font-size-normal;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+
+                    if item.subtitle != "": Text {
+                        text: item.subtitle;
+                        color: Tokens.text-secondary-on-surface;
+                        font-size: Tokens.font-size-small;
+                        overflow: elide;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+
+                    Badge {
+                        text: item.action-badge;
+                        variant: item.is-dynamic ? "success" : "neutral";
+                    }
+                }
+
+                HorizontalLayout {
+                    horizontal-stretch: 0;
+                    spacing: 2px;
+                    alignment: end;
+
+                    IconButton {
+                        icon: TablerIcons.chevron-up;
+                        accessible-label: "Move item up";
+                        enabled: item-index > 0;
+                        clicked => { root.item-moved(item-index, -1); }
+                    }
+
+                    IconButton {
+                        icon: TablerIcons.chevron-down;
+                        accessible-label: "Move item down";
+                        enabled: item-index + 1 < root.items.length;
+                        clicked => { root.item-moved(item-index, 1); }
+                    }
+
+                    IconButton {
+                        icon: TablerIcons.trash;
+                        icon-color: Tokens.destructive;
+                        accessible-label: "Delete item";
+                        clicked => { root.item-deleted(item-index); }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,73 @@
+import { Tokens } from "@origiri/tokens.slint";
+import { AppButton, ModalDialog } from "@origiri/widgets.slint";
+
+// Confirms an incoming pairing request: the user compares the code shown
+// here with the one on the other PC. Escape rejects, like the Reject button.
+// The caller opens and closes it as a pairing request comes and goes.
+export component PairingDialog inherits ModalDialog {
+    in property <string> peer-name;
+    in property <string> addr;
+    in property <string> code;
+    in property <string> replaces;
+
+    callback respond(bool);
+
+    title: "Confirm Pairing Code";
+    dialog-width: 440px;
+    cancelled => { root.respond(false); }
+
+    Text {
+        text: "Peer: " + root.peer-name + " (" + root.addr + ")";
+        color: Tokens.text-secondary-on-raised;
+        font-size: Tokens.font-size-small;
+        wrap: word-wrap;
+    }
+
+    Rectangle {
+        height: 56px;
+        background: Tokens.background;
+        border-radius: Tokens.corner-radius;
+        border-width: Tokens.border-width;
+        border-color: Tokens.border-on-raised;
+
+        Text {
+            text: root.code;
+            color: Tokens.text-primary;
+            font-size: 26px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.replaces != "": Text {
+        text: "Warning: this replaces existing key(s): " + root.replaces;
+        color: Tokens.warning;
+        font-size: Tokens.font-size-small;
+        wrap: word-wrap;
+    }
+
+    Text {
+        text: "Verify this 6-digit code matches the other PC before accepting.";
+        color: Tokens.text-secondary-on-raised;
+        font-size: Tokens.font-size-small;
+        wrap: word-wrap;
+    }
+
+    HorizontalLayout {
+        alignment: end;
+        spacing: Tokens.spacing-medium;
+
+        AppButton {
+            text: "Reject";
+            destructive: true;
+            clicked => { root.cancel(); }
+        }
+
+        AppButton {
+            text: "Accept";
+            primary: true;
+            clicked => { root.respond(true); }
+        }
+    }
+}

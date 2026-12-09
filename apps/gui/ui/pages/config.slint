@@ -2,9 +2,8 @@ import { ScrollView } from "std-widgets.slint";
 import { Tokens } from "@origiri/tokens.slint";
 import {
     Badge,
-    Card,
-    CollapsibleSection,
     Divider,
+    Section,
 } from "@origiri/widgets.slint";
 import {
     ConfigLayerRow,
@@ -28,32 +27,18 @@ export component ConfigPage inherits ScrollView {
         spacing: Tokens.spacing-medium;
         alignment: start;
 
-        Card {
-            HorizontalLayout {
-                alignment: space-between;
-                spacing: Tokens.spacing-medium;
-
-                Text {
-                    text: "Configuration Status";
-                    color: Tokens.text-primary;
-                    font-size: Tokens.font-size-normal;
-                    font-weight: 600;
-                    vertical-alignment: center;
-                }
-
-                HorizontalLayout {
-                    spacing: Tokens.spacing-small;
-                    Badge {
-                        text: root.config-file-exists ? "File Exists" : "Using Defaults";
-                        variant: root.config-file-exists ? "success" : "neutral";
-                    }
-
-                    Badge {
-                        text: root.config-is-error ? "Error" : "Loaded";
-                        variant: root.config-is-error ? "destructive" : "success";
-                    }
-                }
-            }
+        Section {
+            title: "Configuration Status";
+            badges: [
+                {
+                    text: root.config-file-exists ? "File Exists" : "Using Defaults",
+                    variant: root.config-file-exists ? "success" : "neutral",
+                },
+                {
+                    text: root.config-is-error ? "Error" : "Loaded",
+                    variant: root.config-is-error ? "destructive" : "success",
+                },
+            ];
 
             Text {
                 text: root.config-file-path != "" ? "Top config: " + root.config-file-path : "Top config path unavailable";
@@ -84,13 +69,9 @@ export component ConfigPage inherits ScrollView {
             }
         }
 
-        if root.config-module-errors.length > 0: Card {
-            Text {
-                text: "Module Config Errors";
-                color: Tokens.destructive;
-                font-size: Tokens.font-size-normal;
-                font-weight: 600;
-            }
+        if root.config-module-errors.length > 0: Section {
+            title: "Module Config Errors";
+            badges: [{ text: root.config-module-errors.length, variant: "destructive" }];
 
             for err in root.config-module-errors: VerticalLayout {
                 spacing: 2px;
@@ -112,8 +93,10 @@ export component ConfigPage inherits ScrollView {
             }
         }
 
-        if root.config-base-layers.length > 0: CollapsibleSection {
-            title: "Read-only Base Layers (" + root.config-base-layers.length + ")";
+        if root.config-base-layers.length > 0: Section {
+            title: "Read-only Base Layers";
+            badges: [{ text: root.config-base-layers.length, variant: "neutral" }];
+            collapsible: true;
             expanded: false;
 
             for layer in root.config-base-layers: VerticalLayout {
@@ -139,8 +122,10 @@ export component ConfigPage inherits ScrollView {
             }
         }
 
-        CollapsibleSection {
-            title: "Effective Settings (" + root.config-effective-values.length + ")";
+        Section {
+            title: "Effective Settings";
+            badges: [{ text: root.config-effective-values.length, variant: "neutral" }];
+            collapsible: true;
             expanded: false;
 
             if root.config-effective-values.length == 0: Text {

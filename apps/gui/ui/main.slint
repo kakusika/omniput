@@ -2,7 +2,6 @@ import { Tokens } from "@origiri/tokens.slint";
 import {
     AppButton,
     Badge,
-    Divider,
     SidebarCategoryList,
     StatusBar,
 } from "@origiri/widgets.slint";
@@ -21,12 +20,11 @@ import {
     ModuleRow,
     OverlayCanvasItemRow,
     OverlayCanvasSectionRow,
-    OverlayListRow,
     PeerRow,
     TargetKeyRow,
 } from "./types.slint";
 import { OverlayIcons } from "./overlay_icons.slint";
-import { PairingModal } from "./components/pairing_modal.slint";
+import { PairingDialog } from "./components/pairing_dialog.slint";
 import { OverviewPage } from "./pages/overview.slint";
 import { LayoutPage } from "./pages/layout.slint";
 import { PairingPage } from "./pages/pairing.slint";
@@ -52,7 +50,6 @@ export {
     ModuleRow,
     OverlayCanvasItemRow,
     OverlayCanvasSectionRow,
-    OverlayListRow,
     PeerRow,
     TargetKeyRow,
 }
@@ -96,11 +93,9 @@ export component MainWindow inherits Window {
     in property <bool> ov-ed-dirty: false;
     in property <string> ov-ed-status-message: "";
     in property <string> ov-ed-error-message: "";
-    in property <[OverlayListRow]> ov-ed-overlay-list: [];
+    in property <[string]> ov-ed-overlay-options: [];
     in property <int> ov-ed-selected-overlay-index: 0;
     in property <bool> ov-ed-has-selected-overlay: false;
-    in property <string> ov-ed-selected-overlay-title: "";
-    in property <string> ov-ed-selected-overlay-summary: "";
     in property <[OverlayCanvasSectionRow]> ov-ed-selected-sections: [];
     in property <int> ov-ed-selected-item-section: -1;
     in property <int> ov-ed-selected-item-index: -1;
@@ -295,7 +290,7 @@ export component MainWindow inherits Window {
         padding: 0px;
         spacing: 0px;
 
-        // Main shell: sidebar rail + divider + content area
+        // Main shell: sidebar rail + content area
         HorizontalLayout {
             vertical-stretch: 1;
             padding: 0px;
@@ -347,10 +342,6 @@ export component MainWindow inherits Window {
                         clicked => { root.refresh(); }
                     }
                 }
-            }
-
-            Divider {
-                vertical: true;
             }
 
             // Right content area
@@ -494,11 +485,9 @@ export component MainWindow inherits Window {
                         dirty: root.ov-ed-dirty;
                         status-message: root.ov-ed-status-message;
                         error-message: root.ov-ed-error-message;
-                        overlay-list: root.ov-ed-overlay-list;
+                        overlay-options: root.ov-ed-overlay-options;
                         selected-overlay-index: root.ov-ed-selected-overlay-index;
                         has-selected-overlay: root.ov-ed-has-selected-overlay;
-                        selected-overlay-title: root.ov-ed-selected-overlay-title;
-                        selected-overlay-summary: root.ov-ed-selected-overlay-summary;
                         selected-sections: root.ov-ed-selected-sections;
                         selected-item-section: root.ov-ed-selected-item-section;
                         selected-item-index: root.ov-ed-selected-item-index;
@@ -642,12 +631,22 @@ export component MainWindow inherits Window {
         }
     }
 
-    // Pairing confirmation modal overlay
-    if root.has-pending-pairing: PairingModal {
+    // Shown for as long as a pairing request is pending.
+    pairing-dialog := PairingDialog {
+        x: round((root.width - self.width) / 2 / 1px) * 1px;
+        y: round((root.height - self.height) / 2 / 1px) * 1px;
         peer-name: root.pending-peer-name;
         addr: root.pending-addr;
         code: root.pending-code;
         replaces: root.pending-replaces;
         respond(accepted) => { root.respond-pairing(accepted); }
+    }
+
+    changed has-pending-pairing => {
+        if (root.has-pending-pairing) {
+            pairing-dialog.show();
+        } else {
+            pairing-dialog.close();
+        }
     }
 }

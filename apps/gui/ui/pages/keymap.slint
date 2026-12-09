@@ -4,8 +4,8 @@ import {
     AppButton,
     AppTextField,
     Badge,
-    Card,
     Divider,
+    Section,
 } from "@origiri/widgets.slint";
 import { KeyboardView } from "@origiri-keyboard/keyboard_view.slint";
 import {
@@ -134,9 +134,17 @@ export component KeymapPage inherits ScrollView {
 
     VerticalLayout {
         spacing: Tokens.spacing-medium;
+        alignment: start;
 
-        // Toolbar card: preset, scope, pause, reset
-        Card {
+        Section {
+            title: "Layout & Scope";
+            badges: [
+                {
+                    text: root.paused ? "Paused" : "Active",
+                    variant: root.paused ? "destructive" : "success",
+                },
+            ];
+
             HorizontalLayout {
                 alignment: space-between;
                 spacing: Tokens.spacing-medium;
@@ -189,10 +197,6 @@ export component KeymapPage inherits ScrollView {
                     HorizontalLayout {
                         spacing: Tokens.spacing-small;
                         alignment: end;
-                        Badge {
-                            text: root.paused ? "Paused" : "Active";
-                            variant: root.paused ? "destructive" : "success";
-                        }
 
                         AppButton {
                             text: root.paused ? "Resume" : "Pause";
@@ -216,32 +220,23 @@ export component KeymapPage inherits ScrollView {
         }
 
         // Keyboard canvas card with VIA-style layer bar
-        Card {
-            HorizontalLayout {
-                alignment: space-between;
-                spacing: Tokens.spacing-small;
-
-                Text {
-                    text: root.active-preset-name + "  —  " + root.active-scope-label + "  [" + root.active-layer-label + "]";
-                    color: Tokens.text-primary;
-                    font-size: Tokens.font-size-normal;
-                    font-weight: 600;
-                    vertical-alignment: center;
-                }
-
-                HorizontalLayout {
-                    spacing: Tokens.spacing-small;
-                    Badge {
-                        text: root.remapped-count + " active on layer";
-                        variant: root.remapped-count > 0 ? "accent" : "neutral";
-                    }
-
-                    if root.total-rules-count > root.remapped-count: Badge {
-                        text: root.total-rules-count + " total rules";
-                        variant: "neutral";
-                    }
-                }
-            }
+        Section {
+            // Names what is being edited: layout, scope and layer.
+            title: root.active-preset-name + "  —  " + root.active-scope-label + "  [" + root.active-layer-label + "]";
+            badges: root.total-rules-count > root.remapped-count
+                ? [
+                    {
+                        text: root.remapped-count + " active on layer",
+                        variant: root.remapped-count > 0 ? "accent" : "neutral",
+                    },
+                    { text: root.total-rules-count + " total rules", variant: "neutral" },
+                ]
+                : [
+                    {
+                        text: root.remapped-count + " active on layer",
+                        variant: root.remapped-count > 0 ? "accent" : "neutral",
+                    },
+                ];
 
             // VIA-style Layer Bar
             HorizontalLayout {
@@ -296,8 +291,9 @@ export component KeymapPage inherits ScrollView {
             }
         }
 
-        // Inspector card
-        Card {
+        Section {
+            title: "Selected Key";
+
             if !root.has-selected-slot: Text {
                 text: "Select any key on the keyboard above to inspect or edit its action.";
                 color: Tokens.text-secondary-on-surface;
@@ -786,8 +782,9 @@ export component KeymapPage inherits ScrollView {
             }
         }
 
-        // Status / rules file card
-        Card {
+        Section {
+            title: "Rules File";
+
             HorizontalLayout {
                 alignment: space-between;
                 spacing: Tokens.spacing-medium;
@@ -797,7 +794,7 @@ export component KeymapPage inherits ScrollView {
                     horizontal-stretch: 1;
 
                     Text {
-                        text: root.rules-path != "" ? "Rules file: " + root.rules-path : (root.daemon-connected ? "Rules file: (not configured)" : "Connect to omniput-daemon to edit keymaps.");
+                        text: root.rules-path != "" ? root.rules-path : (root.daemon-connected ? "Not configured" : "Connect to omniput-daemon to edit keymaps.");
                         color: Tokens.text-secondary-on-surface;
                         font-size: Tokens.font-size-small;
                         wrap: word-wrap;
