@@ -1661,6 +1661,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let window = MainWindow::new()?;
     theme::apply_system(&window);
+    let _theme_watch = theme::follow_system(&window);
     let window_weak = window.as_weak();
 
     let (ipc_tx, ipc_rx) = mpsc::channel::<GuiCommand>();

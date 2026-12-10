@@ -81,3 +81,4 @@ origiri-overlay = { git = "https://github.com/kakusika/origiri-frameworks.git", 
 origiri-theme = { git = "https://github.com/kakusika/origiri-frameworks.git", package = "origiri-theme", features = [
   "os",
 ] }
+origiri-windows = { git = "https://github.com/kakusika/origiri-frameworks.git", package = "origiri-windows" }
