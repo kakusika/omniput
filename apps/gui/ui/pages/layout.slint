@@ -1,10 +1,10 @@
 import { ScrollView } from "std-widgets.slint";
-import { Tokens } from "@origiri/tokens.slint";
+import { Tokens, Ground } from "@origiri/tokens.slint";
 import {
-    AppButton,
-    AppTextField,
+    ActionButton,
+    TextField,
     Badge,
-    Divider,
+    Separator,
     Section,
 } from "@origiri/widgets.slint";
 import { LayoutAdjacencyRow, LayoutNodeRow } from "../types.slint";
@@ -30,7 +30,7 @@ export component LayoutPage inherits ScrollView {
 
             Text {
                 text: root.layout-drag-hint;
-                color: Tokens.text-secondary-on-surface;
+                color: Tokens.on(Ground.surface).text-secondary;
                 font-size: Tokens.font-size-small;
                 wrap: word-wrap;
             }
@@ -40,12 +40,12 @@ export component LayoutPage inherits ScrollView {
                 background: Tokens.window-background;
                 border-radius: Tokens.corner-radius;
                 border-width: Tokens.border-width;
-                border-color: Tokens.border-on-surface;
+                border-color: Tokens.on(Ground.surface).border;
                 clip: true;
 
                 if root.layout-nodes.length == 0: Text {
                     text: root.daemon-connected ? "No PCs available." : "Connect to omniput-daemon to view layout.";
-                    color: Tokens.text-secondary;
+                    color: Tokens.on(Ground.background).text-secondary;
                     font-size: Tokens.font-size-small;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -62,7 +62,7 @@ export component LayoutPage inherits ScrollView {
                     y: clamp(node.y + drag-dy, 4px, canvas.height - self.height - 4px);
                     border-radius: Tokens.corner-radius;
                     border-width: dragging ? 2px : Tokens.border-width;
-                    border-color: dragging ? Tokens.accent : (node.is-local ? Tokens.accent-strong-on-surface : Tokens.border-on-raised);
+                    border-color: dragging ? Tokens.accent : (node.is-local ? Tokens.accent : Tokens.on(Ground.raised).border);
                     background: node.is-local ? Tokens.surface-raised : Tokens.surface;
 
                     VerticalLayout {
@@ -93,7 +93,7 @@ export component LayoutPage inherits ScrollView {
                             background: Tokens.background;
                             border-radius: 3px;
                             border-width: 1px;
-                            border-color: Tokens.border;
+                            border-color: Tokens.on(Ground.background).border;
 
                             for out in node.outputs: Rectangle {
                                 x: out.x;
@@ -102,14 +102,14 @@ export component LayoutPage inherits ScrollView {
                                 height: out.height;
                                 border-radius: 2px;
                                 border-width: 1px;
-                                border-color: out.primary ? Tokens.accent : Tokens.border-hover-on-surface;
-                                background: out.primary ? Tokens.accent-soft : Tokens.surface-raised;
+                                border-color: out.primary ? Tokens.accent : Tokens.on(Ground.surface).border-hover;
+                                background: out.primary ? Tokens.on(Ground.raised).selected : Tokens.surface-raised;
                             }
                         }
 
                         Text {
                             text: node.resolution-text;
-                            color: Tokens.text-secondary-on-surface;
+                            color: Tokens.on(Ground.surface).text-secondary;
                             font-size: 11px;
                             horizontal-alignment: center;
                         }
@@ -145,14 +145,14 @@ export component LayoutPage inherits ScrollView {
 
             HorizontalLayout {
                 spacing: Tokens.spacing-small;
-                AppTextField {
+                TextField {
                     horizontal-stretch: 1;
                     text <=> root.layout-subject-input;
                     placeholder-text: "Subject PC (e.g. win)";
                     enabled: root.daemon-connected;
                 }
 
-                AppTextField {
+                TextField {
                     horizontal-stretch: 1;
                     text <=> root.layout-anchor-input;
                     placeholder-text: "Anchor PC (e.g. hypr)";
@@ -162,25 +162,25 @@ export component LayoutPage inherits ScrollView {
 
             HorizontalLayout {
                 spacing: Tokens.spacing-small;
-                AppButton {
+                ActionButton {
                     text: "Left of";
                     enabled: root.daemon-connected && root.layout-subject-input != "" && root.layout-anchor-input != "";
                     clicked => { root.set-layout-relation(root.layout-subject-input, "left-of", root.layout-anchor-input); }
                 }
 
-                AppButton {
+                ActionButton {
                     text: "Right of";
                     enabled: root.daemon-connected && root.layout-subject-input != "" && root.layout-anchor-input != "";
                     clicked => { root.set-layout-relation(root.layout-subject-input, "right-of", root.layout-anchor-input); }
                 }
 
-                AppButton {
+                ActionButton {
                     text: "Above";
                     enabled: root.daemon-connected && root.layout-subject-input != "" && root.layout-anchor-input != "";
                     clicked => { root.set-layout-relation(root.layout-subject-input, "above", root.layout-anchor-input); }
                 }
 
-                AppButton {
+                ActionButton {
                     text: "Below";
                     enabled: root.daemon-connected && root.layout-subject-input != "" && root.layout-anchor-input != "";
                     clicked => { root.set-layout-relation(root.layout-subject-input, "below", root.layout-anchor-input); }
@@ -193,13 +193,13 @@ export component LayoutPage inherits ScrollView {
 
             if root.layout-adjacencies.length == 0: Text {
                 text: "No adjacencies configured yet.";
-                color: Tokens.text-secondary-on-surface;
+                color: Tokens.on(Ground.surface).text-secondary;
                 font-size: Tokens.font-size-small;
             }
 
             for adj in root.layout-adjacencies: VerticalLayout {
                 spacing: Tokens.spacing-small;
-                Divider { }
+                Separator { }
 
                 HorizontalLayout {
                     spacing: Tokens.spacing-small;

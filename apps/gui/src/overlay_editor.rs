@@ -1,7 +1,7 @@
 //! Multi-overlay editor draft model, legacy config migration, validation, and
 //! `.ctmt` rendering for the `Overlays` page in `omniput-gui`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use omniput_proto::KeyCode;
 use serde::{Deserialize, Serialize};
@@ -445,14 +445,48 @@ impl OverlayEntryDraft {
     }
 }
 
+/// What the inspector edits below the selected overlay's settings: one of
+/// its sections, or one item of a section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlaySelection {
+    Section(usize),
+    Item(usize, usize),
+}
+
+impl OverlaySelection {
+    /// The section selected, or holding the selected item.
+    pub fn section(self) -> usize {
+        match self {
+            Self::Section(sec) | Self::Item(sec, _) => sec,
+        }
+    }
+}
+
+/// Where the element at index `i` ends up when the one at `from` moves to
+/// `to` (its index once removed from `from`).
+fn index_after_move(i: usize, from: usize, to: usize) -> usize {
+    if i == from {
+        to
+    } else if from < i && i <= to {
+        i - 1
+    } else if to <= i && i < from {
+        i + 1
+    } else {
+        i
+    }
+}
+
 /// Full state for the `Overlays` editor page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayEditorState {
     pub module_enabled: bool,
     pub overlays: Vec<OverlayEntryDraft>,
     pub selected_overlay: usize,
-    pub selected_section: Option<usize>,
-    pub selected_item: Option<(usize, usize)>,
+    pub selection: Option<OverlaySelection>,
+    /// Sections the editor shows folded, by overlay id and section index.
+    /// View state, not part of any draft: never saved, kept when the drafts
+    /// are reloaded from the daemon, and following sections as they move.
+    pub collapsed_sections: BTreeSet<(String, usize)>,
     pub dirty: bool,
     pub status_message: String,
     pub error_message: String,
@@ -471,8 +505,8 @@ impl Default for OverlayEditorState {
                 default_builtin_sections(&[]),
             )],
             selected_overlay: 0,
-            selected_section: Some(0),
-            selected_item: None,
+            selection: None,
+            collapsed_sections: BTreeSet::new(),
             dirty: false,
             status_message: String::new(),
             error_message: String::new(),
@@ -616,8 +650,8 @@ impl OverlayEditorState {
             module_enabled: raw.enabled,
             overlays,
             selected_overlay: 0,
-            selected_section: None,
-            selected_item: None,
+            selection: None,
+            collapsed_sections: BTreeSet::new(),
             dirty: false,
             status_message: String::new(),
             error_message: String::new(),
@@ -634,8 +668,8 @@ impl OverlayEditorState {
             return false;
         }
         let prev_overlay_id = self.current_overlay().map(|o| o.id.clone());
-        let prev_section = self.selected_section;
-        let prev_item = self.selected_item;
+        let prev_selection = self.selection;
+        let collapsed_sections = std::mem::take(&mut self.collapsed_sections);
         let prev_status = self.status_message.clone();
 
         let mut next = Self::load_from_merged_ctmt(merged_ctmt);
@@ -643,10 +677,10 @@ impl OverlayEditorState {
             && let Some(idx) = next.overlays.iter().position(|o| o.id == id)
         {
             next.selected_overlay = idx;
-            next.selected_section = prev_section;
-            next.selected_item = prev_item;
+            next.selection = prev_selection;
         }
         next.status_message = prev_status;
+        next.collapsed_sections = collapsed_sections;
         next.clamp_selection();
         *self = next;
         true
@@ -664,7 +698,9 @@ impl OverlayEditorState {
 
     /// Returns the currently selected item, if any.
     pub fn current_item(&self) -> Option<&OverlayItemDraft> {
-        let (sec_idx, item_idx) = self.selected_item?;
+        let Some(OverlaySelection::Item(sec_idx, item_idx)) = self.selection else {
+            return None;
+        };
         self.current_overlay()?
             .sections
             .get(sec_idx)?
@@ -673,7 +709,9 @@ impl OverlayEditorState {
     }
 
     fn current_item_mut(&mut self) -> Option<&mut OverlayItemDraft> {
-        let (sec_idx, item_idx) = self.selected_item?;
+        let Some(OverlaySelection::Item(sec_idx, item_idx)) = self.selection else {
+            return None;
+        };
         self.current_overlay_mut()?
             .sections
             .get_mut(sec_idx)?
@@ -690,38 +728,35 @@ impl OverlayEditorState {
     fn clamp_selection(&mut self) {
         if self.overlays.is_empty() {
             self.selected_overlay = 0;
-            self.selected_section = None;
-            self.selected_item = None;
+            self.selection = None;
+            self.collapsed_sections.clear();
             return;
         }
         if self.selected_overlay >= self.overlays.len() {
             self.selected_overlay = self.overlays.len() - 1;
         }
-        let sec_len = self.overlays[self.selected_overlay].sections.len();
-        if sec_len == 0 {
-            self.selected_section = None;
-            self.selected_item = None;
+        // Folds of overlays or sections that no longer exist go.
+        let overlays = &self.overlays;
+        self.collapsed_sections.retain(|(id, sec)| {
+            overlays
+                .iter()
+                .any(|ov| ov.id == *id && *sec < ov.sections.len())
+        });
+        let sections = &self.overlays[self.selected_overlay].sections;
+        let Some(last_section) = sections.len().checked_sub(1) else {
+            self.selection = None;
             return;
-        }
-        if let Some(sec_idx) = self.selected_section
-            && sec_idx >= sec_len
-        {
-            self.selected_section = Some(sec_len - 1);
-        }
-        if let Some((sec_idx, item_idx)) = self.selected_item {
-            if sec_idx >= sec_len {
-                self.selected_item = None;
-            } else {
-                let items_len = self.overlays[self.selected_overlay].sections[sec_idx]
-                    .items
-                    .len();
-                if items_len == 0 {
-                    self.selected_item = None;
-                } else if item_idx >= items_len {
-                    self.selected_item = Some((sec_idx, items_len - 1));
+        };
+        self.selection = self.selection.map(|selection| match selection {
+            OverlaySelection::Section(sec) => OverlaySelection::Section(sec.min(last_section)),
+            OverlaySelection::Item(sec, item) => {
+                let sec = sec.min(last_section);
+                match sections[sec].items.len().checked_sub(1) {
+                    Some(last_item) => OverlaySelection::Item(sec, item.min(last_item)),
+                    None => OverlaySelection::Section(sec),
                 }
             }
-        }
+        });
     }
 
     fn unique_id(&self, base: &str) -> String {
@@ -773,12 +808,7 @@ impl OverlayEditorState {
     pub fn select_overlay(&mut self, idx: usize) {
         if idx < self.overlays.len() {
             self.selected_overlay = idx;
-            self.selected_section = if self.overlays[idx].sections.is_empty() {
-                None
-            } else {
-                Some(0)
-            };
-            self.selected_item = None;
+            self.selection = None;
         }
     }
 
@@ -792,12 +822,11 @@ impl OverlayEditorState {
         }
     }
 
-    #[allow(dead_code)]
     pub fn select_section(&mut self, sec_idx: usize) {
         if let Some(ov) = self.current_overlay()
             && sec_idx < ov.sections.len()
         {
-            self.selected_section = Some(sec_idx);
+            self.selection = Some(OverlaySelection::Section(sec_idx));
         }
     }
 
@@ -806,8 +835,7 @@ impl OverlayEditorState {
             && let Some(sec) = ov.sections.get(sec_idx)
             && item_idx < sec.items.len()
         {
-            self.selected_section = Some(sec_idx);
-            self.selected_item = Some((sec_idx, item_idx));
+            self.selection = Some(OverlaySelection::Item(sec_idx, item_idx));
         }
     }
 
@@ -855,8 +883,7 @@ impl OverlayEditorState {
         );
         self.overlays.push(entry);
         self.selected_overlay = self.overlays.len() - 1;
-        self.selected_section = Some(0);
-        self.selected_item = Some((0, 0));
+        self.selection = Some(OverlaySelection::Item(0, 0));
         self.mark_dirty();
     }
 
@@ -898,8 +925,7 @@ impl OverlayEditorState {
         };
         self.overlays.push(entry);
         self.selected_overlay = self.overlays.len() - 1;
-        self.selected_section = Some(0);
-        self.selected_item = Some((0, 0));
+        self.selection = Some(OverlaySelection::Item(0, 0));
         self.mark_dirty();
     }
 
@@ -920,15 +946,15 @@ impl OverlayEditorState {
         let insert_at = self.selected_overlay + 1;
         self.overlays.insert(insert_at, copy);
         self.selected_overlay = insert_at;
-        self.selected_item = None;
-        self.clamp_selection();
+        self.selection = None;
         self.mark_dirty();
     }
 
     pub fn delete_selected_overlay(&mut self) {
         if self.selected_overlay < self.overlays.len() {
-            self.overlays.remove(self.selected_overlay);
-            self.selected_item = None;
+            let removed = self.overlays.remove(self.selected_overlay);
+            self.remap_collapsed(&removed.id, |_| None);
+            self.selection = None;
             self.clamp_selection();
             self.mark_dirty();
         }
@@ -959,8 +985,8 @@ impl OverlayEditorState {
             title: format!("Section {num}"),
             items: Vec::new(),
         });
-        self.selected_section = Some(ov.sections.len() - 1);
-        self.selected_item = None;
+        let sec_idx = ov.sections.len() - 1;
+        self.selection = Some(OverlaySelection::Section(sec_idx));
         self.mark_dirty();
     }
 
@@ -976,26 +1002,64 @@ impl OverlayEditorState {
         }
     }
 
-    pub fn move_section(&mut self, sec_idx: usize, delta: isize) {
+    /// Folds or unfolds section `sec_idx` in the editor. Not an edit: the
+    /// draft stays clean.
+    pub fn set_section_expanded(&mut self, sec_idx: usize, expanded: bool) {
+        let Some(ov) = self.current_overlay() else {
+            return;
+        };
+        if sec_idx >= ov.sections.len() {
+            return;
+        }
+        let key = (ov.id.clone(), sec_idx);
+        if expanded {
+            self.collapsed_sections.remove(&key);
+        } else {
+            self.collapsed_sections.insert(key);
+        }
+    }
+
+    /// Whether section `sec_idx` of the selected overlay is shown folded.
+    pub fn is_section_collapsed(&self, sec_idx: usize) -> bool {
+        self.current_overlay()
+            .is_some_and(|ov| self.collapsed_sections.contains(&(ov.id.clone(), sec_idx)))
+    }
+
+    /// Re-indexes the folded sections of overlay `id` with `remap` (`None`
+    /// drops one).
+    fn remap_collapsed(&mut self, id: &str, remap: impl Fn(usize) -> Option<usize>) {
+        let (ours, others): (BTreeSet<_>, BTreeSet<_>) =
+            std::mem::take(&mut self.collapsed_sections)
+                .into_iter()
+                .partition(|(ov, _)| ov == id);
+        self.collapsed_sections = others;
+        self.collapsed_sections.extend(
+            ours.into_iter()
+                .filter_map(|(ov, sec)| remap(sec).map(|sec| (ov, sec))),
+        );
+    }
+
+    /// Moves section `from` to index `to` (its index once removed from
+    /// `from`); the selection follows the sections.
+    pub fn move_section(&mut self, from: usize, to: usize) {
         let Some(ov) = self.current_overlay_mut() else {
             return;
         };
-        let Some(target) = checked_shift(sec_idx, delta, ov.sections.len()) else {
+        if from == to || from >= ov.sections.len() || to >= ov.sections.len() {
             return;
-        };
-        ov.sections.swap(sec_idx, target);
-        if self.selected_section == Some(sec_idx) {
-            self.selected_section = Some(target);
-        } else if self.selected_section == Some(target) {
-            self.selected_section = Some(sec_idx);
         }
-        if let Some((s, i)) = self.selected_item {
-            if s == sec_idx {
-                self.selected_item = Some((target, i));
-            } else if s == target {
-                self.selected_item = Some((sec_idx, i));
+        let section = ov.sections.remove(from);
+        ov.sections.insert(to, section);
+        let id = ov.id.clone();
+        self.remap_collapsed(&id, |sec| Some(index_after_move(sec, from, to)));
+        self.selection = self.selection.map(|selection| match selection {
+            OverlaySelection::Section(sec) => {
+                OverlaySelection::Section(index_after_move(sec, from, to))
             }
-        }
+            OverlaySelection::Item(sec, item) => {
+                OverlaySelection::Item(index_after_move(sec, from, to), item)
+            }
+        });
         self.mark_dirty();
     }
 
@@ -1007,13 +1071,23 @@ impl OverlayEditorState {
             return;
         }
         ov.sections.remove(sec_idx);
-        if let Some((s, _)) = self.selected_item {
-            if s == sec_idx {
-                self.selected_item = None;
-            } else if s > sec_idx {
-                self.selected_item = self.selected_item.map(|(sec, it)| (sec - 1, it));
+        let id = ov.id.clone();
+        self.remap_collapsed(&id, |sec| match sec.cmp(&sec_idx) {
+            std::cmp::Ordering::Less => Some(sec),
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(sec - 1),
+        });
+        self.selection = self.selection.and_then(|selection| {
+            let sec = selection.section();
+            if sec == sec_idx {
+                return None;
             }
-        }
+            let sec = if sec > sec_idx { sec - 1 } else { sec };
+            Some(match selection {
+                OverlaySelection::Section(_) => OverlaySelection::Section(sec),
+                OverlaySelection::Item(_, item) => OverlaySelection::Item(sec, item),
+            })
+        });
         self.clamp_selection();
         self.mark_dirty();
     }
@@ -1033,27 +1107,48 @@ impl OverlayEditorState {
             action: "home".to_string(),
         });
         let item_idx = sec.items.len() - 1;
-        self.selected_section = Some(sec_idx);
-        self.selected_item = Some((sec_idx, item_idx));
+        self.selection = Some(OverlaySelection::Item(sec_idx, item_idx));
         self.mark_dirty();
     }
 
-    pub fn move_item(&mut self, sec_idx: usize, item_idx: usize, delta: isize) {
+    /// Moves item `from_item` of section `from_sec` to index `to_item` of
+    /// section `to_sec` (in the same section: its index once removed from
+    /// `from_item`; in another: clamped to that section's end). The
+    /// selection follows the items.
+    pub fn move_item(&mut self, from_sec: usize, from_item: usize, to_sec: usize, to_item: usize) {
         let Some(ov) = self.current_overlay_mut() else {
             return;
         };
-        let Some(sec) = ov.sections.get_mut(sec_idx) else {
+        if to_sec >= ov.sections.len()
+            || ov
+                .sections
+                .get(from_sec)
+                .is_none_or(|sec| from_item >= sec.items.len())
+        {
             return;
-        };
-        let Some(target) = checked_shift(item_idx, delta, sec.items.len()) else {
-            return;
-        };
-        sec.items.swap(item_idx, target);
-        if self.selected_item == Some((sec_idx, item_idx)) {
-            self.selected_item = Some((sec_idx, target));
-        } else if self.selected_item == Some((sec_idx, target)) {
-            self.selected_item = Some((sec_idx, item_idx));
         }
+        let same_section = from_sec == to_sec;
+        if same_section && (to_item == from_item || to_item >= ov.sections[to_sec].items.len()) {
+            return;
+        }
+        let item = ov.sections[from_sec].items.remove(from_item);
+        let to_item = to_item.min(ov.sections[to_sec].items.len());
+        ov.sections[to_sec].items.insert(to_item, item);
+        self.selection = self.selection.map(|selection| match selection {
+            OverlaySelection::Item(sec, item) if sec == from_sec && item == from_item => {
+                OverlaySelection::Item(to_sec, to_item)
+            }
+            OverlaySelection::Item(sec, item) if same_section && sec == from_sec => {
+                OverlaySelection::Item(sec, index_after_move(item, from_item, to_item))
+            }
+            OverlaySelection::Item(sec, item) if sec == from_sec && item > from_item => {
+                OverlaySelection::Item(sec, item - 1)
+            }
+            OverlaySelection::Item(sec, item) if sec == to_sec && item >= to_item => {
+                OverlaySelection::Item(sec, item + 1)
+            }
+            other => other,
+        });
         self.mark_dirty();
     }
 
@@ -1068,15 +1163,13 @@ impl OverlayEditorState {
             return;
         }
         sec.items.remove(item_idx);
-        if let Some((s, i)) = self.selected_item
-            && s == sec_idx
-        {
-            if i == item_idx {
-                self.selected_item = None;
-            } else if i > item_idx {
-                self.selected_item = Some((s, i - 1));
+        self.selection = self.selection.and_then(|selection| match selection {
+            OverlaySelection::Item(sec, item) if sec == sec_idx && item == item_idx => None,
+            OverlaySelection::Item(sec, item) if sec == sec_idx && item > item_idx => {
+                Some(OverlaySelection::Item(sec, item - 1))
             }
-        }
+            other => Some(other),
+        });
         self.clamp_selection();
         self.mark_dirty();
     }
@@ -1097,7 +1190,16 @@ impl OverlayEditorState {
         if let Some(ov) = self.current_overlay_mut()
             && ov.id != sanitized
         {
-            ov.id = sanitized;
+            let old = std::mem::replace(&mut ov.id, sanitized.clone());
+            let folded: Vec<usize> = self
+                .collapsed_sections
+                .iter()
+                .filter(|(id, _)| *id == old)
+                .map(|&(_, sec)| sec)
+                .collect();
+            self.remap_collapsed(&old, |_| None);
+            self.collapsed_sections
+                .extend(folded.into_iter().map(|sec| (sanitized.clone(), sec)));
             self.mark_dirty();
         }
     }
@@ -1514,8 +1616,8 @@ impl OverlayEditorState {
                     if hk.is_empty() {
                         return Err(format!("{ov_label}: popup hotkey must not be empty."));
                     }
-                    let canonical = validate_hotkey_syntax(hk)
-                        .map_err(|err| format!("{ov_label}: {err}"))?;
+                    let canonical =
+                        validate_hotkey_syntax(hk).map_err(|err| format!("{ov_label}: {err}"))?;
                     if ov.enabled && !seen_hotkeys.insert(canonical) {
                         return Err(format!(
                             "{ov_label}: duplicate hotkey '{hk}' across enabled popup overlays."
@@ -1970,9 +2072,7 @@ fn normalize_pie(raw: &OverlayPieRaw) -> (u32, u32, u32, u32) {
     let orbit = raw
         .orbit_radius
         .clamp(MIN_PIE_ORBIT_RADIUS, MAX_PIE_ORBIT_RADIUS);
-    let width = raw
-        .item_width
-        .clamp(MIN_PIE_ITEM_WIDTH, MAX_PIE_ITEM_WIDTH);
+    let width = raw.item_width.clamp(MIN_PIE_ITEM_WIDTH, MAX_PIE_ITEM_WIDTH);
     let gap = raw.item_gap.min(MAX_PIE_ITEM_GAP);
     (center, orbit, width, gap)
 }
@@ -1996,10 +2096,15 @@ fn validate_hotkey_syntax(spec: &str) -> Result<String, String> {
             "shift" => shift = true,
             "win" | "super" | "meta" => win = true,
             _ => {
-                let valid = matches!(tok.as_str(), "space" | "tab" | "esc" | "escape" | "enter" | "return")
-                    || (tok.len() == 1 && tok.as_bytes()[0].is_ascii_alphanumeric())
+                let valid = matches!(
+                    tok.as_str(),
+                    "space" | "tab" | "esc" | "escape" | "enter" | "return"
+                ) || (tok.len() == 1 && tok.as_bytes()[0].is_ascii_alphanumeric())
                     || (tok.starts_with('f')
-                        && tok[1..].parse::<u8>().ok().is_some_and(|n| (1..=12).contains(&n)));
+                        && tok[1..]
+                            .parse::<u8>()
+                            .ok()
+                            .is_some_and(|n| (1..=12).contains(&n)));
                 if !valid {
                     return Err(format!("unknown key '{tok}' in hotkey '{spec}'."));
                 }
@@ -2521,12 +2626,12 @@ overlay: (
         state.add_item(1);
         assert_eq!(state.current_overlay().unwrap().sections[1].items.len(), 2);
 
-        state.move_item(1, 1, -1);
-        assert_eq!(state.selected_item, Some((1, 0)));
+        state.move_item(1, 1, 1, 0);
+        assert_eq!(state.selection, Some(OverlaySelection::Item(1, 0)));
 
-        state.move_section(1, -1);
+        state.move_section(1, 0);
         assert_eq!(state.current_overlay().unwrap().sections[0].title, "Macros");
-        assert_eq!(state.selected_item, Some((0, 0)));
+        assert_eq!(state.selection, Some(OverlaySelection::Item(0, 0)));
 
         state.delete_item(0, 0);
         assert_eq!(state.current_overlay().unwrap().sections[0].items.len(), 1);
@@ -2536,6 +2641,98 @@ overlay: (
 
         state.delete_selected_overlay();
         assert_eq!(state.overlays.len(), 2);
+    }
+
+    #[test]
+    fn moving_items_across_sections_keeps_the_selection_on_its_item() {
+        let mut state = OverlayEditorState::default();
+        let a = state.current_overlay().unwrap().sections.len();
+        let b = a + 1;
+        state.add_section();
+        state.add_section();
+        for sec in [a, b] {
+            state.add_item(sec);
+            state.add_item(sec);
+            state.add_item(sec);
+        }
+        let label = |state: &OverlayEditorState, sec: usize, item: usize| {
+            state.current_overlay().unwrap().sections[sec].items[item]
+                .label
+                .clone()
+        };
+        let moved = label(&state, a, 0);
+        let after = label(&state, b, 1);
+
+        // The selected item moves; a selection elsewhere shifts with it.
+        state.select_item(b, 1);
+        state.move_item(a, 0, b, 1);
+        assert_eq!(label(&state, b, 1), moved);
+        assert_eq!(state.current_overlay().unwrap().sections[a].items.len(), 2);
+        assert_eq!(state.selection, Some(OverlaySelection::Item(b, 2)));
+        assert_eq!(state.current_item().unwrap().label, after);
+
+        state.select_item(b, 1);
+        state.move_item(b, 1, a, 99);
+        assert_eq!(state.selection, Some(OverlaySelection::Item(a, 2)));
+        assert_eq!(state.current_item().unwrap().label, moved);
+
+        // Within a section, `to` is the index once removed.
+        state.move_item(a, 0, a, 2);
+        assert_eq!(state.selection, Some(OverlaySelection::Item(a, 1)));
+        assert_eq!(state.current_item().unwrap().label, moved);
+    }
+
+    #[test]
+    fn folded_sections_survive_reloads_and_follow_moves() {
+        let mut state = OverlayEditorState::default();
+        let ctmt = state.render_overlay_module_cotomet(None).unwrap();
+        state.add_section();
+        state.add_section();
+        state.dirty = false;
+        let last = state.current_overlay().unwrap().sections.len() - 1;
+        state.set_section_expanded(0, false);
+        state.set_section_expanded(last, false);
+        assert!(!state.dirty, "folding is not an edit");
+
+        // A clean draft is reloaded from the daemon; the folds stay.
+        state.add_section();
+        state.dirty = false;
+        let ctmt_with_sections = state.render_overlay_module_cotomet(None).unwrap();
+        state.sync_from_daemon_if_clean(&ctmt_with_sections);
+        assert!(state.is_section_collapsed(0));
+        assert!(state.is_section_collapsed(last));
+        assert!(!state.is_section_collapsed(1));
+
+        // Folds follow moves and deletes.
+        state.move_section(0, 1);
+        assert!(!state.is_section_collapsed(0));
+        assert!(state.is_section_collapsed(1));
+        state.delete_section(0);
+        assert!(state.is_section_collapsed(0));
+        assert!(state.is_section_collapsed(last - 1));
+
+        // ... and the overlay's id; a reload without the sections drops them.
+        state.set_overlay_id("renamed".to_string());
+        assert!(state.is_section_collapsed(0));
+        state.dirty = false;
+        state.sync_from_daemon_if_clean(&ctmt);
+        assert!(state.collapsed_sections.is_empty());
+    }
+
+    #[test]
+    fn moving_and_deleting_sections_keeps_the_selection_on_its_section() {
+        let mut state = OverlayEditorState::default();
+        state.add_section();
+        state.add_section();
+        state.select_section(0);
+        state.move_section(0, 2);
+        assert_eq!(state.selection, Some(OverlaySelection::Section(2)));
+        state.move_section(1, 0);
+        assert_eq!(state.selection, Some(OverlaySelection::Section(2)));
+        state.delete_section(0);
+        assert_eq!(state.selection, Some(OverlaySelection::Section(1)));
+        state.delete_section(1);
+        assert_eq!(state.selection, None);
     }
 
     #[test]

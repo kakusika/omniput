@@ -1,9 +1,10 @@
 import { ScrollView } from "std-widgets.slint";
-import { Tokens } from "@origiri/tokens.slint";
+import { Tokens, Ground } from "@origiri/tokens.slint";
 import {
-    AppButton,
+    ActionButton,
+    ButtonEmphasis,
     Badge,
-    Divider,
+    Separator,
     Section,
 } from "@origiri/widgets.slint";
 import { ModuleRow, PeerRow } from "../types.slint";
@@ -44,14 +45,14 @@ export component OverviewPage inherits ScrollView {
 
                     Text {
                         text: root.daemon-connected ? "Focus: " + root.focus-label + (root.listen-addr != "" ? "  |  Listen: " + root.listen-addr : "") : "Waiting for omniput-daemon on local IPC...";
-                        color: Tokens.text-secondary-on-surface;
+                        color: Tokens.on(Ground.surface).text-secondary;
                         font-size: Tokens.font-size-small;
                     }
                 }
 
-                if root.is-remote: AppButton {
+                if root.is-remote: ActionButton {
                     text: "Return Home";
-                    primary: true;
+                    emphasis: ButtonEmphasis.primary;
                     clicked => { root.return-home(); }
                 }
             }
@@ -62,13 +63,13 @@ export component OverviewPage inherits ScrollView {
 
             if root.peers.length == 0: Text {
                 text: "No paired peers yet. Open \"Peers & Pairing\" to add a PC.";
-                color: Tokens.text-secondary-on-surface;
+                color: Tokens.on(Ground.surface).text-secondary;
                 font-size: Tokens.font-size-small;
             }
 
             for peer in root.peers: VerticalLayout {
                 spacing: Tokens.spacing-small;
-                Divider { }
+                Separator { }
 
                 HorizontalLayout {
                     spacing: Tokens.spacing-medium;
@@ -93,7 +94,7 @@ export component OverviewPage inherits ScrollView {
 
                             if peer.rtt-text != "": Text {
                                 text: peer.rtt-text;
-                                color: Tokens.text-secondary-on-surface;
+                                color: Tokens.on(Ground.surface).text-secondary;
                                 font-size: Tokens.font-size-small;
                                 vertical-alignment: center;
                             }
@@ -101,14 +102,14 @@ export component OverviewPage inherits ScrollView {
 
                         Text {
                             text: peer.fingerprint-short + (peer.modules-text != "" ? "  |  Modules: " + peer.modules-text : "");
-                            color: Tokens.text-secondary-on-surface;
+                            color: Tokens.on(Ground.surface).text-secondary;
                             font-size: Tokens.font-size-small;
                         }
                     }
 
-                    AppButton {
+                    ActionButton {
                         text: "Go";
-                        primary: true;
+                        emphasis: ButtonEmphasis.primary;
                         enabled: root.daemon-connected && peer.connected;
                         clicked => { root.go-peer(peer.fingerprint); }
                     }
@@ -127,7 +128,7 @@ export component OverviewPage inherits ScrollView {
 
             if root.local-modules.length == 0: Text {
                 text: "No external modules registered.";
-                color: Tokens.text-secondary-on-surface;
+                color: Tokens.on(Ground.surface).text-secondary;
                 font-size: Tokens.font-size-small;
             }
 
@@ -152,7 +153,7 @@ export component OverviewPage inherits ScrollView {
 
             for note in root.notices: Text {
                 text: "• " + note;
-                color: Tokens.text-secondary-on-surface;
+                color: Tokens.on(Ground.surface).text-secondary;
                 font-size: Tokens.font-size-small;
                 wrap: word-wrap;
             }

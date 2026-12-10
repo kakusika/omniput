@@ -1,7 +1,8 @@
 import { ScrollView } from "std-widgets.slint";
-import { Tokens } from "@origiri/tokens.slint";
+import { Tokens, Ground } from "@origiri/tokens.slint";
 import {
-    AppButton,
+    ActionButton,
+    ButtonEmphasis,
     Section,
     PropertyRow,
     ToggleSwitch,
@@ -46,7 +47,7 @@ export component ModulesPage inherits ScrollView {
 
                 Text {
                     text: root.overlay-summary-text;
-                    color: Tokens.text-secondary-on-surface;
+                    color: Tokens.on(Ground.surface).text-secondary;
                     font-size: Tokens.font-size-normal;
                     vertical-alignment: center;
                 }
@@ -62,9 +63,9 @@ export component ModulesPage inherits ScrollView {
             HorizontalLayout {
                 alignment: end;
 
-                AppButton {
+                ActionButton {
                     text: "Open Overlay Editor";
-                    primary: true;
+                    emphasis: ButtonEmphasis.primary;
                     clicked => { root.open-overlay-editor(); }
                 }
             }
@@ -110,9 +111,9 @@ export component ModulesPage inherits ScrollView {
             HorizontalLayout {
                 alignment: end;
 
-                AppButton {
+                ActionButton {
                     text: "Save Audio";
-                    primary: true;
+                    emphasis: ButtonEmphasis.primary;
                     enabled: root.daemon-connected;
                     clicked => {
                         root.save-audio-config(

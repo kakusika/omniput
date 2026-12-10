@@ -1,10 +1,11 @@
 import { ScrollView } from "std-widgets.slint";
-import { Tokens } from "@origiri/tokens.slint";
+import { Tokens, Ground } from "@origiri/tokens.slint";
 import {
-    AppButton,
-    AppTextField,
+    ActionButton,
+    ButtonEmphasis,
+    TextField,
     Badge,
-    Divider,
+    Separator,
     Section,
 } from "@origiri/widgets.slint";
 import { DiscoveredRow, PeerRow } from "../types.slint";
@@ -36,7 +37,7 @@ export component PairingPage inherits ScrollView {
                     text: root.pairing-window-open
                         ? "Accepting pairing requests (" + root.pairing-window-remaining-secs + "s remaining)"
                         : "Closed. Open for 2 minutes to let another PC pair with this one.";
-                    color: Tokens.text-secondary-on-surface;
+                    color: Tokens.on(Ground.surface).text-secondary;
                     font-size: Tokens.font-size-small;
                     vertical-alignment: center;
                     wrap: word-wrap;
@@ -46,9 +47,9 @@ export component PairingPage inherits ScrollView {
                 VerticalLayout {
                     alignment: center;
 
-                    AppButton {
+                    ActionButton {
                         text: root.pairing-window-open ? "Listening..." : "Accept Pairing (2m)";
-                        primary: !root.pairing-window-open;
+                        emphasis: (!root.pairing-window-open) ? ButtonEmphasis.primary : ButtonEmphasis.normal;
                         enabled: root.daemon-connected && !root.pairing-window-open;
                         clicked => { root.accept-pairing(); }
                     }
@@ -61,7 +62,7 @@ export component PairingPage inherits ScrollView {
 
             HorizontalLayout {
                 spacing: Tokens.spacing-medium;
-                AppTextField {
+                TextField {
                     horizontal-stretch: 1;
                     text <=> root.pair-target-input;
                     placeholder-text: "e.g. 192.168.1.20:24950 or desktop";
@@ -73,9 +74,9 @@ export component PairingPage inherits ScrollView {
                     }
                 }
 
-                AppButton {
+                ActionButton {
                     text: "Pair";
-                    primary: true;
+                    emphasis: ButtonEmphasis.primary;
                     enabled: root.daemon-connected && root.pair-target-input != "";
                     clicked => { root.start-pairing(root.pair-target-input); }
                 }
@@ -87,13 +88,13 @@ export component PairingPage inherits ScrollView {
 
             if root.discovered-peers.length == 0: Text {
                 text: "No peers discovered yet.";
-                color: Tokens.text-secondary-on-surface;
+                color: Tokens.on(Ground.surface).text-secondary;
                 font-size: Tokens.font-size-small;
             }
 
             for d in root.discovered-peers: VerticalLayout {
                 spacing: Tokens.spacing-small;
-                Divider { }
+                Separator { }
 
                 HorizontalLayout {
                     alignment: space-between;
@@ -118,14 +119,14 @@ export component PairingPage inherits ScrollView {
 
                         Text {
                             text: d.addr;
-                            color: Tokens.text-secondary-on-surface;
+                            color: Tokens.on(Ground.surface).text-secondary;
                             font-size: Tokens.font-size-small;
                         }
                     }
 
-                    if !d.trusted: AppButton {
+                    if !d.trusted: ActionButton {
                         text: "Pair";
-                        primary: true;
+                        emphasis: ButtonEmphasis.primary;
                         enabled: root.daemon-connected;
                         clicked => { root.start-pairing(d.addr); }
                     }
@@ -138,7 +139,7 @@ export component PairingPage inherits ScrollView {
 
             for peer in root.peers: VerticalLayout {
                 spacing: Tokens.spacing-small;
-                Divider { }
+                Separator { }
 
                 HorizontalLayout {
                     alignment: space-between;
@@ -153,9 +154,9 @@ export component PairingPage inherits ScrollView {
                         }
                     }
 
-                    AppButton {
+                    ActionButton {
                         text: "Remove";
-                        destructive: true;
+                        emphasis: ButtonEmphasis.destructive;
                         enabled: root.daemon-connected;
                         clicked => { root.remove-peer(peer.fingerprint); }
                     }

@@ -1,11 +1,11 @@
-import { Tokens } from "@origiri/tokens.slint";
+import { Tokens, Ground } from "@origiri/tokens.slint";
 import { Icon, TablerIcons } from "@origiri-icons/icons.slint";
 import {
-    ActionButton,
-    Divider,
-    DragHandle,
     SectionLabel,
+    Separator,
 } from "@origiri/widgets.slint";
+import { PressableFace } from "@origiri/assembly/pressable_face.slint";
+import { Grip } from "@origiri/paint/grip.slint";
 
 export struct GridHeaderData {
     title: string,
@@ -48,7 +48,7 @@ component HudChromeButton inherits Rectangle {
     width: 22px;
     height: 22px;
     border-radius: Tokens.corner-radius;
-    background: touch.has-hover ? Tokens.hover : transparent;
+    background: touch.has-hover ? Tokens.on(Ground.surface).hover : transparent;
 
     accessible-role: button;
     accessible-label: root.label;
@@ -68,9 +68,9 @@ component HudChromeButton inherits Rectangle {
         source: root.icon;
         width: 16px;
         height: 16px;
-        color: touch.has-hover
+        colorize: touch.has-hover
             ? (root.destructive ? Tokens.destructive : Tokens.text-primary)
-            : Tokens.text-secondary;
+            : Tokens.on(Ground.background).text-secondary;
         x: round(((parent.width - self.width) / 2) / 1px) * 1px;
         y: round(((parent.height - self.height) / 2) / 1px) * 1px;
     }
@@ -142,7 +142,7 @@ export component GridOverlay inherits Window {
             border-radius: Tokens.corner-radius + 4px;
             background: Tokens.background;
             border-width: max(1px, Tokens.border-width);
-            border-color: (root.chrome-active && !root.locked) ? Tokens.accent : Tokens.border;
+            border-color: (root.chrome-active && !root.locked) ? Tokens.accent : Tokens.on(Ground.background).border;
             clip: true;
 
             animate border-color {
@@ -180,13 +180,12 @@ export component GridOverlay inherits Window {
 
             // Centered drag handle shown only when unlocked + hovered/interacting
             // and the panel is wide enough not to collide with the chrome buttons.
-            if root.chrome-active && !root.locked && root.panel-width >= 152px: DragHandle {
-                horizontal: true;
+            if root.chrome-active && !root.locked && root.panel-width >= 152px: Grip {
                 x: round((root.panel-width - self.width) / 2 / 1px) * 1px;
                 y: 10px;
-                dot-color: (bg-drag.pressed || root.interacting)
+                color: (bg-drag.pressed || root.interacting)
                     ? Tokens.accent
-                    : (bg-drag.has-hover ? Tokens.text-primary : Tokens.text-secondary);
+                    : (bg-drag.has-hover ? Tokens.text-primary : Tokens.on(Ground.background).text-secondary);
             }
 
             // Fixed top-left Lock/Unlock toggle button (never shifts position on toggle).
@@ -242,28 +241,56 @@ export component GridOverlay inherits Window {
             }
 
             // Origiri horizontal dividers between sections.
-            for sep in root.separators: Divider {
+            for sep in root.separators: Separator {
                 x: sep.x;
                 y: sep.y;
                 width: sep.width;
                 height: 1px;
             }
 
-            // Origiri ActionButton tiles.
-            for tile in root.tiles: ActionButton {
+            // Origiri PressableFace tiles.
+            for tile in root.tiles: tile-face := PressableFace {
                 x: tile.x;
                 y: tile.y;
                 width: tile.width;
                 height: tile.height;
-                max-width: tile.width;
-                icon: tile.icon;
-                has-icon: tile.has-icon;
-                text: tile.show-label ? tile.label : "";
-                shortcut-text: tile.show-label ? tile.subtitle : "";
-                active: tile.active;
+                selected: tile.active;
 
                 clicked => {
                     root.tile-clicked(tile.index);
+                }
+
+                HorizontalLayout {
+                    padding-left: Tokens.spacing-small;
+                    padding-right: Tokens.spacing-small;
+                    spacing: Tokens.spacing-small;
+
+                    if tile.has-icon: VerticalLayout {
+                        alignment: center;
+                        Icon {
+                            width: Tokens.mark-size;
+                            height: Tokens.mark-size;
+                            source: tile.icon;
+                            colorize: tile-face.foreground();
+                        }
+                    }
+
+                    if tile.show-label: VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: tile.label;
+                            color: tile-face.foreground();
+                            font-size: Tokens.font-size-small;
+                            overflow: elide;
+                        }
+                        if tile.subtitle != "": Text {
+                            text: tile.subtitle;
+                            color: Tokens.on(Ground.surface).text-secondary;
+                            font-size: Tokens.font-size-small;
+                            overflow: elide;
+                        }
+                    }
                 }
             }
 
@@ -282,7 +309,7 @@ export component GridOverlay inherits Window {
                     width: 2px;
                     height: 2px;
                     border-radius: 1px;
-                    background: root.interacting ? Tokens.accent : Tokens.text-secondary;
+                    background: root.interacting ? Tokens.accent : Tokens.on(Ground.background).text-secondary;
                 }
                 Rectangle {
                     x: 1px;
@@ -290,7 +317,7 @@ export component GridOverlay inherits Window {
                     width: 2px;
                     height: 2px;
                     border-radius: 1px;
-                    background: root.interacting ? Tokens.accent : Tokens.text-secondary;
+                    background: root.interacting ? Tokens.accent : Tokens.on(Ground.background).text-secondary;
                 }
                 Rectangle {
                     x: 5px;
@@ -298,7 +325,7 @@ export component GridOverlay inherits Window {
                     width: 2px;
                     height: 2px;
                     border-radius: 1px;
-                    background: root.interacting ? Tokens.accent : Tokens.text-secondary;
+                    background: root.interacting ? Tokens.accent : Tokens.on(Ground.background).text-secondary;
                 }
             }
         }

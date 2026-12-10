@@ -90,9 +90,12 @@ pub fn spawn_ipc_worker<O: IpcObserver>(
         .expect("failed to spawn IPC worker thread")
 }
 
+/// Re-reads the daemon's full state; returns whether anything changed, so a
+/// periodic refresh that finds nothing new leaves the UI alone.
 fn refresh_full_state(writer: &IpcClientWriter, state: &mut GuiState) -> bool {
     match writer.status() {
         Ok(status) => {
+            let before = state.clone();
             state.apply_status(status);
             if let Ok(peers) = writer.list_peers() {
                 state.apply_peers(peers);
@@ -100,7 +103,7 @@ fn refresh_full_state(writer: &IpcClientWriter, state: &mut GuiState) -> bool {
             if let Ok(remap) = writer.get_remap_rules() {
                 state.apply_remap_rules(remap);
             }
-            true
+            *state != before
         }
         Err(err) => {
             gui_warn!("IPC status failed: {err}");

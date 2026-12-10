@@ -4,6 +4,7 @@ mod ipc;
 mod keymap;
 mod layout;
 mod log;
+mod model_sync;
 mod notify;
 mod overlay_editor;
 mod service_ctl;
@@ -20,7 +21,7 @@ use omniput_config::MAX_TAP_HOLD_MS;
 use omniput_proto::KeyCode;
 use omniput_proto::ipc_wire::ipc::{LayoutAxis, LayoutRelation};
 use slint::winit_030::WinitWindowAccessor;
-use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{CloseRequestResponse, ComponentHandle, Model, SharedString};
 
 use crate::ipc::{IpcObserver, spawn_ipc_worker};
 use crate::keymap::{
@@ -35,11 +36,13 @@ use crate::keymap::{
 use crate::layout::{
     CANVAS_HEIGHT, CANVAS_WIDTH, PositionedNode, compute_layout_positions, infer_drop_relation,
 };
+use crate::model_sync::sync_rows;
 use crate::overlay_editor::{
     ANCHOR_VALUES, ActionKind, BUILTIN_ICONS, GRID_RESIZE_MODE_VALUES, GRID_TILE_DISPLAY_VALUES,
-    OverlayEditorState, anchor_display_label, format_action_badge as format_overlay_action_badge,
-    grid_resize_mode_display_label, grid_tile_display_label, icon_display_label,
-    icon_value_from_index, is_dynamic_action, parse_item_action, resolve_item_icon_slug,
+    OverlayEditorState, OverlaySelection, anchor_display_label,
+    format_action_badge as format_overlay_action_badge, grid_resize_mode_display_label,
+    grid_tile_display_label, icon_display_label, icon_value_from_index, is_dynamic_action,
+    parse_item_action, resolve_item_icon_slug,
 };
 use crate::state::{FocusTarget, GuiCommand, GuiNotification, GuiState};
 use crate::tray::TrayHandle;
@@ -417,7 +420,7 @@ fn apply_state_to_window(
             modules_text: SharedString::from(p.modules.join(", ")),
         })
         .collect();
-    window.set_peers(ModelRc::new(VecModel::from(peers)));
+    window.set_peers(sync_rows(window.get_peers(), peers));
 
     let discovered: Vec<DiscoveredRow> = state
         .discovered_peers
@@ -428,7 +431,7 @@ fn apply_state_to_window(
             trusted: d.trusted,
         })
         .collect();
-    window.set_discovered_peers(ModelRc::new(VecModel::from(discovered)));
+    window.set_discovered_peers(sync_rows(window.get_discovered_peers(), discovered));
 
     let modules: Vec<ModuleRow> = state
         .local_modules
@@ -439,10 +442,10 @@ fn apply_state_to_window(
             error_count: m.error_count as i32,
         })
         .collect();
-    window.set_local_modules(ModelRc::new(VecModel::from(modules)));
+    window.set_local_modules(sync_rows(window.get_local_modules(), modules));
 
     let notices: Vec<SharedString> = state.notices.iter().map(SharedString::from).collect();
-    window.set_notices(ModelRc::new(VecModel::from(notices)));
+    window.set_notices(sync_rows(window.get_notices(), notices));
 
     window.set_config_file_path(SharedString::from(&state.config.file_path));
     window.set_config_file_exists(state.config.file_exists);
@@ -468,7 +471,7 @@ fn apply_state_to_window(
             file_exists: l.file_exists,
         })
         .collect();
-    window.set_config_base_layers(ModelRc::new(VecModel::from(base_layers)));
+    window.set_config_base_layers(sync_rows(window.get_config_base_layers(), base_layers));
 
     let effective_values: Vec<EffectiveConfigRow> = state
         .config
@@ -481,7 +484,10 @@ fn apply_state_to_window(
             source_detail: SharedString::from(&e.source_detail),
         })
         .collect();
-    window.set_config_effective_values(ModelRc::new(VecModel::from(effective_values)));
+    window.set_config_effective_values(sync_rows(
+        window.get_config_effective_values(),
+        effective_values,
+    ));
 
     let module_errors: Vec<ModuleErrorRow> = state
         .config
@@ -494,11 +500,13 @@ fn apply_state_to_window(
             message: SharedString::from(&e.message),
         })
         .collect();
-    window.set_config_module_errors(ModelRc::new(VecModel::from(module_errors)));
+    window.set_config_module_errors(sync_rows(window.get_config_module_errors(), module_errors));
 
+    let current_nodes = window.get_layout_nodes();
     let layout_nodes: Vec<LayoutNodeRow> = positioned_nodes
         .iter()
-        .map(|n| {
+        .enumerate()
+        .map(|(node_idx, n)| {
             let outputs: Vec<LayoutOutputRect> = n
                 .outputs
                 .iter()
@@ -518,11 +526,17 @@ fn apply_state_to_window(
                 x: n.x,
                 y: n.y,
                 resolution_text: SharedString::from(&n.resolution_label),
-                outputs: ModelRc::new(VecModel::from(outputs)),
+                outputs: sync_rows(
+                    current_nodes
+                        .row_data(node_idx)
+                        .map(|row| row.outputs)
+                        .unwrap_or_default(),
+                    outputs,
+                ),
             }
         })
         .collect();
-    window.set_layout_nodes(ModelRc::new(VecModel::from(layout_nodes)));
+    window.set_layout_nodes(sync_rows(window.get_layout_nodes(), layout_nodes));
 
     let adjacencies: Vec<LayoutAdjacencyRow> = state
         .adjacencies
@@ -537,7 +551,7 @@ fn apply_state_to_window(
             second: SharedString::from(&a.second),
         })
         .collect();
-    window.set_layout_adjacencies(ModelRc::new(VecModel::from(adjacencies)));
+    window.set_layout_adjacencies(sync_rows(window.get_layout_adjacencies(), adjacencies));
 
     if let Some(pending) = &state.pending_pairing {
         window.set_has_pending_pairing(true);
@@ -579,7 +593,7 @@ fn sync_keymap_to_window(window: &MainWindow, ui: &KeymapUiState) {
             name: SharedString::from(p.name.as_str()),
         })
         .collect();
-    window.set_keymap_presets(ModelRc::new(VecModel::from(presets)));
+    window.set_keymap_presets(sync_rows(window.get_keymap_presets(), presets));
     window.set_keymap_active_preset_id(SharedString::from(preset.id.as_str()));
     window.set_keymap_active_preset_name(SharedString::from(preset.name.as_str()));
     window.set_keymap_preset_width_u(preset.width_u);
@@ -612,7 +626,7 @@ fn sync_keymap_to_window(window: &MainWindow, ui: &KeymapUiState) {
     let effective_scope_label = effective_scope_row.label.to_string();
     let scope = RemapScope::from_id(&effective_scope_id);
 
-    window.set_keymap_scopes(ModelRc::new(VecModel::from(scopes)));
+    window.set_keymap_scopes(sync_rows(window.get_keymap_scopes(), scopes));
     window.set_keymap_active_scope_id(SharedString::from(&effective_scope_id));
     window.set_keymap_active_scope_label(SharedString::from(&effective_scope_label));
 
@@ -637,8 +651,11 @@ fn sync_keymap_to_window(window: &MainWindow, ui: &KeymapUiState) {
         .iter()
         .map(|l| SharedString::from(l.as_str()))
         .collect();
-    window.set_keymap_layers(ModelRc::new(VecModel::from(layer_rows)));
-    window.set_keymap_named_layers(ModelRc::new(VecModel::from(named_layer_strings)));
+    window.set_keymap_layers(sync_rows(window.get_keymap_layers(), layer_rows));
+    window.set_keymap_named_layers(sync_rows(
+        window.get_keymap_named_layers(),
+        named_layer_strings,
+    ));
     window.set_keymap_active_layer_id(SharedString::from(effective_layer.unwrap_or("")));
     window.set_keymap_active_layer_label(SharedString::from(effective_layer.unwrap_or("Base")));
 
@@ -696,7 +713,7 @@ fn sync_keymap_to_window(window: &MainWindow, ui: &KeymapUiState) {
             }
         })
         .collect();
-    window.set_keymap_keys(ModelRc::new(VecModel::from(keys)));
+    window.set_keymap_keys(sync_rows(window.get_keymap_keys(), keys));
 
     let selected_entry = ui
         .selected_slot
@@ -780,7 +797,7 @@ fn sync_keymap_to_window(window: &MainWindow, ui: &KeymapUiState) {
             is_current: !current_picker_code.is_empty() && current_picker_code == entry.code,
         })
         .collect();
-    window.set_keymap_target_keys(ModelRc::new(VecModel::from(filtered_targets)));
+    window.set_keymap_target_keys(sync_rows(window.get_keymap_target_keys(), filtered_targets));
 
     let status_text = ui
         .local_status
@@ -873,7 +890,7 @@ fn sync_overlay_editor_to_window(
         .iter()
         .map(|ov| SharedString::from(ov.selector_label()))
         .collect();
-    window.set_ov_ed_overlay_options(ModelRc::new(VecModel::from(options)));
+    window.set_ov_ed_overlay_options(sync_rows(window.get_ov_ed_overlay_options(), options));
     window.set_ov_ed_selected_overlay_index(editor.selected_overlay as i32);
 
     let overlay_ids: Vec<SharedString> = editor
@@ -882,18 +899,23 @@ fn sync_overlay_editor_to_window(
         .filter(|o| !o.id.trim().is_empty())
         .map(|o| SharedString::from(&o.id))
         .collect();
-    window.set_ov_ed_overlay_id_options(ModelRc::new(VecModel::from(overlay_ids)));
+    window.set_ov_ed_overlay_id_options(sync_rows(
+        window.get_ov_ed_overlay_id_options(),
+        overlay_ids,
+    ));
 
     let peer_strings: Vec<SharedString> = known_peers.iter().map(SharedString::from).collect();
-    window.set_ov_ed_known_peers(ModelRc::new(VecModel::from(peer_strings)));
+    window.set_ov_ed_known_peers(sync_rows(window.get_ov_ed_known_peers(), peer_strings));
 
     if let Some(ov) = editor.current_overlay() {
         window.set_ov_ed_has_selected_overlay(true);
 
+        let current_sections = window.get_ov_ed_selected_sections();
         let sections: Vec<OverlayCanvasSectionRow> = ov
             .sections
             .iter()
-            .map(|sec| {
+            .enumerate()
+            .map(|(sec_idx, sec)| {
                 let items: Vec<OverlayCanvasItemRow> = sec
                     .items
                     .iter()
@@ -916,11 +938,19 @@ fn sync_overlay_editor_to_window(
                     .collect();
                 OverlayCanvasSectionRow {
                     title: SharedString::from(&sec.title),
-                    items: ModelRc::new(VecModel::from(items)),
+                    items: sync_rows(
+                        current_sections
+                            .row_data(sec_idx)
+                            .map(|row| row.items)
+                            .unwrap_or_default(),
+                        items,
+                    ),
+                    expanded: !editor.is_section_collapsed(sec_idx),
                 }
             })
             .collect();
-        window.set_ov_ed_selected_sections(ModelRc::new(VecModel::from(sections)));
+        window
+            .set_ov_ed_selected_sections(sync_rows(window.get_ov_ed_selected_sections(), sections));
 
         window.set_ov_ed_selected_overlay_enabled(ov.enabled);
         window.set_ov_ed_selected_overlay_mode(SharedString::from(&ov.mode));
@@ -955,21 +985,40 @@ fn sync_overlay_editor_to_window(
         }
     } else {
         window.set_ov_ed_has_selected_overlay(false);
-        window.set_ov_ed_selected_sections(ModelRc::new(VecModel::from(Vec::new())));
+        window.set_ov_ed_selected_sections(sync_rows(
+            window.get_ov_ed_selected_sections(),
+            Vec::new(),
+        ));
     }
 
-    if let (Some((sec_idx, item_idx)), Some(item)) = (editor.selected_item, editor.current_item()) {
+    let selected_section = match editor.selection {
+        Some(OverlaySelection::Section(sec_idx)) => editor
+            .current_overlay()
+            .and_then(|ov| ov.sections.get(sec_idx))
+            .map(|sec| (sec_idx, sec)),
+        _ => None,
+    };
+    if let Some((sec_idx, sec)) = selected_section {
+        window.set_ov_ed_selected_section(sec_idx as i32);
+        if sync_text_inputs {
+            window.set_ov_ed_selected_section_title(SharedString::from(&sec.title));
+        }
+    } else {
+        window.set_ov_ed_selected_section(-1);
+    }
+
+    if let (Some(OverlaySelection::Item(sec_idx, item_idx)), Some(item)) =
+        (editor.selection, editor.current_item())
+    {
         let parsed = parse_item_action(&item.action);
         window.set_ov_ed_has_selected_item(true);
         window.set_ov_ed_selected_item_section(sec_idx as i32);
         window.set_ov_ed_selected_item_index(item_idx as i32);
         window.set_ov_ed_selected_item_action_kind(SharedString::from(parsed.kind.as_str()));
-        window.set_ov_ed_selected_item_action_label(SharedString::from(
-            parsed.kind.display_label(),
-        ));
-        window.set_ov_ed_selected_item_icon_label(SharedString::from(icon_display_label(
-            &item.icon,
-        )));
+        window
+            .set_ov_ed_selected_item_action_label(SharedString::from(parsed.kind.display_label()));
+        window
+            .set_ov_ed_selected_item_icon_label(SharedString::from(icon_display_label(&item.icon)));
         let chord_display = if parsed.keys.is_empty() {
             "(No keys)".to_string()
         } else {
@@ -1001,7 +1050,10 @@ fn wire_overlay_editor_callbacks(
         .iter()
         .map(|k| SharedString::from(format!("{} ({})", k.code, k.label)))
         .collect();
-    window.set_ov_ed_chord_key_options(ModelRc::new(VecModel::from(chord_options)));
+    window.set_ov_ed_chord_key_options(sync_rows(
+        window.get_ov_ed_chord_key_options(),
+        chord_options,
+    ));
 
     let mut icon_options: Vec<SharedString> = Vec::with_capacity(BUILTIN_ICONS.len() + 2);
     icon_options.push(SharedString::from("Auto"));
@@ -1009,7 +1061,7 @@ fn wire_overlay_editor_callbacks(
     for slug in BUILTIN_ICONS {
         icon_options.push(SharedString::from(*slug));
     }
-    window.set_ov_ed_icon_options(ModelRc::new(VecModel::from(icon_options)));
+    window.set_ov_ed_icon_options(sync_rows(window.get_ov_ed_icon_options(), icon_options));
 
     let sync_now = |weak: &slint::Weak<MainWindow>,
                     ed: &Arc<Mutex<OverlayEditorState>>,
@@ -1174,11 +1226,32 @@ fn wire_overlay_editor_callbacks(
         let ed = Arc::clone(overlay_editor);
         let peers = Arc::clone(known_peers_cache);
         let weak = window.as_weak();
-        window.on_ov_ed_move_section(move |sec_idx, delta| {
+        window.on_ov_ed_move_section(move |from, to| {
             if let Ok(mut guard) = ed.lock() {
-                guard.move_section(sec_idx.max(0) as usize, delta as isize);
+                guard.move_section(from.max(0) as usize, to.max(0) as usize);
             }
             sync_now(&weak, &ed, &peers, true);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_select_section(move |sec_idx| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.select_section(sec_idx.max(0) as usize);
+            }
+            sync_now(&weak, &ed, &peers, true);
+        });
+    }
+    {
+        // The section's own DisclosureButton already shows the new state;
+        // only the editor needs to remember it for the next rebuild.
+        let ed = Arc::clone(overlay_editor);
+        window.on_ov_ed_set_section_expanded(move |sec_idx, expanded| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.set_section_expanded(sec_idx.max(0) as usize, expanded);
+            }
         });
     }
     {
@@ -1218,12 +1291,13 @@ fn wire_overlay_editor_callbacks(
         let ed = Arc::clone(overlay_editor);
         let peers = Arc::clone(known_peers_cache);
         let weak = window.as_weak();
-        window.on_ov_ed_move_item(move |sec_idx, item_idx, delta| {
+        window.on_ov_ed_move_item(move |from_sec, from_item, to_sec, to_item| {
             if let Ok(mut guard) = ed.lock() {
                 guard.move_item(
-                    sec_idx.max(0) as usize,
-                    item_idx.max(0) as usize,
-                    delta as isize,
+                    from_sec.max(0) as usize,
+                    from_item.max(0) as usize,
+                    to_sec.max(0) as usize,
+                    to_item.max(0) as usize,
                 );
             }
             sync_now(&weak, &ed, &peers, true);

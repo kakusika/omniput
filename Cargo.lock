@@ -4628,12 +4628,12 @@ dependencies = [
 [[package]]
 name = "origiri"
 version = "0.1.0"
-source = "git+https://github.com/kakusika/origiri-frameworks.git#0a6ceeca64f6614de671b93648531d8db9f11416"
+source = "git+https://github.com/kakusika/origiri-frameworks.git#0a1f72e4de28fa3bbe87311036a7f1a5cb33c052"
 
 [[package]]
 name = "origiri-build"
 version = "0.1.0"
-source = "git+https://github.com/kakusika/origiri-frameworks.git#0a6ceeca64f6614de671b93648531d8db9f11416"
+source = "git+https://github.com/kakusika/origiri-frameworks.git#0a1f72e4de28fa3bbe87311036a7f1a5cb33c052"
 dependencies = [
  "origiri",
  "origiri-icons",
@@ -4643,7 +4643,7 @@ dependencies = [
 [[package]]
 name = "origiri-icons"
 version = "0.1.0"
-source = "git+https://github.com/kakusika/origiri-frameworks.git#0a6ceeca64f6614de671b93648531d8db9f11416"
+source = "git+https://github.com/kakusika/origiri-frameworks.git#0a1f72e4de28fa3bbe87311036a7f1a5cb33c052"
 dependencies = [
  "flate2",
 ]
@@ -4651,7 +4651,7 @@ dependencies = [
 [[package]]
 name = "origiri-keyboard"
 version = "0.1.0"
-source = "git+https://github.com/kakusika/origiri-frameworks.git#0a6ceeca64f6614de671b93648531d8db9f11416"
+source = "git+https://github.com/kakusika/origiri-frameworks.git#0a1f72e4de28fa3bbe87311036a7f1a5cb33c052"
 dependencies = [
  "serde",
  "serde_json",
@@ -4660,12 +4660,12 @@ dependencies = [
 [[package]]
 name = "origiri-overlay"
 version = "0.1.0"
-source = "git+https://github.com/kakusika/origiri-frameworks.git#0a6ceeca64f6614de671b93648531d8db9f11416"
+source = "git+https://github.com/kakusika/origiri-frameworks.git#0a1f72e4de28fa3bbe87311036a7f1a5cb33c052"
 
 [[package]]
 name = "origiri-theme"
 version = "0.1.0"
-source = "git+https://github.com/kakusika/origiri-frameworks.git#0a6ceeca64f6614de671b93648531d8db9f11416"
+source = "git+https://github.com/kakusika/origiri-frameworks.git#0a1f72e4de28fa3bbe87311036a7f1a5cb33c052"
 dependencies = [
  "block2 0.6.2",
  "dark-light",
@@ -4683,7 +4683,7 @@ dependencies = [
 [[package]]
 name = "origiri-windows"
 version = "0.1.0"
-source = "git+https://github.com/kakusika/origiri-frameworks.git#0a6ceeca64f6614de671b93648531d8db9f11416"
+source = "git+https://github.com/kakusika/origiri-frameworks.git#0a1f72e4de28fa3bbe87311036a7f1a5cb33c052"
 dependencies = [
  "raw-window-handle",
  "windows-sys 0.61.2",

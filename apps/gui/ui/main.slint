@@ -1,9 +1,9 @@
 import { Tokens } from "@origiri/tokens.slint";
 import {
-    AppButton,
+    ActionButton,
     Badge,
-    SidebarCategoryList,
     StatusBar,
+    VerticalTabBar,
 } from "@origiri/widgets.slint";
 import {
     ConfigLayerRow,
@@ -98,6 +98,8 @@ export component MainWindow inherits Window {
     in property <[OverlayCanvasSectionRow]> ov-ed-selected-sections: [];
     in property <int> ov-ed-selected-item-section: -1;
     in property <int> ov-ed-selected-item-index: -1;
+    in property <int> ov-ed-selected-section: -1;
+    in-out property <string> ov-ed-selected-section-title: "";
     in-out property <string> ov-ed-selected-overlay-name: "";
     in-out property <string> ov-ed-selected-overlay-id: "";
     in property <bool> ov-ed-selected-overlay-enabled: true;
@@ -223,10 +225,12 @@ export component MainWindow inherits Window {
     callback ov-ed-add-section();
     callback ov-ed-rename-section(int, string);
     callback ov-ed-move-section(int, int);
+    callback ov-ed-select-section(int);
+    callback ov-ed-set-section-expanded(int, bool);
     callback ov-ed-delete-section(int);
     callback ov-ed-add-item(int);
     callback ov-ed-select-item(int, int);
-    callback ov-ed-move-item(int, int, int);
+    callback ov-ed-move-item(int, int, int, int);
     callback ov-ed-delete-item(int, int);
     callback ov-ed-set-overlay-name(string);
     callback ov-ed-set-overlay-id(string);
@@ -325,8 +329,16 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    SidebarCategoryList {
-                        categories: ["Overview", "Layout", "Peers & Pairing", "Keymap", "Overlays", "Modules", "Config"];
+                    VerticalTabBar {
+                        tabs: [
+                            { id: "overview", title: "Overview" },
+                            { id: "layout", title: "Layout" },
+                            { id: "pairing", title: "Peers & Pairing" },
+                            { id: "keymap", title: "Keymap" },
+                            { id: "overlays", title: "Overlays" },
+                            { id: "modules", title: "Modules" },
+                            { id: "config", title: "Config" },
+                        ];
                         current-index <=> root.active-tab;
                     }
 
@@ -334,7 +346,7 @@ export component MainWindow inherits Window {
                         vertical-stretch: 1;
                     }
 
-                    AppButton {
+                    ActionButton {
                         text: "Refresh";
                         enabled: root.daemon-connected;
                         clicked => { root.refresh(); }
@@ -489,6 +501,8 @@ export component MainWindow inherits Window {
                         selected-sections: root.ov-ed-selected-sections;
                         selected-item-section: root.ov-ed-selected-item-section;
                         selected-item-index: root.ov-ed-selected-item-index;
+                        selected-section: root.ov-ed-selected-section;
+                        selected-section-title <=> root.ov-ed-selected-section-title;
                         selected-overlay-name <=> root.ov-ed-selected-overlay-name;
                         selected-overlay-id <=> root.ov-ed-selected-overlay-id;
                         selected-overlay-enabled: root.ov-ed-selected-overlay-enabled;
@@ -533,11 +547,13 @@ export component MainWindow inherits Window {
                         delete-selected-overlay => { root.ov-ed-delete-selected-overlay(); }
                         add-section => { root.ov-ed-add-section(); }
                         rename-section(sec, title) => { root.ov-ed-rename-section(sec, title); }
-                        move-section(sec, delta) => { root.ov-ed-move-section(sec, delta); }
+                        move-section(from, to) => { root.ov-ed-move-section(from, to); }
+                        select-section(sec) => { root.ov-ed-select-section(sec); }
+                        set-section-expanded(sec, expanded) => { root.ov-ed-set-section-expanded(sec, expanded); }
                         delete-section(sec) => { root.ov-ed-delete-section(sec); }
                         add-item(sec) => { root.ov-ed-add-item(sec); }
                         select-item(sec, item) => { root.ov-ed-select-item(sec, item); }
-                        move-item(sec, item, delta) => { root.ov-ed-move-item(sec, item, delta); }
+                        move-item(from-sec, from, to-sec, to) => { root.ov-ed-move-item(from-sec, from, to-sec, to); }
                         delete-item(sec, item) => { root.ov-ed-delete-item(sec, item); }
                         set-overlay-name(val) => { root.ov-ed-set-overlay-name(val); }
                         set-overlay-id(val) => { root.ov-ed-set-overlay-id(val); }

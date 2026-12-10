@@ -1,5 +1,5 @@
-import { Tokens } from "@origiri/tokens.slint";
-import { AppButton, ModalDialog } from "@origiri/widgets.slint";
+import { Tokens, Ground } from "@origiri/tokens.slint";
+import { ActionButton, ButtonEmphasis, ModalDialog } from "@origiri/widgets.slint";
 
 // Confirms an incoming pairing request: the user compares the code shown
 // here with the one on the other PC. Escape rejects, like the Reject button.
@@ -18,7 +18,7 @@ export component PairingDialog inherits ModalDialog {
 
     Text {
         text: "Peer: " + root.peer-name + " (" + root.addr + ")";
-        color: Tokens.text-secondary-on-raised;
+        color: Tokens.on(Ground.raised).text-secondary;
         font-size: Tokens.font-size-small;
         wrap: word-wrap;
     }
@@ -28,7 +28,7 @@ export component PairingDialog inherits ModalDialog {
         background: Tokens.background;
         border-radius: Tokens.corner-radius;
         border-width: Tokens.border-width;
-        border-color: Tokens.border-on-raised;
+        border-color: Tokens.on(Ground.raised).border;
 
         Text {
             text: root.code;
@@ -49,7 +49,7 @@ export component PairingDialog inherits ModalDialog {
 
     Text {
         text: "Verify this 6-digit code matches the other PC before accepting.";
-        color: Tokens.text-secondary-on-raised;
+        color: Tokens.on(Ground.raised).text-secondary;
         font-size: Tokens.font-size-small;
         wrap: word-wrap;
     }
@@ -58,15 +58,15 @@ export component PairingDialog inherits ModalDialog {
         alignment: end;
         spacing: Tokens.spacing-medium;
 
-        AppButton {
+        ActionButton {
             text: "Reject";
-            destructive: true;
+            emphasis: ButtonEmphasis.destructive;
             clicked => { root.cancel(); }
         }
 
-        AppButton {
+        ActionButton {
             text: "Accept";
-            primary: true;
+            emphasis: ButtonEmphasis.primary;
             clicked => { root.respond(true); }
         }
     }

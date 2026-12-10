@@ -1,8 +1,8 @@
 import { ScrollView } from "std-widgets.slint";
-import { Tokens } from "@origiri/tokens.slint";
+import { Tokens, Ground } from "@origiri/tokens.slint";
 import {
     Badge,
-    Divider,
+    Separator,
     Section,
 } from "@origiri/widgets.slint";
 import {
@@ -42,7 +42,7 @@ export component ConfigPage inherits ScrollView {
 
             Text {
                 text: root.config-file-path != "" ? "Top config: " + root.config-file-path : "Top config path unavailable";
-                color: Tokens.text-secondary-on-surface;
+                color: Tokens.on(Ground.surface).text-secondary;
                 font-size: Tokens.font-size-small;
                 wrap: word-wrap;
             }
@@ -75,7 +75,7 @@ export component ConfigPage inherits ScrollView {
 
             for err in root.config-module-errors: VerticalLayout {
                 spacing: 2px;
-                Divider { }
+                Separator { }
 
                 Text {
                     text: "[" + err.module-name + "] " + err.key-path + ": " + err.message;
@@ -86,7 +86,7 @@ export component ConfigPage inherits ScrollView {
 
                 if err.file-path != "": Text {
                     text: err.file-path;
-                    color: Tokens.text-secondary-on-surface;
+                    color: Tokens.on(Ground.surface).text-secondary;
                     font-size: Tokens.font-size-small;
                     wrap: word-wrap;
                 }
@@ -101,7 +101,7 @@ export component ConfigPage inherits ScrollView {
 
             for layer in root.config-base-layers: VerticalLayout {
                 spacing: Tokens.spacing-small;
-                Divider { }
+                Separator { }
 
                 HorizontalLayout {
                     alignment: space-between;
@@ -130,13 +130,13 @@ export component ConfigPage inherits ScrollView {
 
             if root.config-effective-values.length == 0: Text {
                 text: root.daemon-connected ? "No effective settings reported." : "Connect to omniput-daemon to inspect settings.";
-                color: Tokens.text-secondary-on-surface;
+                color: Tokens.on(Ground.surface).text-secondary;
                 font-size: Tokens.font-size-small;
             }
 
             for entry in root.config-effective-values: VerticalLayout {
                 spacing: 2px;
-                Divider { }
+                Separator { }
 
                 HorizontalLayout {
                     alignment: space-between;
@@ -154,7 +154,7 @@ export component ConfigPage inherits ScrollView {
 
                         if entry.source-detail != "": Text {
                             text: entry.source-detail;
-                            color: Tokens.text-secondary-on-surface;
+                            color: Tokens.on(Ground.surface).text-secondary;
                             font-size: Tokens.font-size-small;
                             wrap: word-wrap;
                         }

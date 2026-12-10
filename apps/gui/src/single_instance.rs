@@ -183,10 +183,15 @@ mod tests {
 
     #[test]
     fn parse_instance_message_handles_show_and_overlay_targets() {
-        assert_eq!(parse_instance_message("SHOW\n"), Some(GuiCommand::ShowWindow));
+        assert_eq!(
+            parse_instance_message("SHOW\n"),
+            Some(GuiCommand::ShowWindow)
+        );
         assert_eq!(
             parse_instance_message("SHOW overlays:default-pinned\n"),
-            Some(GuiCommand::OpenOverlaySettings("default-pinned".to_string()))
+            Some(GuiCommand::OpenOverlaySettings(
+                "default-pinned".to_string()
+            ))
         );
         assert_eq!(
             parse_instance_message("SHOW overlays:  macro-pad  \n"),

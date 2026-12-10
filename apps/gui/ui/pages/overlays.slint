@@ -1,13 +1,15 @@
 import { ScrollView } from "std-widgets.slint";
-import { Tokens } from "@origiri/tokens.slint";
+import { Tokens, Ground } from "@origiri/tokens.slint";
 import {
-    AppButton,
-    AppTextField,
+    ActionButton,
+    ButtonEmphasis,
+    TextField,
     Badge,
-    Divider,
+    Separator,
     DropdownButton,
     NumberInput,
     PropertyRow,
+    ReorderList,
     Section,
     ToggleSwitch,
 } from "@origiri/widgets.slint";
@@ -31,6 +33,9 @@ export component OverlaysPage inherits Rectangle {
     in property <[OverlayCanvasSectionRow]> selected-sections: [];
     in property <int> selected-item-section: -1;
     in property <int> selected-item-index: -1;
+    // The selected section (-1: none, or an item is selected instead).
+    in property <int> selected-section: -1;
+    in-out property <string> selected-section-title: "";
 
     // Inspector
     in-out property <string> selected-overlay-name: "";
@@ -82,12 +87,17 @@ export component OverlaysPage inherits Rectangle {
 
     callback add-section();
     callback rename-section(int, string);
+    // (from, to): `to` is the section's index once removed from `from`.
     callback move-section(int, int);
+    callback select-section(int);
+    callback set-section-expanded(int, bool);
     callback delete-section(int);
 
     callback add-item(int);
     callback select-item(int, int);
-    callback move-item(int, int, int);
+    // (from-section, from-item, to-section, to-item); within one section
+    // `to-item` is the index once removed from `from-item`.
+    callback move-item(int, int, int, int);
     callback delete-item(int, int);
 
     callback set-overlay-name(string);
@@ -161,19 +171,19 @@ export component OverlaysPage inherits Rectangle {
                 }
             }
 
-            AppButton {
+            ActionButton {
                 text: "Save Overlays";
-                primary: true;
+                emphasis: ButtonEmphasis.primary;
                 enabled: root.daemon-connected;
                 clicked => { root.save-overlays(); }
             }
         }
 
         if root.error-message != "": Rectangle {
-            background: Tokens.destructive-soft;
+            background: Tokens.on(Ground.background).destructive-soft;
             border-radius: Tokens.corner-radius;
             border-width: Tokens.border-width;
-            border-color: Tokens.destructive-border;
+            border-color: Tokens.on(Ground.background).destructive-border;
 
             HorizontalLayout {
                 padding: Tokens.spacing-medium;
@@ -188,10 +198,10 @@ export component OverlaysPage inherits Rectangle {
         }
 
         if root.status-message != "" && root.error-message == "": Rectangle {
-            background: Tokens.success-soft;
+            background: Tokens.on(Ground.background).success-soft;
             border-radius: Tokens.corner-radius;
             border-width: Tokens.border-width;
-            border-color: Tokens.success-border;
+            border-color: Tokens.on(Ground.background).success-border;
 
             HorizontalLayout {
                 padding: Tokens.spacing-medium;
@@ -217,14 +227,14 @@ export component OverlaysPage inherits Rectangle {
                     width: 240px;
                     text: root.has-selected-overlay ? root.overlay-options[root.selected-overlay-index] : "No overlays";
                     options: root.overlay-options;
-                    selected(index) => { root.select-overlay(index); }
+                    picked(index) => { root.select-overlay(index); }
                 }
             }
 
             VerticalLayout {
                 alignment: center;
 
-                AppButton {
+                ActionButton {
                     text: "+ Popup";
                     clicked => { root.add-popup-overlay(); }
                 }
@@ -233,7 +243,7 @@ export component OverlaysPage inherits Rectangle {
             VerticalLayout {
                 alignment: center;
 
-                AppButton {
+                ActionButton {
                     text: "+ Pinned";
                     clicked => { root.add-pinned-overlay(); }
                 }
@@ -255,37 +265,45 @@ export component OverlaysPage inherits Rectangle {
 
                     if !root.has-selected-overlay: Text {
                         text: "No overlays yet. Add a Popup or Pinned overlay to start.";
-                        color: Tokens.text-secondary;
+                        color: Tokens.on(Ground.background).text-secondary;
                         font-size: Tokens.font-size-small;
                         wrap: word-wrap;
                     }
 
                     if root.has-selected-overlay && root.selected-sections.length == 0: Text {
                         text: "This overlay has no sections yet.";
-                        color: Tokens.text-secondary;
+                        color: Tokens.on(Ground.background).text-secondary;
                         font-size: Tokens.font-size-small;
                         wrap: word-wrap;
                     }
 
-                    for sec[sec-index] in root.selected-sections: OverlaySectionEditor {
-                        title: sec.title;
-                        items: sec.items;
-                        index: sec-index;
+                    if root.has-selected-overlay: ReorderList {
+                        list: 0;
+                        kind: "overlay-section";
                         count: root.selected-sections.length;
-                        selected-item: root.selected-item-section == sec-index ? root.selected-item-index : -1;
-                        renamed(title) => { root.rename-section(sec-index, title); }
-                        moved(delta) => { root.move-section(sec-index, delta); }
-                        add-item => { root.add-item(sec-index); }
-                        deleted => { root.delete-section(sec-index); }
-                        item-selected(item) => { root.select-item(sec-index, item); }
-                        item-moved(item, delta) => { root.move-item(sec-index, item, delta); }
-                        item-deleted(item) => { root.delete-item(sec-index, item); }
-                    }
+                        spacing: Tokens.spacing-medium;
 
+                        for sec[sec-index] in root.selected-sections: OverlaySectionEditor {
+                            index: sec-index;
+                            title: sec.title;
+                            items: sec.items;
+                            expanded: sec.expanded;
+                            selected: root.selected-section == sec-index;
+                            selected-item: root.selected-item-section == sec-index ? root.selected-item-index : -1;
+                            select => { root.select-section(sec-index); }
+                            moved(to-list, to) => { root.move-section(sec-index, max(0, min(to, root.selected-sections.length - 1))); }
+                            expanded-changed(expanded) => { root.set-section-expanded(sec-index, expanded); }
+                            add-item => { root.add-item(sec-index); }
+                            deleted => { root.delete-section(sec-index); }
+                            item-selected(item) => { root.select-item(sec-index, item); }
+                            item-moved(item, to-sec, to) => { root.move-item(sec-index, item, to-sec, max(0, to)); }
+                            item-deleted(item) => { root.delete-item(sec-index, item); }
+                        }
+                    }
                     if root.has-selected-overlay: HorizontalLayout {
                         alignment: start;
 
-                        AppButton {
+                        ActionButton {
                             text: "+ Add Section";
                             clicked => { root.add-section(); }
                         }
@@ -311,7 +329,7 @@ export component OverlaysPage inherits Rectangle {
                         PropertyRow {
                             label: "Name";
 
-                            AppTextField {
+                            TextField {
                                 width: 155px;
                                 text <=> root.selected-overlay-name;
                                 placeholder-text: "Display name";
@@ -322,7 +340,7 @@ export component OverlaysPage inherits Rectangle {
                         PropertyRow {
                             label: "ID";
 
-                            AppTextField {
+                            TextField {
                                 width: 155px;
                                 text <=> root.selected-overlay-id;
                                 placeholder-text: "overlay-slug";
@@ -346,7 +364,7 @@ export component OverlaysPage inherits Rectangle {
                                 width: 155px;
                                 text: root.selected-overlay-mode == "pinned" ? "Pinned (HUD)" : "Popup (Hotkey)";
                                 options: ["Popup (Hotkey)", "Pinned (HUD)"];
-                                selected(idx) => {
+                                picked(idx) => {
                                     root.set-overlay-mode(idx == 1 ? "pinned" : "popup");
                                 }
                             }
@@ -364,7 +382,7 @@ export component OverlaysPage inherits Rectangle {
                                 options: root.selected-overlay-mode == "pinned"
                                     ? ["Flat Grid", "Sectioned Grid"]
                                     : ["Radial Wheel", "Pie Menu", "Flat Grid", "Sectioned Grid"];
-                                selected(idx) => {
+                                picked(idx) => {
                                     if (root.selected-overlay-mode == "pinned") {
                                         root.set-overlay-style(idx == 0 ? "grid" : "sectioned_grid");
                                     } else if (idx == 0) {
@@ -383,7 +401,7 @@ export component OverlaysPage inherits Rectangle {
                         if root.selected-overlay-mode == "popup": PropertyRow {
                             label: "Hotkey";
 
-                            AppTextField {
+                            TextField {
                                 width: 155px;
                                 text <=> root.selected-overlay-hotkey;
                                 placeholder-text: "ctrl+alt+space";
@@ -407,14 +425,14 @@ export component OverlaysPage inherits Rectangle {
                                     "Left",
                                     "Right",
                                 ];
-                                selected(idx) => { root.set-overlay-anchor-index(idx); }
+                                picked(idx) => { root.set-overlay-anchor-index(idx); }
                             }
                         }
 
                         if root.selected-overlay-mode == "pinned": PropertyRow {
                             label: "Margin (px)";
 
-                            AppTextField {
+                            TextField {
                                 width: 155px;
                                 text <=> root.selected-overlay-margin;
                                 placeholder-text: "16";
@@ -429,7 +447,7 @@ export component OverlaysPage inherits Rectangle {
                                 width: 155px;
                                 text: root.selected-overlay-columns;
                                 options: ["1", "2", "3", "4", "5", "6"];
-                                selected(idx) => { root.set-overlay-columns(idx + 1); }
+                                picked(idx) => { root.set-overlay-columns(idx + 1); }
                             }
                         }
 
@@ -440,7 +458,7 @@ export component OverlaysPage inherits Rectangle {
                                 width: 155px;
                                 text: root.selected-overlay-grid-resize-mode-label;
                                 options: ["Reflow", "Scale"];
-                                selected(idx) => { root.set-overlay-grid-resize-mode-index(idx); }
+                                picked(idx) => { root.set-overlay-grid-resize-mode-index(idx); }
                             }
                         }
 
@@ -451,7 +469,7 @@ export component OverlaysPage inherits Rectangle {
                                 width: 155px;
                                 text: root.selected-overlay-grid-tile-display-label;
                                 options: ["Auto", "Icon + Label", "Icon Only", "Label Only"];
-                                selected(idx) => { root.set-overlay-grid-tile-display-index(idx); }
+                                picked(idx) => { root.set-overlay-grid-tile-display-index(idx); }
                             }
                         }
 
@@ -628,27 +646,44 @@ export component OverlaysPage inherits Rectangle {
                             spacing: Tokens.spacing-small;
                             alignment: end;
 
-                            AppButton {
+                            ActionButton {
                                 text: "Duplicate";
                                 clicked => { root.duplicate-selected-overlay(); }
                             }
 
-                            AppButton {
+                            ActionButton {
                                 text: "Delete";
-                                destructive: true;
+                                emphasis: ButtonEmphasis.destructive;
                                 clicked => { root.delete-selected-overlay(); }
                             }
                         }
                     }
 
-                    if root.has-selected-overlay: Section {
+                    if root.has-selected-overlay && root.selected-section >= 0: Section {
+                        title: "Selected Section";
+                        compact: true;
+                        collapsible: true;
+
+                        PropertyRow {
+                            label: "Title";
+
+                            TextField {
+                                width: 155px;
+                                text <=> root.selected-section-title;
+                                placeholder-text: "Section title";
+                                edited(val) => { root.rename-section(root.selected-section, val); }
+                            }
+                        }
+                    }
+
+                    if root.has-selected-overlay && root.selected-section < 0: Section {
                         title: "Selected Item";
                         compact: true;
                         collapsible: true;
 
                         if !root.has-selected-item: Text {
-                            text: "Click a tile in the editor to customize its label and action.";
-                            color: Tokens.text-secondary-on-surface;
+                            text: "Click a section header or a tile in the editor to edit it.";
+                            color: Tokens.on(Ground.surface).text-secondary;
                             font-size: Tokens.font-size-small;
                             wrap: word-wrap;
                         }
@@ -670,7 +705,7 @@ export component OverlaysPage inherits Rectangle {
                                         "Toggle Overlay",
                                         "Send Key Chord",
                                     ];
-                                    selected(idx) => { root.set-item-action-kind-index(idx); }
+                                    picked(idx) => { root.set-item-action-kind-index(idx); }
                                 }
                             }
 
@@ -681,14 +716,14 @@ export component OverlaysPage inherits Rectangle {
                                     width: 155px;
                                     text: root.selected-item-icon-label;
                                     options: root.icon-options;
-                                    selected(idx) => { root.set-item-icon-index(idx); }
+                                    picked(idx) => { root.set-item-icon-index(idx); }
                                 }
                             }
 
                             PropertyRow {
                                 label: "Label";
 
-                                AppTextField {
+                                TextField {
                                     width: 155px;
                                     text <=> root.selected-item-label;
                                     placeholder-text: root.selected-item-action-kind == "peers" ? "(Optional)" : "Tile label";
@@ -699,7 +734,7 @@ export component OverlaysPage inherits Rectangle {
                             PropertyRow {
                                 label: "Subtitle";
 
-                                AppTextField {
+                                TextField {
                                     width: 155px;
                                     text <=> root.selected-item-subtitle;
                                     placeholder-text: "Optional";
@@ -714,14 +749,14 @@ export component OverlaysPage inherits Rectangle {
                                     width: 155px;
                                     text: root.selected-item-peer != "" ? root.selected-item-peer : "Select peer...";
                                     options: root.known-peers;
-                                    selected(idx) => { root.select-item-peer-index(idx); }
+                                    picked(idx) => { root.select-item-peer-index(idx); }
                                 }
                             }
 
                             if root.selected-item-action-kind == "go": PropertyRow {
                                 label: "Peer Name";
 
-                                AppTextField {
+                                TextField {
                                     width: 155px;
                                     text <=> root.selected-item-peer;
                                     placeholder-text: "e.g. windows";
@@ -736,14 +771,14 @@ export component OverlaysPage inherits Rectangle {
                                     width: 155px;
                                     text: root.selected-item-overlay-id != "" ? root.selected-item-overlay-id : "Select overlay...";
                                     options: root.overlay-id-options;
-                                    selected(idx) => { root.select-item-overlay-id-index(idx); }
+                                    picked(idx) => { root.select-item-overlay-id-index(idx); }
                                 }
                             }
 
                             if root.selected-item-action-kind == "toggle_overlay": PropertyRow {
                                 label: "Overlay ID";
 
-                                AppTextField {
+                                TextField {
                                     width: 155px;
                                     text <=> root.selected-item-overlay-id;
                                     placeholder-text: "e.g. default-pinned";
@@ -754,11 +789,11 @@ export component OverlaysPage inherits Rectangle {
                             if root.selected-item-action-kind == "keys": VerticalLayout {
                                 spacing: Tokens.spacing-small;
 
-                                Divider { }
+                                Separator { }
 
                                 Text {
                                     text: "Key Chord (up to 8 keys)";
-                                    color: Tokens.text-secondary-on-surface;
+                                    color: Tokens.on(Ground.surface).text-secondary;
                                     font-size: Tokens.font-size-small;
                                 }
 
@@ -766,7 +801,7 @@ export component OverlaysPage inherits Rectangle {
                                     background: Tokens.surface-raised;
                                     border-radius: Tokens.corner-radius;
                                     border-width: Tokens.border-width;
-                                    border-color: Tokens.border-on-surface;
+                                    border-color: Tokens.on(Ground.surface).border;
 
                                     HorizontalLayout {
                                         padding: Tokens.spacing-medium;
@@ -788,21 +823,21 @@ export component OverlaysPage inherits Rectangle {
                                         width: 155px;
                                         text: "Pick key...";
                                         options: root.chord-key-options;
-                                        selected(idx) => { root.append-item-chord-key-index(idx); }
+                                        picked(idx) => { root.append-item-chord-key-index(idx); }
                                     }
                                 }
 
                                 HorizontalLayout {
                                     spacing: Tokens.spacing-small;
 
-                                    AppButton {
+                                    ActionButton {
                                         text: "Undo Key";
                                         clicked => { root.remove-last-item-chord-key(); }
                                     }
 
-                                    AppButton {
+                                    ActionButton {
                                         text: "Clear Keys";
-                                        destructive: true;
+                                        emphasis: ButtonEmphasis.destructive;
                                         clicked => { root.clear-item-chord-keys(); }
                                     }
                                 }
