@@ -59,7 +59,7 @@ impl Tray for OmniputTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        use ksni::menu::{StandardItem, SubMenu};
+        use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
 
         let snapshot = self.state.lock().map(|s| s.clone()).unwrap_or_default();
 
@@ -103,7 +103,10 @@ impl Tray for OmniputTray {
             "Accept Pairing (2m)".to_string()
         };
 
-        vec![
+        let hud_controls_enabled =
+            snapshot.connected && snapshot.overlay_config.registered && snapshot.overlay_config.enabled;
+
+        let mut items = vec![
             MenuItem::Standard(StandardItem {
                 label: status_label,
                 enabled: false,
@@ -132,6 +135,67 @@ impl Tray for OmniputTray {
                 }),
                 ..Default::default()
             }),
+        ];
+
+        if snapshot.pinned_huds.len() == 1 {
+            let hud = &snapshot.pinned_huds[0];
+            let target_id = hud.id.clone();
+            items.push(MenuItem::Separator);
+            items.push(MenuItem::Checkmark(CheckmarkItem {
+                label: format!("HUD: {}", hud.label),
+                checked: hud.visible,
+                enabled: hud_controls_enabled,
+                activate: Box::new(move |tray: &mut Self| {
+                    tray.send(GuiCommand::TogglePinnedHud(target_id.clone()));
+                }),
+                ..Default::default()
+            }));
+        } else if snapshot.pinned_huds.len() > 1 {
+            let any_visible = snapshot.pinned_huds.iter().any(|h| h.visible);
+            let all_visible = snapshot.pinned_huds.iter().all(|h| h.visible);
+            let mut hud_items: Vec<MenuItem<Self>> = snapshot
+                .pinned_huds
+                .iter()
+                .map(|hud| {
+                    let target_id = hud.id.clone();
+                    MenuItem::Checkmark(CheckmarkItem {
+                        label: hud.label.clone(),
+                        checked: hud.visible,
+                        enabled: hud_controls_enabled,
+                        activate: Box::new(move |tray: &mut Self| {
+                            tray.send(GuiCommand::TogglePinnedHud(target_id.clone()));
+                        }),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            hud_items.push(MenuItem::Separator);
+            hud_items.push(MenuItem::Standard(StandardItem {
+                label: "Show All HUDs".to_string(),
+                enabled: hud_controls_enabled && !all_visible,
+                activate: Box::new(|tray: &mut Self| {
+                    tray.send(GuiCommand::SetAllPinnedHudsVisible(true));
+                }),
+                ..Default::default()
+            }));
+            hud_items.push(MenuItem::Standard(StandardItem {
+                label: "Hide All HUDs".to_string(),
+                enabled: hud_controls_enabled && any_visible,
+                activate: Box::new(|tray: &mut Self| {
+                    tray.send(GuiCommand::SetAllPinnedHudsVisible(false));
+                }),
+                ..Default::default()
+            }));
+            items.push(MenuItem::Separator);
+            items.push(MenuItem::SubMenu(SubMenu {
+                label: "HUD".to_string(),
+                enabled: hud_controls_enabled,
+                submenu: hud_items,
+                ..Default::default()
+            }));
+        }
+
+        items.extend([
             MenuItem::Separator,
             MenuItem::Standard(StandardItem {
                 label: "Show Window".to_string(),
@@ -165,7 +229,8 @@ impl Tray for OmniputTray {
                 }),
                 ..Default::default()
             }),
-        ]
+        ]);
+        items
     }
 }
 

@@ -356,16 +356,7 @@ pub fn premultiplied_to_argb8888_bytes(pixels: &[PremultipliedRgbaColor], out: &
 // ---------------------------------------------------------------------------
 
 /// Command received over the local overlay control Unix socket.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ToggleCommand {
-    Toggle(Option<String>),
-    Open(Option<String>),
-    Close,
-    Press(Option<String>),
-    Release(Option<String>),
-    Reload,
-    Refresh,
-}
+pub use crate::control::ControlCommand as ToggleCommand;
 
 /// Resolves the per-user Unix socket path for `--toggle` control.
 pub fn toggle_socket_path() -> PathBuf {
@@ -444,28 +435,9 @@ impl ToggleServer {
                     let mut buf = [0u8; 256];
                     if let Ok(n) = stream.read(&mut buf)
                         && let Ok(text) = std::str::from_utf8(&buf[..n])
+                        && let Some(cmd) = crate::control::parse_control_command(text)
                     {
-                        let trimmed = text.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        let (verb_raw, arg_raw) = match trimmed.split_once(char::is_whitespace) {
-                            Some((v, a)) => {
-                                let id = a.trim();
-                                (v, (!id.is_empty()).then(|| id.to_string()))
-                            }
-                            None => (trimmed, None),
-                        };
-                        match verb_raw.to_ascii_lowercase().as_str() {
-                            "toggle" => cmds.push(ToggleCommand::Toggle(arg_raw)),
-                            "open" => cmds.push(ToggleCommand::Open(arg_raw)),
-                            "close" => cmds.push(ToggleCommand::Close),
-                            "press" => cmds.push(ToggleCommand::Press(arg_raw)),
-                            "release" => cmds.push(ToggleCommand::Release(arg_raw)),
-                            "reload" => cmds.push(ToggleCommand::Reload),
-                            "refresh" => cmds.push(ToggleCommand::Refresh),
-                            _ => {}
-                        }
+                        cmds.push(cmd);
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
@@ -2426,6 +2398,64 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool, pin_now: bool) {
                     } else if let Some(entry) = resolve_popup_entry(&current_cfg, req_id.as_deref())
                     {
                         *desired_open.borrow_mut() = DesiredOpen::Toggle(Some(entry.id));
+                    }
+                }
+                ToggleCommand::Show(req_id) => {
+                    if crate::control::apply_pinned_set_hidden(
+                        &current_cfg,
+                        pin_now,
+                        &mut overlay_state,
+                        &req_id,
+                        false,
+                    ) == Some(true)
+                    {
+                        state::save_overlay_state(&overlay_state);
+                        pinned_needs_refresh = true;
+                    }
+                }
+                ToggleCommand::Hide(req_id) => {
+                    if crate::control::apply_pinned_set_hidden(
+                        &current_cfg,
+                        pin_now,
+                        &mut overlay_state,
+                        &req_id,
+                        true,
+                    ) == Some(true)
+                    {
+                        state::save_overlay_state(&overlay_state);
+                        pinned_needs_refresh = true;
+                    }
+                }
+                ToggleCommand::ShowAllPinned => {
+                    if crate::control::apply_pinned_set_all_hidden(
+                        &current_cfg,
+                        pin_now,
+                        &mut overlay_state,
+                        false,
+                    ) {
+                        state::save_overlay_state(&overlay_state);
+                        pinned_needs_refresh = true;
+                    }
+                }
+                ToggleCommand::HideAllPinned => {
+                    if crate::control::apply_pinned_set_all_hidden(
+                        &current_cfg,
+                        pin_now,
+                        &mut overlay_state,
+                        true,
+                    ) {
+                        state::save_overlay_state(&overlay_state);
+                        pinned_needs_refresh = true;
+                    }
+                }
+                ToggleCommand::ToggleAllPinned => {
+                    if crate::control::apply_pinned_toggle_all(
+                        &current_cfg,
+                        pin_now,
+                        &mut overlay_state,
+                    ) {
+                        state::save_overlay_state(&overlay_state);
+                        pinned_needs_refresh = true;
                     }
                 }
                 ToggleCommand::Close => {

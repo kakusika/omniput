@@ -14,6 +14,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod config;
+mod control;
 mod grid;
 mod ipc;
 mod radial;
@@ -1020,6 +1021,14 @@ mod winit_app {
             }
         }
 
+        fn hide_pinned_window(&mut self, overlay_id: &str) {
+            self.cancel_pinned_interaction_for(overlay_id);
+            if let Some(entry) = self.pinned.get_mut(overlay_id) {
+                entry.visible = false;
+                let _ = entry.window.hide();
+            }
+        }
+
         fn toggle_pinned_visibility(&mut self, overlay_id: &str) -> bool {
             if resolve_pinned_entry(&self.config, self.pin_now, overlay_id).is_none() {
                 return false;
@@ -1028,13 +1037,66 @@ mod winit_app {
             self.overlay_state.set_hidden(overlay_id, next_hidden);
             state::save_overlay_state(&self.overlay_state);
             if next_hidden {
-                self.cancel_pinned_interaction_for(overlay_id);
-                if let Some(entry) = self.pinned.get_mut(overlay_id) {
-                    entry.visible = false;
-                    let _ = entry.window.hide();
-                }
+                self.hide_pinned_window(overlay_id);
             }
             true
+        }
+
+        fn set_pinned_hidden(&mut self, overlay_id: &str, hidden: bool) -> Option<bool> {
+            let changed = crate::control::apply_pinned_set_hidden(
+                &self.config,
+                self.pin_now,
+                &mut self.overlay_state,
+                overlay_id,
+                hidden,
+            )?;
+            if changed {
+                state::save_overlay_state(&self.overlay_state);
+                if hidden {
+                    self.hide_pinned_window(overlay_id);
+                }
+            }
+            Some(changed)
+        }
+
+        fn set_all_pinned_hidden(&mut self, hidden: bool) -> bool {
+            let changed = crate::control::apply_pinned_set_all_hidden(
+                &self.config,
+                self.pin_now,
+                &mut self.overlay_state,
+                hidden,
+            );
+            if changed {
+                state::save_overlay_state(&self.overlay_state);
+                if hidden {
+                    let ids: Vec<String> = self.pinned.keys().cloned().collect();
+                    for id in ids {
+                        self.hide_pinned_window(&id);
+                    }
+                }
+            }
+            changed
+        }
+
+        fn toggle_all_pinned(&mut self) -> bool {
+            let changed = crate::control::apply_pinned_toggle_all(
+                &self.config,
+                self.pin_now,
+                &mut self.overlay_state,
+            );
+            if changed {
+                state::save_overlay_state(&self.overlay_state);
+                let hidden_ids: Vec<String> = self
+                    .pinned
+                    .keys()
+                    .filter(|id| self.overlay_state.is_pinned_hidden(id))
+                    .cloned()
+                    .collect();
+                for id in hidden_ids {
+                    self.hide_pinned_window(&id);
+                }
+            }
+            changed
         }
 
         fn dispatch_action(
@@ -1385,10 +1447,32 @@ mod winit_app {
         let shared_config = Arc::new(Mutex::new(OverlayConfig::default()));
         let pending_toggle_ids: Arc<Mutex<VecDeque<String>>> =
             Arc::new(Mutex::new(VecDeque::new()));
+        let pending_control_cmds: Arc<Mutex<VecDeque<crate::control::ControlCommand>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
         let state = Rc::new(RefCell::new(WinitOverlayState::new(
             ipc_override.clone(),
             pin_now,
         )));
+
+        // Listen for local control commands (from `--toggle` or `omniput-gui` tray) on Windows.
+        {
+            let weak = radial_window.as_weak();
+            let cmds = Arc::clone(&pending_control_cmds);
+            win32::spawn_control_listener(move |raw| {
+                let Some(cmd) = crate::control::parse_control_command(&raw) else {
+                    return;
+                };
+                if let Ok(mut queue) = cmds.lock() {
+                    queue.push_back(cmd);
+                }
+                let weak_inner = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = weak_inner.upgrade() {
+                        w.invoke_toggle_requested();
+                    }
+                });
+            });
+        }
 
         // Listen for global hotkeys on Windows.
         let initial_cfg = OverlayConfig::default();
@@ -1478,6 +1562,7 @@ mod winit_app {
             let pie_weak = pie_window.as_weak();
             let grid_weak = grid_window.as_weak();
             let toggle_ids = Arc::clone(&pending_toggle_ids);
+            let control_cmds = Arc::clone(&pending_control_cmds);
             let hk = hotkey_handle.clone();
             radial_window.on_toggle_requested(move || {
                 let (Some(rw), Some(pw), Some(gw)) = (
@@ -1487,6 +1572,67 @@ mod winit_app {
                 ) else {
                     return;
                 };
+
+                if let Some(ctrl_cmd) = control_cmds.lock().ok().and_then(|mut q| q.pop_front()) {
+                    use crate::control::ControlCommand;
+                    let needs_pinned_sync = match ctrl_cmd {
+                        ControlCommand::Show(id) => {
+                            st.borrow_mut().set_pinned_hidden(&id, false) == Some(true)
+                        }
+                        ControlCommand::Hide(id) => {
+                            st.borrow_mut().set_pinned_hidden(&id, true) == Some(true)
+                        }
+                        ControlCommand::ShowAllPinned => st.borrow_mut().set_all_pinned_hidden(false),
+                        ControlCommand::HideAllPinned => st.borrow_mut().set_all_pinned_hidden(true),
+                        ControlCommand::ToggleAllPinned => st.borrow_mut().toggle_all_pinned(),
+                        ControlCommand::Close => {
+                            st.borrow_mut().close_popup(&rw, &pw, &gw);
+                            false
+                        }
+                        ControlCommand::Open(req_id) => {
+                            let mut s = st.borrow_mut();
+                            if let Some(id) = req_id.as_deref()
+                                && let Some(changed) = s.set_pinned_hidden(id, false)
+                            {
+                                changed
+                            } else {
+                                s.open_popup(&rw, &pw, &gw, req_id.as_deref(), &hk);
+                                false
+                            }
+                        }
+                        ControlCommand::Toggle(req_id) => {
+                            let mut s = st.borrow_mut();
+                            if let Some(id) = req_id.as_deref()
+                                && s.toggle_pinned_visibility(id)
+                            {
+                                true
+                            } else {
+                                let target_id =
+                                    resolve_popup_entry(&s.config, req_id.as_deref()).map(|e| e.id);
+                                let same_popup = req_id.is_none()
+                                    || (target_id.is_some() && s.active_popup_id == target_id);
+                                if same_popup
+                                    && (s.radial.session.is_some()
+                                        || s.grid_popup_layout.is_some())
+                                {
+                                    s.close_popup(&rw, &pw, &gw);
+                                } else {
+                                    s.open_popup(&rw, &pw, &gw, req_id.as_deref(), &hk);
+                                }
+                                false
+                            }
+                        }
+                        ControlCommand::Press(_)
+                        | ControlCommand::Release(_)
+                        | ControlCommand::Reload
+                        | ControlCommand::Refresh => false,
+                    };
+                    if needs_pinned_sync {
+                        sync_pinned(&st, &grid_weak, &radial_weak, &toggle_ids);
+                    }
+                    return;
+                }
+
                 let requested_id = toggle_ids.lock().ok().and_then(|mut q| q.pop_front());
                 let toggled_pinned = {
                     let mut s = st.borrow_mut();
@@ -1813,10 +1959,22 @@ fn main() {
             }
             return;
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        {
+            let cmd = match (!toggle_id.trim().is_empty()).then_some(toggle_id.trim()) {
+                Some(id) => format!("toggle {id}"),
+                None => "toggle".to_string(),
+            };
+            if let Err(err) = win32::send_control_command_to_running_instance(&cmd) {
+                eprintln!("omniput-overlay: failed to toggle running instance: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             let _ = toggle_id;
-            eprintln!("omniput-overlay: --toggle is only supported on Linux Wayland");
+            eprintln!("omniput-overlay: --toggle is only supported on Linux and Windows");
             std::process::exit(1);
         }
     }

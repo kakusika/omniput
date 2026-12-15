@@ -85,6 +85,13 @@ pub struct ConfigSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedHudSummary {
+    pub id: String,
+    pub label: String,
+    pub visible: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayConfigSummary {
     pub registered: bool,
     pub enabled: bool,
@@ -344,6 +351,8 @@ pub enum GuiCommand {
     StopDaemon,
     ShowWindow,
     OpenOverlaySettings(String),
+    TogglePinnedHud(String),
+    SetAllPinnedHudsVisible(bool),
     Quit,
 }
 
@@ -370,6 +379,7 @@ pub struct GuiState {
     pub unclaimed_modules: Vec<String>,
     pub config: ConfigSummary,
     pub overlay_config: OverlayConfigSummary,
+    pub pinned_huds: Vec<PinnedHudSummary>,
     pub audio_config: AudioConfigSummary,
     pub remap: RemapState,
     pub pending_pairing: Option<PendingPairing>,
@@ -392,10 +402,52 @@ impl GuiState {
         self.unclaimed_modules.clear();
         self.config = ConfigSummary::default();
         self.overlay_config = OverlayConfigSummary::default();
+        self.pinned_huds.clear();
         self.audio_config = AudioConfigSummary::default();
         self.remap = RemapState::default();
         self.pending_pairing = None;
         self.pending_disconnects.clear();
+    }
+
+    /// Recomputes `pinned_huds` from the latest `overlay_config` and local
+    /// `overlay-state.ctmt`. Returns `true` if the list or any visibility flag changed.
+    pub fn refresh_pinned_huds_from_state(&mut self) -> bool {
+        let next = if self.overlay_config.registered {
+            let hidden = crate::hud_control::load_default_hidden_pinned_ids();
+            crate::hud_control::collect_pinned_huds(&self.overlay_config.raw_cotomet, &hidden)
+        } else {
+            Vec::new()
+        };
+        if self.pinned_huds != next {
+            self.pinned_huds = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Optimistically flips a single pinned HUD's `visible` flag right after
+    /// dispatching a toggle command so the tray checkmark updates immediately.
+    pub fn optimistic_toggle_pinned_hud(&mut self, id: &str) -> bool {
+        if let Some(hud) = self.pinned_huds.iter_mut().find(|h| h.id == id) {
+            hud.visible = !hud.visible;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Optimistically sets every pinned HUD's `visible` flag right after
+    /// dispatching a bulk show/hide command.
+    pub fn optimistic_set_all_pinned_huds_visible(&mut self, visible: bool) -> bool {
+        let mut changed = false;
+        for hud in &mut self.pinned_huds {
+            if hud.visible != visible {
+                hud.visible = visible;
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn push_notice(&mut self, msg: String) {
@@ -502,6 +554,7 @@ impl GuiState {
             })
             .collect();
         self.overlay_config = overlay_summary;
+        self.refresh_pinned_huds_from_state();
         self.audio_config = audio_summary;
         if let Some(cfg) = status.config {
             self.unclaimed_modules = cfg.unclaimed_modules;

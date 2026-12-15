@@ -16,10 +16,11 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN,
-    TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+    DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_CHECKED,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY, WM_LBUTTONUP,
+    WM_RBUTTONUP, WNDCLASSW,
 };
 
 use crate::ipc::CommandSender;
@@ -37,7 +38,10 @@ const CMD_SHOW_WINDOW: u32 = 1003;
 const CMD_QUIT: u32 = 1004;
 const CMD_START_DAEMON: u32 = 1005;
 const CMD_STOP_DAEMON: u32 = 1006;
+const CMD_HUD_SHOW_ALL: u32 = 1007;
+const CMD_HUD_HIDE_ALL: u32 = 1008;
 const CMD_PEER_BASE: u32 = 2000;
+const CMD_HUD_BASE: u32 = 3000;
 
 struct TrayShared {
     state: Mutex<GuiState>,
@@ -337,6 +341,74 @@ unsafe fn show_context_menu(hwnd: HWND) {
             accept_w.as_ptr(),
         );
 
+        let hud_controls_enabled = snapshot.connected
+            && snapshot.overlay_config.registered
+            && snapshot.overlay_config.enabled;
+        if snapshot.pinned_huds.len() == 1 {
+            let hud = &snapshot.pinned_huds[0];
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            let mut flags = MF_STRING | if hud.visible { MF_CHECKED } else { MF_UNCHECKED };
+            if !hud_controls_enabled {
+                flags |= MF_GRAYED;
+            }
+            let hud_w = to_wide_null(&format!("HUD: {}", hud.label));
+            let _ = AppendMenuW(menu, flags, CMD_HUD_BASE as usize, hud_w.as_ptr());
+        } else if snapshot.pinned_huds.len() > 1 {
+            let hud_menu = CreatePopupMenu();
+            if !hud_menu.is_null() {
+                for (idx, hud) in snapshot.pinned_huds.iter().enumerate() {
+                    let mut flags =
+                        MF_STRING | if hud.visible { MF_CHECKED } else { MF_UNCHECKED };
+                    if !hud_controls_enabled {
+                        flags |= MF_GRAYED;
+                    }
+                    let label_w = to_wide_null(&hud.label);
+                    let _ = AppendMenuW(
+                        hud_menu,
+                        flags,
+                        (CMD_HUD_BASE + idx as u32) as usize,
+                        label_w.as_ptr(),
+                    );
+                }
+                let any_visible = snapshot.pinned_huds.iter().any(|h| h.visible);
+                let all_visible = snapshot.pinned_huds.iter().all(|h| h.visible);
+                let _ = AppendMenuW(hud_menu, MF_SEPARATOR, 0, std::ptr::null());
+                let show_all_flags = if hud_controls_enabled && !all_visible {
+                    MF_STRING
+                } else {
+                    MF_STRING | MF_GRAYED
+                };
+                let show_all_w = to_wide_null("Show All HUDs");
+                let _ = AppendMenuW(
+                    hud_menu,
+                    show_all_flags,
+                    CMD_HUD_SHOW_ALL as usize,
+                    show_all_w.as_ptr(),
+                );
+                let hide_all_flags = if hud_controls_enabled && any_visible {
+                    MF_STRING
+                } else {
+                    MF_STRING | MF_GRAYED
+                };
+                let hide_all_w = to_wide_null("Hide All HUDs");
+                let _ = AppendMenuW(
+                    hud_menu,
+                    hide_all_flags,
+                    CMD_HUD_HIDE_ALL as usize,
+                    hide_all_w.as_ptr(),
+                );
+
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                let hud_top_w = to_wide_null("HUD");
+                let hud_top_flags = if hud_controls_enabled {
+                    MF_POPUP
+                } else {
+                    MF_POPUP | MF_GRAYED
+                };
+                let _ = AppendMenuW(menu, hud_top_flags, hud_menu as usize, hud_top_w.as_ptr());
+            }
+        }
+
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         let show_w = to_wide_null("Show Window");
         let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW_WINDOW as usize, show_w.as_ptr());
@@ -386,7 +458,16 @@ unsafe fn show_context_menu(hwnd: HWND) {
             CMD_SHOW_WINDOW => Some(GuiCommand::ShowWindow),
             CMD_START_DAEMON => Some(GuiCommand::StartDaemon),
             CMD_STOP_DAEMON => Some(GuiCommand::StopDaemon),
+            CMD_HUD_SHOW_ALL => Some(GuiCommand::SetAllPinnedHudsVisible(true)),
+            CMD_HUD_HIDE_ALL => Some(GuiCommand::SetAllPinnedHudsVisible(false)),
             CMD_QUIT => Some(GuiCommand::Quit),
+            id if id >= CMD_HUD_BASE => {
+                let idx = (id - CMD_HUD_BASE) as usize;
+                snapshot
+                    .pinned_huds
+                    .get(idx)
+                    .map(|h| GuiCommand::TogglePinnedHud(h.id.clone()))
+            }
             id if id >= CMD_PEER_BASE => {
                 let idx = (id - CMD_PEER_BASE) as usize;
                 online_peers

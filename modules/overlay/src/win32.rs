@@ -13,14 +13,18 @@ use crate::config::HotkeySpec;
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use std::ptr::null_mut;
-    use std::sync::mpsc;
+    use std::ffi::c_void;
+    use std::io;
+    use std::ptr::{null, null_mut};
+    use std::sync::{OnceLock, mpsc};
 
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     };
+    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
@@ -28,17 +32,143 @@ mod platform {
         VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
-        HWND_TOPMOST, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowPos, WM_APP, WM_HOTKEY, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GWL_EXSTYLE, GetCursorPos,
+        GetForegroundWindow, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, MSG, PM_NOREMOVE,
+        PeekMessageW, PostThreadMessageW, RegisterClassW, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, TranslateMessage, WM_APP,
+        WM_COPYDATA, WM_HOTKEY, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST,
     };
 
     use super::*;
     use crate::config::HotkeyKey;
 
     const WM_APP_RELOAD_HOTKEY: u32 = WM_APP + 1;
+    pub const CONTROL_WINDOW_CLASS_NAME: &str = "OmniputOverlayControlWindow";
+    const COPYDATA_CONTROL_CMD: usize = 0x4F50_4F56; // "OPOV"
+    const MAX_CONTROL_CMD_BYTES: usize = 1024;
+    const CONTROL_SEND_TIMEOUT_MS: u32 = 500;
+
+    type ControlCallback = Box<dyn Fn(String) + Send + Sync>;
+    static CONTROL_CALLBACK: OnceLock<ControlCallback> = OnceLock::new();
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe extern "system" fn control_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_COPYDATA && lparam != 0 {
+            // SAFETY: Win32 passes a valid `COPYDATASTRUCT` pointer in `lparam` for `WM_COPYDATA`.
+            let cds = unsafe { &*(lparam as *const COPYDATASTRUCT) };
+            let len = cds.cbData as usize;
+            if cds.dwData == COPYDATA_CONTROL_CMD
+                && !cds.lpData.is_null()
+                && len > 0
+                && len <= MAX_CONTROL_CMD_BYTES
+            {
+                // SAFETY: `lpData` is valid for `len` bytes during `WM_COPYDATA` dispatch.
+                let bytes = unsafe { std::slice::from_raw_parts(cds.lpData as *const u8, len) };
+                if let Ok(text) = std::str::from_utf8(bytes)
+                    && let Some(cb) = CONTROL_CALLBACK.get()
+                {
+                    cb(text.to_string());
+                }
+                return 1;
+            }
+        }
+        // SAFETY: Standard fallback window procedure.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    pub fn spawn_control_listener<F>(on_command: F)
+    where
+        F: Fn(String) + Send + Sync + 'static,
+    {
+        let _ = CONTROL_CALLBACK.set(Box::new(on_command));
+        let _ = std::thread::Builder::new()
+            .name("overlay-control".into())
+            .spawn(|| {
+                // SAFETY: Registers a hidden message window class and runs its message loop.
+                unsafe {
+                    let hinstance = GetModuleHandleW(null());
+                    let class_w = to_wide_null(CONTROL_WINDOW_CLASS_NAME);
+                    let wc = WNDCLASSW {
+                        lpfnWndProc: Some(control_wnd_proc),
+                        hInstance: hinstance,
+                        lpszClassName: class_w.as_ptr(),
+                        ..std::mem::zeroed()
+                    };
+                    RegisterClassW(&wc);
+
+                    let hwnd = CreateWindowExW(
+                        0,
+                        class_w.as_ptr(),
+                        class_w.as_ptr(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        null_mut(),
+                        null_mut(),
+                        hinstance,
+                        null(),
+                    );
+                    if hwnd.is_null() {
+                        return;
+                    }
+
+                    let mut msg: MSG = std::mem::zeroed();
+                    while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+            });
+    }
+
+    pub fn send_control_command_to_running_instance(command: &str) -> io::Result<()> {
+        let class_w = to_wide_null(CONTROL_WINDOW_CLASS_NAME);
+        // SAFETY: `class_w` is NUL-terminated UTF-16.
+        let hwnd = unsafe { FindWindowW(class_w.as_ptr(), null()) };
+        if hwnd.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no running omniput-overlay instance found",
+            ));
+        }
+
+        let bytes = command.as_bytes();
+        let cds = COPYDATASTRUCT {
+            dwData: COPYDATA_CONTROL_CMD,
+            cbData: bytes.len() as u32,
+            lpData: bytes.as_ptr() as *mut c_void,
+        };
+        let mut result: usize = 0;
+        // SAFETY: `cds` and `bytes` remain alive for the duration of `SendMessageTimeoutW`.
+        let ok = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_COPYDATA,
+                0,
+                (&raw const cds) as LPARAM,
+                SMTO_ABORTIFHUNG,
+                CONTROL_SEND_TIMEOUT_MS,
+                &raw mut result,
+            )
+        };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
 
     #[derive(Clone)]
     pub struct HotkeyHandle {
@@ -458,6 +588,19 @@ mod platform {
         true
     }
 
+    pub fn spawn_control_listener<F>(_on_command: F)
+    where
+        F: Fn(String) + Send + Sync + 'static,
+    {
+    }
+
+    pub fn send_control_command_to_running_instance(_command: &str) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "control window is only supported on Windows",
+        ))
+    }
+
     pub fn is_hotkey_held(_spec: HotkeySpec) -> bool {
         false
     }
@@ -466,6 +609,7 @@ mod platform {
 pub use platform::{
     HotkeyHandle, configure_overlay_window, configure_pinned_overlay_window, cursor_pos,
     is_hotkey_held, is_left_mouse_button_down, is_overlay_foreground, monitor_work_area,
-    move_pinned_overlay_window, primary_monitor_work_area, set_pinned_window_bounds,
+    move_pinned_overlay_window, primary_monitor_work_area,
+    send_control_command_to_running_instance, set_pinned_window_bounds, spawn_control_listener,
     spawn_hotkey_listener,
 };

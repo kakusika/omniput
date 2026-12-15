@@ -120,6 +120,7 @@ fn run_connected_loop<O: IpcObserver>(
     observer: &mut O,
 ) -> bool {
     let mut last_refresh = Instant::now();
+    let mut last_overlay_state_stamp = crate::hud_control::current_overlay_state_stamp();
 
     loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -148,6 +149,13 @@ fn run_connected_loop<O: IpcObserver>(
                     observer.on_state_changed(state);
                     for note in flushed {
                         observer.on_notification(note);
+                    }
+                }
+                let current_stamp = crate::hud_control::current_overlay_state_stamp();
+                if current_stamp != last_overlay_state_stamp {
+                    last_overlay_state_stamp = current_stamp;
+                    if state.refresh_pinned_huds_from_state() {
+                        observer.on_state_changed(state);
                     }
                 }
                 if last_refresh.elapsed() >= PERIODIC_REFRESH {
@@ -249,6 +257,48 @@ fn handle_command<O: IpcObserver>(
         GuiCommand::Refresh => {
             if refresh_full_state(writer, state) {
                 observer.on_state_changed(state);
+            }
+            return;
+        }
+        GuiCommand::TogglePinnedHud(id) => {
+            match crate::hud_control::toggle_pinned_hud(&id) {
+                Ok(()) => {
+                    if state.optimistic_toggle_pinned_hud(&id) {
+                        observer.on_state_changed(state);
+                    }
+                }
+                Err(err) => {
+                    gui_warn!("toggle pinned HUD '{id}' failed: {err}");
+                    let msg = format!("Failed to toggle HUD: {err}");
+                    state.push_notice(msg.clone());
+                    observer.on_state_changed(state);
+                    observer.on_notification(GuiNotification {
+                        title: "omniput: HUD Action Failed".to_string(),
+                        body: msg,
+                        urgent: false,
+                    });
+                }
+            }
+            return;
+        }
+        GuiCommand::SetAllPinnedHudsVisible(visible) => {
+            match crate::hud_control::set_all_pinned_huds_visible(visible) {
+                Ok(()) => {
+                    if state.optimistic_set_all_pinned_huds_visible(visible) {
+                        observer.on_state_changed(state);
+                    }
+                }
+                Err(err) => {
+                    gui_warn!("set all pinned HUDs visible={visible} failed: {err}");
+                    let msg = format!("Failed to update HUDs: {err}");
+                    state.push_notice(msg.clone());
+                    observer.on_state_changed(state);
+                    observer.on_notification(GuiNotification {
+                        title: "omniput: HUD Action Failed".to_string(),
+                        body: msg,
+                        urgent: false,
+                    });
+                }
             }
             return;
         }
