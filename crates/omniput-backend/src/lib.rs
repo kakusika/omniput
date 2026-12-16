@@ -355,7 +355,99 @@ pub trait CaptureBackend {
     /// Windows). Backends that obtain cursor positions elsewhere keep the
     /// default no-op implementation.
     fn set_pointer_measure_tap(&mut self, _tap: Option<Arc<PointerMeasureTap>>) {}
+
+    /// Attaches the sink that receives one [`GrabReport`] per released grab.
+    /// Backends that cannot observe how the OS routes input during a grab
+    /// keep the default no-op implementation.
+    fn set_grab_report_sink(&mut self, _sink: Option<GrabReportSink>) {}
 }
+
+/// Where the seat's pointer or keyboard focus sits during a grab, as far as
+/// the capture backend can observe it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrabFocus {
+    /// The backend's own grab surface: input is routed to the grab.
+    GrabSurface,
+    /// One of the backend's edge-detection surfaces.
+    EdgeStrip,
+    /// No surface of this backend: another client receives the input.
+    Elsewhere,
+}
+
+/// A change in how the OS routes input to an active grab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrabTransition {
+    /// Pointer focus moved.
+    PointerFocus(GrabFocus),
+    /// Keyboard focus moved.
+    KeyboardFocus(GrabFocus),
+    /// The grab's pointer lock became active or inactive.
+    PointerLock { active: bool },
+}
+
+/// Maximum number of transitions a [`GrabReport`] keeps; later ones are
+/// counted in [`GrabReport::dropped_transitions`].
+pub const MAX_GRAB_TRANSITIONS: usize = 16;
+
+/// How the OS routed input over one grab, from acquisition to release.
+///
+/// Gathered without allocating, and delivered once, after the grab is
+/// released, so it never touches the per-event path. It carries counts only,
+/// never which key or button was pressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrabReport {
+    /// Time from acquisition to release.
+    pub duration: Duration,
+    /// Transitions in arrival order, each with its offset from acquisition.
+    transitions: [(Duration, GrabTransition); MAX_GRAB_TRANSITIONS],
+    transition_count: usize,
+    /// Transitions that did not fit in the fixed-size log.
+    pub dropped_transitions: u32,
+    /// Button events received.
+    pub buttons: u32,
+    /// Button events received while pointer focus was not on the grab surface.
+    pub buttons_off_grab_focus: u32,
+    /// Relative motion events received.
+    pub relative_motions: u32,
+}
+
+impl Default for GrabReport {
+    fn default() -> Self {
+        Self {
+            duration: Duration::ZERO,
+            transitions: [(
+                Duration::ZERO,
+                GrabTransition::PointerLock { active: false },
+            ); MAX_GRAB_TRANSITIONS],
+            transition_count: 0,
+            dropped_transitions: 0,
+            buttons: 0,
+            buttons_off_grab_focus: 0,
+            relative_motions: 0,
+        }
+    }
+}
+
+impl GrabReport {
+    /// Appends a transition observed `at` after acquisition.
+    pub fn record(&mut self, at: Duration, transition: GrabTransition) {
+        if let Some(slot) = self.transitions.get_mut(self.transition_count) {
+            *slot = (at, transition);
+            self.transition_count += 1;
+        } else {
+            self.dropped_transitions = self.dropped_transitions.saturating_add(1);
+        }
+    }
+
+    /// Transitions in arrival order, each with its offset from acquisition.
+    #[must_use]
+    pub fn transitions(&self) -> &[(Duration, GrabTransition)] {
+        &self.transitions[..self.transition_count]
+    }
+}
+
+/// Thread-safe callback that receives a [`GrabReport`] after each grab.
+pub type GrabReportSink = Arc<dyn Fn(GrabReport) + Send + Sync>;
 
 /// Non-hot-path alert emitted by an [`EmitBackend`] while remotely controlled.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -695,6 +787,28 @@ mod tests {
     use std::cell::Cell;
     use std::convert::Infallible;
     use std::rc::Rc;
+
+    #[test]
+    fn grab_report_keeps_transitions_in_order_and_counts_overflow() {
+        let mut report = GrabReport::default();
+        let lock = GrabTransition::PointerLock { active: true };
+        report.record(
+            Duration::from_millis(1),
+            GrabTransition::PointerFocus(GrabFocus::GrabSurface),
+        );
+        for i in 1..MAX_GRAB_TRANSITIONS + 2 {
+            report.record(Duration::from_millis(i as u64 + 1), lock);
+        }
+        assert_eq!(report.transitions().len(), MAX_GRAB_TRANSITIONS);
+        assert_eq!(
+            report.transitions()[0],
+            (
+                Duration::from_millis(1),
+                GrabTransition::PointerFocus(GrabFocus::GrabSurface)
+            )
+        );
+        assert_eq!(report.dropped_transitions, 2);
+    }
 
     struct MockBackend {
         events: Vec<Event>,

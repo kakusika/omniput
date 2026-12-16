@@ -3,11 +3,11 @@
 //! `zwp_pointer_constraints_v1`, and `zwp_relative_pointer_v1`.
 
 use std::ops::ControlFlow;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use omniput_backend::{
-    CaptureBackend, CaptureSession, ControlledState, Edge, EdgeHit, EdgeMonitor, GrabGuard,
-    GrabRelease, ReleaseCursorHint,
+    CaptureBackend, CaptureSession, ControlledState, Edge, EdgeHit, EdgeMonitor, GrabFocus,
+    GrabGuard, GrabRelease, GrabReport, GrabReportSink, GrabTransition, ReleaseCursorHint,
 };
 use omniput_proto::{ButtonCode, Event, KeyCode, KeyState};
 use wayland_client::protocol::{
@@ -153,6 +153,8 @@ struct ActiveGrab {
     configured_size: Option<(u32, u32)>,
     closed: bool,
     last_pointer_enter_serial: Option<u32>,
+    started_at: Instant,
+    report: GrabReport,
 }
 
 struct CaptureState {
@@ -170,6 +172,10 @@ struct CaptureState {
 
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    /// Where the compositor last put pointer focus among our surfaces.
+    pointer_focus: GrabFocus,
+    /// Where the compositor last put keyboard focus among our surfaces.
+    keyboard_focus: GrabFocus,
 
     strip_unit_buffer: Option<wl_buffer::WlBuffer>,
     grab_unit_buffer: Option<wl_buffer::WlBuffer>,
@@ -190,6 +196,7 @@ struct CaptureState {
     release_hint: Option<ReleaseCursorHint>,
     post_release_barrier: PostReleaseBarrier,
     release_sync_seq: u64,
+    grab_report_sink: Option<GrabReportSink>,
 }
 
 impl CaptureState {
@@ -207,6 +214,8 @@ impl CaptureState {
             xdg_output_manager: None,
             pointer: None,
             keyboard: None,
+            pointer_focus: GrabFocus::Elsewhere,
+            keyboard_focus: GrabFocus::Elsewhere,
             strip_unit_buffer: None,
             grab_unit_buffer: None,
             outputs: Vec::new(),
@@ -224,6 +233,40 @@ impl CaptureState {
             release_hint: None,
             post_release_barrier: PostReleaseBarrier::new(),
             release_sync_seq: 0,
+            grab_report_sink: None,
+        }
+    }
+
+    /// Classifies `surface` as the grab surface, an edge strip, or neither.
+    fn classify_surface(&self, surface: &wl_surface::WlSurface) -> GrabFocus {
+        let id = surface.id();
+        if self.grab.as_ref().is_some_and(|g| g.surface.id() == id) {
+            GrabFocus::GrabSurface
+        } else if self.strips.iter().any(|s| s.surface.id() == id) {
+            GrabFocus::EdgeStrip
+        } else {
+            GrabFocus::Elsewhere
+        }
+    }
+
+    /// Adds `transition` to the active grab's report, if a grab is active.
+    fn record_grab_transition(&mut self, transition: GrabTransition) {
+        if let Some(grab) = &mut self.grab {
+            grab.report.record(grab.started_at.elapsed(), transition);
+        }
+    }
+
+    fn set_pointer_focus(&mut self, focus: GrabFocus) {
+        if self.pointer_focus != focus {
+            self.pointer_focus = focus;
+            self.record_grab_transition(GrabTransition::PointerFocus(focus));
+        }
+    }
+
+    fn set_keyboard_focus(&mut self, focus: GrabFocus) {
+        if self.keyboard_focus != focus {
+            self.keyboard_focus = focus;
+            self.record_grab_transition(GrabTransition::KeyboardFocus(focus));
         }
     }
 
@@ -575,6 +618,17 @@ impl WaylandCaptureBackend {
         let Some(grab) = self.state.grab.take() else {
             return;
         };
+        let mut report = grab.report;
+        report.duration = grab.started_at.elapsed();
+        // The grab surface is destroyed below, and a compositor need not send
+        // a leave for a destroyed surface: forget focus on it now so the next
+        // report does not start from a stale grab-surface focus.
+        if self.state.pointer_focus == GrabFocus::GrabSurface {
+            self.state.pointer_focus = GrabFocus::Elsewhere;
+        }
+        if self.state.keyboard_focus == GrabFocus::GrabSurface {
+            self.state.keyboard_focus = GrabFocus::Elsewhere;
+        }
 
         let mut hint = self.state.release_hint.take();
         let last_hit = self.state.last_hit.take();
@@ -626,6 +680,10 @@ impl WaylandCaptureBackend {
         self.state.pending_events.clear();
         self.state.pending_hits.clear();
         let _ = self.queue.flush();
+
+        if let Some(sink) = &self.state.grab_report_sink {
+            sink(report);
+        }
     }
 }
 
@@ -827,7 +885,15 @@ impl CaptureBackend for WaylandCaptureBackend {
             configured_size: None,
             closed: false,
             last_pointer_enter_serial: None,
+            started_at: Instant::now(),
+            report: GrabReport::default(),
         });
+        // Start the report from where focus sits when the grab begins.
+        let (pointer_focus, keyboard_focus) = (self.state.pointer_focus, self.state.keyboard_focus);
+        self.state
+            .record_grab_transition(GrabTransition::PointerFocus(pointer_focus));
+        self.state
+            .record_grab_transition(GrabTransition::KeyboardFocus(keyboard_focus));
 
         // Wrap in a GrabGuard immediately so any early error or panic during
         // setup unconditionally releases the partial Wayland grab state.
@@ -918,6 +984,10 @@ impl CaptureBackend for WaylandCaptureBackend {
 
     fn clear_pending_edge_hit(&mut self) {
         self.state.last_hit = None;
+    }
+
+    fn set_grab_report_sink(&mut self, sink: Option<GrabReportSink>) {
+        self.state.grab_report_sink = sink;
     }
 }
 
@@ -1235,6 +1305,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for CaptureState {
                 surface_x,
                 surface_y,
             } => {
+                let focus = state.classify_surface(&surface);
+                state.set_pointer_focus(focus);
                 if let Some(grab) = &mut state.grab {
                     if surface.id() == grab.surface.id() {
                         grab.last_pointer_enter_serial = Some(serial);
@@ -1253,13 +1325,22 @@ impl Dispatch<wl_pointer::WlPointer, ()> for CaptureState {
                 };
                 state.handle_strip_enter(strip_key, surface_x, surface_y, strip_w, strip_h);
             }
+            wl_pointer::Event::Leave { .. } => {
+                state.set_pointer_focus(GrabFocus::Elsewhere);
+            }
             wl_pointer::Event::Button {
                 button,
                 state: btn_state,
                 ..
             } => {
-                if state.grab.is_none() {
+                let off_grab_focus = state.pointer_focus != GrabFocus::GrabSurface;
+                let Some(grab) = &mut state.grab else {
                     return;
+                };
+                grab.report.buttons = grab.report.buttons.saturating_add(1);
+                if off_grab_focus {
+                    grab.report.buttons_off_grab_focus =
+                        grab.report.buttons_off_grab_focus.saturating_add(1);
                 }
                 let key_state = match btn_state {
                     WEnum::Value(wl_pointer::ButtonState::Pressed) => KeyState::Press,
@@ -1327,6 +1408,18 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for CaptureState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        match &event {
+            wl_keyboard::Event::Enter { surface, .. } => {
+                let focus = state.classify_surface(surface);
+                state.set_keyboard_focus(focus);
+                return;
+            }
+            wl_keyboard::Event::Leave { .. } => {
+                state.set_keyboard_focus(GrabFocus::Elsewhere);
+                return;
+            }
+            _ => {}
+        }
         if state.grab.is_none() {
             return;
         }
@@ -1361,9 +1454,10 @@ impl Dispatch<zwp_relative_pointer_v1::ZwpRelativePointerV1, ()> for CaptureStat
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if state.grab.is_none() {
+        let Some(grab) = &mut state.grab else {
             return;
-        }
+        };
+        grab.report.relative_motions = grab.report.relative_motions.saturating_add(1);
         if let zwp_relative_pointer_v1::Event::RelativeMotion {
             dx_unaccel,
             dy_unaccel,
@@ -1373,6 +1467,24 @@ impl Dispatch<zwp_relative_pointer_v1::ZwpRelativePointerV1, ()> for CaptureStat
         {
             state.pending_events.push(Event::PointerMotion { dx, dy });
         }
+    }
+}
+
+impl Dispatch<zwp_locked_pointer_v1::ZwpLockedPointerV1, ()> for CaptureState {
+    fn event(
+        state: &mut Self,
+        _proxy: &zwp_locked_pointer_v1::ZwpLockedPointerV1,
+        event: zwp_locked_pointer_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let active = match event {
+            zwp_locked_pointer_v1::Event::Locked => true,
+            zwp_locked_pointer_v1::Event::Unlocked => false,
+            _ => return,
+        };
+        state.record_grab_transition(GrabTransition::PointerLock { active });
     }
 }
 
@@ -1402,7 +1514,6 @@ delegate_noop!(CaptureState: ignore wp_viewport::WpViewport);
 delegate_noop!(CaptureState: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
 delegate_noop!(CaptureState: ignore zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1);
 delegate_noop!(CaptureState: ignore zwp_pointer_constraints_v1::ZwpPointerConstraintsV1);
-delegate_noop!(CaptureState: ignore zwp_locked_pointer_v1::ZwpLockedPointerV1);
 delegate_noop!(CaptureState: ignore zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1);
 delegate_noop!(CaptureState: ignore zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1);
 delegate_noop!(CaptureState: ignore zxdg_output_manager_v1::ZxdgOutputManagerV1);

@@ -45,6 +45,16 @@
 //!     `wl_pointer::axis_value120` over `axis_discrete` over continuous `axis`
 //!     within each `wl_pointer::frame`, inverting the vertical axis sign to
 //!     match [`omniput_proto::Event::Scroll`] (`+vertical` = up/away).
+//!   - *Grab report:* the compositor alone decides which client gets pointer
+//!     motion, buttons and keys, and the grab only works while pointer focus,
+//!     keyboard focus and the lock all sit on the grab surface. Each grab
+//!     therefore records `wl_pointer`/`wl_keyboard` enter and leave (as grab
+//!     surface, edge strip, or elsewhere), `zwp_locked_pointer_v1`
+//!     locked/unlocked, and button and relative-motion counts (never which
+//!     button or key) into an allocation-free [`omniput_backend::GrabReport`].
+//!     The report goes to the sink set with
+//!     [`omniput_backend::CaptureBackend::set_grab_report_sink`] once the
+//!     grab is released.
 //!   - *Event-driven ordering barrier and bidirectional cursor placement:*
 //!     [`WaylandCaptureSession`] implements [`omniput_backend::GrabRelease`] and
 //!     [`omniput_backend::CaptureSession::set_release_cursor_hint`]. On every

@@ -29,9 +29,9 @@ fn join_thread_bounded(handle: JoinHandle<()>, timeout: Duration) {
 
 use omniput_backend::{
     BackendError, CannotInjectReason, CaptureBackend, ControlledState, Edge, EdgeMonitor,
-    EmitAlert, EmitBackend, EnvironmentReaderWaker, ExitReason, GrabControl, IdleEvent, KeyRepeat,
-    PointerEnvironment, PointerEnvironmentReader, PointerMeasureReport, PointerMeasureTap,
-    ReleaseCursorHint, run_guarded_with_release_hint,
+    EmitAlert, EmitBackend, EnvironmentReaderWaker, ExitReason, GrabControl, GrabFocus, GrabReport,
+    GrabTransition, IdleEvent, KeyRepeat, PointerEnvironment, PointerEnvironmentReader,
+    PointerMeasureReport, PointerMeasureTap, ReleaseCursorHint, run_guarded_with_release_hint,
 };
 use omniput_config::{
     ConfigError, ConfigLayerInput, GroupInfo, HotkeyConfig, LayerKind, LayoutAdjacency, LayoutAxis,
@@ -426,6 +426,7 @@ pub(crate) enum CoreMsg {
         reason: CannotInjectReason,
         detail: String,
     },
+    GrabReport(Box<GrabReport>),
     LocalPointerEnv(PointerEnvironment),
     ConfigWatched {
         changed_path: Option<PathBuf>,
@@ -453,6 +454,46 @@ pub(crate) enum CoreMsg {
     Tick,
     IpcDisconnected(u64),
     Shutdown,
+}
+
+/// Renders a [`GrabReport`] as one log line: how long the grab lasted, how
+/// many buttons and motions it received, and every focus and lock change.
+fn format_grab_report(report: &GrabReport) -> String {
+    use std::fmt::Write as _;
+
+    fn focus_name(focus: GrabFocus) -> &'static str {
+        match focus {
+            GrabFocus::GrabSurface => "grab-surface",
+            GrabFocus::EdgeStrip => "edge-strip",
+            GrabFocus::Elsewhere => "elsewhere",
+        }
+    }
+
+    let mut line = format!(
+        "omniput-core: grab report: {}ms, buttons {} ({} off grab focus), relative motions {}",
+        report.duration.as_millis(),
+        report.buttons,
+        report.buttons_off_grab_focus,
+        report.relative_motions,
+    );
+    let mut separator = "; ";
+    for (at, transition) in report.transitions() {
+        let _ = write!(line, "{separator}+{}ms ", at.as_millis());
+        let _ = match transition {
+            GrabTransition::PointerFocus(focus) => write!(line, "pointer={}", focus_name(*focus)),
+            GrabTransition::KeyboardFocus(focus) => {
+                write!(line, "keyboard={}", focus_name(*focus))
+            }
+            GrabTransition::PointerLock { active } => {
+                write!(line, "lock={}", if *active { "on" } else { "off" })
+            }
+        };
+        separator = ", ";
+    }
+    if report.dropped_transitions > 0 {
+        let _ = write!(line, " (+{} more)", report.dropped_transitions);
+    }
+    line
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1704,6 +1745,9 @@ impl ControlLoop {
                         ));
                         self.exit_controlled_mode();
                     }
+                }
+                CoreMsg::GrabReport(report) => {
+                    self.logger.log(&format_grab_report(&report));
                 }
                 CoreMsg::LocalPointerEnv(env) => {
                     let changed = !self.has_local_env || env != self.local_env;
@@ -5655,6 +5699,10 @@ fn run_capture_thread<C, CF>(
     let mut backend = match make_capture() {
         Ok(mut b) => {
             b.set_pointer_measure_tap(Some(measure_tap));
+            let report_tx = core_tx.clone();
+            b.set_grab_report_sink(Some(Arc::new(move |report| {
+                let _ = report_tx.send(CoreMsg::GrabReport(Box::new(report)));
+            })));
             b
         }
         Err(err) => {
@@ -7692,6 +7740,32 @@ fn format_pairing_failure(reason: &PairingFailure) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grab_report_renders_counts_and_transitions_on_one_line() {
+        let mut report = GrabReport::default();
+        report.duration = Duration::from_millis(812);
+        report.buttons = 3;
+        report.buttons_off_grab_focus = 1;
+        report.relative_motions = 140;
+        report.record(
+            Duration::ZERO,
+            GrabTransition::PointerFocus(GrabFocus::EdgeStrip),
+        );
+        report.record(
+            Duration::from_millis(4),
+            GrabTransition::KeyboardFocus(GrabFocus::GrabSurface),
+        );
+        report.record(
+            Duration::from_millis(5),
+            GrabTransition::PointerLock { active: false },
+        );
+        assert_eq!(
+            format_grab_report(&report),
+            "omniput-core: grab report: 812ms, buttons 3 (1 off grab focus), relative motions 140; \
+             +0ms pointer=edge-strip, +4ms keyboard=grab-surface, +5ms lock=off"
+        );
+    }
 
     fn cand(name: &str, fp_hex: &str, online: bool, is_local: bool) -> TargetCandidateInfo {
         TargetCandidateInfo {
