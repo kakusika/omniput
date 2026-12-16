@@ -7,7 +7,7 @@ use ksni::{MenuItem, ToolTip, Tray};
 
 use crate::gui_warn;
 use crate::ipc::CommandSender;
-use crate::state::{FocusTarget, GuiCommand, GuiState};
+use crate::state::{FocusTarget, GuiCommand, GuiState, RefBoardAction};
 
 #[derive(Clone)]
 pub struct LinuxTrayHandle {
@@ -194,6 +194,55 @@ impl Tray for OmniputTray {
                 ..Default::default()
             }));
         }
+
+        let has_refs = snapshot.ref_board.pin_count > 0;
+        let ref_items = vec![
+            MenuItem::Standard(StandardItem {
+                label: "Pin from Clipboard".to_string(),
+                activate: Box::new(|tray: &mut Self| {
+                    tray.send(GuiCommand::RefBoard(RefBoardAction::PinClipboard));
+                }),
+                ..Default::default()
+            }),
+            MenuItem::Standard(StandardItem {
+                label: "Pin Image Files...".to_string(),
+                activate: Box::new(|tray: &mut Self| {
+                    tray.send(GuiCommand::RefBoard(RefBoardAction::PickFiles));
+                }),
+                ..Default::default()
+            }),
+            MenuItem::Standard(StandardItem {
+                label: "Pin Folder...".to_string(),
+                activate: Box::new(|tray: &mut Self| {
+                    tray.send(GuiCommand::RefBoard(RefBoardAction::PickFolder));
+                }),
+                ..Default::default()
+            }),
+            MenuItem::Separator,
+            MenuItem::Checkmark(CheckmarkItem {
+                label: "Show Reference Images".to_string(),
+                checked: !snapshot.ref_board.all_hidden,
+                enabled: has_refs,
+                activate: Box::new(|tray: &mut Self| {
+                    tray.send(GuiCommand::RefBoard(RefBoardAction::ToggleAll));
+                }),
+                ..Default::default()
+            }),
+            MenuItem::Standard(StandardItem {
+                label: "Clear All References".to_string(),
+                enabled: has_refs,
+                activate: Box::new(|tray: &mut Self| {
+                    tray.send(GuiCommand::RefBoard(RefBoardAction::Clear));
+                }),
+                ..Default::default()
+            }),
+        ];
+        items.push(MenuItem::Separator);
+        items.push(MenuItem::SubMenu(SubMenu {
+            label: "Ref Board".to_string(),
+            submenu: ref_items,
+            ..Default::default()
+        }));
 
         items.extend([
             MenuItem::Separator,

@@ -4559,6 +4559,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "omniput-ref"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "cotomet",
+ "image",
+ "memfd",
+ "omniput-ipc",
+ "omniput-module-sdk",
+ "origiri",
+ "origiri-build",
+ "origiri-theme",
+ "rustix 1.1.6",
+ "serde",
+ "slint",
+ "slint-build",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "omniput-remap-engine"
 version = "0.1.0"
 dependencies = [

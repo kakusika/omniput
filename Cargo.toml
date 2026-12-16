@@ -14,6 +14,7 @@ members = [
   "modules/clipboard-core",
   "modules/clipboard",
   "modules/overlay",
+  "modules/ref",
   "modules/audio-core",
   "modules/audio",
   "apps/cli",
@@ -27,6 +28,7 @@ default-members = [
   "apps/gui",
   "modules/clipboard",
   "modules/overlay",
+  "modules/ref",
   "modules/audio",
 ]
 

@@ -24,7 +24,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::ipc::CommandSender;
-use crate::state::{FocusTarget, GuiCommand, GuiState};
+use crate::state::{FocusTarget, GuiCommand, GuiState, RefBoardAction};
 
 pub const WINDOW_CLASS_NAME: &str = "OmniputGuiTrayWindow";
 pub const WM_APP_SHOW_WINDOW: u32 = WM_APP + 1;
@@ -40,6 +40,11 @@ const CMD_START_DAEMON: u32 = 1005;
 const CMD_STOP_DAEMON: u32 = 1006;
 const CMD_HUD_SHOW_ALL: u32 = 1007;
 const CMD_HUD_HIDE_ALL: u32 = 1008;
+const CMD_REF_PIN_CLIPBOARD: u32 = 1009;
+const CMD_REF_PICK_FILES: u32 = 1010;
+const CMD_REF_PICK_FOLDER: u32 = 1011;
+const CMD_REF_TOGGLE_ALL: u32 = 1012;
+const CMD_REF_CLEAR: u32 = 1013;
 const CMD_PEER_BASE: u32 = 2000;
 const CMD_HUD_BASE: u32 = 3000;
 
@@ -409,6 +414,64 @@ unsafe fn show_context_menu(hwnd: HWND) {
             }
         }
 
+        let ref_menu = CreatePopupMenu();
+        if !ref_menu.is_null() {
+            let has_refs = snapshot.ref_board.pin_count > 0;
+            let clip_w = to_wide_null("Pin from Clipboard");
+            let _ = AppendMenuW(
+                ref_menu,
+                MF_STRING,
+                CMD_REF_PIN_CLIPBOARD as usize,
+                clip_w.as_ptr(),
+            );
+            let files_w = to_wide_null("Pin Image Files...");
+            let _ = AppendMenuW(
+                ref_menu,
+                MF_STRING,
+                CMD_REF_PICK_FILES as usize,
+                files_w.as_ptr(),
+            );
+            let folder_w = to_wide_null("Pin Folder...");
+            let _ = AppendMenuW(
+                ref_menu,
+                MF_STRING,
+                CMD_REF_PICK_FOLDER as usize,
+                folder_w.as_ptr(),
+            );
+            let _ = AppendMenuW(ref_menu, MF_SEPARATOR, 0, std::ptr::null());
+            let mut show_refs_flags = MF_STRING
+                | if !snapshot.ref_board.all_hidden {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                };
+            if !has_refs {
+                show_refs_flags |= MF_GRAYED;
+            }
+            let show_refs_w = to_wide_null("Show Reference Images");
+            let _ = AppendMenuW(
+                ref_menu,
+                show_refs_flags,
+                CMD_REF_TOGGLE_ALL as usize,
+                show_refs_w.as_ptr(),
+            );
+            let clear_refs_flags = if has_refs {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
+            let clear_refs_w = to_wide_null("Clear All References");
+            let _ = AppendMenuW(
+                ref_menu,
+                clear_refs_flags,
+                CMD_REF_CLEAR as usize,
+                clear_refs_w.as_ptr(),
+            );
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            let ref_top_w = to_wide_null("Ref Board");
+            let _ = AppendMenuW(menu, MF_POPUP, ref_menu as usize, ref_top_w.as_ptr());
+        }
+
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         let show_w = to_wide_null("Show Window");
         let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW_WINDOW as usize, show_w.as_ptr());
@@ -460,6 +523,11 @@ unsafe fn show_context_menu(hwnd: HWND) {
             CMD_STOP_DAEMON => Some(GuiCommand::StopDaemon),
             CMD_HUD_SHOW_ALL => Some(GuiCommand::SetAllPinnedHudsVisible(true)),
             CMD_HUD_HIDE_ALL => Some(GuiCommand::SetAllPinnedHudsVisible(false)),
+            CMD_REF_PIN_CLIPBOARD => Some(GuiCommand::RefBoard(RefBoardAction::PinClipboard)),
+            CMD_REF_PICK_FILES => Some(GuiCommand::RefBoard(RefBoardAction::PickFiles)),
+            CMD_REF_PICK_FOLDER => Some(GuiCommand::RefBoard(RefBoardAction::PickFolder)),
+            CMD_REF_TOGGLE_ALL => Some(GuiCommand::RefBoard(RefBoardAction::ToggleAll)),
+            CMD_REF_CLEAR => Some(GuiCommand::RefBoard(RefBoardAction::Clear)),
             CMD_QUIT => Some(GuiCommand::Quit),
             id if id >= CMD_HUD_BASE => {
                 let idx = (id - CMD_HUD_BASE) as usize;

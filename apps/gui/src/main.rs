@@ -8,6 +8,7 @@ mod log;
 mod model_sync;
 mod notify;
 mod overlay_editor;
+mod ref_control;
 mod service_ctl;
 mod single_instance;
 mod state;

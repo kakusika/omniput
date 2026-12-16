@@ -91,6 +91,21 @@ pub struct PinnedHudSummary {
     pub visible: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RefBoardSummary {
+    pub pin_count: usize,
+    pub all_hidden: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefBoardAction {
+    PinClipboard,
+    PickFiles,
+    PickFolder,
+    ToggleAll,
+    Clear,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayConfigSummary {
     pub registered: bool,
@@ -353,6 +368,7 @@ pub enum GuiCommand {
     OpenOverlaySettings(String),
     TogglePinnedHud(String),
     SetAllPinnedHudsVisible(bool),
+    RefBoard(RefBoardAction),
     Quit,
 }
 
@@ -380,6 +396,7 @@ pub struct GuiState {
     pub config: ConfigSummary,
     pub overlay_config: OverlayConfigSummary,
     pub pinned_huds: Vec<PinnedHudSummary>,
+    pub ref_board: RefBoardSummary,
     pub audio_config: AudioConfigSummary,
     pub remap: RemapState,
     pub pending_pairing: Option<PendingPairing>,
@@ -448,6 +465,17 @@ impl GuiState {
             }
         }
         changed
+    }
+
+    /// Re-reads `ref-state.ctmt` into `self.ref_board`. Returns `true` if changed.
+    pub fn refresh_ref_board_from_state(&mut self) -> bool {
+        let next = crate::ref_control::load_default_ref_board_summary();
+        if self.ref_board != next {
+            self.ref_board = next;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn push_notice(&mut self, msg: String) {
@@ -555,6 +583,7 @@ impl GuiState {
             .collect();
         self.overlay_config = overlay_summary;
         self.refresh_pinned_huds_from_state();
+        self.refresh_ref_board_from_state();
         self.audio_config = audio_summary;
         if let Some(cfg) = status.config {
             self.unclaimed_modules = cfg.unclaimed_modules;

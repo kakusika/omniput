@@ -121,6 +121,7 @@ fn run_connected_loop<O: IpcObserver>(
 ) -> bool {
     let mut last_refresh = Instant::now();
     let mut last_overlay_state_stamp = crate::hud_control::current_overlay_state_stamp();
+    let mut last_ref_state_stamp = crate::ref_control::current_ref_state_stamp();
 
     loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -155,6 +156,13 @@ fn run_connected_loop<O: IpcObserver>(
                 if current_stamp != last_overlay_state_stamp {
                     last_overlay_state_stamp = current_stamp;
                     if state.refresh_pinned_huds_from_state() {
+                        observer.on_state_changed(state);
+                    }
+                }
+                let current_ref_stamp = crate::ref_control::current_ref_state_stamp();
+                if current_ref_stamp != last_ref_state_stamp {
+                    last_ref_state_stamp = current_ref_stamp;
+                    if state.refresh_ref_board_from_state() {
                         observer.on_state_changed(state);
                     }
                 }
@@ -302,6 +310,27 @@ fn handle_command<O: IpcObserver>(
             }
             return;
         }
+        GuiCommand::RefBoard(action) => {
+            match crate::ref_control::dispatch_ref_action(action) {
+                Ok(()) => {
+                    if state.refresh_ref_board_from_state() {
+                        observer.on_state_changed(state);
+                    }
+                }
+                Err(err) => {
+                    gui_warn!("Ref Board action {action:?} failed: {err}");
+                    let msg = format!("Ref Board action failed: {err}");
+                    state.push_notice(msg.clone());
+                    observer.on_state_changed(state);
+                    observer.on_notification(GuiNotification {
+                        title: "omniput: Ref Board Failed".to_string(),
+                        body: msg,
+                        urgent: false,
+                    });
+                }
+            }
+            return;
+        }
         GuiCommand::StartDaemon
         | GuiCommand::StopDaemon
         | GuiCommand::ShowWindow
@@ -325,8 +354,14 @@ fn handle_command<O: IpcObserver>(
 
 fn drain_offline_commands(cmd_rx: &Receiver<GuiCommand>) -> bool {
     while let Ok(cmd) = cmd_rx.try_recv() {
-        if matches!(cmd, GuiCommand::Quit) {
-            return true;
+        match cmd {
+            GuiCommand::Quit => return true,
+            GuiCommand::RefBoard(action) => {
+                if let Err(err) = crate::ref_control::dispatch_ref_action(action) {
+                    gui_warn!("Ref Board action {action:?} failed while offline: {err}");
+                }
+            }
+            _ => {}
         }
     }
     false
@@ -335,6 +370,12 @@ fn drain_offline_commands(cmd_rx: &Receiver<GuiCommand>) -> bool {
 fn sleep_with_commands(cmd_rx: &Receiver<GuiCommand>, duration: Duration) -> bool {
     match cmd_rx.recv_timeout(duration) {
         Ok(GuiCommand::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => true,
+        Ok(GuiCommand::RefBoard(action)) => {
+            if let Err(err) = crate::ref_control::dispatch_ref_action(action) {
+                gui_warn!("Ref Board action {action:?} failed while offline: {err}");
+            }
+            false
+        }
         Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => false,
     }
 }
