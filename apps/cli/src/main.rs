@@ -361,6 +361,12 @@ fn build_elevated_child_args(
             if opts.overlay {
                 args.push("--overlay".to_string());
             }
+            if opts.ref_board {
+                args.push("--ref".to_string());
+            }
+            if opts.drop_mod {
+                args.push("--drop".to_string());
+            }
         }
         Command::Service {
             command: ServiceCommand::Uninstall,

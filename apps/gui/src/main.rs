@@ -464,6 +464,16 @@ fn apply_state_to_window(
     window.set_audio_listen_input(state.audio_config.listen);
     window.set_audio_send_input(state.audio_config.send);
     window.set_audio_error_text(SharedString::from(&state.audio_config.error_text));
+    window.set_ref_registered(state.ref_registered);
+    window.set_ref_summary_text(SharedString::from(match state.ref_board.pin_count {
+        0 => "No pinned images".to_string(),
+        n if state.ref_board.all_hidden => format!("{n} pinned (hidden)"),
+        n => format!("{n} pinned"),
+    }));
+    window.set_drop_registered(state.drop_config.registered);
+    window.set_drop_enabled_input(state.drop_config.enabled);
+    window.set_drop_auto_send_input(state.drop_config.auto_send_single_peer);
+    window.set_drop_error_text(SharedString::from(&state.drop_config.error_text));
 
     let base_layers: Vec<ConfigLayerRow> = state
         .config
@@ -2001,6 +2011,44 @@ fn main() -> Result<(), slint::PlatformError> {
             let _ = tx.send(GuiCommand::SetModuleConfig {
                 module_name: "audio".to_string(),
                 raw_cotomet,
+            });
+        });
+    }
+    {
+        let tx = router_tx.clone();
+        window.on_ref_action(move |action| {
+            let act = match action.as_str() {
+                "pin-clipboard" => state::RefBoardAction::PinClipboard,
+                "pick-files" => state::RefBoardAction::PickFiles,
+                "pick-folder" => state::RefBoardAction::PickFolder,
+                "toggle-all" => state::RefBoardAction::ToggleAll,
+                _ => return,
+            };
+            let _ = tx.send(GuiCommand::RefBoard(act));
+        });
+    }
+    {
+        let tx = router_tx.clone();
+        window.on_drop_action(move |action| {
+            let act = match action.as_str() {
+                "open" => state::DropAction::OpenZone,
+                "pick-send" => state::DropAction::PickAndSend,
+                _ => return,
+            };
+            let _ = tx.send(GuiCommand::Drop(act));
+        });
+    }
+    {
+        let tx = router_tx.clone();
+        let latest = Arc::clone(&keymap_ui);
+        window.on_save_drop_config(move |enabled, auto_send| {
+            let summary = latest
+                .lock()
+                .map(|s| s.last_state.drop_config.clone())
+                .unwrap_or_default();
+            let _ = tx.send(GuiCommand::SetModuleConfig {
+                module_name: "drop".to_string(),
+                raw_cotomet: summary.render_body(enabled, auto_send),
             });
         });
     }

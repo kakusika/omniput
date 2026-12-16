@@ -20,6 +20,16 @@ export component ModulesPage inherits ScrollView {
     in-out property <bool> audio-send-input: false;
     in property <string> audio-error-text: "";
 
+    in property <bool> ref-registered: false;
+    in property <string> ref-summary-text: "No pinned images";
+    in property <bool> drop-registered: false;
+    in-out property <bool> drop-enabled-input: true;
+    in-out property <bool> drop-auto-send-input: true;
+    in property <string> drop-error-text: "";
+
+    callback ref-action(string);
+    callback drop-action(string);
+    callback save-drop-config(bool, bool);
     callback toggle-overlay-enabled(bool);
     callback open-overlay-editor();
     callback save-audio-config(bool, bool, bool);
@@ -67,6 +77,106 @@ export component ModulesPage inherits ScrollView {
                     text: "Open Overlay Editor";
                     emphasis: ButtonEmphasis.primary;
                     clicked => { root.open-overlay-editor(); }
+                }
+            }
+        }
+
+        Section {
+            title: "Ref Board";
+            badges: [
+                {
+                    text: root.ref-registered ? "Connected" : "Not Running",
+                    variant: root.ref-registered ? "success" : "neutral",
+                },
+            ];
+            collapsible: true;
+
+            PropertyRow {
+                label: "Pinned References";
+                description: "Floating reference images for drawing and study";
+
+                Text {
+                    text: root.ref-summary-text;
+                    color: Tokens.on(Ground.surface).text-secondary;
+                    font-size: Tokens.font-size-normal;
+                    vertical-alignment: center;
+                }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                spacing: Tokens.spacing-small;
+
+                ActionButton {
+                    text: "Pin Clipboard";
+                    clicked => { root.ref-action("pin-clipboard"); }
+                }
+                ActionButton {
+                    text: "Pin Files...";
+                    clicked => { root.ref-action("pick-files"); }
+                }
+                ActionButton {
+                    text: "Pin Folder...";
+                    clicked => { root.ref-action("pick-folder"); }
+                }
+                ActionButton {
+                    text: "Show / Hide";
+                    emphasis: ButtonEmphasis.primary;
+                    clicked => { root.ref-action("toggle-all"); }
+                }
+            }
+        }
+
+        Section {
+            title: "Drop";
+            badges: [
+                {
+                    text: root.drop-registered ? "Connected" : "Not Running",
+                    variant: root.drop-registered ? "success" : "neutral",
+                },
+            ];
+            has-switch: true;
+            switch-checked <=> root.drop-enabled-input;
+            collapsible: true;
+
+            PropertyRow {
+                label: "Auto-send to single peer";
+                description: "Send immediately when exactly one peer is online";
+
+                ToggleSwitch {
+                    checked <=> root.drop-auto-send-input;
+                }
+            }
+
+            if root.drop-error-text != "": Text {
+                text: "Drop error: " + root.drop-error-text;
+                color: Tokens.destructive;
+                font-size: Tokens.font-size-small;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                spacing: Tokens.spacing-small;
+
+                ActionButton {
+                    text: "Open Drop Zone";
+                    clicked => { root.drop-action("open"); }
+                }
+                ActionButton {
+                    text: "Send Files...";
+                    clicked => { root.drop-action("pick-send"); }
+                }
+                ActionButton {
+                    text: "Save Drop";
+                    emphasis: ButtonEmphasis.primary;
+                    enabled: root.daemon-connected;
+                    clicked => {
+                        root.save-drop-config(
+                            root.drop-enabled-input,
+                            root.drop-auto-send-input,
+                        );
+                    }
                 }
             }
         }

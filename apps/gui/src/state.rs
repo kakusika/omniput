@@ -309,6 +309,60 @@ impl Default for AudioConfigSummary {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropConfigSummary {
+    pub registered: bool,
+    pub enabled: bool,
+    pub auto_send_single_peer: bool,
+    pub save_dir: String,
+    pub max_bytes: Option<u64>,
+    pub error_text: String,
+}
+
+impl Default for DropConfigSummary {
+    fn default() -> Self {
+        Self {
+            registered: false,
+            enabled: true,
+            auto_send_single_peer: true,
+            save_dir: String::new(),
+            max_bytes: None,
+            error_text: String::new(),
+        }
+    }
+}
+
+impl DropConfigSummary {
+    /// Renders the `(...)` body of `drop: (...)` for `SetModuleConfig`, keeping
+    /// fields the GUI does not edit (`save_dir`, `max_bytes`).
+    pub fn render_body(&self, enabled: bool, auto_send_single_peer: bool) -> String {
+        let mut parts = vec![
+            format!("enabled: {enabled}"),
+            format!("auto_send_single_peer: {auto_send_single_peer}"),
+        ];
+        if !self.save_dir.trim().is_empty() {
+            let escaped = self.save_dir.replace('\\', "\\\\").replace('"', "\\\"");
+            parts.push(format!("save_dir: \"{escaped}\""));
+        }
+        if let Some(max) = self.max_bytes {
+            parts.push(format!("max_bytes: {max}"));
+        }
+        format!("({})", parts.join(", "))
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct DropSectionRaw {
+    #[serde(default = "default_overlay_enabled")]
+    enabled: bool,
+    #[serde(default = "default_overlay_enabled")]
+    auto_send_single_peer: bool,
+    #[serde(default)]
+    save_dir: Option<String>,
+    #[serde(default)]
+    max_bytes: Option<u64>,
+}
+
 #[derive(serde::Deserialize)]
 struct AudioSectionRaw {
     #[serde(default = "default_overlay_enabled")]
@@ -405,6 +459,8 @@ pub struct GuiState {
     pub pinned_huds: Vec<PinnedHudSummary>,
     pub ref_board: RefBoardSummary,
     pub audio_config: AudioConfigSummary,
+    pub drop_config: DropConfigSummary,
+    pub ref_registered: bool,
     pub remap: RemapState,
     pub pending_pairing: Option<PendingPairing>,
     pub pending_disconnects: HashMap<String, PendingDisconnect>,
@@ -428,6 +484,8 @@ impl GuiState {
         self.overlay_config = OverlayConfigSummary::default();
         self.pinned_huds.clear();
         self.audio_config = AudioConfigSummary::default();
+        self.drop_config = DropConfigSummary::default();
+        self.ref_registered = false;
         self.remap = RemapState::default();
         self.pending_pairing = None;
         self.pending_disconnects.clear();
@@ -532,6 +590,8 @@ impl GuiState {
         let mut module_errors = Vec::new();
         let mut overlay_summary = OverlayConfigSummary::default();
         let mut audio_summary = AudioConfigSummary::default();
+        let mut drop_summary = DropConfigSummary::default();
+        let mut ref_registered = false;
         self.local_modules = status
             .local_modules
             .into_iter()
@@ -572,6 +632,30 @@ impl GuiState {
                             .collect::<Vec<_>>()
                             .join("; ");
                     }
+                } else if m.name == "ref" {
+                    ref_registered = true;
+                } else if m.name == "drop" {
+                    drop_summary.registered = true;
+                    if let Some(sec) = &m.config
+                        && sec.present
+                        && let Ok(mut map) = cotomet::from_str::<
+                            std::collections::BTreeMap<String, DropSectionRaw>,
+                        >(&sec.merged_ctmt)
+                        && let Some(dr) = map.remove("drop")
+                    {
+                        drop_summary.enabled = dr.enabled;
+                        drop_summary.auto_send_single_peer = dr.auto_send_single_peer;
+                        drop_summary.save_dir = dr.save_dir.unwrap_or_default();
+                        drop_summary.max_bytes = dr.max_bytes;
+                    }
+                    if !m.config_errors.is_empty() {
+                        drop_summary.error_text = m
+                            .config_errors
+                            .iter()
+                            .map(|e| e.message.as_str())
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                    }
                 }
                 for err in &m.config_errors {
                     module_errors.push(ModuleConfigErrorSummary {
@@ -592,6 +676,8 @@ impl GuiState {
         self.refresh_pinned_huds_from_state();
         self.refresh_ref_board_from_state();
         self.audio_config = audio_summary;
+        self.drop_config = drop_summary;
+        self.ref_registered = ref_registered;
         if let Some(cfg) = status.config {
             self.unclaimed_modules = cfg.unclaimed_modules;
             let is_error = ConfigLoadState::try_from(cfg.state) == Ok(ConfigLoadState::Error);

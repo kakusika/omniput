@@ -206,6 +206,36 @@ in
       };
     };
 
+    ref = {
+      enable = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Whether to run `omniput-ref` (floating reference image pinboard) in the graphical session.";
+      };
+
+      package = mkOption {
+        type = types.package;
+        default = self.packages.${pkgs.stdenv.hostPlatform.system}.omniput-ref;
+        defaultText = literalExpression "omniput.packages.\${system}.omniput-ref";
+        description = "The package providing `omniput-ref`, run by the ref user service.";
+      };
+    };
+
+    drop = {
+      enable = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Whether to run `omniput-drop` (overlay-based peer file drop) in the graphical session.";
+      };
+
+      package = mkOption {
+        type = types.package;
+        default = self.packages.${pkgs.stdenv.hostPlatform.system}.omniput-drop;
+        defaultText = literalExpression "omniput.packages.\${system}.omniput-drop";
+        description = "The package providing `omniput-drop`, run by the drop user service.";
+      };
+    };
+
     inputd = {
       enable = mkOption {
         type = types.bool;
@@ -389,6 +419,46 @@ in
       Service = {
         Type = "simple";
         ExecStart = "${lib.getExe cfg.overlay.package}";
+        Restart = "on-failure";
+        RestartSec = 2;
+      };
+      Install.WantedBy = [ "graphical-session.target" ];
+    };
+
+    systemd.user.services.omniput-ref = mkIf cfg.ref.enable {
+      Unit = {
+        Description = "omniput floating reference image pinboard module";
+        PartOf = [ "graphical-session.target" ];
+        After = [
+          "graphical-session.target"
+          "omniput.service"
+        ];
+        StartLimitIntervalSec = 120;
+        StartLimitBurst = 25;
+      };
+      Service = {
+        Type = "simple";
+        ExecStart = "${lib.getExe cfg.ref.package}";
+        Restart = "on-failure";
+        RestartSec = 2;
+      };
+      Install.WantedBy = [ "graphical-session.target" ];
+    };
+
+    systemd.user.services.omniput-drop = mkIf cfg.drop.enable {
+      Unit = {
+        Description = "omniput overlay-based peer file drop module";
+        PartOf = [ "graphical-session.target" ];
+        After = [
+          "graphical-session.target"
+          "omniput.service"
+        ];
+        StartLimitIntervalSec = 120;
+        StartLimitBurst = 25;
+      };
+      Service = {
+        Type = "simple";
+        ExecStart = "${lib.getExe cfg.drop.package}";
         Restart = "on-failure";
         RestartSec = 2;
       };

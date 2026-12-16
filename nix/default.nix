@@ -29,6 +29,8 @@ flake-parts.lib.mkFlake { inherit inputs; } {
         omniput-inputd = pkgs.callPackage ./pkgs/omniput-inputd.nix { inherit craneLib omniput-deps; };
         omniput-gui = pkgs.callPackage ./pkgs/omniput-gui.nix { inherit craneLib; };
         omniput-overlay = pkgs.callPackage ./pkgs/omniput-overlay.nix { inherit craneLib; };
+        omniput-ref = pkgs.callPackage ./pkgs/omniput-ref.nix { inherit craneLib; };
+        omniput-drop = pkgs.callPackage ./pkgs/omniput-drop.nix { inherit craneLib; };
         omniput = pkgs.symlinkJoin {
           name = "omniput-${omniput-cli.version}";
           paths = [
@@ -38,6 +40,8 @@ flake-parts.lib.mkFlake { inherit inputs; } {
             omniput-inputd
             omniput-gui
             omniput-overlay
+            omniput-ref
+            omniput-drop
           ];
           meta = omniput-cli.meta // {
             description = "Share keyboard and mouse between Linux and Windows";

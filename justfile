@@ -33,6 +33,8 @@ dist-linux:
         target/release/omniput-gui \
         target/release/omniput-clipboard \
         target/release/omniput-overlay \
+        target/release/omniput-ref \
+        target/release/omniput-drop \
         target/release/omniput-audio \
         target/release/omniput-inputd \
         dist/linux/
@@ -47,5 +49,7 @@ dist-windows:
         target/x86_64-pc-windows-gnu/release/omniput-gui.exe \
         target/x86_64-pc-windows-gnu/release/omniput-clipboard.exe \
         target/x86_64-pc-windows-gnu/release/omniput-overlay.exe \
+        target/x86_64-pc-windows-gnu/release/omniput-ref.exe \
+        target/x86_64-pc-windows-gnu/release/omniput-drop.exe \
         target/x86_64-pc-windows-gnu/release/omniput-audio.exe \
         dist/windows/

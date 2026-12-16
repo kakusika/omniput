@@ -87,6 +87,12 @@ export component MainWindow inherits Window {
     in-out property <bool> audio-listen-input: true;
     in-out property <bool> audio-send-input: false;
     in property <string> audio-error-text: "";
+    in property <bool> ref-registered: false;
+    in property <string> ref-summary-text: "No pinned images";
+    in property <bool> drop-registered: false;
+    in-out property <bool> drop-enabled-input: true;
+    in-out property <bool> drop-auto-send-input: true;
+    in property <string> drop-error-text: "";
 
     // Multi-overlay editor state
     in property <bool> ov-ed-dirty: false;
@@ -215,6 +221,9 @@ export component MainWindow inherits Window {
     callback set-layout-relation(string, string, string);
     callback toggle-overlay-module-enabled(bool);
     callback save-audio-config(bool, bool, bool);
+    callback ref-action(string);
+    callback drop-action(string);
+    callback save-drop-config(bool, bool);
     // Overlay editor callbacks
     callback ov-ed-save-overlays();
     callback ov-ed-select-overlay(int);
@@ -604,7 +613,18 @@ export component MainWindow inherits Window {
                         audio-listen-input <=> root.audio-listen-input;
                         audio-send-input <=> root.audio-send-input;
                         audio-error-text: root.audio-error-text;
+                        ref-registered: root.ref-registered;
+                        ref-summary-text: root.ref-summary-text;
+                        drop-registered: root.drop-registered;
+                        drop-enabled-input <=> root.drop-enabled-input;
+                        drop-auto-send-input <=> root.drop-auto-send-input;
+                        drop-error-text: root.drop-error-text;
 
+                        ref-action(action) => { root.ref-action(action); }
+                        drop-action(action) => { root.drop-action(action); }
+                        save-drop-config(enabled, auto-send) => {
+                            root.save-drop-config(enabled, auto-send);
+                        }
                         toggle-overlay-enabled(enabled) => {
                             root.toggle-overlay-module-enabled(enabled);
                         }
