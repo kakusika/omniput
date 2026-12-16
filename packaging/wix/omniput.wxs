@@ -1,0 +1,165 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  omniput Windows installer (WiX v7). See tmtroot/architecture.tmt,
+  "Windows の管理者権限と自動起動" (Windows admin rights and autostart).
+
+  Build (GitHub Actions, .github/workflows/windows-installer.yml):
+    wix build packaging/wix/omniput.wxs -acceptEula wix7 -arch x64
+      -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext -ext WixToolset.Firewall.wixext
+      -d Version=<x.y.z> -d BinDir=<dir with the .exe files> -d LicenseRtf=<license.rtf>
+      -o omniput-<x.y.z>-x86_64.msi
+
+  The MSI owns the files, the Start Menu entry, the firewall rules and the
+  Apps & Features entry. Logon tasks belong to `omniput service`, which the
+  custom actions below call; this package never writes Task Scheduler XML itself.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
+     xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall">
+  <Package Name="omniput"
+           Manufacturer="omniput"
+           Version="$(Version)"
+           UpgradeCode="D63C0DC2-6793-4E77-AB3C-67ED2BC835E6"
+           Scope="perMachine"
+           Compressed="yes">
+
+    <!-- Any other version replaces the installed one, older included:
+         running the previous MSI is how a bad update is undone. -->
+    <MajorUpgrade AllowDowngrades="yes" />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/kakusika/omniput" />
+
+    <!-- The install folder is fixed: an elevated autostart binary must live
+         where only administrators can write, and `omniput service install`
+         refuses binaries anywhere else. No feature sets ConfigurableDirectory,
+         so the wizard offers no Browse button. -->
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="omniput" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Core" Title="omniput" Level="1" AllowAbsent="no"
+             Description="The input-sharing daemon and the omniput command-line tool.">
+      <Component Directory="INSTALLFOLDER">
+        <File Id="CliExe" Source="$(BinDir)\omniput.exe" KeyPath="yes" />
+      </Component>
+      <Component Directory="INSTALLFOLDER">
+        <File Id="DaemonExe" Source="$(BinDir)\omniput-daemon.exe" KeyPath="yes">
+          <!-- Peers reach the daemon on UDP 24950; mDNS discovery uses 5353.
+               Public networks stay closed. -->
+          <fw:FirewallException Id="DaemonPrivate" Name="omniput (private networks)"
+                                Protocol="udp" Port="24950,5353" Profile="private" Scope="any" />
+          <fw:FirewallException Id="DaemonDomain" Name="omniput (domain networks)"
+                                Protocol="udp" Port="24950,5353" Profile="domain" Scope="any" />
+        </File>
+      </Component>
+    </Feature>
+
+    <Feature Id="Clipboard" Title="Clipboard sharing" Level="1"
+             Description="Share the clipboard with the other PCs.">
+      <Component Directory="INSTALLFOLDER">
+        <File Id="ClipboardExe" Source="$(BinDir)\omniput-clipboard.exe" KeyPath="yes" />
+      </Component>
+    </Feature>
+
+    <Feature Id="Gui" Title="Tray and settings" Level="1"
+             Description="The omniput tray icon and settings window.">
+      <Component Directory="INSTALLFOLDER">
+        <File Id="GuiExe" Source="$(BinDir)\omniput-gui.exe" KeyPath="yes">
+          <Shortcut Id="GuiStartMenu" Directory="ProgramMenuFolder" Name="omniput"
+                    WorkingDirectory="INSTALLFOLDER" Advertise="no" />
+        </File>
+      </Component>
+    </Feature>
+
+    <!-- Level 2 is above the default INSTALLLEVEL of 1: listed, not selected. -->
+    <Feature Id="Overlay" Title="Radial menu overlay" Level="2"
+             Description="Radial and grid menus opened with a hotkey.">
+      <Component Directory="INSTALLFOLDER">
+        <File Id="OverlayExe" Source="$(BinDir)\omniput-overlay.exe" KeyPath="yes" />
+      </Component>
+    </Feature>
+
+    <Feature Id="Ref" Title="Reference image pinboard" Level="2"
+             Description="Floating reference images pinned above other windows.">
+      <Component Directory="INSTALLFOLDER">
+        <File Id="RefExe" Source="$(BinDir)\omniput-ref.exe" KeyPath="yes" />
+      </Component>
+    </Feature>
+
+    <Feature Id="Drop" Title="File drop" Level="2"
+             Description="Send files to another PC by dropping them on a screen edge.">
+      <Component Directory="INSTALLFOLDER">
+        <File Id="DropExe" Source="$(BinDir)\omniput-drop.exe" KeyPath="yes" />
+      </Component>
+    </Feature>
+
+    <!--
+      Logon tasks. Deferred, non-impersonated actions run as SYSTEM, so the
+      tasks are registered for UserSID: the user who ran the installer.
+      Without it they would belong to SYSTEM, never start at the user's
+      logon, run outside the user's desktop and read SYSTEM's profile.
+
+      A feature ends up installed when it is requested (&F=3) or already
+      installed and not being removed (!F=3 AND &F<>2).
+    -->
+    <SetProperty Id="OMNIPUT_TASK_FLAGS" Action="SetTaskFlagsNoClipboard"
+                 Value="[OMNIPUT_TASK_FLAGS] --no-clipboard" Sequence="execute" After="CostFinalize"
+                 Condition="NOT ((&amp;Clipboard=3) OR (!Clipboard=3 AND &amp;Clipboard&lt;&gt;2))" />
+    <SetProperty Id="OMNIPUT_TASK_FLAGS" Action="SetTaskFlagsGui"
+                 Value="[OMNIPUT_TASK_FLAGS] --gui" Sequence="execute" After="SetTaskFlagsNoClipboard"
+                 Condition="(&amp;Gui=3) OR (!Gui=3 AND &amp;Gui&lt;&gt;2)" />
+    <SetProperty Id="OMNIPUT_TASK_FLAGS" Action="SetTaskFlagsOverlay"
+                 Value="[OMNIPUT_TASK_FLAGS] --overlay" Sequence="execute" After="SetTaskFlagsGui"
+                 Condition="(&amp;Overlay=3) OR (!Overlay=3 AND &amp;Overlay&lt;&gt;2)" />
+    <SetProperty Id="OMNIPUT_TASK_FLAGS" Action="SetTaskFlagsRef"
+                 Value="[OMNIPUT_TASK_FLAGS] --ref" Sequence="execute" After="SetTaskFlagsOverlay"
+                 Condition="(&amp;Ref=3) OR (!Ref=3 AND &amp;Ref&lt;&gt;2)" />
+    <SetProperty Id="OMNIPUT_TASK_FLAGS" Action="SetTaskFlagsDrop"
+                 Value="[OMNIPUT_TASK_FLAGS] --drop" Sequence="execute" After="SetTaskFlagsRef"
+                 Condition="(&amp;Drop=3) OR (!Drop=3 AND &amp;Drop&lt;&gt;2)" />
+
+    <!-- Stop the running tasks before any omniput file is replaced or removed.
+         On a fresh install there is nothing to stop and no omniput.exe yet. -->
+    <SetProperty Id="StopTasks" Value="&quot;[INSTALLFOLDER]omniput.exe&quot; service stop"
+                 Sequence="execute" Before="StopTasks" Condition="Installed" />
+    <CustomAction Id="StopTasks" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+
+    <SetProperty Id="RegisterTasks"
+                 Value="&quot;[INSTALLFOLDER]omniput.exe&quot; service install --user [UserSID][OMNIPUT_TASK_FLAGS]"
+                 Sequence="execute" Before="RegisterTasks" Condition="NOT REMOVE~=&quot;ALL&quot;" />
+    <CustomAction Id="RegisterTasks" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="no" Return="check" />
+
+    <!-- A fresh install that fails after registering must not leave tasks
+         pointing at files the rollback removes. Upgrades and repairs keep
+         the same paths, so their tasks stay valid. -->
+    <SetProperty Id="RollbackRegisterTasks" Value="&quot;[INSTALLFOLDER]omniput.exe&quot; service uninstall"
+                 Sequence="execute" Before="RollbackRegisterTasks"
+                 Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+    <CustomAction Id="RollbackRegisterTasks" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec" Execute="rollback" Impersonate="no" Return="ignore" />
+
+    <!-- Remove the tasks only when omniput itself goes away, not when a new
+         version replaces this one. -->
+    <SetProperty Id="UnregisterTasks" Value="&quot;[INSTALLFOLDER]omniput.exe&quot; service uninstall"
+                 Sequence="execute" Before="UnregisterTasks"
+                 Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    <CustomAction Id="UnregisterTasks" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="StopTasks" Before="RemoveFiles" Condition="Installed" />
+      <Custom Action="UnregisterTasks" After="StopTasks"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RollbackRegisterTasks" After="InstallFiles"
+              Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+      <Custom Action="RegisterTasks" After="RollbackRegisterTasks" Condition="NOT REMOVE~=&quot;ALL&quot;" />
+    </InstallExecuteSequence>
+
+    <ui:WixUI Id="WixUI_FeatureTree" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(LicenseRtf)" />
+  </Package>
+</Wix>

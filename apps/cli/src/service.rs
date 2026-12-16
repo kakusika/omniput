@@ -41,33 +41,14 @@ pub(crate) const DROP_BINARY_BASE: &str = "omniput-drop";
 
 const PROCESS_EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Installation scope for Windows binaries.
-///
-/// Today only [`InstallScope::System`] (`C:\Program Files\omniput\`) is exposed
-/// on the CLI; [`InstallScope::PerUser`] (`%LOCALAPPDATA%\Programs\omniput\`)
-/// is modeled here so it can be added cleanly as an option later.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InstallScope {
-    System,
-    #[allow(dead_code)]
-    PerUser,
-}
-
-impl InstallScope {
-    #[allow(dead_code)]
-    pub(crate) const fn requires_elevation(self) -> bool {
-        match self {
-            Self::System => true,
-            Self::PerUser => false,
-        }
-    }
-}
-
+// Parsed once per CLI invocation, so the size of the install variant costs nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 pub(crate) enum ServiceCommand {
-    /// Install binaries/unit and enable autostart at login.
+    /// Enable autostart at login (Windows: register the Task Scheduler tasks
+    /// for the binaries the installer placed; Linux: write systemd user units).
     Install(ServiceInstallArgs),
-    /// Disable autostart and remove installed service/binaries.
+    /// Disable autostart (Windows: remove the tasks; Linux: remove the units).
     Uninstall,
     /// Start the installed omniput-daemon service.
     Start,
@@ -120,6 +101,11 @@ pub(crate) struct ServiceInstallArgs {
     /// Also install and autostart `omniput-drop` (overlay-based peer file drop).
     #[arg(long = "drop")]
     pub(crate) drop_mod: bool,
+    /// Windows account (`DOMAIN\\name` or a SID) whose logon starts the tasks.
+    /// Defaults to the account running this command. The installer passes the
+    /// installing user, because its elevated steps run as SYSTEM.
+    #[arg(long, value_name = "ACCOUNT")]
+    pub(crate) user: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -138,6 +124,7 @@ pub(crate) struct DaemonInstallOptions {
     pub(crate) overlay: bool,
     pub(crate) ref_board: bool,
     pub(crate) drop_mod: bool,
+    pub(crate) user: Option<String>,
 }
 
 impl DaemonInstallOptions {
@@ -157,6 +144,7 @@ impl DaemonInstallOptions {
             overlay: args.overlay,
             ref_board: args.ref_board,
             drop_mod: args.drop_mod,
+            user: args.user.clone(),
         }
     }
 
@@ -168,6 +156,11 @@ impl DaemonInstallOptions {
             && name.trim().is_empty()
         {
             return Err("--name cannot be empty".to_string());
+        }
+        if let Some(user) = &self.user
+            && user.trim().is_empty()
+        {
+            return Err("--user cannot be empty".to_string());
         }
         if let Some(p) = self.ipc.take() {
             self.ipc = Some(absolutize_cli_path(&p, cwd, true));
@@ -424,31 +417,17 @@ impl ProcessWaiter for PlatformProcessWaiter {
     }
 }
 
-pub(crate) fn windows_install_dir(
-    scope: InstallScope,
-    env: &dyn EnvLookup,
-) -> Result<PathBuf, String> {
-    match scope {
-        InstallScope::System => {
-            let base = env
-                .get_var_os("ProgramFiles")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
-            Ok(base.join("omniput"))
-        }
-        InstallScope::PerUser => {
-            let local = env
-                .get_var_os("LOCALAPPDATA")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .ok_or_else(|| {
-                    "LOCALAPPDATA is not set; cannot determine per-user install directory"
-                        .to_string()
-                })?;
-            Ok(local.join("Programs").join("omniput"))
-        }
-    }
+/// The admin-only directory the installer places the Windows binaries in.
+///
+/// Elevated autostart binaries must live where only administrators can write,
+/// or replacing one would hand out administrator rights; so this is the only
+/// install location.
+pub(crate) fn windows_install_dir(env: &dyn EnvLookup) -> PathBuf {
+    env.get_var_os("ProgramFiles")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+        .join("omniput")
 }
 
 pub(crate) fn linux_systemd_unit_path_for(
@@ -981,7 +960,6 @@ fn systemctl_user_run(runner: &dyn CommandRunner, args: &[&str]) -> Result<Comma
 }
 
 pub(crate) struct WindowsServiceEnv<'a> {
-    pub(crate) scope: InstallScope,
     pub(crate) env: &'a dyn EnvLookup,
     pub(crate) runner: &'a dyn CommandRunner,
     pub(crate) waiter: &'a dyn ProcessWaiter,
@@ -1086,6 +1064,119 @@ fn print_windows_task_status(
     Ok(())
 }
 
+/// A Task Scheduler task besides the daemon's, each started by its own
+/// install flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OptionalTask {
+    Clipboard,
+    Gui,
+    Overlay,
+    Ref,
+    Drop,
+}
+
+impl OptionalTask {
+    /// Start order; tasks stop in the reverse order, before the daemon.
+    const ALL: [Self; 5] = [
+        Self::Clipboard,
+        Self::Gui,
+        Self::Overlay,
+        Self::Ref,
+        Self::Drop,
+    ];
+
+    const fn task_name(self) -> &'static str {
+        match self {
+            Self::Clipboard => WINDOWS_CLIPBOARD_TASK_NAME,
+            Self::Gui => WINDOWS_GUI_TASK_NAME,
+            Self::Overlay => WINDOWS_OVERLAY_TASK_NAME,
+            Self::Ref => WINDOWS_REF_TASK_NAME,
+            Self::Drop => WINDOWS_DROP_TASK_NAME,
+        }
+    }
+
+    const fn exe_name(self) -> &'static str {
+        match self {
+            Self::Clipboard => "omniput-clipboard.exe",
+            Self::Gui => "omniput-gui.exe",
+            Self::Overlay => "omniput-overlay.exe",
+            Self::Ref => "omniput-ref.exe",
+            Self::Drop => "omniput-drop.exe",
+        }
+    }
+
+    const fn xml_tag(self) -> &'static str {
+        match self {
+            Self::Clipboard => "clipboard-task",
+            Self::Gui => "gui-task",
+            Self::Overlay => "overlay-task",
+            Self::Ref => "ref-task",
+            Self::Drop => "drop-task",
+        }
+    }
+
+    const fn selected(self, opts: &DaemonInstallOptions) -> bool {
+        match self {
+            Self::Clipboard => !opts.no_clipboard,
+            Self::Gui => opts.gui,
+            Self::Overlay => opts.overlay,
+            Self::Ref => opts.ref_board,
+            Self::Drop => opts.drop_mod,
+        }
+    }
+
+    fn spec(self, user_id: String, exe: PathBuf, opts: &DaemonInstallOptions) -> WindowsTaskSpec {
+        let module_args = opts.to_clipboard_args();
+        match self {
+            Self::Clipboard => WindowsTaskSpec::for_clipboard(user_id, exe, &module_args),
+            Self::Gui => WindowsTaskSpec::for_gui(user_id, exe),
+            Self::Overlay => WindowsTaskSpec::for_overlay(user_id, exe, &module_args),
+            Self::Ref => WindowsTaskSpec::for_ref(user_id, exe, &module_args),
+            Self::Drop => WindowsTaskSpec::for_drop(user_id, exe, &module_args),
+        }
+    }
+}
+
+/// Ends every omniput task, modules first and the daemon last, and waits for
+/// each binary to exit so the installer can replace it.
+fn stop_windows_tasks(
+    ctx: &WindowsServiceEnv<'_>,
+    install_dir: &Path,
+    phase: &str,
+) -> Result<(), String> {
+    for task in OptionalTask::ALL.iter().rev() {
+        let _ = schtasks_run(ctx.runner, &["/End", "/TN", task.task_name()]);
+        wait_if_exe_exists(
+            ctx.waiter,
+            &install_dir.join(task.exe_name()),
+            task.exe_name(),
+            phase,
+        )?;
+    }
+    let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_TASK_NAME]);
+    wait_if_exe_exists(
+        ctx.waiter,
+        &install_dir.join("omniput-daemon.exe"),
+        "omniput-daemon.exe",
+        phase,
+    )
+}
+
+fn run_windows_task(runner: &dyn CommandRunner, task_name: &str) -> Result<(), String> {
+    let out = schtasks_run(runner, &["/Run", "/TN", task_name])?;
+    if out.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "schtasks /Run ({task_name}) failed: {}",
+            out.combined_detail()
+        ))
+    }
+}
+
+/// Registers and starts the logon tasks for the binaries the installer
+/// placed next to this `omniput.exe`, and removes the tasks of modules that
+/// are not selected. It never places files: the installer owns them.
 pub(crate) fn install_windows_service(
     current_exe: &Path,
     mut opts: DaemonInstallOptions,
@@ -1094,240 +1185,48 @@ pub(crate) fn install_windows_service(
     out: &mut dyn Write,
 ) -> Result<(), String> {
     opts.validate_and_absolutize(None)?;
-    let install_dir = windows_install_dir(ctx.scope, ctx.env)?;
-    let src_daemon = sibling_binary_path(current_exe, "omniput-daemon.exe")?;
-    if !src_daemon.is_file() {
-        return Err(format!(
-            "cannot find `{}` next to running `{}`; keep omniput.exe and omniput-daemon.exe together when installing",
-            src_daemon.display(),
+    let install_dir = windows_install_dir(ctx.env);
+    let running_from = current_exe.parent().ok_or_else(|| {
+        format!(
+            "cannot determine directory containing `{}`",
             current_exe.display()
-        ));
-    }
-    let src_clipboard = if opts.no_clipboard {
-        None
-    } else {
-        let path = sibling_binary_path(current_exe, "omniput-clipboard.exe")?;
-        if !path.is_file() {
-            return Err(format!(
-                "cannot find `{}` next to running `{}`; keep omniput.exe, omniput-daemon.exe, and omniput-clipboard.exe together when installing (or pass --no-clipboard)",
-                path.display(),
-                current_exe.display()
-            ));
-        }
-        Some(path)
-    };
-    let src_gui = if opts.gui {
-        let path = sibling_binary_path(current_exe, "omniput-gui.exe")?;
-        if !path.is_file() {
-            return Err(format!(
-                "cannot find `{}` next to running `{}`; keep omniput-gui.exe next to omniput.exe when installing with --gui",
-                path.display(),
-                current_exe.display()
-            ));
-        }
-        Some(path)
-    } else {
-        None
-    };
-    let src_overlay = if opts.overlay {
-        let path = sibling_binary_path(current_exe, "omniput-overlay.exe")?;
-        if !path.is_file() {
-            return Err(format!(
-                "cannot find `{}` next to running `{}`; keep omniput-overlay.exe next to omniput.exe when installing with --overlay",
-                path.display(),
-                current_exe.display()
-            ));
-        }
-        Some(path)
-    } else {
-        None
-    };
-    let src_ref = if opts.ref_board {
-        let path = sibling_binary_path(current_exe, "omniput-ref.exe")?;
-        if !path.is_file() {
-            return Err(format!(
-                "cannot find `{}` next to running `{}`; keep omniput-ref.exe next to omniput.exe when installing with --ref",
-                path.display(),
-                current_exe.display()
-            ));
-        }
-        Some(path)
-    } else {
-        None
-    };
-    let src_drop = if opts.drop_mod {
-        let path = sibling_binary_path(current_exe, "omniput-drop.exe")?;
-        if !path.is_file() {
-            return Err(format!(
-                "cannot find `{}` next to running `{}`; keep omniput-drop.exe next to omniput.exe when installing with --drop",
-                path.display(),
-                current_exe.display()
-            ));
-        }
-        Some(path)
-    } else {
-        None
-    };
-
-    let dst_cli = install_dir.join("omniput.exe");
-    let dst_daemon = install_dir.join("omniput-daemon.exe");
-    let dst_clipboard = install_dir.join("omniput-clipboard.exe");
-    let dst_gui = install_dir.join("omniput-gui.exe");
-    let dst_overlay = install_dir.join("omniput-overlay.exe");
-    let dst_ref = install_dir.join("omniput-ref.exe");
-    let dst_drop = install_dir.join("omniput-drop.exe");
-
-    // Stop any existing scheduled module, GUI, clipboard, and daemon tasks before replacing binaries.
-    let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_DROP_TASK_NAME]);
-    wait_if_exe_exists(ctx.waiter, &dst_drop, "omniput-drop.exe", "install")?;
-    let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_REF_TASK_NAME]);
-    wait_if_exe_exists(ctx.waiter, &dst_ref, "omniput-ref.exe", "install")?;
-    let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_OVERLAY_TASK_NAME]);
-    wait_if_exe_exists(ctx.waiter, &dst_overlay, "omniput-overlay.exe", "install")?;
-    let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_GUI_TASK_NAME]);
-    wait_if_exe_exists(ctx.waiter, &dst_gui, "omniput-gui.exe", "install")?;
-    let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_CLIPBOARD_TASK_NAME]);
-    wait_if_exe_exists(
-        ctx.waiter,
-        &dst_clipboard,
-        "omniput-clipboard.exe",
-        "install",
-    )?;
-    let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_TASK_NAME]);
-    wait_if_exe_exists(ctx.waiter, &dst_daemon, "omniput-daemon.exe", "install")?;
-
-    fs::create_dir_all(&install_dir)
-        .map_err(|e| format!("failed to create `{}`: {e}", install_dir.display()))?;
-
-    if !paths_refer_to_same_windows_file(current_exe, &dst_cli) {
-        fs::copy(current_exe, &dst_cli).map_err(|e| {
-            format!(
-                "failed to copy `{}` to `{}`: {e}",
-                current_exe.display(),
-                dst_cli.display()
-            )
-        })?;
-    }
-    if !paths_refer_to_same_windows_file(&src_daemon, &dst_daemon) {
-        fs::copy(&src_daemon, &dst_daemon).map_err(|e| {
-            format!(
-                "failed to copy `{}` to `{}`: {e}",
-                src_daemon.display(),
-                dst_daemon.display()
-            )
-        })?;
-    }
-    if let Some(src_clip) = &src_clipboard {
-        if !paths_refer_to_same_windows_file(src_clip, &dst_clipboard) {
-            fs::copy(src_clip, &dst_clipboard).map_err(|e| {
-                format!(
-                    "failed to copy `{}` to `{}`: {e}",
-                    src_clip.display(),
-                    dst_clipboard.display()
-                )
-            })?;
-        }
-    } else {
-        let _ = delete_windows_task_if_present(ctx.runner, WINDOWS_CLIPBOARD_TASK_NAME);
-        for obsolete in [
-            &dst_clipboard,
-            &install_dir.join("omniput-clipboard.exe.old"),
-        ] {
-            if obsolete.exists() {
-                let _ = fs::remove_file(obsolete);
-            }
-        }
-    }
-    if let Some(src_g) = &src_gui {
-        if !paths_refer_to_same_windows_file(src_g, &dst_gui) {
-            fs::copy(src_g, &dst_gui).map_err(|e| {
-                format!(
-                    "failed to copy `{}` to `{}`: {e}",
-                    src_g.display(),
-                    dst_gui.display()
-                )
-            })?;
-        }
-    } else {
-        let _ = delete_windows_task_if_present(ctx.runner, WINDOWS_GUI_TASK_NAME);
-        for obsolete in [&dst_gui, &install_dir.join("omniput-gui.exe.old")] {
-            if obsolete.exists() {
-                let _ = fs::remove_file(obsolete);
-            }
-        }
-    }
-    if let Some(src_ov) = &src_overlay {
-        if !paths_refer_to_same_windows_file(src_ov, &dst_overlay) {
-            fs::copy(src_ov, &dst_overlay).map_err(|e| {
-                format!(
-                    "failed to copy `{}` to `{}`: {e}",
-                    src_ov.display(),
-                    dst_overlay.display()
-                )
-            })?;
-        }
-    } else {
-        let _ = delete_windows_task_if_present(ctx.runner, WINDOWS_OVERLAY_TASK_NAME);
-        for obsolete in [&dst_overlay, &install_dir.join("omniput-overlay.exe.old")] {
-            if obsolete.exists() {
-                let _ = fs::remove_file(obsolete);
-            }
-        }
-    }
-    if let Some(src_r) = &src_ref {
-        if !paths_refer_to_same_windows_file(src_r, &dst_ref) {
-            fs::copy(src_r, &dst_ref).map_err(|e| {
-                format!(
-                    "failed to copy `{}` to `{}`: {e}",
-                    src_r.display(),
-                    dst_ref.display()
-                )
-            })?;
-        }
-    } else {
-        let _ = delete_windows_task_if_present(ctx.runner, WINDOWS_REF_TASK_NAME);
-        for obsolete in [&dst_ref, &install_dir.join("omniput-ref.exe.old")] {
-            if obsolete.exists() {
-                let _ = fs::remove_file(obsolete);
-            }
-        }
-    }
-    if let Some(src_d) = &src_drop {
-        if !paths_refer_to_same_windows_file(src_d, &dst_drop) {
-            fs::copy(src_d, &dst_drop).map_err(|e| {
-                format!(
-                    "failed to copy `{}` to `{}`: {e}",
-                    src_d.display(),
-                    dst_drop.display()
-                )
-            })?;
-        }
-    } else {
-        let _ = delete_windows_task_if_present(ctx.runner, WINDOWS_DROP_TASK_NAME);
-        for obsolete in [&dst_drop, &install_dir.join("omniput-drop.exe.old")] {
-            if obsolete.exists() {
-                let _ = fs::remove_file(obsolete);
-            }
-        }
-    }
-    if !dst_cli.is_file()
-        || !dst_daemon.is_file()
-        || (src_clipboard.is_some() && !dst_clipboard.is_file())
-        || (src_gui.is_some() && !dst_gui.is_file())
-        || (src_overlay.is_some() && !dst_overlay.is_file())
-        || (src_ref.is_some() && !dst_ref.is_file())
-        || (src_drop.is_some() && !dst_drop.is_file())
-    {
+        )
+    })?;
+    if !paths_refer_to_same_windows_file(running_from, &install_dir) {
         return Err(format!(
-            "installed binaries missing in `{}`",
-            install_dir.display()
+            "`omniput service install` registers the binaries the omniput installer placed in `{}`, \
+             but this `omniput.exe` runs from `{}`; install omniput with its MSI installer",
+            install_dir.display(),
+            running_from.display()
         ));
     }
 
-    let user_id = resolve_windows_user_id(ctx.env)?;
+    let daemon_exe = install_dir.join("omniput-daemon.exe");
+    let selected: Vec<OptionalTask> = OptionalTask::ALL
+        .into_iter()
+        .filter(|task| task.selected(&opts))
+        .collect();
+    for exe in std::iter::once(daemon_exe.clone()).chain(
+        selected
+            .iter()
+            .map(|task| install_dir.join(task.exe_name())),
+    ) {
+        if !exe.is_file() {
+            return Err(format!(
+                "`{}` is missing; repair omniput from Apps & Features",
+                exe.display()
+            ));
+        }
+    }
+
+    stop_windows_tasks(ctx, &install_dir, "install")?;
+
+    let user_id = match &opts.user {
+        Some(user) => user.clone(),
+        None => resolve_windows_user_id(ctx.env)?,
+    };
     let daemon_args = opts.to_daemon_args();
-    let daemon_spec =
-        WindowsTaskSpec::for_daemon(user_id.clone(), dst_daemon.clone(), &daemon_args);
+    let daemon_spec = WindowsTaskSpec::for_daemon(user_id.clone(), daemon_exe, &daemon_args);
     register_windows_task(
         ctx.runner,
         WINDOWS_TASK_NAME,
@@ -1335,317 +1234,69 @@ pub(crate) fn install_windows_service(
         temp_dir,
         "task",
     )?;
-
-    if src_clipboard.is_some() {
-        let clipboard_args = opts.to_clipboard_args();
-        let clipboard_spec =
-            WindowsTaskSpec::for_clipboard(user_id.clone(), dst_clipboard.clone(), &clipboard_args);
-        register_windows_task(
-            ctx.runner,
-            WINDOWS_CLIPBOARD_TASK_NAME,
-            &clipboard_spec,
-            temp_dir,
-            "clipboard-task",
-        )?;
-    }
-    if src_gui.is_some() {
-        let gui_spec = WindowsTaskSpec::for_gui(user_id.clone(), dst_gui.clone());
-        register_windows_task(
-            ctx.runner,
-            WINDOWS_GUI_TASK_NAME,
-            &gui_spec,
-            temp_dir,
-            "gui-task",
-        )?;
-    }
-    if src_overlay.is_some() {
-        let overlay_args = opts.to_clipboard_args();
-        let overlay_spec =
-            WindowsTaskSpec::for_overlay(user_id.clone(), dst_overlay.clone(), &overlay_args);
-        register_windows_task(
-            ctx.runner,
-            WINDOWS_OVERLAY_TASK_NAME,
-            &overlay_spec,
-            temp_dir,
-            "overlay-task",
-        )?;
-    }
-    if src_ref.is_some() {
-        let ref_args = opts.to_clipboard_args();
-        let ref_spec = WindowsTaskSpec::for_ref(user_id.clone(), dst_ref.clone(), &ref_args);
-        register_windows_task(
-            ctx.runner,
-            WINDOWS_REF_TASK_NAME,
-            &ref_spec,
-            temp_dir,
-            "ref-task",
-        )?;
-    }
-    if src_drop.is_some() {
-        let drop_args = opts.to_clipboard_args();
-        let drop_spec = WindowsTaskSpec::for_drop(user_id, dst_drop.clone(), &drop_args);
-        register_windows_task(
-            ctx.runner,
-            WINDOWS_DROP_TASK_NAME,
-            &drop_spec,
-            temp_dir,
-            "drop-task",
-        )?;
+    for task in OptionalTask::ALL {
+        if selected.contains(&task) {
+            let spec = task.spec(user_id.clone(), install_dir.join(task.exe_name()), &opts);
+            register_windows_task(
+                ctx.runner,
+                task.task_name(),
+                &spec,
+                temp_dir,
+                task.xml_tag(),
+            )?;
+        } else if delete_windows_task_if_present(ctx.runner, task.task_name())? {
+            let _ = writeln!(out, "Removed Task Scheduler task `{}`.", task.task_name());
+        }
     }
 
-    let run_out = schtasks_run(ctx.runner, &["/Run", "/TN", WINDOWS_TASK_NAME])?;
-    if !run_out.success() {
-        return Err(format!(
-            "schtasks /Run ({WINDOWS_TASK_NAME}) failed: {}",
-            run_out.combined_detail()
-        ));
-    }
-    if src_clipboard.is_some() {
-        let clip_run_out = schtasks_run(ctx.runner, &["/Run", "/TN", WINDOWS_CLIPBOARD_TASK_NAME])?;
-        if !clip_run_out.success() {
-            return Err(format!(
-                "schtasks /Run ({WINDOWS_CLIPBOARD_TASK_NAME}) failed: {}",
-                clip_run_out.combined_detail()
-            ));
-        }
-    }
-    if src_gui.is_some() {
-        let gui_run_out = schtasks_run(ctx.runner, &["/Run", "/TN", WINDOWS_GUI_TASK_NAME])?;
-        if !gui_run_out.success() {
-            return Err(format!(
-                "schtasks /Run ({WINDOWS_GUI_TASK_NAME}) failed: {}",
-                gui_run_out.combined_detail()
-            ));
-        }
-    }
-    if src_overlay.is_some() {
-        let ov_run_out = schtasks_run(ctx.runner, &["/Run", "/TN", WINDOWS_OVERLAY_TASK_NAME])?;
-        if !ov_run_out.success() {
-            return Err(format!(
-                "schtasks /Run ({WINDOWS_OVERLAY_TASK_NAME}) failed: {}",
-                ov_run_out.combined_detail()
-            ));
-        }
-    }
-    if src_ref.is_some() {
-        let ref_run_out = schtasks_run(ctx.runner, &["/Run", "/TN", WINDOWS_REF_TASK_NAME])?;
-        if !ref_run_out.success() {
-            return Err(format!(
-                "schtasks /Run ({WINDOWS_REF_TASK_NAME}) failed: {}",
-                ref_run_out.combined_detail()
-            ));
-        }
-    }
-    if src_drop.is_some() {
-        let drop_run_out = schtasks_run(ctx.runner, &["/Run", "/TN", WINDOWS_DROP_TASK_NAME])?;
-        if !drop_run_out.success() {
-            return Err(format!(
-                "schtasks /Run ({WINDOWS_DROP_TASK_NAME}) failed: {}",
-                drop_run_out.combined_detail()
-            ));
-        }
+    run_windows_task(ctx.runner, WINDOWS_TASK_NAME)?;
+    for task in &selected {
+        run_windows_task(ctx.runner, task.task_name())?;
     }
 
     let _ = writeln!(
         out,
-        "Installed omniput binaries to `{}`.",
-        install_dir.display()
+        "Registered and started Task Scheduler task `{WINDOWS_TASK_NAME}` (HighestAvailable) for `{user_id}`."
     );
-    let _ = writeln!(
-        out,
-        "Registered and started Task Scheduler task `{WINDOWS_TASK_NAME}` (HighestAvailable)."
-    );
-    if src_clipboard.is_some() {
+    for task in &selected {
         let _ = writeln!(
             out,
-            "Registered and started Task Scheduler task `{WINDOWS_CLIPBOARD_TASK_NAME}` (LeastPrivilege)."
-        );
-    }
-    if src_gui.is_some() {
-        let _ = writeln!(
-            out,
-            "Registered and started Task Scheduler task `{WINDOWS_GUI_TASK_NAME}` (LeastPrivilege)."
-        );
-    }
-    if src_overlay.is_some() {
-        let _ = writeln!(
-            out,
-            "Registered and started Task Scheduler task `{WINDOWS_OVERLAY_TASK_NAME}` (LeastPrivilege)."
-        );
-    }
-    if src_ref.is_some() {
-        let _ = writeln!(
-            out,
-            "Registered and started Task Scheduler task `{WINDOWS_REF_TASK_NAME}` (LeastPrivilege)."
-        );
-    }
-    if src_drop.is_some() {
-        let _ = writeln!(
-            out,
-            "Registered and started Task Scheduler task `{WINDOWS_DROP_TASK_NAME}` (LeastPrivilege)."
+            "Registered and started Task Scheduler task `{}` (LeastPrivilege).",
+            task.task_name()
         );
     }
     if !daemon_args.is_empty() {
         let _ = writeln!(
             out,
-            "Daemon options: {} (reinstall with `omniput service install ...` to change).",
+            "Daemon options: {} (rerun `omniput service install ...` to change).",
             format_windows_command_line(&daemon_args)
         );
     }
     Ok(())
 }
 
+/// Stops and removes every omniput logon task. The installer removes the files.
 pub(crate) fn uninstall_windows_service(
-    current_exe: &Path,
     ctx: &WindowsServiceEnv<'_>,
     out: &mut dyn Write,
 ) -> Result<(), String> {
-    let install_dir = windows_install_dir(ctx.scope, ctx.env)?;
-    let dst_cli = install_dir.join("omniput.exe");
-    let dst_daemon = install_dir.join("omniput-daemon.exe");
-    let dst_clipboard = install_dir.join("omniput-clipboard.exe");
-    let dst_gui = install_dir.join("omniput-gui.exe");
-    let dst_overlay = install_dir.join("omniput-overlay.exe");
-    let dst_ref = install_dir.join("omniput-ref.exe");
-    let dst_drop = install_dir.join("omniput-drop.exe");
-
-    let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_DROP_TASK_NAME]);
-    wait_if_exe_exists(ctx.waiter, &dst_drop, "omniput-drop.exe", "uninstall")?;
-    let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_REF_TASK_NAME]);
-    wait_if_exe_exists(ctx.waiter, &dst_ref, "omniput-ref.exe", "uninstall")?;
-    let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_OVERLAY_TASK_NAME]);
-    wait_if_exe_exists(ctx.waiter, &dst_overlay, "omniput-overlay.exe", "uninstall")?;
-    let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_GUI_TASK_NAME]);
-    wait_if_exe_exists(ctx.waiter, &dst_gui, "omniput-gui.exe", "uninstall")?;
-    let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_CLIPBOARD_TASK_NAME]);
-    wait_if_exe_exists(
-        ctx.waiter,
-        &dst_clipboard,
-        "omniput-clipboard.exe",
-        "uninstall",
-    )?;
-    let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_TASK_NAME]);
-    wait_if_exe_exists(ctx.waiter, &dst_daemon, "omniput-daemon.exe", "uninstall")?;
-
-    let drop_task_existed = delete_windows_task_if_present(ctx.runner, WINDOWS_DROP_TASK_NAME)?;
-    if drop_task_existed {
-        let _ = writeln!(
-            out,
-            "Removed Task Scheduler task `{WINDOWS_DROP_TASK_NAME}`."
-        );
-    }
-    let ref_task_existed = delete_windows_task_if_present(ctx.runner, WINDOWS_REF_TASK_NAME)?;
-    if ref_task_existed {
-        let _ = writeln!(
-            out,
-            "Removed Task Scheduler task `{WINDOWS_REF_TASK_NAME}`."
-        );
-    }
-    let overlay_task_existed =
-        delete_windows_task_if_present(ctx.runner, WINDOWS_OVERLAY_TASK_NAME)?;
-    if overlay_task_existed {
-        let _ = writeln!(
-            out,
-            "Removed Task Scheduler task `{WINDOWS_OVERLAY_TASK_NAME}`."
-        );
-    }
-    let gui_task_existed = delete_windows_task_if_present(ctx.runner, WINDOWS_GUI_TASK_NAME)?;
-    if gui_task_existed {
-        let _ = writeln!(
-            out,
-            "Removed Task Scheduler task `{WINDOWS_GUI_TASK_NAME}`."
-        );
-    }
-    let clip_task_existed =
-        delete_windows_task_if_present(ctx.runner, WINDOWS_CLIPBOARD_TASK_NAME)?;
-    if clip_task_existed {
-        let _ = writeln!(
-            out,
-            "Removed Task Scheduler task `{WINDOWS_CLIPBOARD_TASK_NAME}`."
-        );
-    }
-    let task_existed = delete_windows_task_if_present(ctx.runner, WINDOWS_TASK_NAME)?;
-    if task_existed {
-        let _ = writeln!(out, "Removed Task Scheduler task `{WINDOWS_TASK_NAME}`.");
-    }
+    let install_dir = windows_install_dir(ctx.env);
+    stop_windows_tasks(ctx, &install_dir, "uninstall")?;
 
     let mut removed_any = false;
-    for extra in [
-        "omniput-drop.exe.old",
-        "omniput-ref.exe.old",
-        "omniput-overlay.exe.old",
-        "omniput-gui.exe.old",
-        "omniput-clipboard.exe.old",
-        "omniput-daemon.exe.old",
-        "omniput.exe.old",
-    ] {
-        let p = install_dir.join(extra);
-        if p.exists() {
-            let _ = fs::remove_file(&p);
-        }
-    }
-    for opt_bin in [&dst_drop, &dst_ref, &dst_overlay] {
-        if opt_bin.exists() {
-            fs::remove_file(opt_bin)
-                .map_err(|e| format!("failed to remove `{}`: {e}", opt_bin.display()))?;
+    let task_names = OptionalTask::ALL
+        .iter()
+        .rev()
+        .map(|task| task.task_name())
+        .chain(std::iter::once(WINDOWS_TASK_NAME));
+    for task_name in task_names {
+        if delete_windows_task_if_present(ctx.runner, task_name)? {
             removed_any = true;
+            let _ = writeln!(out, "Removed Task Scheduler task `{task_name}`.");
         }
     }
-    if dst_gui.exists() {
-        fs::remove_file(&dst_gui)
-            .map_err(|e| format!("failed to remove `{}`: {e}", dst_gui.display()))?;
-        removed_any = true;
-    }
-    if dst_clipboard.exists() {
-        fs::remove_file(&dst_clipboard)
-            .map_err(|e| format!("failed to remove `{}`: {e}", dst_clipboard.display()))?;
-        removed_any = true;
-    }
-    if dst_daemon.exists() {
-        fs::remove_file(&dst_daemon)
-            .map_err(|e| format!("failed to remove `{}`: {e}", dst_daemon.display()))?;
-        removed_any = true;
-    }
-
-    let mut cli_deferred = false;
-    if dst_cli.exists() {
-        match fs::remove_file(&dst_cli) {
-            Ok(()) => {
-                removed_any = true;
-            }
-            Err(err) if paths_refer_to_same_windows_file(current_exe, &dst_cli) => {
-                #[cfg(target_os = "windows")]
-                let scheduled = crate::sys::schedule_delete_on_reboot(&dst_cli).is_ok();
-                #[cfg(not(target_os = "windows"))]
-                let scheduled = false;
-                if scheduled {
-                    cli_deferred = true;
-                    let _ = writeln!(
-                        out,
-                        "Scheduled `{}` for deletion on reboot (currently running).",
-                        dst_cli.display()
-                    );
-                } else {
-                    return Err(format!(
-                        "failed to remove running `{}`: {err}",
-                        dst_cli.display()
-                    ));
-                }
-            }
-            Err(err) => {
-                return Err(format!("failed to remove `{}`: {err}", dst_cli.display()));
-            }
-        }
-    }
-
-    if install_dir.exists() && !cli_deferred {
-        let _ = fs::remove_dir(&install_dir);
-    }
-
-    if !task_existed && !clip_task_existed && !removed_any && !cli_deferred {
+    if !removed_any {
         let _ = writeln!(out, "omniput service is not installed.");
-    } else if removed_any {
-        let _ = writeln!(out, "Removed binaries from `{}`.", install_dir.display());
     }
     Ok(())
 }
@@ -1656,7 +1307,7 @@ pub(crate) fn control_windows_service(
     endpoint: &IpcEndpoint,
     out: &mut dyn Write,
 ) -> Result<(), String> {
-    let install_dir = windows_install_dir(ctx.scope, ctx.env)?;
+    let install_dir = windows_install_dir(ctx.env);
     let dst_daemon = install_dir.join("omniput-daemon.exe");
     let dst_clipboard = install_dir.join("omniput-clipboard.exe");
     let dst_gui = install_dir.join("omniput-gui.exe");
@@ -1941,6 +1592,9 @@ pub(crate) fn install_linux_service(
     out: &mut dyn Write,
 ) -> Result<(), String> {
     opts.validate_and_absolutize(None)?;
+    if opts.user.is_some() {
+        return Err("--user only applies on Windows".to_string());
+    }
     let unit_path = linux_systemd_unit_path(env)?;
     let clipboard_unit_path = linux_clipboard_systemd_unit_path(env)?;
     let daemon_path = sibling_binary_path(current_exe, DAEMON_BINARY_BASE)?;
@@ -2108,10 +1762,8 @@ pub(crate) fn install_linux_service(
             .map_err(|e| format!("failed to remove `{}`: {e}", ref_unit_path.display()))?;
     }
     if let Some(drop_bin) = &drop_abs {
-        let drop_text = render_systemd_unit(&SystemdUnitSpec::for_drop(
-            drop_bin.clone(),
-            clipboard_args,
-        ));
+        let drop_text =
+            render_systemd_unit(&SystemdUnitSpec::for_drop(drop_bin.clone(), clipboard_args));
         fs::write(&drop_unit_path, drop_text.as_bytes())
             .map_err(|e| format!("failed to write `{}`: {e}", drop_unit_path.display()))?;
     } else if was_drop_installed {
@@ -2218,8 +1870,14 @@ pub(crate) fn install_linux_service(
         }
     }
     for (should_restart, unit_name) in [
-        (ref_abs.is_some() && was_ref_installed, REF_SYSTEMD_UNIT_NAME),
-        (drop_abs.is_some() && was_drop_installed, DROP_SYSTEMD_UNIT_NAME),
+        (
+            ref_abs.is_some() && was_ref_installed,
+            REF_SYSTEMD_UNIT_NAME,
+        ),
+        (
+            drop_abs.is_some() && was_drop_installed,
+            DROP_SYSTEMD_UNIT_NAME,
+        ),
     ] {
         if should_restart {
             let res = systemctl_user_run(runner, &["restart", unit_name])?;
@@ -2523,7 +2181,6 @@ pub(crate) fn run_service_command(
     #[cfg(target_os = "windows")]
     {
         let ctx = WindowsServiceEnv {
-            scope: InstallScope::System,
             env: &env,
             runner: &runner,
             waiter: &waiter,
@@ -2534,7 +2191,7 @@ pub(crate) fn run_service_command(
                 let opts = DaemonInstallOptions::from_parts(ipc_override, &args);
                 install_windows_service(&current_exe, opts, &ctx, &std::env::temp_dir(), out)
             }
-            ServiceCommand::Uninstall => uninstall_windows_service(&current_exe, &ctx, out),
+            ServiceCommand::Uninstall => uninstall_windows_service(&ctx, out),
             other => control_windows_service(&other, &ctx, endpoint, out),
         }
     }
@@ -2775,23 +2432,16 @@ mod tests {
     }
 
     #[test]
-    fn install_scope_models_system_and_per_user_locations() {
-        let env = MapEnv::new(&[
-            ("ProgramFiles", r"C:\Program Files"),
-            ("LOCALAPPDATA", r"C:\Users\alice\AppData\Local"),
-        ]);
+    fn windows_install_dir_is_under_program_files() {
+        let env = MapEnv::new(&[("ProgramFiles", r"D:\Programs")]);
         assert_eq!(
-            windows_install_dir(InstallScope::System, &env).unwrap(),
+            windows_install_dir(&env),
+            PathBuf::from(r"D:\Programs").join("omniput")
+        );
+        assert_eq!(
+            windows_install_dir(&MapEnv::new(&[])),
             PathBuf::from(r"C:\Program Files").join("omniput")
         );
-        assert_eq!(
-            windows_install_dir(InstallScope::PerUser, &env).unwrap(),
-            PathBuf::from(r"C:\Users\alice\AppData\Local")
-                .join("Programs")
-                .join("omniput")
-        );
-        assert!(InstallScope::System.requires_elevation());
-        assert!(!InstallScope::PerUser.requires_elevation());
     }
 
     #[test]
@@ -3045,18 +2695,16 @@ mod tests {
     #[test]
     fn windows_service_install_control_and_uninstall_sequences() {
         let root = temp_dir_for("win-svc");
-        let src_dir = root.join("dist");
         let prog_files = root.join("ProgramFiles");
+        let install_dir = prog_files.join("omniput");
         let tmp_dir = root.join("tmp");
-        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&install_dir).unwrap();
         fs::create_dir_all(&tmp_dir).unwrap();
 
-        let src_cli = src_dir.join("omniput.exe");
-        let src_daemon = src_dir.join("omniput-daemon.exe");
-        let src_clipboard = src_dir.join("omniput-clipboard.exe");
-        fs::write(&src_cli, b"cli-bytes").unwrap();
-        fs::write(&src_daemon, b"daemon-bytes").unwrap();
-        fs::write(&src_clipboard, b"clipboard-bytes").unwrap();
+        let cli = install_dir.join("omniput.exe");
+        for exe in ["omniput.exe", "omniput-daemon.exe", "omniput-clipboard.exe"] {
+            fs::write(install_dir.join(exe), b"bytes").unwrap();
+        }
 
         let env = MapEnv::new(&[
             ("ProgramFiles", prog_files.to_str().unwrap()),
@@ -3065,9 +2713,7 @@ mod tests {
         ]);
         let runner = MockRunner::new(Vec::new());
         let waiter = OkWaiter;
-
         let ctx = WindowsServiceEnv {
-            scope: InstallScope::System,
             env: &env,
             runner: &runner,
             waiter: &waiter,
@@ -3075,7 +2721,7 @@ mod tests {
         };
 
         install_windows_service(
-            &src_cli,
+            &cli,
             DaemonInstallOptions {
                 name: Some("desktop".into()),
                 ..Default::default()
@@ -3086,20 +2732,6 @@ mod tests {
         )
         .unwrap();
 
-        let install_dir = prog_files.join("omniput");
-        assert_eq!(
-            fs::read(install_dir.join("omniput.exe")).unwrap(),
-            b"cli-bytes"
-        );
-        assert_eq!(
-            fs::read(install_dir.join("omniput-daemon.exe")).unwrap(),
-            b"daemon-bytes"
-        );
-        assert_eq!(
-            fs::read(install_dir.join("omniput-clipboard.exe")).unwrap(),
-            b"clipboard-bytes"
-        );
-
         let calls = runner.recorded();
         assert_eq!(calls.len(), 18);
         assert_eq!(calls[0].1, vec!["/End", "/TN", "Omniput Drop"]);
@@ -3108,25 +2740,24 @@ mod tests {
         assert_eq!(calls[3].1, vec!["/End", "/TN", "Omniput GUI"]);
         assert_eq!(calls[4].1, vec!["/End", "/TN", "Omniput Clipboard"]);
         assert_eq!(calls[5].1, vec!["/End", "/TN", "Omniput"]);
-        assert_eq!(calls[6].1, vec!["/Query", "/TN", "Omniput GUI"]);
-        assert_eq!(calls[7].1, vec!["/Delete", "/TN", "Omniput GUI", "/F"]);
-        assert_eq!(calls[8].1, vec!["/Query", "/TN", "Omniput Overlay"]);
-        assert_eq!(calls[9].1, vec!["/Delete", "/TN", "Omniput Overlay", "/F"]);
-        assert_eq!(calls[10].1, vec!["/Query", "/TN", "Omniput Ref"]);
-        assert_eq!(calls[11].1, vec!["/Delete", "/TN", "Omniput Ref", "/F"]);
-        assert_eq!(calls[12].1, vec!["/Query", "/TN", "Omniput Drop"]);
-        assert_eq!(calls[13].1, vec!["/Delete", "/TN", "Omniput Drop", "/F"]);
-        assert_eq!(calls[14].1[0], "/Create");
-        assert!(calls[14].1.contains(&"Omniput".to_string()));
-        assert_eq!(calls[15].1[0], "/Create");
-        assert!(calls[15].1.contains(&"Omniput Clipboard".to_string()));
+        assert_eq!(calls[6].1[0], "/Create");
+        assert!(calls[6].1.contains(&"Omniput".to_string()));
+        assert_eq!(calls[7].1[0], "/Create");
+        assert!(calls[7].1.contains(&"Omniput Clipboard".to_string()));
+        assert_eq!(calls[8].1, vec!["/Query", "/TN", "Omniput GUI"]);
+        assert_eq!(calls[9].1, vec!["/Delete", "/TN", "Omniput GUI", "/F"]);
+        assert_eq!(calls[10].1, vec!["/Query", "/TN", "Omniput Overlay"]);
+        assert_eq!(calls[11].1, vec!["/Delete", "/TN", "Omniput Overlay", "/F"]);
+        assert_eq!(calls[12].1, vec!["/Query", "/TN", "Omniput Ref"]);
+        assert_eq!(calls[13].1, vec!["/Delete", "/TN", "Omniput Ref", "/F"]);
+        assert_eq!(calls[14].1, vec!["/Query", "/TN", "Omniput Drop"]);
+        assert_eq!(calls[15].1, vec!["/Delete", "/TN", "Omniput Drop", "/F"]);
         assert_eq!(calls[16].1, vec!["/Run", "/TN", "Omniput"]);
         assert_eq!(calls[17].1, vec!["/Run", "/TN", "Omniput Clipboard"]);
 
         // Start / Stop / Restart cover both tasks when registered
         let runner_ctl = MockRunner::new(Vec::new());
         let ctx_ctl = WindowsServiceEnv {
-            scope: InstallScope::System,
             env: &env,
             runner: &runner_ctl,
             waiter: &waiter,
@@ -3137,26 +2768,14 @@ mod tests {
         control_windows_service(&ServiceCommand::Stop, &ctx_ctl, &ep, &mut Vec::new()).unwrap();
         control_windows_service(&ServiceCommand::Restart, &ctx_ctl, &ep, &mut Vec::new()).unwrap();
         let ctl_calls = runner_ctl.recorded();
-        assert!(
-            ctl_calls
-                .iter()
-                .any(|c| c.1 == vec!["/Run", "/TN", "Omniput"])
-        );
-        assert!(
-            ctl_calls
-                .iter()
-                .any(|c| c.1 == vec!["/Run", "/TN", "Omniput Clipboard"])
-        );
-        assert!(
-            ctl_calls
-                .iter()
-                .any(|c| c.1 == vec!["/End", "/TN", "Omniput"])
-        );
-        assert!(
-            ctl_calls
-                .iter()
-                .any(|c| c.1 == vec!["/End", "/TN", "Omniput Clipboard"])
-        );
+        for expected in [
+            vec!["/Run", "/TN", "Omniput"],
+            vec!["/Run", "/TN", "Omniput Clipboard"],
+            vec!["/End", "/TN", "Omniput"],
+            vec!["/End", "/TN", "Omniput Clipboard"],
+        ] {
+            assert!(ctl_calls.iter().any(|c| c.1 == expected), "{expected:?}");
+        }
 
         // Status queries both tasks + reports clipboard module registration from core IPC
         let runner_st = MockRunner::new(vec![
@@ -3172,7 +2791,6 @@ mod tests {
             },
         ]);
         let ctx_st = WindowsServiceEnv {
-            scope: InstallScope::System,
             env: &env,
             runner: &runner_st,
             waiter: &waiter,
@@ -3188,20 +2806,20 @@ mod tests {
         );
         assert!(st_str.contains("Clipboard module: registered (v1)"));
 
-        // Reinstall with --no-clipboard deletes Omniput Clipboard task and binary
+        // Reinstalling for another account with --no-clipboard registers the
+        // daemon for that account and drops the clipboard task, never a file.
         let runner_noclip = MockRunner::new(Vec::new());
         let ctx_noclip = WindowsServiceEnv {
-            scope: InstallScope::System,
             env: &env,
             runner: &runner_noclip,
             waiter: &waiter,
             ipc_probe: &MockIpcProbe(ok_ipc("answering (device=desktop)", false)),
         };
         install_windows_service(
-            &src_cli,
+            &cli,
             DaemonInstallOptions {
-                name: Some("desktop".into()),
                 no_clipboard: true,
+                user: Some("S-1-5-21-1-2-3-1001".into()),
                 ..Default::default()
             },
             &ctx_noclip,
@@ -3209,7 +2827,7 @@ mod tests {
             &mut Vec::new(),
         )
         .unwrap();
-        assert!(!install_dir.join("omniput-clipboard.exe").exists());
+        assert!(install_dir.join("omniput-clipboard.exe").exists());
         assert!(
             runner_noclip
                 .recorded()
@@ -3217,39 +2835,72 @@ mod tests {
                 .any(|c| c.1 == vec!["/Delete", "/TN", "Omniput Clipboard", "/F"])
         );
 
-        // Uninstall removes both tasks and all binaries
-        install_windows_service(
-            &src_cli,
-            DaemonInstallOptions::default(),
-            &ctx,
-            &tmp_dir,
-            &mut Vec::new(),
-        )
-        .unwrap();
-        assert!(install_dir.join("omniput-clipboard.exe").exists());
+        // Uninstall removes the tasks and leaves the files to the installer.
         let runner_un = MockRunner::new(Vec::new());
         let ctx_un = WindowsServiceEnv {
-            scope: InstallScope::System,
             env: &env,
             runner: &runner_un,
             waiter: &waiter,
             ipc_probe: &MockIpcProbe(Err("not running".into())),
         };
-        uninstall_windows_service(&src_cli, &ctx_un, &mut Vec::new()).unwrap();
-        assert!(!install_dir.exists());
+        uninstall_windows_service(&ctx_un, &mut Vec::new()).unwrap();
+        assert!(install_dir.join("omniput-daemon.exe").exists());
         let un_calls = runner_un.recorded();
-        assert!(
-            un_calls
-                .iter()
-                .any(|c| c.1 == vec!["/Delete", "/TN", "Omniput Clipboard", "/F"])
-        );
-        assert!(
-            un_calls
-                .iter()
-                .any(|c| c.1 == vec!["/Delete", "/TN", "Omniput", "/F"])
-        );
+        for expected in [
+            vec!["/Delete", "/TN", "Omniput Clipboard", "/F"],
+            vec!["/Delete", "/TN", "Omniput", "/F"],
+        ] {
+            assert!(un_calls.iter().any(|c| c.1 == expected), "{expected:?}");
+        }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_service_install_refuses_binaries_outside_the_install_dir() {
+        let root = temp_dir_for("win-svc-outside");
+        let elsewhere = root.join("Downloads");
+        fs::create_dir_all(&elsewhere).unwrap();
+        for exe in ["omniput.exe", "omniput-daemon.exe", "omniput-clipboard.exe"] {
+            fs::write(elsewhere.join(exe), b"bytes").unwrap();
+        }
+        let env = MapEnv::new(&[
+            ("ProgramFiles", root.join("ProgramFiles").to_str().unwrap()),
+            ("USERNAME", "alice"),
+        ]);
+        let runner = MockRunner::new(Vec::new());
+        let ctx = WindowsServiceEnv {
+            env: &env,
+            runner: &runner,
+            waiter: &OkWaiter,
+            ipc_probe: &MockIpcProbe(Err("not running".into())),
+        };
+        let err = install_windows_service(
+            &elsewhere.join("omniput.exe"),
+            DaemonInstallOptions::default(),
+            &ctx,
+            &root,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(err.contains("MSI installer"), "{err}");
+        assert!(runner.recorded().is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_task_xml_uses_the_given_account() {
+        let xml = render_windows_task_xml(&WindowsTaskSpec::for_daemon(
+            "S-1-5-21-1-2-3-1001".into(),
+            PathBuf::from(r"C:\Program Files\omniput\omniput-daemon.exe"),
+            &[],
+        ))
+        .unwrap();
+        assert_eq!(
+            xml.matches("<UserId>S-1-5-21-1-2-3-1001</UserId>").count(),
+            2
+        );
     }
 
     #[test]

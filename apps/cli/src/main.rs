@@ -33,47 +33,6 @@ mod update;
 
 use service::{DaemonInstallOptions, ServiceCommand, absolutize_cli_path};
 
-const MARKER_MAGIC: [u8; 16] = *b"OMNIPUT_BIN_V1\x00\x01";
-const MARKER_KIND_CLI: u8 = b'C';
-
-const fn build_binary_marker(kind: u8, version: &[u8]) -> [u8; 64] {
-    let mut buf = [0u8; 64];
-    let mut i = 0;
-    while i < 16 {
-        buf[i] = MARKER_MAGIC[i];
-        i += 1;
-    }
-    buf[16] = kind;
-    let ver_len = if version.len() > 42 {
-        42
-    } else {
-        version.len()
-    };
-    buf[17] = ver_len as u8;
-    let mut j = 0;
-    while j < ver_len {
-        buf[18 + j] = version[j];
-        j += 1;
-    }
-    let mut hash: u32 = 0x811c_9dc5;
-    let mut k = 0;
-    while k < 60 {
-        hash ^= buf[k] as u32;
-        hash = hash.wrapping_mul(0x0100_0193);
-        k += 1;
-    }
-    let hash_bytes = hash.to_be_bytes();
-    buf[60] = hash_bytes[0];
-    buf[61] = hash_bytes[1];
-    buf[62] = hash_bytes[2];
-    buf[63] = hash_bytes[3];
-    buf
-}
-
-#[used]
-static OMNIPUT_BINARY_MARKER: [u8; 64] =
-    build_binary_marker(MARKER_KIND_CLI, env!("CARGO_PKG_VERSION").as_bytes());
-
 #[derive(Debug, Parser)]
 #[command(
     name = "omniput",
@@ -106,17 +65,10 @@ enum Command {
     },
     /// Update installed omniput binaries (Windows) or show upgrade steps (Linux).
     Update {
-        /// Directory containing `omniput.exe`, `omniput-daemon.exe`, and
-        /// `omniput-clipboard.exe` (plus `omniput-gui.exe` with `--gui`), or
-        /// explicit binary paths (Windows).
-        #[arg(value_name = "DIR|FILE")]
-        files: Vec<PathBuf>,
-        /// Update only `omniput.exe` and `omniput-daemon.exe` (for `--no-clipboard` installs).
-        #[arg(long)]
-        no_clipboard: bool,
-        /// Also include `omniput-gui.exe` in the update (for `--gui` installs).
-        #[arg(long)]
-        gui: bool,
+        /// The omniput installer to run (Windows); a newer one updates, an
+        /// older one downgrades.
+        #[arg(value_name = "FILE.msi")]
+        installer: Option<PathBuf>,
     },
     /// Show online peers, layout, and where input focus currently is.
     Status,
@@ -315,7 +267,6 @@ fn needs_windows_elevation(command: &Command) -> bool {
             command,
             ServiceCommand::Install(_) | ServiceCommand::Uninstall
         ),
-        Command::Update { .. } => true,
         _ => false,
     }
 }
@@ -367,32 +318,16 @@ fn build_elevated_child_args(
             if opts.drop_mod {
                 args.push("--drop".to_string());
             }
+            if let Some(user) = &opts.user {
+                args.push("--user".to_string());
+                args.push(user.clone());
+            }
         }
         Command::Service {
             command: ServiceCommand::Uninstall,
         } => {
             args.push("service".to_string());
             args.push("uninstall".to_string());
-        }
-        Command::Update {
-            files,
-            no_clipboard,
-            gui,
-        } => {
-            args.push("update".to_string());
-            if *no_clipboard {
-                args.push("--no-clipboard".to_string());
-            }
-            if *gui {
-                args.push("--gui".to_string());
-            }
-            for f in files {
-                args.push(
-                    absolutize_cli_path(f, cwd, false)
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-            }
         }
         _ => return Err("command does not support elevated relaunch".to_string()),
     }
@@ -1423,27 +1358,15 @@ fn maybe_run_elevated_windows(
 
     // Validate local inputs before triggering a UAC prompt so obvious mistakes
     // fail fast without elevating.
-    match &cli.command {
-        Command::Update {
-            files,
-            no_clipboard,
-            gui,
-        } => {
-            if let Err(msg) = update::resolve_update_bundle(files, *no_clipboard, *gui) {
-                let _ = writeln!(err_out, "error: {msg}");
-                return Some(ExitCode::FAILURE);
-            }
+    if let Command::Service {
+        command: ServiceCommand::Install(install_args),
+    } = &cli.command
+    {
+        let mut opts = DaemonInstallOptions::from_parts(cli.ipc.clone(), install_args);
+        if let Err(msg) = opts.validate_and_absolutize(None) {
+            let _ = writeln!(err_out, "error: {msg}");
+            return Some(ExitCode::FAILURE);
         }
-        Command::Service {
-            command: ServiceCommand::Install(install_args),
-        } => {
-            let mut opts = DaemonInstallOptions::from_parts(cli.ipc.clone(), install_args);
-            if let Err(msg) = opts.validate_and_absolutize(None) {
-                let _ = writeln!(err_out, "error: {msg}");
-                return Some(ExitCode::FAILURE);
-            }
-        }
-        _ => {}
     }
 
     let is_elevated = match sys::is_process_elevated() {
@@ -1556,11 +1479,7 @@ fn dispatch_cli(cli: Cli, out: &mut dyn Write, err_out: &mut dyn Write) -> ExitC
                 Command::Service { command } => {
                     service::run_service_command(command, cli.ipc, &ep, out)
                 }
-                Command::Update {
-                    files,
-                    no_clipboard,
-                    gui,
-                } => update::run_update_command(files, no_clipboard, gui, &ep, out),
+                Command::Update { installer } => update::run_update_command(installer, out),
                 Command::Status => run_status(&ep, out),
                 Command::Peers => run_peers(&ep, out),
                 Command::Pair(pair) => {
@@ -1613,7 +1532,6 @@ fn dispatch_cli(cli: Cli, out: &mut dyn Write, err_out: &mut dyn Write) -> ExitC
 }
 
 fn main() -> ExitCode {
-    std::hint::black_box(&OMNIPUT_BINARY_MARKER);
     let cli = Cli::parse();
 
     if cli.elevated_stdout.is_some() || cli.elevated_stderr.is_some() {
@@ -1714,56 +1632,12 @@ mod tests {
             }
         ));
         assert!(matches!(
-            Cli::try_parse_from([
-                "omniput",
-                "update",
-                "omniput.exe",
-                "omniput-daemon.exe",
-                "omniput-clipboard.exe",
-            ])
-            .unwrap()
-            .command,
-            Command::Update {
-                ref files,
-                no_clipboard: false,
-                gui: false,
-            } if files.len() == 3
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["omniput", "update", "C:\\dist"])
+            Cli::try_parse_from(["omniput", "update", "omniput-0.2.0.msi"])
                 .unwrap()
                 .command,
             Command::Update {
-                ref files,
-                no_clipboard: false,
-                gui: false,
-            } if files.len() == 1
-        ));
-        assert!(matches!(
-            Cli::try_parse_from([
-                "omniput",
-                "update",
-                "--no-clipboard",
-                "omniput.exe",
-                "omniput-daemon.exe",
-            ])
-            .unwrap()
-            .command,
-            Command::Update {
-                ref files,
-                no_clipboard: true,
-                gui: false,
-            } if files.len() == 2
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["omniput", "update", "--gui", "C:\\dist"])
-                .unwrap()
-                .command,
-            Command::Update {
-                ref files,
-                no_clipboard: false,
-                gui: true,
-            } if files.len() == 1
+                installer: Some(ref path),
+            } if path == Path::new("omniput-0.2.0.msi")
         ));
         assert!(matches!(
             Cli::try_parse_from(["omniput", "status"]).unwrap().command,
@@ -2885,7 +2759,7 @@ mod tests {
     }
 
     #[test]
-    fn elevation_policy_only_elevates_install_uninstall_and_update() {
+    fn elevation_policy_only_elevates_service_install_and_uninstall() {
         assert!(needs_windows_elevation(
             &Cli::try_parse_from(["omniput", "service", "install"])
                 .unwrap()
@@ -2893,11 +2767,6 @@ mod tests {
         ));
         assert!(needs_windows_elevation(
             &Cli::try_parse_from(["omniput", "service", "uninstall"])
-                .unwrap()
-                .command
-        ));
-        assert!(needs_windows_elevation(
-            &Cli::try_parse_from(["omniput", "update", "a.exe", "b.exe", "c.exe"])
                 .unwrap()
                 .command
         ));
@@ -2909,6 +2778,8 @@ mod tests {
             vec!["omniput", "service", "status"],
             vec!["omniput", "status"],
             vec!["omniput", "config", "check"],
+            // msiexec asks for elevation itself.
+            vec!["omniput", "update", "omniput.msi"],
         ] {
             assert!(!needs_windows_elevation(
                 &Cli::try_parse_from(non_elevated).unwrap().command
@@ -2991,17 +2862,6 @@ mod tests {
             "--no-clipboard must reach the elevated install"
         );
         assert_eq!(args.name.as_deref(), Some("windows"));
-    }
-
-    #[test]
-    fn cli_binary_marker_has_valid_magic_kind_and_checksum() {
-        assert_eq!(&OMNIPUT_BINARY_MARKER[..16], &MARKER_MAGIC);
-        assert_eq!(OMNIPUT_BINARY_MARKER[16], MARKER_KIND_CLI);
-        let ver_len = OMNIPUT_BINARY_MARKER[17] as usize;
-        assert_eq!(
-            &OMNIPUT_BINARY_MARKER[18..18 + ver_len],
-            env!("CARGO_PKG_VERSION").as_bytes()
-        );
     }
 
     #[test]

@@ -21,7 +21,6 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, LookupAccountSidW, SID_NAME_USE, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
     TokenElevation, TokenUser,
 };
-use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -364,19 +363,5 @@ pub(crate) fn wait_for_process_exit_by_path(
         if res == WAIT_TIMEOUT {
             return Ok(false);
         }
-    }
-}
-
-/// Schedules `path` for deletion on the next Windows reboot (fallback for a
-/// `.old` CLI executable that was itself running during a self-update).
-pub(crate) fn schedule_delete_on_reboot(path: &Path) -> io::Result<()> {
-    let wide = to_wide_nul(path.as_os_str());
-    // SAFETY: `wide` is NUL-terminated and `lpNewFileName` is null per
-    // `MOVEFILE_DELAY_UNTIL_REBOOT` contract.
-    let ok = unsafe { MoveFileExW(wide.as_ptr(), null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
     }
 }

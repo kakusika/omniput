@@ -37,47 +37,6 @@ use crate::config::OverlayAction;
 use crate::grid::GridLayout;
 use crate::radial::{MenuMode, PopupPolarGeometry, RadialSession, SessionOutcome};
 
-const MARKER_MAGIC: [u8; 16] = *b"OMNIPUT_BIN_V1\x00\x01";
-const MARKER_KIND_OVERLAY: u8 = b'O';
-
-const fn build_binary_marker(kind: u8, version: &[u8]) -> [u8; 64] {
-    let mut buf = [0u8; 64];
-    let mut i = 0;
-    while i < 16 {
-        buf[i] = MARKER_MAGIC[i];
-        i += 1;
-    }
-    buf[16] = kind;
-    let ver_len = if version.len() > 42 {
-        42
-    } else {
-        version.len()
-    };
-    buf[17] = ver_len as u8;
-    let mut j = 0;
-    while j < ver_len {
-        buf[18 + j] = version[j];
-        j += 1;
-    }
-    let mut hash: u32 = 0x811c_9dc5;
-    let mut k = 0;
-    while k < 60 {
-        hash ^= buf[k] as u32;
-        hash = hash.wrapping_mul(0x0100_0193);
-        k += 1;
-    }
-    let hash_bytes = hash.to_be_bytes();
-    buf[60] = hash_bytes[0];
-    buf[61] = hash_bytes[1];
-    buf[62] = hash_bytes[2];
-    buf[63] = hash_bytes[3];
-    buf
-}
-
-#[used]
-static OMNIPUT_BINARY_MARKER: [u8; 64] =
-    build_binary_marker(MARKER_KIND_OVERLAY, env!("CARGO_PKG_VERSION").as_bytes());
-
 #[derive(Debug, Parser)]
 #[command(
     name = "omniput-overlay",

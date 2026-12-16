@@ -14,3 +14,11 @@
 -@file(base.nix)      | 共通（catasto）
 -@file(dev.nix)       | 開発シェル（protoc を足すため、catasto の管理から外した）
 -@file(formatter.nix) | 共通（catasto）
+
+=@dir(packaging)
+
+配布物（インストーラーなど）の定義。形式ごとにディレクトリを分ける。一つの OS に複数の形式がありうる（Windows の MSI と winget など）ので、OS 名ではなく形式名で分ける。`nix/` は開発シェルと flake の出力も持つので、ここには入れない。
+
+-@dir(wix)               | Windows のインストーラー（MSI）。GitHub Actions（`.github/workflows/windows-installer.yml`）がビルドする。
+  -@file(omniput.wxs)    | MSI の定義。ファイル、機能、ファイアウォールの規則、タスクを登録するカスタムアクション。
+  -@file(license-rtf.ps1) | `LICENSE` を、インストーラーのライセンス画面用の RTF にする。

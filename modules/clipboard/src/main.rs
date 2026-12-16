@@ -30,47 +30,6 @@ mod sys;
 mod wayland;
 mod windows;
 
-const MARKER_MAGIC: [u8; 16] = *b"OMNIPUT_BIN_V1\x00\x01";
-const MARKER_KIND_CLIPBOARD: u8 = b'L';
-
-const fn build_binary_marker(kind: u8, version: &[u8]) -> [u8; 64] {
-    let mut buf = [0u8; 64];
-    let mut i = 0;
-    while i < 16 {
-        buf[i] = MARKER_MAGIC[i];
-        i += 1;
-    }
-    buf[16] = kind;
-    let ver_len = if version.len() > 42 {
-        42
-    } else {
-        version.len()
-    };
-    buf[17] = ver_len as u8;
-    let mut j = 0;
-    while j < ver_len {
-        buf[18 + j] = version[j];
-        j += 1;
-    }
-    let mut hash: u32 = 0x811c_9dc5;
-    let mut k = 0;
-    while k < 60 {
-        hash ^= buf[k] as u32;
-        hash = hash.wrapping_mul(0x0100_0193);
-        k += 1;
-    }
-    let hash_bytes = hash.to_be_bytes();
-    buf[60] = hash_bytes[0];
-    buf[61] = hash_bytes[1];
-    buf[62] = hash_bytes[2];
-    buf[63] = hash_bytes[3];
-    buf
-}
-
-#[used]
-static OMNIPUT_BINARY_MARKER: [u8; 64] =
-    build_binary_marker(MARKER_KIND_CLIPBOARD, env!("CARGO_PKG_VERSION").as_bytes());
-
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const LOG_FILE_NAME: &str = "omniput-clipboard.log";
 
@@ -218,7 +177,6 @@ fn run(_cli: ClipboardCli, _logger: LogSink) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    std::hint::black_box(&OMNIPUT_BINARY_MARKER);
     let (logger, flush_log) = init_platform_logger();
 
     let cli = match ClipboardCli::try_parse() {
@@ -249,27 +207,5 @@ fn main() -> ExitCode {
             flush_log();
             ExitCode::FAILURE
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn clipboard_binary_marker_has_valid_magic_kind_and_checksum() {
-        assert_eq!(&OMNIPUT_BINARY_MARKER[..16], &MARKER_MAGIC);
-        assert_eq!(OMNIPUT_BINARY_MARKER[16], MARKER_KIND_CLIPBOARD);
-        let ver_len = OMNIPUT_BINARY_MARKER[17] as usize;
-        assert_eq!(
-            &OMNIPUT_BINARY_MARKER[18..18 + ver_len],
-            env!("CARGO_PKG_VERSION").as_bytes()
-        );
-        let mut hash: u32 = 0x811c_9dc5;
-        for &b in &OMNIPUT_BINARY_MARKER[..60] {
-            hash ^= b as u32;
-            hash = hash.wrapping_mul(0x0100_0193);
-        }
-        assert_eq!(&OMNIPUT_BINARY_MARKER[60..64], &hash.to_be_bytes());
     }
 }
