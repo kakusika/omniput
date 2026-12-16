@@ -12,7 +12,7 @@ use omniput_ipc::IpcEndpoint;
 use omniput_module_sdk::{BlobOutcome, ModuleClient, ModuleEvent, ModuleOptions};
 
 use crate::config::{
-    DROP_MODULE_NAME, DROP_PROTOCOL_VERSION, DropConfig, parse_and_validate_config,
+    DROP_MODULE_NAME, DROP_PROTOCOL_VERSION, DropConfig, DropEdge, parse_and_validate_config,
 };
 use crate::protocol::DropWireMessage;
 use crate::storage::{format_bytes, is_image_path, save_received_file};
@@ -37,7 +37,10 @@ pub struct ReceivedCard {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DropUiSnapshot {
+    pub enabled: bool,
+    pub edge_trigger: DropEdge,
     pub sender_open: bool,
+    pub sender_anchor_edge: Option<DropEdge>,
     pub online_peers: Vec<DropPeer>,
     pub auto_send_single_peer: bool,
     pub pending_files: Vec<PathBuf>,
@@ -51,7 +54,9 @@ pub struct DropUiSnapshot {
 #[derive(Debug, Clone)]
 pub enum EngineAction {
     OpenSender,
+    OpenSenderAtEdge(DropEdge),
     CloseSender,
+    CloseSenderIfIdle,
     QueueFiles(Vec<PathBuf>),
     SendPendingToPeer(String),
     ClearPending,
@@ -94,6 +99,8 @@ where
 {
     let (tx, rx) = mpsc::channel::<EngineAction>();
     let snapshot = Arc::new(Mutex::new(DropUiSnapshot {
+        enabled: true,
+        edge_trigger: DropEdge::default(),
         auto_send_single_peer: true,
         ..Default::default()
     }));
@@ -147,13 +154,33 @@ where
                             refresh_peers(client.as_ref(), &snap_worker);
                             if let Ok(mut g) = snap_worker.lock() {
                                 g.sender_open = true;
+                                g.sender_anchor_edge = None;
+                                g.status_error.clear();
+                            }
+                        }
+                        EngineAction::OpenSenderAtEdge(edge) => {
+                            refresh_peers(client.as_ref(), &snap_worker);
+                            if let Ok(mut g) = snap_worker.lock() {
+                                g.sender_open = true;
+                                g.sender_anchor_edge = Some(edge);
                                 g.status_error.clear();
                             }
                         }
                         EngineAction::CloseSender => {
                             if let Ok(mut g) = snap_worker.lock() {
                                 g.sender_open = false;
+                                g.sender_anchor_edge = None;
                                 g.pending_files.clear();
+                                g.status_error.clear();
+                            }
+                        }
+                        EngineAction::CloseSenderIfIdle => {
+                            if let Ok(mut g) = snap_worker.lock()
+                                && g.pending_files.is_empty()
+                                && !g.is_sending
+                            {
+                                g.sender_open = false;
+                                g.sender_anchor_edge = None;
                                 g.status_error.clear();
                             }
                         }
@@ -245,6 +272,8 @@ where
                                     if let Ok(next_cfg) = parse_and_validate_config(&sec) {
                                         cfg = next_cfg;
                                         if let Ok(mut g) = snap_worker.lock() {
+                                            g.enabled = cfg.enabled;
+                                            g.edge_trigger = cfg.edge_trigger;
                                             g.auto_send_single_peer = cfg.auto_send_single_peer;
                                         }
                                     }
@@ -300,6 +329,7 @@ where
                                                     g.sending_label.clear();
                                                     g.sending_progress = 0.0;
                                                     g.sender_open = false;
+                                                    g.sender_anchor_edge = None;
                                                 }
                                             }
                                             DropWireMessage::Failed {

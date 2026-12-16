@@ -16,29 +16,41 @@ mod platform {
     use std::ptr::{null, null_mut};
     use std::rc::Rc;
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicIsize, AtomicU8, AtomicU32, Ordering};
+    use std::time::Instant;
 
     use omniput_ipc::IpcEndpoint;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use slint::{
         ComponentHandle, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel,
     };
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{
+        E_NOINTERFACE, HWND, LPARAM, LRESULT, POINT, POINTL, RECT, S_OK, WPARAM,
+    };
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
     };
+    use windows_sys::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL};
     use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Ole::{
+        CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_NONE, OleInitialize, OleUninitialize,
+        RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
+    };
     use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallWindowProcW, CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW,
-        GWL_EXSTYLE, GWLP_WNDPROC, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, MSG,
-        RegisterClassW, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE,
-        SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetWindowLongPtrW, SetWindowPos,
-        TranslateMessage, WM_COPYDATA, WM_DROPFILES, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        GWL_EXSTYLE, GWLP_WNDPROC, GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST,
+        LWA_ALPHA, MSG, RegisterClassW, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWNOACTIVATE,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SendMessageTimeoutW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, TranslateMessage, WM_COPYDATA, WM_DROPFILES, WM_TIMER, WNDCLASSW,
+        WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_POPUP,
     };
+    use windows_sys::core::{GUID, HRESULT};
 
+    use crate::config::DropEdge;
     use crate::control::{DropCommand, parse_command};
     use crate::engine::{DropUiSnapshot, EngineAction, EngineHandle, spawn_engine};
     use crate::picker;
@@ -46,6 +58,7 @@ mod platform {
     use crate::{DropPeerItem, DropReceiveToast, DropSenderOverlay, theme};
 
     pub const CONTROL_WINDOW_CLASS_NAME: &str = "OmniputDropControlWindow";
+    const EDGE_WINDOW_CLASS_NAME: &str = "OmniputDropEdgeSensorWindow";
     const COPYDATA_DROP_CMD: usize = 0x4F50_4452; // "OPDR"
     const MAX_CMD_BYTES: usize = 4096;
     const SEND_TIMEOUT_MS: u32 = 500;
@@ -53,11 +66,36 @@ mod platform {
     const SENDER_H: i32 = 264;
     const TOAST_W: i32 = 344;
     const TOAST_H: i32 = 112;
+    const EDGE_STRIP_THICKNESS: i32 = 4;
+    const EDGE_STRIP_HORIZONTAL_LEN: i32 = 420;
+    const EDGE_STRIP_VERTICAL_LEN: i32 = 360;
+    const EDGE_TIMER_ID: usize = 1;
 
     type ControlCb = Box<dyn Fn(String) + Send + Sync>;
     static CONTROL_CB: OnceLock<ControlCb> = OnceLock::new();
     static DROP_ENGINE: OnceLock<EngineHandle> = OnceLock::new();
     static ORIG_SENDER_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+    static DESIRED_EDGE: AtomicU8 = AtomicU8::new(0);
+
+    fn encode_edge(edge: DropEdge) -> u8 {
+        match edge {
+            DropEdge::Off => 0,
+            DropEdge::Top => 1,
+            DropEdge::Bottom => 2,
+            DropEdge::Left => 3,
+            DropEdge::Right => 4,
+        }
+    }
+
+    fn decode_edge(code: u8) -> DropEdge {
+        match code {
+            1 => DropEdge::Top,
+            2 => DropEdge::Bottom,
+            3 => DropEdge::Left,
+            4 => DropEdge::Right,
+            _ => DropEdge::Off,
+        }
+    }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -239,17 +277,386 @@ mod platform {
         (0, 0, 1920, 1080)
     }
 
-    fn configure_sender_window(window: &slint::Window, subclassed: &mut bool) {
+    const IID_IUNKNOWN: GUID = GUID {
+        data1: 0x0000_0000,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+    const IID_IDROPTARGET: GUID = GUID {
+        data1: 0x0000_0122,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+
+    fn guid_eq(a: &GUID, b: &GUID) -> bool {
+        a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+    }
+
+    fn hdrop_format_etc() -> FORMATETC {
+        FORMATETC {
+            cfFormat: CF_HDROP,
+            ptd: null_mut(),
+            dwAspect: DVASPECT_CONTENT,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL as u32,
+        }
+    }
+
+    #[repr(C)]
+    struct IDataObjectVtbl {
+        query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        get_data: unsafe extern "system" fn(*mut c_void, *const FORMATETC, *mut STGMEDIUM) -> HRESULT,
+        get_data_here: unsafe extern "system" fn(*mut c_void, *const FORMATETC, *mut STGMEDIUM) -> HRESULT,
+        query_get_data: unsafe extern "system" fn(*mut c_void, *const FORMATETC) -> HRESULT,
+    }
+
+    unsafe fn data_object_has_files(data_obj: *mut c_void) -> bool {
+        if data_obj.is_null() {
+            return false;
+        }
+        let vtbl = unsafe { *(data_obj as *const *const IDataObjectVtbl) };
+        if vtbl.is_null() {
+            return false;
+        }
+        let fmt = hdrop_format_etc();
+        unsafe { ((*vtbl).query_get_data)(data_obj, &raw const fmt) == S_OK }
+    }
+
+    unsafe fn data_object_extract_files(data_obj: *mut c_void) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        if data_obj.is_null() {
+            return files;
+        }
+        let vtbl = unsafe { *(data_obj as *const *const IDataObjectVtbl) };
+        if vtbl.is_null() {
+            return files;
+        }
+        let fmt = hdrop_format_etc();
+        let mut medium: STGMEDIUM = unsafe { std::mem::zeroed() };
+        if unsafe { ((*vtbl).get_data)(data_obj, &raw const fmt, &raw mut medium) } != S_OK {
+            return files;
+        }
+        let hdrop = unsafe { medium.u.hGlobal } as HDROP;
+        if !hdrop.is_null() {
+            let count = unsafe { DragQueryFileW(hdrop, u32::MAX, null_mut(), 0) };
+            for i in 0..count {
+                let len = unsafe { DragQueryFileW(hdrop, i, null_mut(), 0) };
+                if len > 0 {
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    unsafe { DragQueryFileW(hdrop, i, buf.as_mut_ptr(), len + 1) };
+                    files.push(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])));
+                }
+            }
+        }
+        unsafe { ReleaseStgMedium(&raw mut medium) };
+        files
+    }
+
+    #[repr(C)]
+    struct IDropTargetVtbl {
+        query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        drag_enter: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, POINTL, *mut u32) -> HRESULT,
+        drag_over: unsafe extern "system" fn(*mut c_void, u32, POINTL, *mut u32) -> HRESULT,
+        drag_leave: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+        drop: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, POINTL, *mut u32) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct EdgeDropTarget {
+        vtbl: *const IDropTargetVtbl,
+        ref_count: AtomicU32,
+        active_file_drag: bool,
+    }
+
+    static EDGE_DROP_TARGET_VTBL: IDropTargetVtbl = IDropTargetVtbl {
+        query_interface: edge_dt_query_interface,
+        add_ref: edge_dt_add_ref,
+        release: edge_dt_release,
+        drag_enter: edge_dt_drag_enter,
+        drag_over: edge_dt_drag_over,
+        drag_leave: edge_dt_drag_leave,
+        drop: edge_dt_drop,
+    };
+
+    unsafe extern "system" fn edge_dt_query_interface(
+        this: *mut c_void,
+        riid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT {
+        if ppv.is_null() {
+            return E_NOINTERFACE;
+        }
+        if !riid.is_null() {
+            let iid = unsafe { &*riid };
+            if guid_eq(iid, &IID_IUNKNOWN) || guid_eq(iid, &IID_IDROPTARGET) {
+                unsafe {
+                    *ppv = this;
+                    edge_dt_add_ref(this);
+                }
+                return S_OK;
+            }
+        }
+        unsafe { *ppv = null_mut() };
+        E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn edge_dt_add_ref(this: *mut c_void) -> u32 {
+        let obj = unsafe { &*(this as *const EdgeDropTarget) };
+        obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    unsafe extern "system" fn edge_dt_release(this: *mut c_void) -> u32 {
+        let obj = unsafe { &*(this as *const EdgeDropTarget) };
+        let prev = obj.ref_count.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            unsafe {
+                drop(Box::from_raw(this as *mut EdgeDropTarget));
+            }
+            0
+        } else {
+            prev - 1
+        }
+    }
+
+    unsafe extern "system" fn edge_dt_drag_enter(
+        this: *mut c_void,
+        data_obj: *mut c_void,
+        _grf_key_state: u32,
+        _pt: POINTL,
+        pdw_effect: *mut u32,
+    ) -> HRESULT {
+        let obj = unsafe { &mut *(this as *mut EdgeDropTarget) };
+        let has_files = unsafe { data_object_has_files(data_obj) };
+        obj.active_file_drag = has_files;
+        if !pdw_effect.is_null() {
+            unsafe {
+                *pdw_effect = if has_files {
+                    DROPEFFECT_COPY
+                } else {
+                    DROPEFFECT_NONE
+                };
+            }
+        }
+        if has_files {
+            let edge = decode_edge(DESIRED_EDGE.load(Ordering::Relaxed));
+            if edge != DropEdge::Off
+                && let Some(eng) = DROP_ENGINE.get()
+            {
+                eng.send(EngineAction::OpenSenderAtEdge(edge));
+            }
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn edge_dt_drag_over(
+        this: *mut c_void,
+        _grf_key_state: u32,
+        _pt: POINTL,
+        pdw_effect: *mut u32,
+    ) -> HRESULT {
+        let obj = unsafe { &*(this as *const EdgeDropTarget) };
+        if !pdw_effect.is_null() {
+            unsafe {
+                *pdw_effect = if obj.active_file_drag {
+                    DROPEFFECT_COPY
+                } else {
+                    DROPEFFECT_NONE
+                };
+            }
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn edge_dt_drag_leave(this: *mut c_void) -> HRESULT {
+        let obj = unsafe { &mut *(this as *mut EdgeDropTarget) };
+        obj.active_file_drag = false;
+        S_OK
+    }
+
+    unsafe extern "system" fn edge_dt_drop(
+        this: *mut c_void,
+        data_obj: *mut c_void,
+        _grf_key_state: u32,
+        _pt: POINTL,
+        pdw_effect: *mut u32,
+    ) -> HRESULT {
+        let obj = unsafe { &mut *(this as *mut EdgeDropTarget) };
+        obj.active_file_drag = false;
+        let files = unsafe { data_object_extract_files(data_obj) };
+        if !pdw_effect.is_null() {
+            unsafe {
+                *pdw_effect = if files.is_empty() {
+                    DROPEFFECT_NONE
+                } else {
+                    DROPEFFECT_COPY
+                };
+            }
+        }
+        if !files.is_empty()
+            && let Some(eng) = DROP_ENGINE.get()
+        {
+            eng.send(EngineAction::QueueFiles(files));
+        }
+        S_OK
+    }
+
+    fn edge_strip_rect(edge: DropEdge) -> (i32, i32, i32, i32) {
+        let (l, t, r, b) = primary_work_area();
+        let w = (r - l).max(1);
+        let h = (b - t).max(1);
+        match edge {
+            DropEdge::Top => {
+                let sw = EDGE_STRIP_HORIZONTAL_LEN.min(w);
+                (l + (w - sw) / 2, t, sw, EDGE_STRIP_THICKNESS)
+            }
+            DropEdge::Bottom => {
+                let sw = EDGE_STRIP_HORIZONTAL_LEN.min(w);
+                (
+                    l + (w - sw) / 2,
+                    b - EDGE_STRIP_THICKNESS,
+                    sw,
+                    EDGE_STRIP_THICKNESS,
+                )
+            }
+            DropEdge::Left => {
+                let sh = EDGE_STRIP_VERTICAL_LEN.min(h);
+                (l, t + (h - sh) / 2, EDGE_STRIP_THICKNESS, sh)
+            }
+            DropEdge::Right => {
+                let sh = EDGE_STRIP_VERTICAL_LEN.min(h);
+                (
+                    r - EDGE_STRIP_THICKNESS,
+                    t + (h - sh) / 2,
+                    EDGE_STRIP_THICKNESS,
+                    sh,
+                )
+            }
+            DropEdge::Off => (0, 0, 1, 1),
+        }
+    }
+
+    unsafe extern "system" fn edge_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_TIMER && wparam == EDGE_TIMER_ID {
+            let edge = decode_edge(DESIRED_EDGE.load(Ordering::Relaxed));
+            if edge == DropEdge::Off {
+                unsafe { ShowWindow(hwnd, SW_HIDE) };
+            } else {
+                let (x, y, w, h) = edge_strip_rect(edge);
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        x,
+                        y,
+                        w,
+                        h,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+            return 0;
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    fn spawn_edge_sensor() {
+        let _ = std::thread::Builder::new()
+            .name("drop-win-edge".into())
+            .spawn(|| unsafe {
+                let _ = OleInitialize(null());
+                let hinstance = GetModuleHandleW(null());
+                let class_w = to_wide_null(EDGE_WINDOW_CLASS_NAME);
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(edge_wnd_proc),
+                    hInstance: hinstance,
+                    lpszClassName: class_w.as_ptr(),
+                    ..std::mem::zeroed()
+                };
+                RegisterClassW(&raw const wc);
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                    class_w.as_ptr(),
+                    class_w.as_ptr(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    1,
+                    1,
+                    null_mut(),
+                    null_mut(),
+                    hinstance,
+                    null(),
+                );
+                if hwnd.is_null() {
+                    OleUninitialize();
+                    return;
+                }
+                // Alpha = 1/255: visually invisible while still hit-testable for OLE D&D.
+                SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+                let target = Box::into_raw(Box::new(EdgeDropTarget {
+                    vtbl: &raw const EDGE_DROP_TARGET_VTBL,
+                    ref_count: AtomicU32::new(1),
+                    active_file_drag: false,
+                }));
+                let _ = RegisterDragDrop(hwnd, target as *mut c_void);
+                SetTimer(hwnd, EDGE_TIMER_ID, 200, None);
+
+                let mut msg: MSG = std::mem::zeroed();
+                while GetMessageW(&raw mut msg, null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&raw const msg);
+                    DispatchMessageW(&raw const msg);
+                }
+                let _ = RevokeDragDrop(hwnd);
+                edge_dt_release(target as *mut c_void);
+                OleUninitialize();
+            });
+    }
+
+    fn sender_window_origin(anchor_edge: Option<DropEdge>) -> (i32, i32) {
+        let (l, t, r, b) = primary_work_area();
+        match anchor_edge {
+            Some(DropEdge::Top) => (l + ((r - l) - SENDER_W) / 2, t),
+            Some(DropEdge::Bottom) => (l + ((r - l) - SENDER_W) / 2, b - SENDER_H),
+            Some(DropEdge::Left) => (l, t + ((b - t) - SENDER_H) / 2),
+            Some(DropEdge::Right) => (r - SENDER_W, t + ((b - t) - SENDER_H) / 2),
+            Some(DropEdge::Off) | None => (
+                l + ((r - l) - SENDER_W) / 2,
+                t + ((b - t) - SENDER_H) / 2,
+            ),
+        }
+    }
+
+    fn configure_sender_window(
+        window: &slint::Window,
+        anchor_edge: Option<DropEdge>,
+        subclassed: &mut bool,
+    ) {
         let Some(hwnd) = hwnd_from_slint(window) else {
             return;
         };
-        let (l, t, r, b) = primary_work_area();
-        let x = l + ((r - l) - SENDER_W) / 2;
-        let y = t + ((b - t) - SENDER_H) / 2;
+        let (x, y) = sender_window_origin(anchor_edge);
+        let no_activate = anchor_edge.is_some();
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let next = (ex | (WS_EX_TOOLWINDOW as isize) | (WS_EX_TOPMOST as isize))
+            let mut next = (ex | (WS_EX_TOOLWINDOW as isize) | (WS_EX_TOPMOST as isize))
                 & !(WS_EX_APPWINDOW as isize);
+            if no_activate {
+                next |= WS_EX_NOACTIVATE as isize;
+            } else {
+                next &= !(WS_EX_NOACTIVATE as isize);
+            }
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
             DragAcceptFiles(hwnd, 1);
             if !*subclassed {
@@ -261,15 +668,11 @@ mod platform {
                 ORIG_SENDER_WNDPROC.store(prev, Ordering::Release);
                 *subclassed = true;
             }
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                x,
-                y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-            );
+            let mut flags = SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW;
+            if no_activate {
+                flags |= SWP_NOACTIVATE;
+            }
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0, flags);
         }
     }
 
@@ -310,15 +713,29 @@ mod platform {
         Some(slint::Image::from_rgba8(pb))
     }
 
+    struct UiSyncState {
+        sender_visible: bool,
+        toast_visible: bool,
+        sender_subclassed: bool,
+        last_thumb_id: Option<u64>,
+        last_anchor_edge: Option<DropEdge>,
+        edge_opened_at: Option<Instant>,
+    }
+
     fn sync_ui(
         sender_ui: &DropSenderOverlay,
         toast_ui: &DropReceiveToast,
         snap: &DropUiSnapshot,
-        sender_visible: &mut bool,
-        toast_visible: &mut bool,
-        sender_subclassed: &mut bool,
-        last_thumb_id: &mut Option<u64>,
+        eng: &EngineHandle,
+        st: &mut UiSyncState,
     ) {
+        let desired_sensor = if snap.enabled && !snap.sender_open {
+            snap.edge_trigger
+        } else {
+            DropEdge::Off
+        };
+        DESIRED_EDGE.store(encode_edge(desired_sensor), Ordering::Relaxed);
+
         let peer_items: Vec<DropPeerItem> = snap
             .online_peers
             .iter()
@@ -351,13 +768,46 @@ mod platform {
         sender_ui.set_sending_progress(snap.sending_progress);
         sender_ui.set_status_error(SharedString::from(snap.status_error.as_str()));
 
-        if snap.sender_open && !*sender_visible {
+        if snap.sender_open && (!st.sender_visible || st.last_anchor_edge != snap.sender_anchor_edge)
+        {
             let _ = sender_ui.show();
-            configure_sender_window(sender_ui.window(), sender_subclassed);
-            *sender_visible = true;
-        } else if !snap.sender_open && *sender_visible {
+            configure_sender_window(
+                sender_ui.window(),
+                snap.sender_anchor_edge,
+                &mut st.sender_subclassed,
+            );
+            st.sender_visible = true;
+            st.last_anchor_edge = snap.sender_anchor_edge;
+            st.edge_opened_at = snap.sender_anchor_edge.map(|_| Instant::now());
+        } else if !snap.sender_open && st.sender_visible {
             let _ = sender_ui.hide();
-            *sender_visible = false;
+            st.sender_visible = false;
+            st.last_anchor_edge = None;
+            st.edge_opened_at = None;
+        }
+
+        // Auto-collapse edge-opened sender overlay if the user drags away without dropping.
+        if st.sender_visible
+            && let Some(edge) = snap.sender_anchor_edge
+            && snap.pending_files.is_empty()
+            && !snap.is_sending
+            && st
+                .edge_opened_at
+                .is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(300))
+        {
+            let (ox, oy) = sender_window_origin(Some(edge));
+            let mut pt = POINT { x: 0, y: 0 };
+            let got_pt = unsafe { GetCursorPos(&raw mut pt) != 0 };
+            if got_pt {
+                let pad = 28;
+                let inside = pt.x >= ox - pad
+                    && pt.x <= ox + SENDER_W + pad
+                    && pt.y >= oy - pad
+                    && pt.y <= oy + SENDER_H + pad;
+                if !inside {
+                    eng.send(EngineAction::CloseSenderIfIdle);
+                }
+            }
         }
 
         if let Some(card) = snap.received_cards.first() {
@@ -366,8 +816,8 @@ mod platform {
             toast_ui.set_size_label(SharedString::from(card.size_label.as_str()));
             toast_ui.set_is_image(card.is_image);
             toast_ui.set_extra_count((snap.received_cards.len().saturating_sub(1)) as i32);
-            if *last_thumb_id != Some(card.id) {
-                *last_thumb_id = Some(card.id);
+            if st.last_thumb_id != Some(card.id) {
+                st.last_thumb_id = Some(card.id);
                 if card.is_image
                     && let Some(img) = load_thumbnail_image(&card.saved_path)
                 {
@@ -377,15 +827,15 @@ mod platform {
                     toast_ui.set_has_thumbnail(false);
                 }
             }
-            if !*toast_visible {
+            if !st.toast_visible {
                 let _ = toast_ui.show();
                 configure_toast_window(toast_ui.window());
-                *toast_visible = true;
+                st.toast_visible = true;
             }
-        } else if *toast_visible {
+        } else if st.toast_visible {
             let _ = toast_ui.hide();
-            *toast_visible = false;
-            *last_thumb_id = None;
+            st.toast_visible = false;
+            st.last_thumb_id = None;
         }
     }
 
@@ -398,7 +848,14 @@ mod platform {
 
         let sender_weak = sender_ui.as_weak();
         let toast_weak = toast_ui.as_weak();
-        let ui_flags = Rc::new(RefCell::new((false, false, false, None::<u64>)));
+        let ui_flags = Rc::new(RefCell::new(UiSyncState {
+            sender_visible: false,
+            toast_visible: false,
+            sender_subclassed: false,
+            last_thumb_id: None,
+            last_anchor_edge: None,
+            edge_opened_at: None,
+        }));
         let ui_flags_sync = Rc::clone(&ui_flags);
 
         let engine_cell: Rc<RefCell<Option<EngineHandle>>> = Rc::new(RefCell::new(None));
@@ -422,6 +879,9 @@ mod platform {
         let _ = DROP_ENGINE.set(engine.clone());
         *eng_for_notify.borrow_mut() = Some(engine.clone());
 
+        DESIRED_EDGE.store(encode_edge(DropEdge::default()), Ordering::Relaxed);
+        spawn_edge_sensor();
+
         // Periodic UI sync timer (50ms) so all engine updates apply cleanly on the UI thread.
         let sync_timer = slint::Timer::default();
         {
@@ -436,17 +896,8 @@ mod platform {
                         return;
                     };
                     let snap = eng.snapshot();
-                    let mut flags = ui_flags_sync.borrow_mut();
-                    let (sender_vis, toast_vis, sender_sub, last_thumb) = &mut *flags;
-                    sync_ui(
-                        &s_ui,
-                        &t_ui,
-                        &snap,
-                        sender_vis,
-                        toast_vis,
-                        sender_sub,
-                        last_thumb,
-                    );
+                    let mut st = ui_flags_sync.borrow_mut();
+                    sync_ui(&s_ui, &t_ui, &snap, &eng, &mut st);
                 },
             );
         }

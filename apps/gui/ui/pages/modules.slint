@@ -25,11 +25,12 @@ export component ModulesPage inherits ScrollView {
     in property <bool> drop-registered: false;
     in-out property <bool> drop-enabled-input: true;
     in-out property <bool> drop-auto-send-input: true;
+    in-out property <string> drop-edge-trigger-input: "top";
     in property <string> drop-error-text: "";
 
     callback ref-action(string);
     callback drop-action(string);
-    callback save-drop-config(bool, bool);
+    callback save-drop-config(bool, bool, string);
     callback toggle-overlay-enabled(bool);
     callback open-overlay-editor();
     callback save-audio-config(bool, bool, bool);
@@ -148,6 +149,30 @@ export component ModulesPage inherits ScrollView {
                 }
             }
 
+            PropertyRow {
+                label: "Edge drag trigger";
+                description: "Expand drop zone when dragging files to this screen edge";
+
+                HorizontalLayout {
+                    spacing: 4px;
+                    for opt in [
+                        { id: "off", label: "Off" },
+                        { id: "top", label: "Top" },
+                        { id: "bottom", label: "Bottom" },
+                        { id: "left", label: "Left" },
+                        { id: "right", label: "Right" },
+                    ]: ActionButton {
+                        text: opt.label;
+                        emphasis: root.drop-edge-trigger-input == opt.id
+                            ? ButtonEmphasis.primary
+                            : ButtonEmphasis.normal;
+                        clicked => {
+                            root.drop-edge-trigger-input = opt.id;
+                        }
+                    }
+                }
+            }
+
             if root.drop-error-text != "": Text {
                 text: "Drop error: " + root.drop-error-text;
                 color: Tokens.destructive;
@@ -175,6 +200,7 @@ export component ModulesPage inherits ScrollView {
                         root.save-drop-config(
                             root.drop-enabled-input,
                             root.drop-auto-send-input,
+                            root.drop-edge-trigger-input,
                         );
                     }
                 }
