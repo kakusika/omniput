@@ -106,6 +106,12 @@ pub enum RefBoardAction {
     Clear,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropAction {
+    OpenZone,
+    PickAndSend,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayConfigSummary {
     pub registered: bool,
@@ -369,6 +375,7 @@ pub enum GuiCommand {
     TogglePinnedHud(String),
     SetAllPinnedHudsVisible(bool),
     RefBoard(RefBoardAction),
+    Drop(DropAction),
     Quit,
 }
 

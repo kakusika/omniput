@@ -24,7 +24,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::ipc::CommandSender;
-use crate::state::{FocusTarget, GuiCommand, GuiState, RefBoardAction};
+use crate::state::{DropAction, FocusTarget, GuiCommand, GuiState, RefBoardAction};
 
 pub const WINDOW_CLASS_NAME: &str = "OmniputGuiTrayWindow";
 pub const WM_APP_SHOW_WINDOW: u32 = WM_APP + 1;
@@ -45,6 +45,8 @@ const CMD_REF_PICK_FILES: u32 = 1010;
 const CMD_REF_PICK_FOLDER: u32 = 1011;
 const CMD_REF_TOGGLE_ALL: u32 = 1012;
 const CMD_REF_CLEAR: u32 = 1013;
+const CMD_DROP_OPEN: u32 = 1014;
+const CMD_DROP_PICK_SEND: u32 = 1015;
 const CMD_PEER_BASE: u32 = 2000;
 const CMD_HUD_BASE: u32 = 3000;
 
@@ -472,6 +474,36 @@ unsafe fn show_context_menu(hwnd: HWND) {
             let _ = AppendMenuW(menu, MF_POPUP, ref_menu as usize, ref_top_w.as_ptr());
         }
 
+        let drop_menu = CreatePopupMenu();
+        if !drop_menu.is_null() {
+            let drop_item_flags = if snapshot.connected {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
+            let open_w = to_wide_null("Open Drop Zone");
+            let _ = AppendMenuW(
+                drop_menu,
+                drop_item_flags,
+                CMD_DROP_OPEN as usize,
+                open_w.as_ptr(),
+            );
+            let send_w = to_wide_null("Send Files...");
+            let _ = AppendMenuW(
+                drop_menu,
+                drop_item_flags,
+                CMD_DROP_PICK_SEND as usize,
+                send_w.as_ptr(),
+            );
+            let drop_top_w = to_wide_null("Drop");
+            let drop_top_flags = if snapshot.connected {
+                MF_POPUP
+            } else {
+                MF_POPUP | MF_GRAYED
+            };
+            let _ = AppendMenuW(menu, drop_top_flags, drop_menu as usize, drop_top_w.as_ptr());
+        }
+
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         let show_w = to_wide_null("Show Window");
         let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW_WINDOW as usize, show_w.as_ptr());
@@ -528,6 +560,8 @@ unsafe fn show_context_menu(hwnd: HWND) {
             CMD_REF_PICK_FOLDER => Some(GuiCommand::RefBoard(RefBoardAction::PickFolder)),
             CMD_REF_TOGGLE_ALL => Some(GuiCommand::RefBoard(RefBoardAction::ToggleAll)),
             CMD_REF_CLEAR => Some(GuiCommand::RefBoard(RefBoardAction::Clear)),
+            CMD_DROP_OPEN => Some(GuiCommand::Drop(DropAction::OpenZone)),
+            CMD_DROP_PICK_SEND => Some(GuiCommand::Drop(DropAction::PickAndSend)),
             CMD_QUIT => Some(GuiCommand::Quit),
             id if id >= CMD_HUD_BASE => {
                 let idx = (id - CMD_HUD_BASE) as usize;

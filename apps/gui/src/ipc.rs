@@ -331,6 +331,20 @@ fn handle_command<O: IpcObserver>(
             }
             return;
         }
+        GuiCommand::Drop(action) => {
+            if let Err(err) = crate::drop_control::dispatch_drop_action(action) {
+                gui_warn!("Drop action {action:?} failed: {err}");
+                let msg = format!("Drop action failed: {err}");
+                state.push_notice(msg.clone());
+                observer.on_state_changed(state);
+                observer.on_notification(GuiNotification {
+                    title: "omniput: Drop Failed".to_string(),
+                    body: msg,
+                    urgent: false,
+                });
+            }
+            return;
+        }
         GuiCommand::StartDaemon
         | GuiCommand::StopDaemon
         | GuiCommand::ShowWindow

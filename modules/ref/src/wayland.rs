@@ -1358,6 +1358,14 @@ impl Dispatch<WlDataDevice, ()> for WaylandApp {
             _ => {}
         }
     }
+
+    wayland_client::event_created_child!(
+        WaylandApp,
+        wl_data_device::WlDataDevice,
+        [
+            wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ())
+        ]
+    );
 }
 
 pub fn run() {

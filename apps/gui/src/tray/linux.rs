@@ -7,7 +7,7 @@ use ksni::{MenuItem, ToolTip, Tray};
 
 use crate::gui_warn;
 use crate::ipc::CommandSender;
-use crate::state::{FocusTarget, GuiCommand, GuiState, RefBoardAction};
+use crate::state::{DropAction, FocusTarget, GuiCommand, GuiState, RefBoardAction};
 
 #[derive(Clone)]
 pub struct LinuxTrayHandle {
@@ -241,6 +241,31 @@ impl Tray for OmniputTray {
         items.push(MenuItem::SubMenu(SubMenu {
             label: "Ref Board".to_string(),
             submenu: ref_items,
+            ..Default::default()
+        }));
+
+        let drop_items = vec![
+            MenuItem::Standard(StandardItem {
+                label: "Open Drop Zone".to_string(),
+                enabled: snapshot.connected,
+                activate: Box::new(|tray: &mut Self| {
+                    tray.send(GuiCommand::Drop(DropAction::OpenZone));
+                }),
+                ..Default::default()
+            }),
+            MenuItem::Standard(StandardItem {
+                label: "Send Files...".to_string(),
+                enabled: snapshot.connected,
+                activate: Box::new(|tray: &mut Self| {
+                    tray.send(GuiCommand::Drop(DropAction::PickAndSend));
+                }),
+                ..Default::default()
+            }),
+        ];
+        items.push(MenuItem::SubMenu(SubMenu {
+            label: "Drop".to_string(),
+            enabled: snapshot.connected,
+            submenu: drop_items,
             ..Default::default()
         }));
 

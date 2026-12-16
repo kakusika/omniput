@@ -1,0 +1,417 @@
+import { Tokens, Ground } from "@origiri/tokens.slint";
+import { Icon, TablerIcons } from "@origiri-icons/icons.slint";
+import { PressableFace } from "@origiri/assembly/pressable_face.slint";
+
+export { Tokens }
+
+export struct DropPeerItem {
+    name: string,
+    fingerprint: string,
+}
+
+export component DropSenderOverlay inherits Window {
+    in property <[DropPeerItem]> peers: [];
+    in property <string> peer-hint: "No online peers running omniput-drop";
+    in property <int> pending-count: 0;
+    in property <string> pending-summary: "";
+    in property <bool> is-sending: false;
+    in property <string> sending-label: "";
+    in property <float> sending-progress: 0.0;
+    in property <string> status-error: "";
+    in property <bool> dnd-hover: false;
+
+    callback close-requested();
+    callback pick-files-requested();
+    callback peer-selected(string);
+    callback cancel-pending-requested();
+
+    width: 360px;
+    height: 264px;
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    title: "omniput-drop";
+
+    FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.close-requested();
+                return accept;
+            }
+            reject
+        }
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: Tokens.corner-radius + 4px;
+            background: Tokens.background;
+            border-width: max(1px, Tokens.border-width);
+            border-color: root.dnd-hover ? Tokens.accent : Tokens.on(Ground.background).border;
+            clip: true;
+
+            VerticalLayout {
+                padding: 14px;
+                spacing: 10px;
+
+                // Header
+                HorizontalLayout {
+                    spacing: 8px;
+                    height: 24px;
+
+                    Icon {
+                        width: 16px;
+                        height: 16px;
+                        source: TablerIcons.file;
+                        colorize: Tokens.accent;
+                        y: 4px;
+                    }
+
+                    Text {
+                        text: "omniput Drop";
+                        color: Tokens.text-primary;
+                        font-size: Tokens.font-size-normal;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+
+                    PressableFace {
+                        width: 24px;
+                        height: 24px;
+                        clicked => { root.close-requested(); }
+
+                        Icon {
+                            width: 14px;
+                            height: 14px;
+                            source: TablerIcons.x;
+                            colorize: Tokens.on(Ground.background).text-secondary;
+                            x: round(((parent.width - self.width) / 2) / 1px) * 1px;
+                            y: round(((parent.height - self.height) / 2) / 1px) * 1px;
+                        }
+                    }
+                }
+
+                // Body: Sending / Peer Picker / Drop Zone
+                if root.is-sending: VerticalLayout {
+                    vertical-stretch: 1;
+                    alignment: center;
+                    spacing: 10px;
+
+                    Text {
+                        text: root.sending-label;
+                        color: Tokens.text-primary;
+                        font-size: Tokens.font-size-small;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+
+                    Rectangle {
+                        height: 6px;
+                        border-radius: 3px;
+                        background: Tokens.on(Ground.background).border;
+                        clip: true;
+
+                        Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            height: 100%;
+                            width: parent.width * max(0.05, min(1.0, root.sending-progress));
+                            border-radius: 3px;
+                            background: Tokens.accent;
+                        }
+                    }
+                }
+
+                if !root.is-sending && root.pending-count > 0 && root.peers.length > 0: VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: 8px;
+
+                    Text {
+                        text: "Send " + root.pending-summary + " to:";
+                        color: Tokens.on(Ground.background).text-secondary;
+                        font-size: Tokens.font-size-small;
+                        overflow: elide;
+                    }
+
+                    for peer in root.peers: peer-btn := PressableFace {
+                        height: 36px;
+                        clicked => { root.peer-selected(peer.fingerprint); }
+
+                        HorizontalLayout {
+                            width: 100%;
+                            height: 100%;
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 8px;
+
+                            VerticalLayout {
+                                alignment: center;
+                                Icon {
+                                    width: 16px;
+                                    height: 16px;
+                                    source: TablerIcons.device-desktop;
+                                    colorize: peer-btn.foreground();
+                                }
+                            }
+
+                            Text {
+                                text: peer.name;
+                                color: peer-btn.foreground();
+                                font-size: Tokens.font-size-normal;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        cancel-btn := PressableFace {
+                            width: 84px;
+                            height: 28px;
+                            clicked => { root.cancel-pending-requested(); }
+                            Text {
+                                text: "Cancel";
+                                color: cancel-btn.foreground();
+                                font-size: Tokens.font-size-small;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                if !root.is-sending && (root.pending-count == 0 || root.peers.length == 0): Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: Tokens.corner-radius;
+                    background: root.dnd-hover
+                        ? Tokens.accent.with-alpha(0.14)
+                        : Tokens.on(Ground.background).border.with-alpha(0.18);
+                    border-width: 1px;
+                    border-color: root.dnd-hover ? Tokens.accent : Tokens.on(Ground.background).border;
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 8px;
+                        padding: 12px;
+
+                        HorizontalLayout {
+                            alignment: center;
+                            Icon {
+                                width: 28px;
+                                height: 28px;
+                                source: TablerIcons.file;
+                                colorize: root.dnd-hover ? Tokens.accent : Tokens.on(Ground.background).text-secondary;
+                            }
+                        }
+
+                        Text {
+                            text: root.dnd-hover ? "Release to send" : "Drop files here";
+                            color: Tokens.text-primary;
+                            font-size: Tokens.font-size-normal;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                        }
+
+                        Text {
+                            text: root.peer-hint;
+                            color: Tokens.on(Ground.background).text-secondary;
+                            font-size: Tokens.font-size-small;
+                            horizontal-alignment: center;
+                            overflow: elide;
+                        }
+
+                        HorizontalLayout {
+                            alignment: center;
+                            pick-btn := PressableFace {
+                                width: 132px;
+                                height: 30px;
+                                clicked => { root.pick-files-requested(); }
+                                Text {
+                                    text: "Choose Files...";
+                                    color: pick-btn.foreground();
+                                    font-size: Tokens.font-size-small;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.status-error != "": Text {
+                    text: root.status-error;
+                    color: Tokens.destructive;
+                    font-size: Tokens.font-size-small;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+}
+
+export component DropReceiveToast inherits Window {
+    in property <string> peer-name: "";
+    in property <string> file-name: "";
+    in property <string> size-label: "";
+    in property <bool> is-image: false;
+    in property <bool> has-thumbnail: false;
+    in property <image> thumbnail;
+    in property <int> extra-count: 0;
+
+    callback open-requested();
+    callback reveal-requested();
+    callback pin-ref-requested();
+    callback dismiss-requested();
+
+    width: 344px;
+    height: 112px;
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    title: "omniput-drop-received";
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: Tokens.corner-radius + 4px;
+        background: Tokens.background;
+        border-width: max(1px, Tokens.border-width);
+        border-color: Tokens.accent;
+        clip: true;
+
+        VerticalLayout {
+            padding: 10px;
+            spacing: 8px;
+
+            HorizontalLayout {
+                spacing: 10px;
+                vertical-stretch: 1;
+
+                if root.has-thumbnail: Rectangle {
+                    width: 48px;
+                    height: 48px;
+                    border-radius: Tokens.corner-radius;
+                    clip: true;
+                    Image {
+                        width: 100%;
+                        height: 100%;
+                        source: root.thumbnail;
+                        image-fit: cover;
+                    }
+                }
+
+                if !root.has-thumbnail: Rectangle {
+                    width: 48px;
+                    height: 48px;
+                    border-radius: Tokens.corner-radius;
+                    background: Tokens.on(Ground.background).border.with-alpha(0.25);
+                    Icon {
+                        width: 22px;
+                        height: 22px;
+                        source: TablerIcons.file;
+                        colorize: Tokens.accent;
+                        x: round(((parent.width - self.width) / 2) / 1px) * 1px;
+                        y: round(((parent.height - self.height) / 2) / 1px) * 1px;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+
+                    Text {
+                        text: root.file-name;
+                        color: Tokens.text-primary;
+                        font-size: Tokens.font-size-normal;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: root.extra-count > 0
+                            ? ("From " + root.peer-name + " · " + root.size-label + " (+" + root.extra-count + ")")
+                            : ("From " + root.peer-name + " · " + root.size-label);
+                        color: Tokens.on(Ground.background).text-secondary;
+                        font-size: Tokens.font-size-small;
+                        overflow: elide;
+                    }
+                }
+
+                PressableFace {
+                    width: 22px;
+                    height: 22px;
+                    clicked => { root.dismiss-requested(); }
+                    Icon {
+                        width: 14px;
+                        height: 14px;
+                        source: TablerIcons.x;
+                        colorize: Tokens.on(Ground.background).text-secondary;
+                        x: round(((parent.width - self.width) / 2) / 1px) * 1px;
+                        y: round(((parent.height - self.height) / 2) / 1px) * 1px;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                height: 26px;
+
+                open-btn := PressableFace {
+                    horizontal-stretch: 1;
+                    clicked => { root.open-requested(); }
+                    Text {
+                        text: "Open";
+                        color: open-btn.foreground();
+                        font-size: Tokens.font-size-small;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                folder-btn := PressableFace {
+                    horizontal-stretch: 1;
+                    clicked => { root.reveal-requested(); }
+                    Text {
+                        text: "Folder";
+                        color: folder-btn.foreground();
+                        font-size: Tokens.font-size-small;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if root.is-image: pin-btn := PressableFace {
+                    horizontal-stretch: 1;
+                    selected: true;
+                    clicked => { root.pin-ref-requested(); }
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 4px;
+                        VerticalLayout {
+                            alignment: center;
+                            Icon {
+                                width: 13px;
+                                height: 13px;
+                                source: TablerIcons.pin;
+                                colorize: pin-btn.foreground();
+                            }
+                        }
+                        Text {
+                            text: "Pin Ref";
+                            color: pin-btn.foreground();
+                            font-size: Tokens.font-size-small;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
