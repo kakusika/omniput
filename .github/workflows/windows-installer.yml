@@ -1,6 +1,6 @@
-# Builds the Windows installer (one .msi) from the same binaries `just dist-windows`
-# produces locally. Run it by hand from the Actions tab for a test build, or push a
-# `v<version>` tag to attach the installer to that release.
+# Builds the Windows installer (one .msi) on Windows: the binaries with the native
+# MSVC toolchain, then the MSI with WiX. Run it by hand from the Actions tab for a
+# test build, or push a `v<version>` tag to attach the installer to that release.
 name: windows-installer
 
 on:
@@ -11,34 +11,38 @@ on:
 permissions:
   contents: write
 
-jobs:
-  binaries:
-    # Cross-compile on Linux with the project's Nix toolchain, exactly as locally.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: cachix/install-nix-action@v31
-      - name: Build Windows binaries
-        run: nix develop --command just dist-windows
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-binaries
-          path: dist/windows/*.exe
-          if-no-files-found: error
+env:
+  CARGO_TERM_COLOR: always
 
+jobs:
   msi:
-    # WiX builds MSI databases with Windows Installer itself, so this step needs Windows.
-    needs: binaries
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-binaries
-          path: bin
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install protoc
+        # prost-build needs protoc. The official release, pinned so every run uses
+        # the same one; the schemas are plain proto3, so any recent protoc compiles them.
+        shell: pwsh
+        run: |
+          $version = '36.2'
+          $dir = Join-Path $env:RUNNER_TEMP 'protoc'
+          Invoke-WebRequest "https://github.com/protocolbuffers/protobuf/releases/download/v$version/protoc-$version-win64.zip" -OutFile "$dir.zip"
+          Expand-Archive "$dir.zip" -DestinationPath $dir
+          "PROTOC=$dir\bin\protoc.exe" >> $env:GITHUB_ENV
+      - name: Build binaries
+        # The programs the installer ships (packaging/wix/omniput.wxs).
+        run: >
+          cargo build --release --locked
+          -p omniput-cli -p omniput-daemon -p omniput-clipboard -p omniput-gui
+          -p omniput-overlay -p omniput-ref -p omniput-drop
       - name: Install WiX
         run: |
           dotnet tool install --global wix --version 7.0.0
+          # WiX v7 refuses every command until its EULA is accepted. omniput is
+          # non-commercial OSS, so the Open Source Maintenance Fee does not apply.
+          wix eula accept wix7
           wix extension add -g WixToolset.UI.wixext/7.0.0
           wix extension add -g WixToolset.Util.wixext/7.0.0
           wix extension add -g WixToolset.Firewall.wixext/7.0.0
@@ -56,18 +60,17 @@ jobs:
         shell: pwsh
         run: |
           ./packaging/wix/license-rtf.ps1 -Source LICENSE -Destination license.rtf
-          # omniput is non-commercial OSS, so WiX's Open Source Maintenance Fee does not apply.
-          wix build packaging/wix/omniput.wxs -acceptEula wix7 -arch x64 `
+          wix build packaging/wix/omniput.wxs -arch x64 `
             -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext -ext WixToolset.Firewall.wixext `
-            -d Version=${{ steps.version.outputs.version }} -d BinDir=bin -d LicenseRtf=license.rtf `
+            -d Version=${{ steps.version.outputs.version }} -d BinDir=target/release -d LicenseRtf=license.rtf `
             -o omniput-${{ steps.version.outputs.version }}-x86_64.msi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: omniput-msi
           path: omniput-*.msi
           if-no-files-found: error
       - name: Attach to release
         if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: omniput-*.msi

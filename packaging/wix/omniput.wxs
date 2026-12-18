@@ -3,8 +3,9 @@
   omniput Windows installer (WiX v7). See tmtroot/architecture.tmt,
   "Windows の管理者権限と自動起動" (Windows admin rights and autostart).
 
-  Build (GitHub Actions, .github/workflows/windows-installer.yml):
-    wix build packaging/wix/omniput.wxs -acceptEula wix7 -arch x64
+  Build (on Windows; GitHub Actions, .github/workflows/windows-installer.yml),
+  after `wix eula accept wix7`:
+    wix build packaging/wix/omniput.wxs -arch x64
       -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext -ext WixToolset.Firewall.wixext
       -d Version=<x.y.z> -d BinDir=<dir with the .exe files> -d LicenseRtf=<license.rtf>
       -o omniput-<x.y.z>-x86_64.msi
