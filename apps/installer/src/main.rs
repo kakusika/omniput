@@ -17,13 +17,14 @@ use std::time::Duration;
 #[cfg(target_os = "windows")]
 use std::time::Instant;
 
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::i18n::{
     Language, action_summary_text, confirm_title_and_button, format_removed_components,
-    format_selected_components, progress_heading, step_label, strings, welcome_title,
+    format_selected_components, msi_stage_label, progress_heading, step_label, strings,
+    welcome_title,
 };
-use crate::msi::{FeatureSelection, InstallMode, InstalledState, MsiOperation};
+use crate::msi::{FeatureSelection, InstallMode, InstalledState, MsiOperation, MsiProgressStage};
 use crate::wizard::{MaintenanceChoice, StepId, WizardState};
 
 slint::include_modules!();
@@ -305,10 +306,19 @@ fn sync_ui(window: &InstallerWindow, app: &AppState) {
     window.set_txt_comp_drop_label(SharedString::from(s.comp_drop_label));
     window.set_txt_comp_drop_desc(SharedString::from(s.comp_drop_desc));
 
+    // Cancel dialog copy
+    window.set_txt_cancel_dialog_title(SharedString::from(s.cancel_dialog_title));
+    window.set_txt_cancel_dialog_message(SharedString::from(s.cancel_dialog_message));
+    window.set_txt_cancel_dialog_confirm(SharedString::from(s.cancel_dialog_confirm));
+    window.set_txt_cancel_dialog_keep(SharedString::from(s.cancel_dialog_keep));
+
     // Confirm copy
     window.set_txt_label_action(SharedString::from(s.label_action));
     window.set_txt_label_components(SharedString::from(s.label_components));
     window.set_txt_label_removing(SharedString::from(s.label_removing));
+    window.set_is_uninstall_confirm(w.is_uninstall());
+    window.set_txt_uninstall_remove_data_label(SharedString::from(s.uninstall_remove_data_label));
+    window.set_txt_uninstall_remove_data_desc(SharedString::from(s.uninstall_remove_data_desc));
     window.set_confirm_action_text(SharedString::from(action_summary_text(
         lang,
         w.mode,
@@ -339,7 +349,12 @@ fn sync_ui(window: &InstallerWindow, app: &AppState) {
     window.set_confirm_removing_text(SharedString::from(removing_text));
     if w.is_uninstall() {
         window.set_confirm_note_primary(SharedString::from(s.note_uac_uninstall));
-        window.set_confirm_note_secondary(SharedString::from(s.note_settings_kept));
+        let data_note = if window.get_opt_remove_user_data() {
+            s.note_settings_removed
+        } else {
+            s.note_settings_kept
+        };
+        window.set_confirm_note_secondary(SharedString::from(data_note));
     } else {
         window.set_confirm_note_primary(SharedString::from(s.note_uac_autostart));
         window.set_confirm_note_secondary(SharedString::from(s.note_settings_kept));
@@ -426,59 +441,121 @@ fn wait_for_daemon_ipc(timeout: Duration) -> Option<String> {
     None
 }
 
+fn set_live_progress(
+    weak: &slint::Weak<InstallerWindow>,
+    detail: &str,
+    fraction: Option<f32>,
+) {
+    let detail_owned = detail.to_string();
+    let _ = weak.upgrade_in_event_loop(move |w| {
+        w.set_progress_detail(SharedString::from(detail_owned));
+        match fraction {
+            Some(v) => {
+                let clamped = v.clamp(0.0, 1.0);
+                w.set_progress_indeterminate(false);
+                w.set_progress_value(clamped);
+                w.set_progress_percent_text(SharedString::from(format!(
+                    "{}%",
+                    (clamped * 100.0).round() as u32
+                )));
+            }
+            None => {
+                w.set_progress_indeterminate(true);
+                w.set_progress_value(0.0);
+                w.set_progress_percent_text(SharedString::from(""));
+            }
+        }
+    });
+}
+
 fn simulate_preview_operation(
     preview: PreviewScenario,
     lang: Language,
     is_uninstall: bool,
     gui_selected: bool,
+    remove_user_data: bool,
     weak: slint::Weak<InstallerWindow>,
 ) -> Outcome {
-    std::thread::sleep(Duration::from_millis(750));
-    if preview == PreviewScenario::Error {
-        return match lang {
-            Language::En => Outcome {
-                ok: false,
-                title: "Installation failed (preview error, code 1603).".to_string(),
-                detail: "Simulated MSI error for UI testing. Click Back to return to the confirmation screen.".to_string(),
-                can_open_gui: false,
-            },
-            Language::Ja => Outcome {
-                ok: false,
-                title: "インストールに失敗しました（プレビュー確認用エラー 1603）".to_string(),
-                detail: "UI 確認用の疑似エラーです。「戻る」で確認画面へ戻れます。".to_string(),
-                can_open_gui: false,
-            },
-        };
+    let stages: &[MsiProgressStage] = if is_uninstall {
+        &[
+            MsiProgressStage::Preparing,
+            MsiProgressStage::StoppingServices,
+            MsiProgressStage::RemovingTasks,
+            MsiProgressStage::RemovingOldFiles,
+        ]
+    } else {
+        &[
+            MsiProgressStage::Preparing,
+            MsiProgressStage::CopyingFiles,
+            MsiProgressStage::ConfiguringShortcuts,
+            MsiProgressStage::ConfiguringFirewall,
+            MsiProgressStage::RegisteringTasks,
+        ]
+    };
+
+    for &stage in stages {
+        set_live_progress(
+            &weak,
+            msi_stage_label(lang, stage),
+            Some(stage.fraction(is_uninstall)),
+        );
+        std::thread::sleep(Duration::from_millis(320));
+        if preview == PreviewScenario::Error && stage == MsiProgressStage::CopyingFiles {
+            return match lang {
+                Language::En => Outcome {
+                    ok: false,
+                    title: "Installation failed (preview error, code 1603).".to_string(),
+                    detail: "Simulated MSI error for UI testing. Click Back to return to the confirmation screen.".to_string(),
+                    can_open_gui: false,
+                },
+                Language::Ja => Outcome {
+                    ok: false,
+                    title: "インストールに失敗しました（プレビュー確認用エラー 1603）".to_string(),
+                    detail: "UI 確認用の疑似エラーです。「戻る」で確認画面へ戻れます。".to_string(),
+                    can_open_gui: false,
+                },
+            };
+        }
     }
 
     if !is_uninstall {
-        let starting = strings(lang).progress_starting_daemon;
-        let _ = weak.upgrade_in_event_loop(move |w| {
-            w.set_progress_heading(SharedString::from(starting));
-        });
-        std::thread::sleep(Duration::from_millis(650));
+        set_live_progress(&weak, strings(lang).progress_starting_daemon, Some(0.94));
+        std::thread::sleep(Duration::from_millis(450));
     }
+    set_live_progress(&weak, "", Some(1.0));
 
-    match (lang, is_uninstall) {
-        (Language::En, true) => Outcome {
+    match (lang, is_uninstall, remove_user_data) {
+        (Language::En, true, false) => Outcome {
             ok: true,
             title: "omniput has been uninstalled (preview).".to_string(),
             detail: "Your settings and paired devices in %LOCALAPPDATA%\\omniput were kept.".to_string(),
             can_open_gui: false,
         },
-        (Language::Ja, true) => Outcome {
+        (Language::En, true, true) => Outcome {
+            ok: true,
+            title: "omniput has been uninstalled (preview).".to_string(),
+            detail: "User settings, paired devices, and logs in %LOCALAPPDATA%\\omniput were also removed.".to_string(),
+            can_open_gui: false,
+        },
+        (Language::Ja, true, false) => Outcome {
             ok: true,
             title: "omniput をアンインストールしました（プレビュー）".to_string(),
             detail: "%LOCALAPPDATA%\\omniput の設定とペアリング情報は保持されています。".to_string(),
             can_open_gui: false,
         },
-        (Language::En, false) => Outcome {
+        (Language::Ja, true, true) => Outcome {
+            ok: true,
+            title: "omniput をアンインストールしました（プレビュー）".to_string(),
+            detail: "%LOCALAPPDATA%\\omniput の設定・ペアリング情報・ログも削除しました。".to_string(),
+            can_open_gui: false,
+        },
+        (Language::En, false, _) => Outcome {
             ok: true,
             title: format!("omniput v{BUNDLED_VERSION} is installed (preview)."),
             detail: "omniput-daemon is running and registered for logon autostart.".to_string(),
             can_open_gui: gui_selected,
         },
-        (Language::Ja, false) => Outcome {
+        (Language::Ja, false, _) => Outcome {
             ok: true,
             title: format!("omniput v{BUNDLED_VERSION} のインストールが完了しました（プレビュー）"),
             detail: "omniput-daemon が起動し、ログオン時の自動起動タスクを登録しました。".to_string(),
@@ -488,17 +565,32 @@ fn simulate_preview_operation(
 }
 
 #[cfg(target_os = "windows")]
+fn remove_windows_user_data_dir() -> Result<(), String> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| "LOCALAPPDATA environment variable is not set".to_string())?;
+    let target = base.join("omniput");
+    match std::fs::remove_dir_all(&target) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("could not remove `{}`: {err}", target.display())),
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn execute_real_operation(
     operation: MsiOperation,
     lang: Language,
     weak: slint::Weak<InstallerWindow>,
     gui_selected: bool,
+    remove_user_data: bool,
 ) -> Outcome {
     use std::fs;
 
     use crate::msi::{
-        MSI_REBOOT_INITIATED, MSI_REBOOT_REQUIRED, MSI_SUCCESS, MSI_USER_EXIT,
-        build_msiexec_parameters, extract_msi_error_summary,
+        MSI_REBOOT_INITIATED, MSI_REBOOT_REQUIRED, MSI_SUCCESS, MSI_USER_EXIT, WorkerArgs,
+        WorkerEvent,
     };
 
     if embedded::EMBEDDED_MSI.is_empty() {
@@ -526,7 +618,6 @@ fn execute_real_operation(
         };
     }
     let msi_path = tmp_dir.join("omniput.msi");
-    let log_path = tmp_dir.join("msiexec.log");
 
     if let Err(err) = fs::write(&msi_path, embedded::EMBEDDED_MSI) {
         let _ = fs::remove_dir_all(&tmp_dir);
@@ -541,17 +632,36 @@ fn execute_real_operation(
         };
     }
 
-    let install_user = win::current_user_sam_name();
-    let params = build_msiexec_parameters(
-        &operation,
-        &msi_path,
-        &log_path,
-        install_user.as_deref(),
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pipe_name = format!(
+        r"\\.\pipe\omniput-installer-{}-{nonce}",
+        std::process::id()
     );
+    let install_user = win::current_user_sam_name();
+    let worker_args =
+        WorkerArgs::from_operation(pipe_name, msi_path, &operation, install_user);
 
     let is_uninstall = matches!(operation, MsiOperation::Uninstall { .. });
-    let exec_res = win::run_elevated_msiexec(&params);
-    let log_bytes = fs::read(&log_path).ok();
+    set_live_progress(&weak, strings(lang).progress_waiting_uac, None);
+    let mut current_detail = strings(lang).progress_waiting_uac.to_string();
+    let mut current_frac: Option<f32> = None;
+
+    let exec_res = win::run_elevated_worker(&worker_args, |ev| match ev {
+        WorkerEvent::Stage(stage) => {
+            current_detail = msi_stage_label(lang, stage).to_string();
+            let frac = current_frac.or(Some(stage.fraction(is_uninstall)));
+            set_live_progress(&weak, &current_detail, frac);
+        }
+        WorkerEvent::Progress(milli) => {
+            let frac = f32::from(milli) / 1000.0;
+            current_frac = Some(frac);
+            set_live_progress(&weak, &current_detail, Some(frac));
+        }
+        WorkerEvent::Error(_) | WorkerEvent::Done(_) => {}
+    });
     let _ = fs::remove_dir_all(&tmp_dir);
 
     match exec_res {
@@ -570,13 +680,13 @@ fn execute_real_operation(
         Err(win::ElevateError::Io(err)) => Outcome {
             ok: false,
             title: match lang {
-                Language::En => "Failed to launch Windows Installer.".to_string(),
-                Language::Ja => "Windows インストーラーの起動に失敗しました。".to_string(),
+                Language::En => "Failed to launch elevated installer worker.".to_string(),
+                Language::Ja => "管理者権限でのインストーラー起動に失敗しました。".to_string(),
             },
             detail: err.to_string(),
             can_open_gui: false,
         },
-        Ok(MSI_USER_EXIT) => Outcome {
+        Ok((MSI_USER_EXIT, _)) => Outcome {
             ok: false,
             title: match lang {
                 Language::En => "Operation cancelled.".to_string(),
@@ -588,26 +698,49 @@ fn execute_real_operation(
             },
             can_open_gui: false,
         },
-        Ok(code @ (MSI_SUCCESS | MSI_REBOOT_REQUIRED | MSI_REBOOT_INITIATED)) => {
+        Ok((code @ (MSI_SUCCESS | MSI_REBOOT_REQUIRED | MSI_REBOOT_INITIATED), _)) => {
             let needs_reboot = code != MSI_SUCCESS;
             if is_uninstall {
-                let (title, detail) = match (lang, needs_reboot) {
-                    (Language::En, false) => (
-                        "omniput has been uninstalled.".to_string(),
-                        "Your settings and paired devices in %LOCALAPPDATA%\\omniput were kept.".to_string(),
-                    ),
-                    (Language::En, true) => (
-                        "omniput has been uninstalled.".to_string(),
-                        "Restart Windows to finish removing files in use. Your settings in %LOCALAPPDATA%\\omniput were kept.".to_string(),
-                    ),
-                    (Language::Ja, false) => (
-                        "omniput をアンインストールしました。".to_string(),
-                        "%LOCALAPPDATA%\\omniput の設定とペアリング情報は残されています。".to_string(),
-                    ),
-                    (Language::Ja, true) => (
-                        "omniput をアンインストールしました。".to_string(),
-                        "使用中ファイルの削除を完了するため Windows を再起動してください。%LOCALAPPDATA%\\omniput の設定は残されています。".to_string(),
-                    ),
+                let data_removal_err = if remove_user_data {
+                    remove_windows_user_data_dir().err()
+                } else {
+                    None
+                };
+                let title = match lang {
+                    Language::En => "omniput has been uninstalled.".to_string(),
+                    Language::Ja => "omniput をアンインストールしました。".to_string(),
+                };
+                let detail = match (lang, needs_reboot, remove_user_data, data_removal_err) {
+                    (Language::En, false, false, _) => {
+                        "Your settings and paired devices in %LOCALAPPDATA%\\omniput were kept.".to_string()
+                    }
+                    (Language::En, true, false, _) => {
+                        "Restart Windows to finish removing files in use. Your settings in %LOCALAPPDATA%\\omniput were kept.".to_string()
+                    }
+                    (Language::En, false, true, None) => {
+                        "User settings, paired devices, and logs in %LOCALAPPDATA%\\omniput were also removed.".to_string()
+                    }
+                    (Language::En, true, true, None) => {
+                        "User data in %LOCALAPPDATA%\\omniput was removed. Restart Windows to finish removing files in use.".to_string()
+                    }
+                    (Language::En, _, true, Some(err)) => {
+                        format!("omniput was uninstalled, but user data could not be fully removed ({err}).")
+                    }
+                    (Language::Ja, false, false, _) => {
+                        "%LOCALAPPDATA%\\omniput の設定とペアリング情報は残されています。".to_string()
+                    }
+                    (Language::Ja, true, false, _) => {
+                        "使用中ファイルの削除を完了するため Windows を再起動してください。%LOCALAPPDATA%\\omniput の設定は残されています。".to_string()
+                    }
+                    (Language::Ja, false, true, None) => {
+                        "%LOCALAPPDATA%\\omniput の設定・ペアリング情報・ログも削除しました。".to_string()
+                    }
+                    (Language::Ja, true, true, None) => {
+                        "%LOCALAPPDATA%\\omniput のデータも削除しました。使用中ファイルの削除を完了するため Windows を再起動してください。".to_string()
+                    }
+                    (Language::Ja, _, true, Some(err)) => {
+                        format!("本体はアンインストールされましたが、ユーザーデータの削除に失敗しました（{err}）。")
+                    }
                 };
                 return Outcome {
                     ok: true,
@@ -617,11 +750,9 @@ fn execute_real_operation(
                 };
             }
 
-            let starting = strings(lang).progress_starting_daemon;
-            let _ = weak.upgrade_in_event_loop(move |w| {
-                w.set_progress_heading(SharedString::from(starting));
-            });
+            set_live_progress(&weak, strings(lang).progress_starting_daemon, Some(0.94));
             let daemon_name = wait_for_daemon_ipc(Duration::from_secs(6));
+            set_live_progress(&weak, "", Some(1.0));
             let detail = match (lang, daemon_name, needs_reboot) {
                 (Language::En, Some(name), false) => {
                     format!("omniput-daemon (`{name}`) is running and registered for logon autostart.")
@@ -659,10 +790,8 @@ fn execute_real_operation(
                 can_open_gui: gui_selected,
             }
         }
-        Ok(code) => {
-            let detail = log_bytes
-                .as_deref()
-                .and_then(extract_msi_error_summary)
+        Ok((code, err_msg)) => {
+            let detail = err_msg
                 .unwrap_or_else(|| format!("Windows Installer exited with code {code}."));
             let title = match lang {
                 Language::En => format!("Operation failed (code {code})."),
@@ -678,35 +807,58 @@ fn execute_real_operation(
     }
 }
 
-fn start_worker(
-    window: &InstallerWindow,
-    state_cell: &Arc<Mutex<AppState>>,
+struct WorkerRequest {
     operation: MsiOperation,
     lang: Language,
     preview: Option<PreviewScenario>,
     heading: &'static str,
     gui_selected: bool,
+    remove_user_data: bool,
+}
+
+fn start_worker(
+    window: &InstallerWindow,
+    state_cell: &Arc<Mutex<AppState>>,
+    req: WorkerRequest,
 ) {
-    window.set_progress_heading(SharedString::from(heading));
+    window.set_progress_heading(SharedString::from(req.heading));
+    window.set_progress_detail(SharedString::from(strings(req.lang).progress_waiting_uac));
+    window.set_progress_indeterminate(true);
+    window.set_progress_value(0.0);
+    window.set_progress_percent_text(SharedString::from(""));
     let weak = window.as_weak();
     let state_cell = Arc::clone(state_cell);
-    let is_uninstall = matches!(operation, MsiOperation::Uninstall { .. });
+    let is_uninstall = matches!(req.operation, MsiOperation::Uninstall { .. });
 
     std::thread::spawn(move || {
-        let outcome = if let Some(kind) = preview {
-            simulate_preview_operation(kind, lang, is_uninstall, gui_selected, weak.clone())
+        let outcome = if let Some(kind) = req.preview {
+            simulate_preview_operation(
+                kind,
+                req.lang,
+                is_uninstall,
+                req.gui_selected,
+                req.remove_user_data,
+                weak.clone(),
+            )
         } else {
             #[cfg(target_os = "windows")]
             {
-                execute_real_operation(operation, lang, weak.clone(), gui_selected)
+                execute_real_operation(
+                    req.operation,
+                    req.lang,
+                    weak.clone(),
+                    req.gui_selected,
+                    req.remove_user_data,
+                )
             }
             #[cfg(not(target_os = "windows"))]
             {
                 simulate_preview_operation(
                     PreviewScenario::Fresh,
-                    lang,
+                    req.lang,
                     is_uninstall,
-                    gui_selected,
+                    req.gui_selected,
+                    req.remove_user_data,
                     weak.clone(),
                 )
             }
@@ -723,6 +875,12 @@ fn start_worker(
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    #[cfg(target_os = "windows")]
+    if let Some(worker_args) = crate::msi::WorkerArgs::parse_from_args(std::env::args()) {
+        let rc = win::run_msi_worker(&worker_args);
+        std::process::exit(rc as i32);
+    }
+
     let preview = parse_preview_arg();
     let (installed, same_pkg) = detect_installed(preview);
     let mode = InstallMode::detect(installed.as_ref(), BUNDLED_VERSION);
@@ -790,6 +948,18 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let weak = window.as_weak();
         let state = Arc::clone(&state_cell);
+        window.on_remove_user_data_toggled(move || {
+            if let Some(w) = weak.upgrade()
+                && let Ok(guard) = state.lock()
+            {
+                sync_ui(&w, &guard);
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let state = Arc::clone(&state_cell);
         window.on_go_back(move || {
             if let Some(w) = weak.upgrade()
                 && let Ok(mut guard) = state.lock()
@@ -843,7 +1013,15 @@ fn main() -> Result<(), slint::PlatformError> {
                         guard.wizard.maintenance,
                     );
                     let gui_sel = sel.gui && !guard.wizard.is_uninstall();
-                    Some((op, guard.lang, guard.preview, heading, gui_sel))
+                    let remove_data = guard.wizard.is_uninstall() && w.get_opt_remove_user_data();
+                    Some(WorkerRequest {
+                        operation: op,
+                        lang: guard.lang,
+                        preview: guard.preview,
+                        heading,
+                        gui_selected: gui_sel,
+                        remove_user_data: remove_data,
+                    })
                 } else {
                     None
                 };
@@ -851,19 +1029,42 @@ fn main() -> Result<(), slint::PlatformError> {
                 info
             };
 
-            if let Some((op, lang, preview, heading, gui_sel)) = launch_info {
-                start_worker(&w, &state, op, lang, preview, heading, gui_sel);
+            if let Some(req) = launch_info {
+                start_worker(&w, &state, req);
             }
         });
     }
 
     {
         let weak = window.as_weak();
-        window.on_cancel_wizard(move || {
+        window.on_confirm_exit(move || {
             if let Some(w) = weak.upgrade()
                 && !w.get_is_busy()
             {
                 let _ = w.hide();
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let state = Arc::clone(&state_cell);
+        window.window().on_close_requested(move || {
+            let Some(w) = weak.upgrade() else {
+                return CloseRequestResponse::HideWindow;
+            };
+            if w.get_is_busy() {
+                return CloseRequestResponse::KeepWindowShown;
+            }
+            let is_finish = state
+                .lock()
+                .ok()
+                .is_some_and(|g| g.wizard.current == StepId::Finish);
+            if is_finish {
+                CloseRequestResponse::HideWindow
+            } else {
+                w.invoke_show_cancel_confirm();
+                CloseRequestResponse::KeepWindowShown
             }
         });
     }

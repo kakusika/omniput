@@ -98,7 +98,7 @@ export component Stepper inherits VerticalLayout {
                                     ? Tokens.on(root.ground).accent-soft
                                     : (step.kind == "destructive"
                                         ? Tokens.on(root.ground).destructive-soft
-                                        : Tokens.layer))));
+                                        : transparent))));
 
                     if step.state == "done": Icon {
                         source: TablerIcons.check;

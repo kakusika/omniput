@@ -5,9 +5,10 @@ import {
     ActionButton,
     Badge,
     ButtonEmphasis,
+    Card,
+    ConfirmDialog,
     ProgressBar,
     PropertyRow,
-    Section,
     Separator,
     ToggleItem,
     ToggleSwitch,
@@ -18,6 +19,17 @@ import { LanguagePicker } from "./components/language_picker.slint";
 import { RadioCard } from "./components/radio_card.slint";
 
 export { Tokens, StepItem, ToggleItem }
+
+// Headerless framed group built directly on `origiri`'s `Card` (no empty
+// `Section` header inset).
+component PaddedCard inherits Card {
+    VerticalLayout {
+        padding: Tokens.spacing-large;
+        spacing: Tokens.spacing-medium;
+
+        @children
+    }
+}
 
 component SummaryRow inherits HorizontalLayout {
     in property <string> label;
@@ -121,9 +133,23 @@ export component InstallerWindow inherits Window {
     in property <string> confirm-removing-text: "";
     in property <string> confirm-note-primary: "";
     in property <string> confirm-note-secondary: "";
+    in property <bool> is-uninstall-confirm: false;
+    in-out property <bool> opt-remove-user-data: false;
+    in property <string> txt-uninstall-remove-data-label: "Remove user settings and paired devices";
+    in property <string> txt-uninstall-remove-data-desc: "";
+
+    // Cancel confirmation dialog
+    in property <string> txt-cancel-dialog-title: "Exit omniput Setup?";
+    in property <string> txt-cancel-dialog-message: "";
+    in property <string> txt-cancel-dialog-confirm: "Exit Setup";
+    in property <string> txt-cancel-dialog-keep: "Continue";
 
     // Progress page
     in property <string> progress-heading: "";
+    in property <string> progress-detail: "";
+    in property <string> progress-percent-text: "";
+    in property <float> progress-value: 0.0;
+    in property <bool> progress-indeterminate: true;
     in property <string> progress-wait-note: "";
 
     // Finish page
@@ -139,9 +165,14 @@ export component InstallerWindow inherits Window {
 
     callback set-language(string);
     callback set-maintenance-choice(string);
+    callback remove-user-data-toggled();
     callback go-back();
     callback go-next();
-    callback cancel-wizard();
+    callback confirm-exit();
+
+    public function show-cancel-confirm() {
+        cancel-dialog.show();
+    }
 
     VerticalLayout {
         spacing: 0px;
@@ -151,10 +182,10 @@ export component InstallerWindow inherits Window {
             vertical-stretch: 1;
             spacing: 0px;
 
-            // Left sidebar: branding + reusable Stepper
+            // Left sidebar: Fluent rail sitting directly on window-background / Mica
             Rectangle {
                 width: 224px;
-                background: Tokens.layer;
+                background: transparent;
 
                 VerticalLayout {
                     padding: Tokens.spacing-large;
@@ -183,25 +214,25 @@ export component InstallerWindow inherits Window {
 
                         if root.sidebar-status != "": Text {
                             text: root.sidebar-status;
-                            color: Tokens.on(Ground.surface).text-secondary;
+                            color: Tokens.on(Ground.background).text-secondary;
                             font-size: Tokens.font-size-small;
                             wrap: word-wrap;
                         }
                     }
 
                     Separator {
-                        ground: Ground.surface;
+                        ground: Ground.background;
                     }
 
                     Stepper {
                         vertical-stretch: 1;
                         items: root.steps;
-                        ground: Ground.surface;
+                        ground: Ground.background;
                     }
 
                     Text {
                         text: "GPL-3.0-or-later";
-                        color: Tokens.on(Ground.surface).text-secondary;
+                        color: Tokens.on(Ground.background).text-secondary;
                         font-size: Tokens.font-size-small;
                     }
                 }
@@ -260,7 +291,7 @@ export component InstallerWindow inherits Window {
                                 wrap: word-wrap;
                             }
 
-                            Section {
+                            PaddedCard {
                                 SummaryRow {
                                     label: root.txt-label-install-folder;
                                     value: root.install-dir;
@@ -318,7 +349,7 @@ export component InstallerWindow inherits Window {
                                 clicked => { root.set-maintenance-choice("uninstall"); }
                             }
 
-                            Section {
+                            PaddedCard {
                                 LanguagePicker {
                                     label: root.txt-language-label;
                                     items: root.language-items;
@@ -330,7 +361,7 @@ export component InstallerWindow inherits Window {
                         }
 
                         // --- PAGE: COMPONENTS ---
-                        if root.current-page == "components": Section {
+                        if root.current-page == "components": PaddedCard {
                             PropertyRow {
                                 label: root.txt-comp-core-label;
                                 description: root.txt-comp-core-desc;
@@ -399,7 +430,7 @@ export component InstallerWindow inherits Window {
                         if root.current-page == "confirm": VerticalLayout {
                             spacing: Tokens.spacing-medium;
 
-                            Section {
+                            PaddedCard {
                                 SummaryRow {
                                     label: root.txt-label-action;
                                     value: root.confirm-action-text;
@@ -433,6 +464,18 @@ export component InstallerWindow inherits Window {
                                 }
                             }
 
+                            if root.is-uninstall-confirm: PaddedCard {
+                                PropertyRow {
+                                    label: root.txt-uninstall-remove-data-label;
+                                    description: root.txt-uninstall-remove-data-desc;
+
+                                    ToggleSwitch {
+                                        checked <=> root.opt-remove-user-data;
+                                        toggled => { root.remove-user-data-toggled(); }
+                                    }
+                                }
+                            }
+
                             VerticalLayout {
                                 spacing: Tokens.spacing-small;
 
@@ -454,20 +497,44 @@ export component InstallerWindow inherits Window {
 
                         // --- PAGE: PROGRESS ---
                         if root.current-page == "progress": VerticalLayout {
-                            padding-top: Tokens.spacing-large * 2;
+                            padding-top: Tokens.spacing-large;
                             spacing: Tokens.spacing-medium;
 
-                            Text {
-                                text: root.progress-heading;
-                                color: Tokens.text-primary;
-                                font-size: Tokens.font-size-normal;
-                                font-weight: 600;
-                                wrap: word-wrap;
-                            }
+                            PaddedCard {
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: Tokens.spacing-medium;
 
-                            ProgressBar {
-                                indeterminate: true;
-                                ground: Ground.background;
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: root.progress-heading;
+                                        color: Tokens.text-primary;
+                                        font-size: Tokens.font-size-normal;
+                                        font-weight: 600;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if root.progress-percent-text != "": Text {
+                                        text: root.progress-percent-text;
+                                        color: Tokens.on(Ground.surface).text-secondary;
+                                        font-size: Tokens.font-size-small;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                ProgressBar {
+                                    indeterminate: root.progress-indeterminate;
+                                    progress: root.progress-value;
+                                    ground: Ground.surface;
+                                }
+
+                                if root.progress-detail != "": Text {
+                                    text: root.progress-detail;
+                                    color: Tokens.on(Ground.surface).text-secondary;
+                                    font-size: Tokens.font-size-small;
+                                    wrap: word-wrap;
+                                }
                             }
 
                             Text {
@@ -482,35 +549,34 @@ export component InstallerWindow inherits Window {
                         if root.current-page == "finish": VerticalLayout {
                             spacing: Tokens.spacing-medium;
 
-                            Section {
-                                badges: [
-                                    {
-                                        text: root.finished-ok ? root.txt-finish-badge-ok : root.txt-finish-badge-err,
-                                        variant: root.finished-ok ? "success" : "neutral",
-                                    },
-                                ];
-
-                                VerticalLayout {
+                            PaddedCard {
+                                HorizontalLayout {
                                     spacing: Tokens.spacing-small;
+                                    alignment: start;
 
-                                    Text {
-                                        text: root.finish-title;
-                                        color: root.finished-ok ? Tokens.text-primary : Tokens.destructive;
-                                        font-size: Tokens.font-size-normal;
-                                        font-weight: 600;
-                                        wrap: word-wrap;
+                                    Badge {
+                                        text: root.finished-ok ? root.txt-finish-badge-ok : root.txt-finish-badge-err;
+                                        variant: root.finished-ok ? "success" : "neutral";
                                     }
+                                }
 
-                                    if root.finish-detail != "": Text {
-                                        text: root.finish-detail;
-                                        color: Tokens.on(Ground.surface).text-secondary;
-                                        font-size: Tokens.font-size-small;
-                                        wrap: word-wrap;
-                                    }
+                                Text {
+                                    text: root.finish-title;
+                                    color: root.finished-ok ? Tokens.text-primary : Tokens.destructive;
+                                    font-size: Tokens.font-size-normal;
+                                    font-weight: 600;
+                                    wrap: word-wrap;
+                                }
+
+                                if root.finish-detail != "": Text {
+                                    text: root.finish-detail;
+                                    color: Tokens.on(Ground.surface).text-secondary;
+                                    font-size: Tokens.font-size-small;
+                                    wrap: word-wrap;
                                 }
                             }
 
-                            if root.finished-ok && root.can-open-gui: Section {
+                            if root.finished-ok && root.can-open-gui: PaddedCard {
                                 PropertyRow {
                                     label: root.txt-finish-launch-label;
                                     description: root.txt-finish-launch-desc;
@@ -543,7 +609,7 @@ export component InstallerWindow inherits Window {
                     text: root.txt-btn-cancel;
                     emphasis: ButtonEmphasis.normal;
                     enabled: !root.is-busy;
-                    clicked => { root.cancel-wizard(); }
+                    clicked => { cancel-dialog.show(); }
                 }
             }
 
@@ -565,5 +631,17 @@ export component InstallerWindow inherits Window {
                 }
             }
         }
+    }
+
+    cancel-dialog := ConfirmDialog {
+        x: round((root.width - self.width) / 2 / 1px) * 1px;
+        y: round((root.height - self.height) / 2 / 1px) * 1px;
+        dialog-width: 400px;
+        title: root.txt-cancel-dialog-title;
+        message: root.txt-cancel-dialog-message;
+        confirm-text: root.txt-cancel-dialog-confirm;
+        cancel-text: root.txt-cancel-dialog-keep;
+        is-destructive: true;
+        confirmed => { root.confirm-exit(); }
     }
 }

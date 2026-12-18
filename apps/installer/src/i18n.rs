@@ -3,7 +3,7 @@
 //! All user-facing copy lives here so the first wizard screen can switch
 //! languages immediately without rebuilding or restarting.
 
-use crate::msi::{FeatureSelection, InstallMode};
+use crate::msi::{FeatureSelection, InstallMode, MsiProgressStage};
 use crate::wizard::{MaintenanceChoice, StepId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,9 +109,19 @@ pub struct Strings {
     pub note_uac_autostart: &'static str,
     pub note_uac_uninstall: &'static str,
     pub note_settings_kept: &'static str,
+    pub note_settings_removed: &'static str,
+    pub uninstall_remove_data_label: &'static str,
+    pub uninstall_remove_data_desc: &'static str,
+
+    // Cancel confirmation dialog
+    pub cancel_dialog_title: &'static str,
+    pub cancel_dialog_message: &'static str,
+    pub cancel_dialog_confirm: &'static str,
+    pub cancel_dialog_keep: &'static str,
 
     // Progress
     pub progress_wait_note: &'static str,
+    pub progress_waiting_uac: &'static str,
     pub progress_starting_daemon: &'static str,
 
     // Finish
@@ -130,7 +140,7 @@ pub fn strings(lang: Language) -> &'static Strings {
 
 static EN: Strings = Strings {
     window_title: "omniput Setup",
-    language_label: "Language",
+    language_label: "Installer language",
     btn_cancel: "Cancel",
     btn_back: "Back",
     btn_next: "Next",
@@ -179,9 +189,18 @@ static EN: Strings = Strings {
     note_uac_autostart: "Windows will prompt for administrator permission (UAC). Selected services will start immediately and at logon.",
     note_uac_uninstall: "Windows will prompt for administrator permission (UAC) to stop services and remove installed files.",
     note_settings_kept: "Your settings and paired devices in %LOCALAPPDATA%\\omniput will be preserved.",
+    note_settings_removed: "%LOCALAPPDATA%\\omniput (settings, paired devices, and logs) will be permanently deleted.",
+    uninstall_remove_data_label: "Remove user settings and paired devices",
+    uninstall_remove_data_desc: "Permanently delete %LOCALAPPDATA%\\omniput (config, trust store, and logs)",
 
-    progress_wait_note: "Please wait while Windows Installer completes the operation.",
-    progress_starting_daemon: "Starting omniput daemon...",
+    cancel_dialog_title: "Exit omniput Setup?",
+    cancel_dialog_message: "Setup has not finished yet. Are you sure you want to exit?",
+    cancel_dialog_confirm: "Exit Setup",
+    cancel_dialog_keep: "Continue",
+
+    progress_wait_note: "This may take a moment. Please keep this window open until it finishes.",
+    progress_waiting_uac: "Waiting for administrator permission (UAC)...",
+    progress_starting_daemon: "Verifying omniput-daemon startup...",
 
     finish_badge_ok: "Completed",
     finish_badge_err: "Failed",
@@ -191,7 +210,7 @@ static EN: Strings = Strings {
 
 static JA: Strings = Strings {
     window_title: "omniput セットアップ",
-    language_label: "言語 / Language",
+    language_label: "インストーラーの表示言語",
     btn_cancel: "キャンセル",
     btn_back: "戻る",
     btn_next: "次へ",
@@ -240,9 +259,18 @@ static JA: Strings = Strings {
     note_uac_autostart: "開始時に管理者権限（UAC）の確認が表示されます。選択したサービスはすぐに起動し、次回ログオン時も自動起動します。",
     note_uac_uninstall: "サービス停止とファイル削除のため、管理者権限（UAC）の確認が表示されます。",
     note_settings_kept: "%LOCALAPPDATA%\\omniput の設定とペアリング情報は削除されずに残ります。",
+    note_settings_removed: "%LOCALAPPDATA%\\omniput（設定・ペアリング情報・ログ）も完全に削除されます。",
+    uninstall_remove_data_label: "設定とペアリング情報も削除する",
+    uninstall_remove_data_desc: "%LOCALAPPDATA%\\omniput（設定・信頼済み PC・ログ）を完全に削除します",
 
-    progress_wait_note: "Windows インストーラーの処理が終わるまでしばらくお待ちください。",
-    progress_starting_daemon: "omniput デーモンを起動しています...",
+    cancel_dialog_title: "セットアップを終了しますか？",
+    cancel_dialog_message: "セットアップはまだ完了していません。終了してもよろしいですか？",
+    cancel_dialog_confirm: "終了する",
+    cancel_dialog_keep: "続ける",
+
+    progress_wait_note: "環境によっては完了までしばらくかかる場合があります。ウィンドウを閉じずにお待ちください。",
+    progress_waiting_uac: "管理者権限（UAC）の確認を待っています...",
+    progress_starting_daemon: "omniput-daemon の起動を確認しています...",
 
     finish_badge_ok: "完了",
     finish_badge_err: "エラー",
@@ -387,6 +415,27 @@ pub fn progress_heading(
         (Language::Ja, InstallMode::SameVersion, true, MaintenanceChoice::Uninstall) => "omniput をアンインストールしています...",
         (Language::En, _, _, _) => "Installing omniput...",
         (Language::Ja, _, _, _) => "omniput をインストールしています...",
+    }
+}
+
+pub fn msi_stage_label(lang: Language, stage: MsiProgressStage) -> &'static str {
+    match (lang, stage) {
+        (Language::En, MsiProgressStage::Preparing) => "Preparing Windows Installer...",
+        (Language::Ja, MsiProgressStage::Preparing) => "インストールの準備をしています...",
+        (Language::En, MsiProgressStage::StoppingServices) => "Stopping running omniput services...",
+        (Language::Ja, MsiProgressStage::StoppingServices) => "実行中の omniput サービスを停止しています...",
+        (Language::En, MsiProgressStage::RemovingOldFiles) => "Removing previous program files...",
+        (Language::Ja, MsiProgressStage::RemovingOldFiles) => "古いプログラムファイルを削除しています...",
+        (Language::En, MsiProgressStage::CopyingFiles) => "Copying program files...",
+        (Language::Ja, MsiProgressStage::CopyingFiles) => "プログラムファイルをコピーしています...",
+        (Language::En, MsiProgressStage::ConfiguringShortcuts) => "Creating shortcuts and registry entries...",
+        (Language::Ja, MsiProgressStage::ConfiguringShortcuts) => "ショートカットと設定情報を登録しています...",
+        (Language::En, MsiProgressStage::ConfiguringFirewall) => "Configuring Windows Firewall rules...",
+        (Language::Ja, MsiProgressStage::ConfiguringFirewall) => "Windows ファイアウォールを設定しています...",
+        (Language::En, MsiProgressStage::RegisteringTasks) => "Registering and starting logon tasks...",
+        (Language::Ja, MsiProgressStage::RegisteringTasks) => "自動起動タスクを登録・起動しています...",
+        (Language::En, MsiProgressStage::RemovingTasks) => "Removing logon autostart tasks...",
+        (Language::Ja, MsiProgressStage::RemovingTasks) => "自動起動タスクを削除しています...",
     }
 }
 
