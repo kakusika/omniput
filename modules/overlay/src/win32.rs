@@ -5,6 +5,8 @@
 //! config changes, reads cursor coordinates with `GetCursorPos`, queries monitor
 //! work area for edge clamping, applies `WS_EX_TOOLWINDOW` to hide from
 //! taskbar/Alt+Tab, and polls `GetAsyncKeyState` / `GetForegroundWindow`.
+//! Overlay windows route pen pointer messages to `DefWindowProcW` so the pen
+//! keeps driving the system cursor over them (see `route_pen_to_default_proc`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,7 +21,7 @@ mod platform {
     use std::sync::{OnceLock, mpsc};
 
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     };
@@ -31,14 +33,19 @@ mod platform {
         UnregisterHotKey, VK_CONTROL, VK_ESCAPE, VK_F1, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RETURN,
         VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
     };
+    use windows_sys::Win32::UI::Input::Pointer::GetPointerType;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GWL_EXSTYLE, GetCursorPos,
-        GetForegroundWindow, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, MSG, PM_NOREMOVE,
-        PeekMessageW, PostThreadMessageW, RegisterClassW, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
-        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, TranslateMessage, WM_APP,
-        WM_COPYDATA, WM_HOTKEY, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST,
+        CallWindowProcW, CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW,
+        GWL_EXSTYLE, GWLP_WNDPROC, GetCursorPos, GetForegroundWindow, GetMessageW, GetPropW,
+        GetWindowLongPtrW, HWND_TOPMOST, MSG, PM_NOREMOVE, POINTER_INPUT_TYPE, PT_PEN,
+        PeekMessageW, PostThreadMessageW, RegisterClassW, RemovePropW, SMTO_ABORTIFHUNG,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SendMessageTimeoutW, SetForegroundWindow, SetPropW, SetWindowLongPtrW, SetWindowPos,
+        TranslateMessage, WM_APP, WM_COPYDATA, WM_HOTKEY, WM_NCDESTROY, WM_NCPOINTERDOWN,
+        WM_NCPOINTERUP, WM_NCPOINTERUPDATE, WM_POINTERACTIVATE, WM_POINTERCAPTURECHANGED,
+        WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERHWHEEL, WM_POINTERLEAVE, WM_POINTERUP,
+        WM_POINTERUPDATE, WM_POINTERWHEEL, WNDCLASSW, WNDPROC, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     };
 
     use super::*;
@@ -375,10 +382,110 @@ mod platform {
         monitor_work_area((0, 0))
     }
 
+    /// Window property that holds the window procedure replaced by
+    /// [`route_pen_to_default_proc`].
+    const PEN_PREV_WNDPROC_PROP: &str = "OmniputOverlayPenPrevWndProc";
+
+    fn pen_prev_wndproc_prop() -> *const u16 {
+        static NAME: OnceLock<Vec<u16>> = OnceLock::new();
+        NAME.get_or_init(|| to_wide_null(PEN_PREV_WNDPROC_PROP))
+            .as_ptr()
+    }
+
+    /// Pointer messages whose `wParam` low word carries the pointer id.
+    fn is_pointer_id_message(msg: u32) -> bool {
+        matches!(
+            msg,
+            WM_NCPOINTERUPDATE
+                | WM_NCPOINTERDOWN
+                | WM_NCPOINTERUP
+                | WM_POINTERUPDATE
+                | WM_POINTERDOWN
+                | WM_POINTERUP
+                | WM_POINTERENTER
+                | WM_POINTERLEAVE
+                | WM_POINTERACTIVATE
+                | WM_POINTERCAPTURECHANGED
+                | WM_POINTERWHEEL
+                | WM_POINTERHWHEEL
+        )
+    }
+
+    fn is_pen_pointer(wparam: WPARAM) -> bool {
+        let pointer_id = (wparam & 0xFFFF) as u32;
+        let mut pointer_type: POINTER_INPUT_TYPE = 0;
+        // SAFETY: `pointer_type` is a valid out-pointer; an unknown id just fails.
+        let ok = unsafe { GetPointerType(pointer_id, &mut pointer_type) };
+        ok != 0 && pointer_type == PT_PEN
+    }
+
+    unsafe extern "system" fn pen_as_mouse_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        // SAFETY: the property was set by `route_pen_to_default_proc` to the
+        // window procedure it replaced; a null handle maps to `None`.
+        let prev: WNDPROC = unsafe {
+            std::mem::transmute::<HANDLE, WNDPROC>(GetPropW(hwnd, pen_prev_wndproc_prop()))
+        };
+        let Some(prev_fn) = prev else {
+            // SAFETY: Standard fallback window procedure.
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        };
+        if msg == WM_NCDESTROY {
+            // SAFETY: `hwnd` is the live window being destroyed on its own
+            // thread; restoring its original procedure undoes the install.
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, prev_fn as usize as isize);
+                RemovePropW(hwnd, pen_prev_wndproc_prop());
+            }
+        } else if is_pointer_id_message(msg) && is_pen_pointer(wparam) {
+            // SAFETY: Default processing promotes the pen to mouse input.
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        // SAFETY: `prev` is the window procedure this window had before.
+        unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
+    }
+
+    /// Sends every pen pointer message of `hwnd` straight to `DefWindowProcW`.
+    ///
+    /// winit turns pen `WM_POINTER*` messages into touch events and returns
+    /// without calling `DefWindowProcW`, so Windows never promotes the pen to
+    /// mouse input over its windows: the system cursor stops following the
+    /// pen and `GetCursorPos` goes stale. The overlay reads the pointer from
+    /// the system cursor, so over its windows the pen must stay a mouse.
+    /// Every pen message is routed this way, never a subset, because mixing
+    /// handled and unhandled messages of one pointer is undefined. Touch and
+    /// everything else still reach winit. Installing twice is a no-op, and the
+    /// original procedure is restored on `WM_NCDESTROY`.
+    fn route_pen_to_default_proc(hwnd: HWND) {
+        let prop = pen_prev_wndproc_prop();
+        // SAFETY: `hwnd` is a live window owned by this thread. The property
+        // is set before the procedure is swapped, so the new procedure always
+        // finds the one it replaced.
+        unsafe {
+            if !GetPropW(hwnd, prop).is_null() {
+                return;
+            }
+            let prev = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+            if prev == 0 || SetPropW(hwnd, prop, prev as HANDLE) == 0 {
+                return;
+            }
+            let wnd_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+                pen_as_mouse_wnd_proc;
+            if SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wnd_proc as usize as isize) == 0 {
+                RemovePropW(hwnd, prop);
+            }
+        }
+    }
+
     pub fn configure_overlay_window(window: &slint::Window) {
         let Some(hwnd) = hwnd_from_slint(window) else {
             return;
         };
+        route_pen_to_default_proc(hwnd);
         // SAFETY: `hwnd` is a valid Win32 window handle owned by this thread.
         unsafe {
             let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -405,6 +512,7 @@ mod platform {
         let Some(hwnd) = hwnd_from_slint(window) else {
             return;
         };
+        route_pen_to_default_proc(hwnd);
         // SAFETY: `hwnd` is a valid Win32 window handle owned by this thread.
         // Never call `SetForegroundWindow` on the pinned HUD.
         unsafe {

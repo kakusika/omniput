@@ -273,6 +273,9 @@ impl OverlayController {
         self.geom = geometry;
     }
 
+    /// Feeds a pointer position relative to the menu center. Only the Wayland
+    /// overlay uses it; the winit overlay polls the system cursor instead.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn on_pointer_moved(&mut self, dx: f32, dy: f32) -> bool {
         let geom = self.geom;
         if let Some(session) = self.session.as_mut() {
@@ -1497,23 +1500,9 @@ mod winit_app {
             )
         };
 
-        // Radial popup callbacks.
-        {
-            let st = Rc::clone(&state);
-            let weak = radial_window.as_weak();
-            radial_window.on_pointer_moved(move |dx, dy| {
-                let Some(w) = weak.upgrade() else {
-                    return;
-                };
-                let mut s = st.borrow_mut();
-                if s.radial.on_pointer_moved(dx, dy) {
-                    s.radial.sync_ui(&w);
-                } else {
-                    s.radial.sync_radial_arc(&w);
-                }
-            });
-        }
-
+        // Radial popup callbacks. The pointer position is not taken from the
+        // Slint `pointer-moved` callback: the poll timer reads the system
+        // cursor in every mode, so that is the only position source.
         {
             let st = Rc::clone(&state);
             let radial_weak = radial_window.as_weak();
@@ -1672,23 +1661,7 @@ mod winit_app {
             });
         }
 
-        // Pie popup callbacks.
-        {
-            let st = Rc::clone(&state);
-            let weak = pie_window.as_weak();
-            pie_window.on_pointer_moved(move |dx, dy| {
-                let Some(pw) = weak.upgrade() else {
-                    return;
-                };
-                let mut s = st.borrow_mut();
-                if s.radial.on_pointer_moved(dx, dy) {
-                    s.radial.sync_pie_ui(&pw);
-                } else {
-                    s.radial.sync_pie_arc(&pw);
-                }
-            });
-        }
-
+        // Pie popup callbacks (position comes from the poll timer, as for radial).
         {
             let st = Rc::clone(&state);
             let radial_weak = radial_window.as_weak();
@@ -1815,7 +1788,8 @@ mod winit_app {
             });
         }
 
-        // Poll trigger key release, cursor position (Pending/Hold), and focus loss (Toggle / Grid).
+        // Poll the cursor position (every radial/pie mode), trigger key release
+        // (Pending/Hold), and focus loss (Toggle / Grid).
         let poll_timer = Timer::default();
         {
             let st = Rc::clone(&state);
@@ -1853,57 +1827,59 @@ mod winit_app {
                             } else {
                                 rw.window().scale_factor().max(1.0)
                             };
-                            let mode = s.radial.session.as_ref().unwrap().mode;
                             let active_spec = s.active_popup_spec.unwrap_or_default();
-                            match mode {
-                                MenuMode::Pending | MenuMode::Hold => {
-                                    let mut finished_outcome = None;
-                                    let mut selection_changed = false;
-                                    if let Some(session) = s.radial.session.as_mut() {
-                                        if let Some((cx, cy)) = win32::cursor_pos() {
-                                            let dx = (cx - session.center_screen.0) as f32 / scale;
-                                            let dy = (cy - session.center_screen.1) as f32 / scale;
-                                            selection_changed =
-                                                session.on_pointer_move(dx, dy, &geom);
-                                        }
+                            // The system cursor is the single source of the
+                            // pointer position in every mode. Pen input reaches
+                            // it through the mouse promotion that
+                            // `win32::configure_overlay_window` keeps enabled.
+                            let mut selection_changed = false;
+                            let mut finished_outcome = None;
+                            let mut lost_focus = false;
+                            if let Some(session) = s.radial.session.as_mut() {
+                                if let Some((cx, cy)) = win32::cursor_pos() {
+                                    let dx = (cx - session.center_screen.0) as f32 / scale;
+                                    let dy = (cy - session.center_screen.1) as f32 / scale;
+                                    selection_changed = session.on_pointer_move(dx, dy, &geom);
+                                }
+                                match session.mode {
+                                    MenuMode::Pending | MenuMode::Hold => {
                                         if !win32::is_hotkey_held(active_spec) {
                                             finished_outcome = Some(session.on_trigger_release());
                                         }
                                     }
-                                    if let Some(outcome) = finished_outcome {
-                                        s.finish_radial_outcome(
-                                            &rw,
-                                            &pw,
-                                            &gw,
-                                            grid_weak.clone(),
-                                            &toggle_ids,
-                                            outcome,
-                                        );
-                                    } else if is_pie {
-                                        if selection_changed {
-                                            s.radial.sync_pie_ui(&pw);
+                                    MenuMode::Toggle => {
+                                        let is_fg = if is_pie {
+                                            win32::is_overlay_foreground(pw.window())
                                         } else {
-                                            s.radial.sync_pie_arc(&pw);
-                                        }
-                                    } else if selection_changed {
-                                        s.radial.sync_ui(&rw);
-                                    } else {
-                                        s.radial.sync_radial_arc(&rw);
+                                            win32::is_overlay_foreground(rw.window())
+                                        };
+                                        lost_focus = opened_at
+                                            .is_some_and(|t| t.elapsed() > FOCUS_GRACE_PERIOD)
+                                            && !is_fg;
                                     }
                                 }
-                                MenuMode::Toggle => {
-                                    let is_fg = if is_pie {
-                                        win32::is_overlay_foreground(pw.window())
-                                    } else {
-                                        win32::is_overlay_foreground(rw.window())
-                                    };
-                                    if opened_at
-                                        .is_some_and(|t| t.elapsed() > FOCUS_GRACE_PERIOD)
-                                        && !is_fg
-                                    {
-                                        s.close_popup(&rw, &pw, &gw);
-                                    }
+                            }
+                            if let Some(outcome) = finished_outcome {
+                                s.finish_radial_outcome(
+                                    &rw,
+                                    &pw,
+                                    &gw,
+                                    grid_weak.clone(),
+                                    &toggle_ids,
+                                    outcome,
+                                );
+                            } else if lost_focus {
+                                s.close_popup(&rw, &pw, &gw);
+                            } else if is_pie {
+                                if selection_changed {
+                                    s.radial.sync_pie_ui(&pw);
+                                } else {
+                                    s.radial.sync_pie_arc(&pw);
                                 }
+                            } else if selection_changed {
+                                s.radial.sync_ui(&rw);
+                            } else {
+                                s.radial.sync_radial_arc(&rw);
                             }
                         } else if s.grid_popup_layout.is_some()
                             && s.grid_popup_opened_at
