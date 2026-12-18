@@ -1,13 +1,16 @@
-//! Declarative `InstallerSpec` for `omniput-installer`.
+//! Declarative `InstallerSpec` and feature dependency rules for `omniput-installer`.
 
 use std::path::PathBuf;
 
 use origiri_installer::{
-    ComponentSpec, DestinationPolicy, InstallerSpec, LaunchSpec, LocalizedText, MsiSpec,
-    UserDataSpec,
+    CustomStepSpec, DestinationPolicy, FeatureSelection, FeatureSpec, InstallerSpec, LaunchSpec,
+    LocalizedText, MsiSpec, UserDataSpec,
 };
 
 pub const BUNDLED_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Page ID for omniput's custom feature selection intermediate step.
+pub const STEP_FEATURES: &str = "features";
 
 pub fn default_install_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
@@ -41,6 +44,7 @@ pub fn omniput_spec() -> InstallerSpec {
             "This wizard will install omniput on your PC and register logon autostart tasks for your account. LAN sharing and Windows Firewall rules are optional and off by default.",
             "このウィザードでは、omniput をインストールし、ログオン時の自動起動タスクを登録します。LAN 共有とファイアウォール規則は任意オプションで、既定ではオフです。",
         )),
+        maintenance_change_title: Some(LocalizedText::new("Change features", "機能の変更")),
         maintenance_change_desc: Some(LocalizedText::new(
             "Add or remove optional features such as Tray & Settings, Overlay, Ref, LAN Sharing, Clipboard, or Drop.",
             "トレイと設定・Overlay・Ref・LAN 共有・クリップボード・Drop などの機能を追加または削除します。",
@@ -61,88 +65,57 @@ pub fn omniput_spec() -> InstallerSpec {
             "サービス停止とファイル削除のため、管理者権限（UAC）の確認が表示されます。",
         )),
         destination: DestinationPolicy::Fixed(default_install_dir()),
-        components: vec![
-            ComponentSpec::required(
+        custom_steps: vec![CustomStepSpec::install_and_change(
+            STEP_FEATURES,
+            LocalizedText::new("Features", "機能選択"),
+        )],
+        features: vec![
+            FeatureSpec::required(
                 "core",
                 "Core",
                 LocalizedText::new("Core (Daemon & CLI)", "コア（デーモン & CLI）"),
-                LocalizedText::new(
-                    "Local input remapping daemon and command-line tool (no network sockets or firewall rules)",
-                    "ローカル入力リマップデーモンとコマンドラインツール（ネットワーク接続・ファイアウォール規則なし）",
-                ),
-            )
-            .with_group(0),
-            ComponentSpec::optional(
+            ),
+            FeatureSpec::optional(
                 "gui",
                 "Gui",
                 true,
                 LocalizedText::new("Tray & Settings", "トレイ & 設定画面"),
-                LocalizedText::new(
-                    "System tray icon, Start Menu shortcut, and settings window",
-                    "タスクトレイアイコン・スタートメニュー項目・設定ウィンドウ",
-                ),
             )
-            .with_group(1)
             .with_probe_binary("omniput-gui.exe"),
-            ComponentSpec::optional(
+            FeatureSpec::optional(
                 "overlay",
                 "Overlay",
                 false,
                 LocalizedText::new("Radial Menu Overlay", "ラジアルメニュー (Overlay)"),
-                LocalizedText::new(
-                    "Radial and grid shortcut menus opened with a hotkey",
-                    "ホットキーで開くラジアル／グリッドメニュー",
-                ),
             )
-            .with_group(1)
             .with_probe_binary("omniput-overlay.exe"),
-            ComponentSpec::optional(
+            FeatureSpec::optional(
                 "ref",
                 "Ref",
                 false,
                 LocalizedText::new("Reference Image Pinboard", "リファレンス画像ピンボード (Ref)"),
-                LocalizedText::new(
-                    "Floating reference images pinned above other windows",
-                    "他ウィンドウの最前面に参考画像をピン留めします",
-                ),
             )
-            .with_group(1)
             .with_probe_binary("omniput-ref.exe"),
-            ComponentSpec::optional(
+            FeatureSpec::optional(
                 "lan_sharing",
                 "LanSharing",
                 false,
-                LocalizedText::new("LAN Sharing (Network)", "LAN 共有（ネットワーク機能）"),
-                LocalizedText::new(
-                    "Share keyboard and mouse across PCs on your LAN (adds private/domain firewall rules)",
-                    "LAN 内の別 PC とキーボード・マウスを共有します（プライベート／ドメインのファイアウォール規則を追加）",
-                ),
+                LocalizedText::new("LAN Sharing", "LAN 共有"),
             )
-            .with_group(2)
             .with_probe_binary("omniput-daemon-lan.exe"),
-            ComponentSpec::optional(
+            FeatureSpec::optional(
                 "clipboard",
                 "Clipboard",
                 false,
                 LocalizedText::new("Clipboard Sharing", "クリップボード共有"),
-                LocalizedText::new(
-                    "Sync text and images between paired PCs (requires LAN Sharing)",
-                    "ペアリングした PC 間でテキストや画像を同期します（LAN 共有が必要）",
-                ),
             )
-            .with_group(2)
             .with_probe_binary("omniput-clipboard.exe"),
-            ComponentSpec::optional(
+            FeatureSpec::optional(
                 "drop",
                 "Drop",
                 false,
                 LocalizedText::new("File Drop", "ファイルドロップ (Drop)"),
-                LocalizedText::new(
-                    "Send files to another PC by dragging to a screen edge (requires LAN Sharing)",
-                    "画面端へのドラッグ＆ドロップで別 PC にファイルを送ります（LAN 共有が必要）",
-                ),
             )
-            .with_group(2)
             .with_probe_binary("omniput-drop.exe"),
         ],
         user_data: Some(UserDataSpec {
@@ -156,7 +129,7 @@ pub fn omniput_spec() -> InstallerSpec {
         }),
         launch: Some(LaunchSpec {
             exe_name: "omniput-gui.exe".to_string(),
-            required_component_id: Some("gui".to_string()),
+            required_feature_id: Some("gui".to_string()),
             label: LocalizedText::new("Open omniput when finished", "完了時に omniput を開く"),
             description: LocalizedText::new(
                 "Launch the omniput settings window after closing this wizard",
@@ -172,35 +145,34 @@ pub fn omniput_spec() -> InstallerSpec {
     }
 }
 
-/// Applies a user toggle on a component and keeps LAN-sharing dependencies
-/// consistent:
+/// Applies a user toggle on an omniput feature and keeps LAN-sharing
+/// dependencies consistent:
 /// - Enabling `clipboard` or `drop` automatically enables `lan_sharing`.
 /// - Disabling `lan_sharing` automatically disables `clipboard` and `drop`.
-pub fn toggle_component_with_dependencies(
-    selection: &mut origiri_installer::FeatureSelection,
+pub fn toggle_feature_with_dependencies(
+    selection: &mut FeatureSelection,
     id: &str,
     enabled: bool,
-    components: &[ComponentSpec],
+    features: &[FeatureSpec],
 ) {
-    selection.set(id, enabled, components);
+    selection.set(id, enabled, features);
     if enabled && matches!(id, "clipboard" | "drop") {
-        selection.set("lan_sharing", true, components);
+        selection.set("lan_sharing", true, features);
     } else if !enabled && id == "lan_sharing" {
-        selection.set("clipboard", false, components);
-        selection.set("drop", false, components);
+        selection.set("clipboard", false, features);
+        selection.set("drop", false, features);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use origiri_installer::FeatureSelection;
 
     #[test]
     fn default_features_select_local_only_core_and_gui() {
         let spec = omniput_spec();
-        let sel = FeatureSelection::from_defaults(&spec.components);
-        assert_eq!(sel.addlocal_csv(&spec.components), "Core,Gui");
+        let sel = FeatureSelection::from_defaults(&spec.features);
+        assert_eq!(sel.addlocal_csv(&spec.features), "Core,Gui");
         assert!(!sel.is_selected("lan_sharing"));
         assert!(!sel.is_selected("clipboard"));
         assert!(!sel.is_selected("drop"));
@@ -209,17 +181,17 @@ mod tests {
     #[test]
     fn lan_sharing_dependency_rules_stay_consistent() {
         let spec = omniput_spec();
-        let mut sel = FeatureSelection::from_defaults(&spec.components);
+        let mut sel = FeatureSelection::from_defaults(&spec.features);
 
-        toggle_component_with_dependencies(&mut sel, "clipboard", true, &spec.components);
+        toggle_feature_with_dependencies(&mut sel, "clipboard", true, &spec.features);
         assert!(sel.is_selected("lan_sharing"));
         assert!(sel.is_selected("clipboard"));
 
-        toggle_component_with_dependencies(&mut sel, "drop", true, &spec.components);
+        toggle_feature_with_dependencies(&mut sel, "drop", true, &spec.features);
         assert!(sel.is_selected("lan_sharing"));
         assert!(sel.is_selected("drop"));
 
-        toggle_component_with_dependencies(&mut sel, "lan_sharing", false, &spec.components);
+        toggle_feature_with_dependencies(&mut sel, "lan_sharing", false, &spec.features);
         assert!(!sel.is_selected("lan_sharing"));
         assert!(!sel.is_selected("clipboard"));
         assert!(!sel.is_selected("drop"));

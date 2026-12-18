@@ -15,8 +15,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use origiri_installer::i18n::{
-    action_summary_text, confirm_title_and_button, format_removed_components,
-    format_selected_components, msi_stage_label, progress_heading, step_label, welcome_title,
+    action_summary_text, confirm_title_and_button, format_removed_features,
+    format_selected_features, msi_stage_label, progress_heading, step_label, welcome_title,
 };
 use origiri_installer::{
     FeatureSelection, InstallMode, InstallOperation, InstalledState, InstallerBackend,
@@ -28,7 +28,8 @@ use origiri_installer::{ExecuteResult, MsiBackend};
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::spec::{
-    BUNDLED_VERSION, default_install_dir, omniput_spec, toggle_component_with_dependencies,
+    BUNDLED_VERSION, STEP_FEATURES, default_install_dir, omniput_spec,
+    toggle_feature_with_dependencies,
 };
 
 slint::include_modules!();
@@ -107,7 +108,7 @@ fn detect_installed(
                     install_dir: default_install_dir(),
                     features: FeatureSelection::from_ids(
                         ["gui", "overlay", "lan_sharing", "clipboard"],
-                        &spec.components,
+                        &spec.features,
                     ),
                 }),
                 true,
@@ -121,7 +122,7 @@ fn detect_installed(
                     version: Some("0.2.0".to_string()),
                     product_code: Some("{NEWER-PRODUCT-CODE}".to_string()),
                     install_dir: default_install_dir(),
-                    features: FeatureSelection::from_defaults(&spec.components),
+                    features: FeatureSelection::from_defaults(&spec.features),
                 }),
                 false,
             ),
@@ -177,7 +178,7 @@ fn sync_ui(window: &InstallerWindow, app: &AppState) {
     // Dynamic step sidebar via `WizardState::step_view_models`
     let step_rows: Vec<StepItem> = w
         .step_view_models(finished_ok, |step| {
-            step_label(lang, step, w.mode, w.maintenance, w.same_package).to_string()
+            step_label(spec, lang, step, w.mode, w.maintenance, w.same_package)
         })
         .into_iter()
         .map(|vm| StepItem {
@@ -204,7 +205,8 @@ fn sync_ui(window: &InstallerWindow, app: &AppState) {
         .as_ref()
         .map(|st| st.install_dir.clone())
         .unwrap_or_else(default_install_dir);
-    window.set_install_dir(SharedString::from(dir.to_string_lossy().as_ref()));
+    let dir_str = dir.to_string_lossy().into_owned();
+    window.set_install_dir(SharedString::from(dir_str.as_str()));
 
     // Welcome copy
     window.set_txt_label_install_folder(SharedString::from(s.label_install_folder.as_str()));
@@ -219,7 +221,7 @@ fn sync_ui(window: &InstallerWindow, app: &AppState) {
     window.set_welcome_body(SharedString::from(welcome_body));
 
     // Maintenance copy
-    window.set_show_maintenance_change(spec.has_optional_components());
+    window.set_show_maintenance_change(spec.has_change_steps());
     window.set_maintenance_choice(SharedString::from(w.maintenance.as_str()));
     window.set_txt_maint_change_title(SharedString::from(s.maint_change_title.as_str()));
     window.set_txt_maint_change_desc(SharedString::from(s.maint_change_desc.as_str()));
@@ -228,26 +230,8 @@ fn sync_ui(window: &InstallerWindow, app: &AppState) {
     window.set_txt_maint_uninstall_title(SharedString::from(s.maint_uninstall_title.as_str()));
     window.set_txt_maint_uninstall_desc(SharedString::from(s.maint_uninstall_desc.as_str()));
 
-    // Dynamic Components model
-    window.set_txt_comp_required(SharedString::from(s.comp_required.as_str()));
-    let mut prev_group = None;
-    let component_rows: Vec<ComponentRow> = spec
-        .components
-        .iter()
-        .map(|c| {
-            let separator_before = prev_group.is_some_and(|g| g != c.group);
-            prev_group = Some(c.group);
-            ComponentRow {
-                id: SharedString::from(c.id.as_str()),
-                label: SharedString::from(c.label.get(lang)),
-                description: SharedString::from(c.description.get(lang)),
-                required: c.required,
-                selected: c.required || app.selection.is_selected(&c.id),
-                separator_before,
-            }
-        })
-        .collect();
-    window.set_components(ModelRc::from(Rc::new(VecModel::from(component_rows))));
+    // omniput custom Features page
+    sync_features_page(window, lang, &app.selection);
 
     // Cancel dialog copy
     window.set_txt_cancel_dialog_title(SharedString::from(s.cancel_dialog_title.as_str()));
@@ -255,10 +239,7 @@ fn sync_ui(window: &InstallerWindow, app: &AppState) {
     window.set_txt_cancel_dialog_confirm(SharedString::from(s.cancel_dialog_confirm.as_str()));
     window.set_txt_cancel_dialog_keep(SharedString::from(s.cancel_dialog_keep.as_str()));
 
-    // Confirm copy
-    window.set_txt_label_action(SharedString::from(s.label_action.as_str()));
-    window.set_txt_label_components(SharedString::from(s.label_components.as_str()));
-    window.set_txt_label_removing(SharedString::from(s.label_removing.as_str()));
+    // Confirm summary rows (generic key-value model)
     window.set_show_remove_user_data(w.is_uninstall() && spec.user_data.is_some());
     window.set_txt_uninstall_remove_data_label(SharedString::from(
         s.uninstall_remove_data_label.as_str(),
@@ -266,35 +247,57 @@ fn sync_ui(window: &InstallerWindow, app: &AppState) {
     window.set_txt_uninstall_remove_data_desc(SharedString::from(
         s.uninstall_remove_data_desc.as_str(),
     ));
-    window.set_confirm_action_text(SharedString::from(action_summary_text(
-        lang,
-        &spec.app_name,
-        w.mode,
-        w.same_package,
-        w.maintenance,
-        installed_ver,
-        &spec.version,
-    )));
-    let show_components_summary = !w.is_uninstall()
+    let mut summary_rows = vec![
+        SummaryItem {
+            label: SharedString::from(s.label_action.as_str()),
+            value: SharedString::from(action_summary_text(
+                lang,
+                &spec.app_name,
+                w.mode,
+                w.same_package,
+                w.maintenance,
+                installed_ver,
+                &spec.version,
+            )),
+        },
+        SummaryItem {
+            label: SharedString::from(s.label_install_folder.as_str()),
+            value: SharedString::from(dir_str.as_str()),
+        },
+    ];
+    let show_features_summary = !w.is_uninstall()
         && !(w.mode == InstallMode::SameVersion
             && w.same_package
             && w.maintenance == MaintenanceChoice::Repair);
-    window.set_confirm_components_text(SharedString::from(if show_components_summary {
-        format_selected_components(lang, spec, &app.selection)
-    } else {
-        String::new()
-    }));
-    let removing_text = if w.is_change_flow() {
+    if show_features_summary {
+        let feat_label = match lang {
+            Language::En => "Features",
+            Language::Ja => "インストール機能",
+        };
+        summary_rows.push(SummaryItem {
+            label: SharedString::from(feat_label),
+            value: SharedString::from(format_selected_features(lang, spec, &app.selection)),
+        });
+    }
+    if w.is_change_flow() {
         let prev = app
             .installed
             .as_ref()
             .map(|st| st.features.clone())
-            .unwrap_or_else(|| FeatureSelection::from_defaults(&spec.components));
-        format_removed_components(lang, spec, &prev, &app.selection)
-    } else {
-        String::new()
-    };
-    window.set_confirm_removing_text(SharedString::from(removing_text));
+            .unwrap_or_else(|| FeatureSelection::from_defaults(&spec.features));
+        let removing_text = format_removed_features(lang, spec, &prev, &app.selection);
+        if !removing_text.is_empty() {
+            let rem_label = match lang {
+                Language::En => "Removing",
+                Language::Ja => "削除する機能",
+            };
+            summary_rows.push(SummaryItem {
+                label: SharedString::from(rem_label),
+                value: SharedString::from(removing_text),
+            });
+        }
+    }
+    window.set_confirm_summary_rows(ModelRc::from(Rc::new(VecModel::from(summary_rows))));
     if w.is_uninstall() {
         window.set_confirm_note_primary(SharedString::from(s.note_uninstall_primary.as_str()));
         let data_note = if window.get_opt_remove_user_data() {
@@ -341,7 +344,7 @@ fn sync_ui(window: &InstallerWindow, app: &AppState) {
     }
 
     // Page header & primary button per step
-    let (page_title, page_subtitle, primary_btn, primary_destructive) = match w.current {
+    let (page_title, page_subtitle, primary_btn, primary_destructive) = match &w.current {
         StepId::Welcome => (
             welcome_title(lang, &spec.app_name, w.mode, installed_ver, &spec.version),
             s.welcome_subtitle.clone(),
@@ -354,9 +357,23 @@ fn sync_ui(window: &InstallerWindow, app: &AppState) {
             s.btn_next.clone(),
             false,
         ),
-        StepId::Components => (
-            s.comp_title.clone(),
-            s.comp_subtitle.clone(),
+        StepId::Custom(id) if id == STEP_FEATURES => match lang {
+            Language::En => (
+                "Choose features".to_string(),
+                "Select local extensions and optional LAN sharing features to install.".to_string(),
+                s.btn_next.clone(),
+                false,
+            ),
+            Language::Ja => (
+                "機能の選択".to_string(),
+                "ローカル拡張機能と、必要に応じて LAN 共有機能を選んでください。".to_string(),
+                s.btn_next.clone(),
+                false,
+            ),
+        },
+        StepId::Custom(id) => (
+            id.clone(),
+            String::new(),
             s.btn_next.clone(),
             false,
         ),
@@ -371,7 +388,14 @@ fn sync_ui(window: &InstallerWindow, app: &AppState) {
             (title.to_string(), sub, btn.to_string(), destructive)
         }
         StepId::Progress => (
-            step_label(lang, StepId::Progress, w.mode, w.maintenance, w.same_package).to_string(),
+            step_label(
+                spec,
+                lang,
+                &StepId::Progress,
+                w.mode,
+                w.maintenance,
+                w.same_package,
+            ),
             String::new(),
             s.btn_next.clone(),
             false,
@@ -383,7 +407,14 @@ fn sync_ui(window: &InstallerWindow, app: &AppState) {
                 s.btn_close.clone()
             };
             (
-                step_label(lang, StepId::Finish, w.mode, w.maintenance, w.same_package).to_string(),
+                step_label(
+                    spec,
+                    lang,
+                    &StepId::Finish,
+                    w.mode,
+                    w.maintenance,
+                    w.same_package,
+                ),
                 String::new(),
                 btn,
                 false,
@@ -395,6 +426,82 @@ fn sync_ui(window: &InstallerWindow, app: &AppState) {
     window.set_page_subtitle(SharedString::from(page_subtitle));
     window.set_txt_btn_primary(SharedString::from(primary_btn));
     window.set_primary_destructive(primary_destructive);
+}
+
+fn sync_features_page(window: &InstallerWindow, lang: Language, selection: &FeatureSelection) {
+    match lang {
+        Language::En => {
+            window.set_txt_feat_required(SharedString::from("Required"));
+            window.set_txt_core_label(SharedString::from("Core (Daemon & CLI)"));
+            window.set_txt_core_desc(SharedString::from(
+                "Local input remapping daemon and CLI (no network sockets or firewall rules)",
+            ));
+            window.set_txt_gui_label(SharedString::from("Tray & Settings"));
+            window.set_txt_gui_desc(SharedString::from(
+                "System tray icon, Start Menu shortcut, and settings window",
+            ));
+            window.set_txt_overlay_label(SharedString::from("Radial Menu Overlay"));
+            window.set_txt_overlay_desc(SharedString::from(
+                "Radial and grid shortcut menus opened with a hotkey",
+            ));
+            window.set_txt_ref_label(SharedString::from("Reference Image Pinboard"));
+            window.set_txt_ref_desc(SharedString::from(
+                "Floating reference images pinned above other windows",
+            ));
+            window.set_txt_lan_title(SharedString::from("LAN Sharing"));
+            window.set_txt_lan_badge(SharedString::from("Network"));
+            window.set_txt_lan_desc(SharedString::from(
+                "Share keyboard and mouse across PCs on your LAN. Adds private/domain Windows Firewall rules.",
+            ));
+            window.set_txt_clipboard_label(SharedString::from("Clipboard Sharing"));
+            window.set_txt_clipboard_desc(SharedString::from(
+                "Sync text and images between paired PCs",
+            ));
+            window.set_txt_drop_label(SharedString::from("File Drop"));
+            window.set_txt_drop_desc(SharedString::from(
+                "Send files to another PC by dragging to a screen edge",
+            ));
+        }
+        Language::Ja => {
+            window.set_txt_feat_required(SharedString::from("必須"));
+            window.set_txt_core_label(SharedString::from("コア（デーモン & CLI）"));
+            window.set_txt_core_desc(SharedString::from(
+                "ローカル入力リマップデーモンと CLI（ネットワーク接続・ファイアウォール規則なし）",
+            ));
+            window.set_txt_gui_label(SharedString::from("トレイ & 設定画面"));
+            window.set_txt_gui_desc(SharedString::from(
+                "タスクトレイアイコン・スタートメニュー項目・設定ウィンドウ",
+            ));
+            window.set_txt_overlay_label(SharedString::from("ラジアルメニュー (Overlay)"));
+            window.set_txt_overlay_desc(SharedString::from(
+                "ホットキーで開くラジアル／グリッドメニュー",
+            ));
+            window.set_txt_ref_label(SharedString::from("リファレンス画像ピンボード (Ref)"));
+            window.set_txt_ref_desc(SharedString::from(
+                "他ウィンドウの最前面に参考画像をピン留めします",
+            ));
+            window.set_txt_lan_title(SharedString::from("LAN 共有"));
+            window.set_txt_lan_badge(SharedString::from("ネットワーク"));
+            window.set_txt_lan_desc(SharedString::from(
+                "LAN 内の別 PC とキーボード・マウスを共有します。プライベート／ドメイン向けのファイアウォール規則を追加します。",
+            ));
+            window.set_txt_clipboard_label(SharedString::from("クリップボード共有"));
+            window.set_txt_clipboard_desc(SharedString::from(
+                "ペアリングした PC 間でテキストや画像を同期します",
+            ));
+            window.set_txt_drop_label(SharedString::from("ファイルドロップ (Drop)"));
+            window.set_txt_drop_desc(SharedString::from(
+                "画面端へのドラッグ＆ドロップで別 PC にファイルを送ります",
+            ));
+        }
+    }
+
+    window.set_opt_gui(selection.is_selected("gui"));
+    window.set_opt_overlay(selection.is_selected("overlay"));
+    window.set_opt_ref(selection.is_selected("ref"));
+    window.set_opt_lan_sharing(selection.is_selected("lan_sharing"));
+    window.set_opt_clipboard(selection.is_selected("clipboard"));
+    window.set_opt_drop(selection.is_selected("drop"));
 }
 
 fn daemon_verify_label(lang: Language) -> &'static str {
@@ -804,14 +911,14 @@ fn main() -> Result<(), slint::PlatformError> {
     let selection = installed
         .as_ref()
         .map(|s| s.features.clone())
-        .unwrap_or_else(|| FeatureSelection::from_defaults(&spec.components));
+        .unwrap_or_else(|| FeatureSelection::from_defaults(&spec.features));
 
     let window = InstallerWindow::new()?;
     theme::apply_system(&window);
     let _theme_watch = theme::follow_system(&window);
 
     let initial_app = AppState {
-        wizard: WizardState::new(mode, same_pkg, spec.has_optional_components()),
+        wizard: WizardState::new(mode, same_pkg, spec.custom_steps.clone()),
         spec,
         lang: Language::detect_system(),
         preview,
@@ -864,16 +971,16 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let weak = window.as_weak();
         let state = Arc::clone(&state_cell);
-        window.on_component_toggled(move |id, enabled| {
+        window.on_feature_toggled(move |id, enabled| {
             if let Some(w) = weak.upgrade()
                 && let Ok(mut guard) = state.lock()
             {
-                let components = guard.spec.components.clone();
-                toggle_component_with_dependencies(
+                let features = guard.spec.features.clone();
+                toggle_feature_with_dependencies(
                     &mut guard.selection,
                     id.as_str(),
                     enabled,
-                    &components,
+                    &features,
                 );
                 sync_ui(&w, &guard);
             }
@@ -946,7 +1053,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     let op = guard.wizard.to_operation(
                         &guard.selection,
                         guard.installed.as_ref(),
-                        &guard.spec.components,
+                        &guard.spec.features,
                     );
                     let heading = progress_heading(
                         guard.lang,

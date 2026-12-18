@@ -1,12 +1,18 @@
-import { Tokens } from "@origiri/tokens.slint";
+import { Tokens, Ground } from "@origiri/tokens.slint";
+import { Card } from "@origiri/paint/card.slint";
+import { CollapsibleCard } from "@origiri/paint/collapsible_card.slint";
+import { Separator } from "@origiri/paint/separator.slint";
+import { Badge } from "@origiri/widgets/badge.slint";
+import { PropertyRow } from "@origiri/widgets/property_row.slint";
+import { ToggleSwitch } from "@origiri/widgets/toggle_switch.slint";
 import {
-    ComponentRow,
     InstallerView,
     StepItem,
+    SummaryItem,
     ToggleItem,
 } from "@origiri-installer/installer_view.slint";
 
-export { Tokens, ComponentRow, StepItem, ToggleItem }
+export { Tokens, StepItem, SummaryItem, ToggleItem }
 
 export component InstallerWindow inherits Window {
     title: root.txt-window-title;
@@ -53,15 +59,32 @@ export component InstallerWindow inherits Window {
     in property <string> txt-maint-uninstall-title <=> view.txt-maint-uninstall-title;
     in property <string> txt-maint-uninstall-desc <=> view.txt-maint-uninstall-desc;
 
-    in property <string> txt-comp-required <=> view.txt-comp-required;
-    in property <[ComponentRow]> components <=> view.components;
+    // omniput-specific Features page state and localized labels
+    in property <string> txt-feat-required: "Required";
+    in property <string> txt-core-label: "Core (Daemon & CLI)";
+    in property <string> txt-core-desc: "";
+    in property <string> txt-gui-label: "Tray & Settings";
+    in property <string> txt-gui-desc: "";
+    in property <string> txt-overlay-label: "Radial Menu Overlay";
+    in property <string> txt-overlay-desc: "";
+    in property <string> txt-ref-label: "Reference Image Pinboard";
+    in property <string> txt-ref-desc: "";
+    in property <string> txt-lan-title: "LAN Sharing";
+    in property <string> txt-lan-badge: "Network";
+    in property <string> txt-lan-desc: "";
+    in property <string> txt-clipboard-label: "Clipboard Sharing";
+    in property <string> txt-clipboard-desc: "";
+    in property <string> txt-drop-label: "File Drop";
+    in property <string> txt-drop-desc: "";
 
-    in property <string> txt-label-action <=> view.txt-label-action;
-    in property <string> txt-label-components <=> view.txt-label-components;
-    in property <string> txt-label-removing <=> view.txt-label-removing;
-    in property <string> confirm-action-text <=> view.confirm-action-text;
-    in property <string> confirm-components-text <=> view.confirm-components-text;
-    in property <string> confirm-removing-text <=> view.confirm-removing-text;
+    in property <bool> opt-gui: true;
+    in property <bool> opt-overlay: false;
+    in property <bool> opt-ref: false;
+    in property <bool> opt-lan-sharing: false;
+    in property <bool> opt-clipboard: false;
+    in property <bool> opt-drop: false;
+
+    in property <[SummaryItem]> confirm-summary-rows <=> view.confirm-summary-rows;
     in property <string> confirm-note-primary <=> view.confirm-note-primary;
     in property <string> confirm-note-secondary <=> view.confirm-note-secondary;
     in property <bool> show-remove-user-data <=> view.show-remove-user-data;
@@ -93,7 +116,7 @@ export component InstallerWindow inherits Window {
 
     callback set-language <=> view.set-language;
     callback set-maintenance-choice <=> view.set-maintenance-choice;
-    callback component-toggled <=> view.component-toggled;
+    callback feature-toggled(string, bool);
     callback remove-user-data-toggled <=> view.remove-user-data-toggled;
     callback go-back <=> view.go-back;
     callback go-next <=> view.go-next;
@@ -108,5 +131,157 @@ export component InstallerWindow inherits Window {
         height: 100%;
         destination-editable: false;
         show-language-picker: true;
+
+        // --- omniput custom step: Local features + toggleable LAN Sharing section ---
+        if root.current-page == "features": VerticalLayout {
+            spacing: Tokens.spacing-medium;
+
+            // Local features (no network sockets or firewall rules)
+            Card {
+                VerticalLayout {
+                    padding: Tokens.spacing-large;
+                    spacing: Tokens.spacing-medium;
+
+                    PropertyRow {
+                        label: root.txt-core-label;
+                        description: root.txt-core-desc;
+
+                        Badge {
+                            text: root.txt-feat-required;
+                            variant: "neutral";
+                        }
+                    }
+
+                    Separator {
+                        ground: Ground.surface;
+                    }
+
+                    PropertyRow {
+                        label: root.txt-gui-label;
+                        description: root.txt-gui-desc;
+
+                        ToggleSwitch {
+                            accessible-label: root.txt-gui-label;
+                            checked: root.opt-gui;
+                            toggled(checked) => { root.feature-toggled("gui", checked); }
+                        }
+                    }
+
+                    PropertyRow {
+                        label: root.txt-overlay-label;
+                        description: root.txt-overlay-desc;
+
+                        ToggleSwitch {
+                            accessible-label: root.txt-overlay-label;
+                            checked: root.opt-overlay;
+                            toggled(checked) => { root.feature-toggled("overlay", checked); }
+                        }
+                    }
+
+                    PropertyRow {
+                        label: root.txt-ref-label;
+                        description: root.txt-ref-desc;
+
+                        ToggleSwitch {
+                            accessible-label: root.txt-ref-label;
+                            checked: root.opt-ref;
+                            toggled(checked) => { root.feature-toggled("ref", checked); }
+                        }
+                    }
+                }
+            }
+
+            // Opt-in LAN Sharing section: title, badge, switch, and explanation
+            // stay visible while collapsed; enabling smoothly reveals LAN modules.
+            CollapsibleCard {
+                expanded: root.opt-lan-sharing;
+                collapsed-height: lan-header.preferred-height;
+
+                lan-header := VerticalLayout {
+                    padding: Tokens.spacing-large;
+                    spacing: Tokens.spacing-small;
+
+                    HorizontalLayout {
+                        spacing: Tokens.spacing-medium;
+                        alignment: space-between;
+
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: Tokens.spacing-small;
+                            alignment: start;
+
+                            Text {
+                                text: root.txt-lan-title;
+                                color: Tokens.text-primary;
+                                font-size: Tokens.font-size-normal;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+
+                                Badge {
+                                    text: root.txt-lan-badge;
+                                    variant: root.opt-lan-sharing ? "accent" : "neutral";
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+
+                            ToggleSwitch {
+                                accessible-label: root.txt-lan-title;
+                                checked: root.opt-lan-sharing;
+                                toggled(checked) => { root.feature-toggled("lan_sharing", checked); }
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: root.txt-lan-desc;
+                        color: Tokens.on(Ground.surface).text-secondary;
+                        font-size: Tokens.font-size-small;
+                        wrap: word-wrap;
+                    }
+                }
+
+                VerticalLayout {
+                    visible: root.opt-lan-sharing;
+                    padding-left: Tokens.spacing-large;
+                    padding-right: Tokens.spacing-large;
+                    padding-bottom: Tokens.spacing-large;
+                    spacing: Tokens.spacing-medium;
+
+                    Separator {
+                        ground: Ground.surface;
+                    }
+
+                    PropertyRow {
+                        label: root.txt-clipboard-label;
+                        description: root.txt-clipboard-desc;
+
+                        ToggleSwitch {
+                            accessible-label: root.txt-clipboard-label;
+                            checked: root.opt-clipboard;
+                            toggled(checked) => { root.feature-toggled("clipboard", checked); }
+                        }
+                    }
+
+                    PropertyRow {
+                        label: root.txt-drop-label;
+                        description: root.txt-drop-desc;
+
+                        ToggleSwitch {
+                            accessible-label: root.txt-drop-label;
+                            checked: root.opt-drop;
+                            toggled(checked) => { root.feature-toggled("drop", checked); }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
