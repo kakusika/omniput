@@ -1,0 +1,183 @@
+import { Tokens, Ground } from "@origiri/tokens.slint";
+import { Icon, TablerIcons } from "@origiri-icons/icons.slint";
+
+// A single entry in `Stepper`.
+// - `kind`: "normal" | "action" | "destructive" | "finish"
+// - `state`: "pending" | "active" | "done" | "error"
+export struct StepItem {
+    number: string,
+    label: string,
+    kind: string,
+    state: string,
+    is-first: bool,
+    has-next: bool,
+    prev-connector-done: bool,
+    connector-done: bool,
+}
+
+// Compact vertical wizard step list: connectors live inside each row's leading
+// rail so the list keeps tight spacing without extra vertical gaps.
+export component Stepper inherits VerticalLayout {
+    in property <[StepItem]> items: [];
+    in property <Ground> ground: Ground.surface;
+
+    property <length> row-height: Tokens.target-min + Tokens.spacing-medium * 2;
+    property <length> rail-pad: (root.row-height - Tokens.target-min) / 2;
+
+    spacing: 0px;
+    alignment: start;
+
+    for step in root.items: Rectangle {
+        height: root.row-height;
+        background: transparent;
+
+        // Subtle pill highlight behind the active or errored step row.
+        if step.state == "active" || step.state == "error": Rectangle {
+            x: 0px;
+            y: 3px;
+            width: parent.width;
+            height: parent.height - 6px;
+            border-radius: Tokens.corner-radius;
+            background: (step.state == "error" || step.kind == "destructive")
+                ? Tokens.on(root.ground).destructive-soft
+                : Tokens.on(root.ground).selected;
+        }
+
+        HorizontalLayout {
+            padding-left: Tokens.spacing-medium;
+            padding-right: Tokens.spacing-medium;
+            spacing: Tokens.spacing-medium;
+            alignment: start;
+
+            // Leading rail: top stub + circle pill + bottom stub.
+            Rectangle {
+                width: Tokens.target-min;
+                height: parent.height;
+                background: transparent;
+
+                if !step.is-first: Rectangle {
+                    x: round((parent.width / 2 - 1px) / 1px) * 1px;
+                    y: 0px;
+                    width: 2px;
+                    height: max(0px, root.rail-pad - 2px);
+                    background: step.prev-connector-done
+                        ? Tokens.success
+                        : Tokens.on(root.ground).divider;
+                }
+
+                if step.has-next: Rectangle {
+                    x: round((parent.width / 2 - 1px) / 1px) * 1px;
+                    y: root.rail-pad + Tokens.target-min + 2px;
+                    width: 2px;
+                    height: max(0px, root.rail-pad - 2px);
+                    background: step.connector-done
+                        ? Tokens.success
+                        : Tokens.on(root.ground).divider;
+                }
+
+                // Leading circle pill
+                Rectangle {
+                    x: 0px;
+                    y: root.rail-pad;
+                    width: Tokens.target-min;
+                    height: Tokens.target-min;
+                    border-radius: self.height / 2;
+                    border-width: (step.state == "pending") ? Tokens.border-width : 0px;
+                    border-color: step.kind == "destructive"
+                        ? Tokens.on(root.ground).destructive-border
+                        : (step.kind == "action"
+                            ? Tokens.on(root.ground).accent-strong
+                            : Tokens.on(root.ground).border);
+                    background: step.state == "error"
+                        ? Tokens.destructive
+                        : (step.state == "done"
+                            ? Tokens.success
+                            : (step.state == "active"
+                                ? (step.kind == "destructive" ? Tokens.destructive : Tokens.accent)
+                                : (step.kind == "action"
+                                    ? Tokens.on(root.ground).accent-soft
+                                    : (step.kind == "destructive"
+                                        ? Tokens.on(root.ground).destructive-soft
+                                        : Tokens.layer))));
+
+                    if step.state == "done": Icon {
+                        source: TablerIcons.check;
+                        colorize: Tokens.text-on-accent;
+                        width: Tokens.mark-size;
+                        height: Tokens.mark-size;
+                        x: round(((parent.width - self.width) / 2) / 1px) * 1px;
+                        y: round(((parent.height - self.height) / 2) / 1px) * 1px;
+                    }
+
+                    if step.state == "error": Icon {
+                        source: TablerIcons.x;
+                        colorize: Tokens.text-on-destructive;
+                        width: Tokens.mark-size;
+                        height: Tokens.mark-size;
+                        x: round(((parent.width - self.width) / 2) / 1px) * 1px;
+                        y: round(((parent.height - self.height) / 2) / 1px) * 1px;
+                    }
+
+                    if step.state != "done" && step.state != "error" && step.kind == "action": Icon {
+                        source: TablerIcons.player-play;
+                        colorize: step.state == "active" ? Tokens.text-on-accent : Tokens.accent;
+                        width: Tokens.mark-size;
+                        height: Tokens.mark-size;
+                        x: round(((parent.width - self.width) / 2) / 1px) * 1px;
+                        y: round(((parent.height - self.height) / 2) / 1px) * 1px;
+                    }
+
+                    if step.state != "done" && step.state != "error" && step.kind == "destructive": Icon {
+                        source: TablerIcons.trash;
+                        colorize: step.state == "active" ? Tokens.text-on-destructive : Tokens.destructive;
+                        width: Tokens.mark-size;
+                        height: Tokens.mark-size;
+                        x: round(((parent.width - self.width) / 2) / 1px) * 1px;
+                        y: round(((parent.height - self.height) / 2) / 1px) * 1px;
+                    }
+
+                    if step.state != "done" && step.state != "error" && step.kind == "finish": Icon {
+                        source: TablerIcons.check;
+                        colorize: step.state == "active"
+                            ? Tokens.text-on-accent
+                            : Tokens.on(root.ground).text-secondary;
+                        width: Tokens.mark-size;
+                        height: Tokens.mark-size;
+                        x: round(((parent.width - self.width) / 2) / 1px) * 1px;
+                        y: round(((parent.height - self.height) / 2) / 1px) * 1px;
+                    }
+
+                    if step.state != "done" && step.state != "error" && step.kind == "normal": Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: step.number;
+                        color: step.state == "active"
+                            ? Tokens.text-on-accent
+                            : Tokens.on(root.ground).text-secondary;
+                        font-size: Tokens.font-size-small;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Text {
+                text: step.label;
+                color: step.state == "error"
+                    ? Tokens.destructive
+                    : (step.state == "active"
+                        ? (step.kind == "destructive" ? Tokens.destructive : Tokens.text-primary)
+                        : (step.kind == "destructive"
+                            ? Tokens.destructive
+                            : Tokens.on(root.ground).text-secondary));
+                font-size: Tokens.font-size-small;
+                font-weight: (step.state == "active" || step.kind == "action" || step.kind == "destructive")
+                    ? 600
+                    : 400;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}

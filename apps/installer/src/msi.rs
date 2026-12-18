@@ -128,21 +128,6 @@ impl InstallMode {
             Ordering::Greater => Self::Downgrade,
         }
     }
-
-    pub fn primary_label(self, selection_changed: bool) -> &'static str {
-        match self {
-            Self::FreshInstall => "Install",
-            Self::Upgrade => "Update",
-            Self::Downgrade => "Downgrade",
-            Self::SameVersion => {
-                if selection_changed {
-                    "Apply Changes"
-                } else {
-                    "Repair"
-                }
-            }
-        }
-    }
 }
 
 /// Compares dotted numeric versions (`0.1.0`, `0.2.10`, etc.).

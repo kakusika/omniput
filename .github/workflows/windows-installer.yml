@@ -63,7 +63,7 @@ jobs:
           $msiPath = Join-Path $env:RUNNER_TEMP "omniput-$version-x86_64.msi"
           wix build packaging/wix/omniput.wxs -arch x64 `
             -ext WixToolset.Util.wixext -ext WixToolset.Firewall.wixext `
-            -d Version=$version -d ProductCode=$productCode -d BinDir=target/release `
+            -d Version=$version -d ProductCode=$productCode -d BinDir=target/release -d LicenseFile=LICENSE `
             -o $msiPath
           $env:OMNIPUT_EMBEDDED_MSI = $msiPath
           $env:OMNIPUT_EMBEDDED_PRODUCT_CODE = $productCode

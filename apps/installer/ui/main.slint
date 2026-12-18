@@ -1,32 +1,110 @@
 import { ScrollView } from "std-widgets.slint";
 import { Tokens, Ground } from "@origiri/tokens.slint";
+import { TablerIcons } from "@origiri-icons/icons.slint";
 import {
     ActionButton,
     Badge,
     ButtonEmphasis,
+    ProgressBar,
     PropertyRow,
     Section,
     Separator,
+    ToggleItem,
     ToggleSwitch,
+    VerticalSeparator,
 } from "@origiri/widgets.slint";
+import { StepItem, Stepper } from "./components/stepper.slint";
+import { LanguagePicker } from "./components/language_picker.slint";
+import { RadioCard } from "./components/radio_card.slint";
 
-export { Tokens }
+export { Tokens, StepItem, ToggleItem }
+
+component SummaryRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+
+    spacing: Tokens.spacing-medium;
+    alignment: start;
+
+    Text {
+        width: 124px;
+        text: root.label;
+        color: Tokens.on(Ground.surface).text-secondary;
+        font-size: Tokens.font-size-small;
+        font-weight: 600;
+        vertical-alignment: top;
+    }
+
+    Text {
+        horizontal-stretch: 1;
+        text: root.value;
+        color: Tokens.text-primary;
+        font-size: Tokens.font-size-small;
+        wrap: word-wrap;
+    }
+}
 
 export component InstallerWindow inherits Window {
-    title: "omniput Installer";
-    preferred-width: 560px;
-    preferred-height: 640px;
-    min-width: 480px;
-    min-height: 520px;
+    title: root.txt-window-title;
+    preferred-width: 760px;
+    preferred-height: 510px;
+    min-width: 680px;
+    min-height: 460px;
     background: Tokens.window-background;
 
+    // Localized chrome & navigation labels
+    in property <string> txt-window-title: "omniput Setup";
+    in property <string> txt-language-label: "Language";
+    in property <string> txt-btn-cancel: "Cancel";
+    in property <string> txt-btn-back: "Back";
+    in property <string> txt-btn-primary: "Next";
+    in property <bool> primary-destructive: false;
+    in-out property <string> language-code: "en";
+    in property <[ToggleItem]> language-items: [];
+
+    // Sidebar state
     in property <string> bundled-version: "0.1.0";
-    in property <string> status-badge-text: "Not Installed";
-    in property <string> status-badge-variant: "neutral";
+    in property <string> sidebar-status: "";
+    in property <[StepItem]> steps: [];
+
+    // Active page: "welcome" | "maintenance" | "components" | "confirm" | "progress" | "finish"
+    in property <string> current-page: "welcome";
+    in property <string> page-title: "";
+    in property <string> page-subtitle: "";
+    in property <bool> can-go-back: false;
+    in property <bool> show-cancel: true;
+    in property <bool> is-busy: false;
+
+    // Welcome page
+    in property <string> welcome-body: "";
     in property <string> install-dir: "C:\\Program Files\\omniput";
-    in property <bool> is-installed: false;
-    in property <bool> can-repair: false;
-    in property <string> primary-label: "Install";
+    in property <string> txt-label-install-folder: "Install folder";
+    in property <string> txt-label-license: "License";
+    in property <string> txt-license-value: "GPL-3.0-or-later";
+
+    // Maintenance page
+    in property <string> maintenance-choice: "change"; // "change" | "repair" | "uninstall"
+    in property <string> txt-maint-change-title: "Change components";
+    in property <string> txt-maint-change-desc: "";
+    in property <string> txt-maint-repair-title: "Repair installation";
+    in property <string> txt-maint-repair-desc: "";
+    in property <string> txt-maint-uninstall-title: "Uninstall omniput";
+    in property <string> txt-maint-uninstall-desc: "";
+
+    // Components page
+    in property <string> txt-comp-required: "Required";
+    in property <string> txt-comp-core-label: "Core (Daemon & CLI)";
+    in property <string> txt-comp-core-desc: "";
+    in property <string> txt-comp-clipboard-label: "Clipboard Sharing";
+    in property <string> txt-comp-clipboard-desc: "";
+    in property <string> txt-comp-gui-label: "Tray & Settings";
+    in property <string> txt-comp-gui-desc: "";
+    in property <string> txt-comp-overlay-label: "Radial Menu Overlay";
+    in property <string> txt-comp-overlay-desc: "";
+    in property <string> txt-comp-ref-label: "Reference Image Pinboard";
+    in property <string> txt-comp-ref-desc: "";
+    in property <string> txt-comp-drop-label: "File Drop";
+    in property <string> txt-comp-drop-desc: "";
 
     in-out property <bool> opt-clipboard: true;
     in-out property <bool> opt-gui: true;
@@ -34,286 +112,456 @@ export component InstallerWindow inherits Window {
     in-out property <bool> opt-ref: false;
     in-out property <bool> opt-drop: false;
 
-    in property <bool> busy: false;
-    in property <string> busy-text: "";
-    in property <float> busy-pulse: 0.0;
+    // Confirm page
+    in property <string> txt-label-action: "Action";
+    in property <string> txt-label-components: "Components";
+    in property <string> txt-label-removing: "Removing";
+    in property <string> confirm-action-text: "";
+    in property <string> confirm-components-text: "";
+    in property <string> confirm-removing-text: "";
+    in property <string> confirm-note-primary: "";
+    in property <string> confirm-note-secondary: "";
 
-    in property <bool> finished: false;
+    // Progress page
+    in property <string> progress-heading: "";
+    in property <string> progress-wait-note: "";
+
+    // Finish page
     in property <bool> finished-ok: false;
+    in property <string> txt-finish-badge-ok: "Completed";
+    in property <string> txt-finish-badge-err: "Failed";
+    in property <string> finish-title: "";
+    in property <string> finish-detail: "";
     in property <bool> can-open-gui: false;
-    in property <string> feedback-title: "";
-    in property <string> feedback-detail: "";
+    in-out property <bool> launch-gui-on-finish: true;
+    in property <string> txt-finish-launch-label: "Open omniput when finished";
+    in property <string> txt-finish-launch-desc: "";
 
-    callback selection-changed();
-    callback run-primary();
-    callback run-repair();
-    callback run-uninstall();
-    callback open-gui();
-    callback close-window();
+    callback set-language(string);
+    callback set-maintenance-choice(string);
+    callback go-back();
+    callback go-next();
+    callback cancel-wizard();
 
     VerticalLayout {
-        padding: Tokens.spacing-large;
-        spacing: Tokens.spacing-medium;
+        spacing: 0px;
 
-        // Header
-        VerticalLayout {
-            spacing: Tokens.spacing-small;
-
-            HorizontalLayout {
-                spacing: Tokens.spacing-small;
-                alignment: start;
-
-                Text {
-                    text: "omniput";
-                    color: Tokens.text-primary;
-                    font-size: 22px;
-                    font-weight: 700;
-                    vertical-alignment: center;
-                }
-
-                Badge {
-                    text: "v" + root.bundled-version;
-                    variant: "neutral";
-                }
-
-                Badge {
-                    text: root.status-badge-text;
-                    variant: root.status-badge-variant;
-                }
-            }
-
-            Text {
-                text: "Share keyboard, mouse, clipboard, and files across PCs.";
-                color: Tokens.on(Ground.background).text-secondary;
-                font-size: Tokens.font-size-small;
-                wrap: word-wrap;
-            }
-        }
-
-        // Scrollable body
-        ScrollView {
+        // Upper two-pane area
+        HorizontalLayout {
             vertical-stretch: 1;
+            spacing: 0px;
 
-            VerticalLayout {
-                spacing: Tokens.spacing-medium;
-                alignment: start;
+            // Left sidebar: branding + reusable Stepper
+            Rectangle {
+                width: 224px;
+                background: Tokens.layer;
 
-                Section {
-                    title: "Components";
-
-                    PropertyRow {
-                        label: "Core (Daemon & CLI)";
-                        description: "Input sharing daemon, firewall rules, and command-line tool";
-
-                        Badge {
-                            text: "Required";
-                            variant: "neutral";
-                        }
-                    }
-
-                    Separator { }
-
-                    PropertyRow {
-                        label: "Clipboard Sharing";
-                        description: "Sync text and images between paired PCs";
-
-                        if !root.busy && !root.finished: ToggleSwitch {
-                            checked <=> root.opt-clipboard;
-                            toggled => { root.selection-changed(); }
-                        }
-                        if root.busy || root.finished: Badge {
-                            text: root.opt-clipboard ? "Included" : "Skipped";
-                            variant: root.opt-clipboard ? "success" : "neutral";
-                        }
-                    }
-
-                    PropertyRow {
-                        label: "Tray & Settings";
-                        description: "System tray icon, Start Menu shortcut, and settings window";
-
-                        if !root.busy && !root.finished: ToggleSwitch {
-                            checked <=> root.opt-gui;
-                            toggled => { root.selection-changed(); }
-                        }
-                        if root.busy || root.finished: Badge {
-                            text: root.opt-gui ? "Included" : "Skipped";
-                            variant: root.opt-gui ? "success" : "neutral";
-                        }
-                    }
-
-                    Separator { }
-
-                    PropertyRow {
-                        label: "Radial Menu Overlay";
-                        description: "Radial and grid shortcut menus opened with a hotkey";
-
-                        if !root.busy && !root.finished: ToggleSwitch {
-                            checked <=> root.opt-overlay;
-                            toggled => { root.selection-changed(); }
-                        }
-                        if root.busy || root.finished: Badge {
-                            text: root.opt-overlay ? "Included" : "Skipped";
-                            variant: root.opt-overlay ? "success" : "neutral";
-                        }
-                    }
-
-                    PropertyRow {
-                        label: "Reference Image Pinboard";
-                        description: "Floating reference images pinned above other windows";
-
-                        if !root.busy && !root.finished: ToggleSwitch {
-                            checked <=> root.opt-ref;
-                            toggled => { root.selection-changed(); }
-                        }
-                        if root.busy || root.finished: Badge {
-                            text: root.opt-ref ? "Included" : "Skipped";
-                            variant: root.opt-ref ? "success" : "neutral";
-                        }
-                    }
-
-                    PropertyRow {
-                        label: "File Drop";
-                        description: "Send files to another PC by dragging to a screen edge";
-
-                        if !root.busy && !root.finished: ToggleSwitch {
-                            checked <=> root.opt-drop;
-                            toggled => { root.selection-changed(); }
-                        }
-                        if root.busy || root.finished: Badge {
-                            text: root.opt-drop ? "Included" : "Skipped";
-                            variant: root.opt-drop ? "success" : "neutral";
-                        }
-                    }
-                }
-
-                // Install metadata
                 VerticalLayout {
-                    spacing: 2px;
+                    padding: Tokens.spacing-large;
+                    spacing: Tokens.spacing-large;
+
+                    VerticalLayout {
+                        spacing: Tokens.spacing-small;
+
+                        HorizontalLayout {
+                            spacing: Tokens.spacing-small;
+                            alignment: start;
+
+                            Text {
+                                text: "omniput";
+                                color: Tokens.text-primary;
+                                font-size: Tokens.font-size-large + 3px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+
+                            Badge {
+                                text: "v" + root.bundled-version;
+                                variant: "neutral";
+                            }
+                        }
+
+                        if root.sidebar-status != "": Text {
+                            text: root.sidebar-status;
+                            color: Tokens.on(Ground.surface).text-secondary;
+                            font-size: Tokens.font-size-small;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    Separator {
+                        ground: Ground.surface;
+                    }
+
+                    Stepper {
+                        vertical-stretch: 1;
+                        items: root.steps;
+                        ground: Ground.surface;
+                    }
 
                     Text {
-                        text: "Install folder: " + root.install-dir;
-                        color: Tokens.on(Ground.background).text-secondary;
+                        text: "GPL-3.0-or-later";
+                        color: Tokens.on(Ground.surface).text-secondary;
                         font-size: Tokens.font-size-small;
                     }
+                }
+            }
+
+            VerticalSeparator {
+                ground: Ground.background;
+            }
+
+            // Right content pane
+            VerticalLayout {
+                horizontal-stretch: 1;
+                padding: Tokens.spacing-large;
+                spacing: Tokens.spacing-medium;
+
+                // Consistent top-to-bottom page header
+                VerticalLayout {
+                    spacing: Tokens.spacing-small;
 
                     Text {
-                        text: "Settings and paired devices in %LOCALAPPDATA%\\omniput are kept on update and uninstall.";
+                        text: root.page-title;
+                        color: Tokens.text-primary;
+                        font-size: Tokens.font-size-large + 2px;
+                        font-weight: 700;
+                        wrap: word-wrap;
+                    }
+
+                    if root.page-subtitle != "": Text {
+                        text: root.page-subtitle;
                         color: Tokens.on(Ground.background).text-secondary;
                         font-size: Tokens.font-size-small;
                         wrap: word-wrap;
                     }
                 }
 
-                // Busy indicator
-                if root.busy: Section {
-                    title: "Working";
-
-                    VerticalLayout {
-                        spacing: Tokens.spacing-small;
-
-                        Text {
-                            text: root.busy-text;
-                            color: Tokens.text-primary;
-                            font-size: Tokens.font-size-normal;
-                            wrap: word-wrap;
-                        }
-
-                        Rectangle {
-                            height: 6px;
-                            border-radius: 3px;
-                            background: Tokens.surface-raised;
-                            clip: true;
-
-                            Rectangle {
-                                x: (parent.width - self.width) * root.busy-pulse;
-                                y: 0px;
-                                width: parent.width * 0.35;
-                                height: parent.height;
-                                border-radius: 3px;
-                                background: Tokens.accent;
-                            }
-                        }
-                    }
+                Separator {
+                    ground: Ground.background;
                 }
 
-                // Completion / Error feedback
-                if root.feedback-title != "": Section {
-                    title: root.finished-ok ? "Done" : "Result";
-                    badges: [
-                        {
-                            text: root.finished-ok ? "Success" : "Error",
-                            variant: root.finished-ok ? "success" : "neutral",
-                        },
-                    ];
+                // Step body
+                ScrollView {
+                    vertical-stretch: 1;
 
                     VerticalLayout {
-                        spacing: Tokens.spacing-small;
+                        spacing: Tokens.spacing-medium;
+                        alignment: start;
 
-                        Text {
-                            text: root.feedback-title;
-                            color: root.finished-ok ? Tokens.text-primary : Tokens.destructive;
-                            font-size: Tokens.font-size-normal;
-                            font-weight: 600;
-                            wrap: word-wrap;
+                        // --- PAGE: WELCOME ---
+                        if root.current-page == "welcome": VerticalLayout {
+                            spacing: Tokens.spacing-large;
+
+                            Text {
+                                text: root.welcome-body;
+                                color: Tokens.text-primary;
+                                font-size: Tokens.font-size-normal;
+                                wrap: word-wrap;
+                            }
+
+                            Section {
+                                SummaryRow {
+                                    label: root.txt-label-install-folder;
+                                    value: root.install-dir;
+                                }
+
+                                Separator {
+                                    ground: Ground.surface;
+                                }
+
+                                SummaryRow {
+                                    label: root.txt-label-license;
+                                    value: root.txt-license-value;
+                                }
+
+                                Separator {
+                                    ground: Ground.surface;
+                                }
+
+                                LanguagePicker {
+                                    label: root.txt-language-label;
+                                    items: root.language-items;
+                                    selected-id <=> root.language-code;
+                                    ground: Ground.surface;
+                                    selected(code) => { root.set-language(code); }
+                                }
+                            }
                         }
 
-                        if root.feedback-detail != "": Text {
-                            text: root.feedback-detail;
-                            color: Tokens.on(Ground.surface).text-secondary;
-                            font-size: Tokens.font-size-small;
-                            wrap: word-wrap;
+                        // --- PAGE: MAINTENANCE ---
+                        if root.current-page == "maintenance": VerticalLayout {
+                            spacing: Tokens.spacing-medium;
+
+                            RadioCard {
+                                title: root.txt-maint-change-title;
+                                description: root.txt-maint-change-desc;
+                                icon: TablerIcons.adjustments;
+                                selected: root.maintenance-choice == "change";
+                                clicked => { root.set-maintenance-choice("change"); }
+                            }
+
+                            RadioCard {
+                                title: root.txt-maint-repair-title;
+                                description: root.txt-maint-repair-desc;
+                                icon: TablerIcons.tool;
+                                selected: root.maintenance-choice == "repair";
+                                clicked => { root.set-maintenance-choice("repair"); }
+                            }
+
+                            RadioCard {
+                                title: root.txt-maint-uninstall-title;
+                                description: root.txt-maint-uninstall-desc;
+                                icon: TablerIcons.trash;
+                                selected: root.maintenance-choice == "uninstall";
+                                destructive: true;
+                                clicked => { root.set-maintenance-choice("uninstall"); }
+                            }
+
+                            Section {
+                                LanguagePicker {
+                                    label: root.txt-language-label;
+                                    items: root.language-items;
+                                    selected-id <=> root.language-code;
+                                    ground: Ground.surface;
+                                    selected(code) => { root.set-language(code); }
+                                }
+                            }
+                        }
+
+                        // --- PAGE: COMPONENTS ---
+                        if root.current-page == "components": Section {
+                            PropertyRow {
+                                label: root.txt-comp-core-label;
+                                description: root.txt-comp-core-desc;
+
+                                Badge {
+                                    text: root.txt-comp-required;
+                                    variant: "neutral";
+                                }
+                            }
+
+                            Separator {
+                                ground: Ground.surface;
+                            }
+
+                            PropertyRow {
+                                label: root.txt-comp-clipboard-label;
+                                description: root.txt-comp-clipboard-desc;
+
+                                ToggleSwitch {
+                                    checked <=> root.opt-clipboard;
+                                }
+                            }
+
+                            PropertyRow {
+                                label: root.txt-comp-gui-label;
+                                description: root.txt-comp-gui-desc;
+
+                                ToggleSwitch {
+                                    checked <=> root.opt-gui;
+                                }
+                            }
+
+                            Separator {
+                                ground: Ground.surface;
+                            }
+
+                            PropertyRow {
+                                label: root.txt-comp-overlay-label;
+                                description: root.txt-comp-overlay-desc;
+
+                                ToggleSwitch {
+                                    checked <=> root.opt-overlay;
+                                }
+                            }
+
+                            PropertyRow {
+                                label: root.txt-comp-ref-label;
+                                description: root.txt-comp-ref-desc;
+
+                                ToggleSwitch {
+                                    checked <=> root.opt-ref;
+                                }
+                            }
+
+                            PropertyRow {
+                                label: root.txt-comp-drop-label;
+                                description: root.txt-comp-drop-desc;
+
+                                ToggleSwitch {
+                                    checked <=> root.opt-drop;
+                                }
+                            }
+                        }
+
+                        // --- PAGE: CONFIRM ---
+                        if root.current-page == "confirm": VerticalLayout {
+                            spacing: Tokens.spacing-medium;
+
+                            Section {
+                                SummaryRow {
+                                    label: root.txt-label-action;
+                                    value: root.confirm-action-text;
+                                }
+
+                                Separator {
+                                    ground: Ground.surface;
+                                }
+
+                                SummaryRow {
+                                    label: root.txt-label-install-folder;
+                                    value: root.install-dir;
+                                }
+
+                                if root.confirm-components-text != "": Separator {
+                                    ground: Ground.surface;
+                                }
+
+                                if root.confirm-components-text != "": SummaryRow {
+                                    label: root.txt-label-components;
+                                    value: root.confirm-components-text;
+                                }
+
+                                if root.confirm-removing-text != "": Separator {
+                                    ground: Ground.surface;
+                                }
+
+                                if root.confirm-removing-text != "": SummaryRow {
+                                    label: root.txt-label-removing;
+                                    value: root.confirm-removing-text;
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: Tokens.spacing-small;
+
+                                if root.confirm-note-primary != "": Text {
+                                    text: "• " + root.confirm-note-primary;
+                                    color: Tokens.on(Ground.background).text-secondary;
+                                    font-size: Tokens.font-size-small;
+                                    wrap: word-wrap;
+                                }
+
+                                if root.confirm-note-secondary != "": Text {
+                                    text: "• " + root.confirm-note-secondary;
+                                    color: Tokens.on(Ground.background).text-secondary;
+                                    font-size: Tokens.font-size-small;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // --- PAGE: PROGRESS ---
+                        if root.current-page == "progress": VerticalLayout {
+                            padding-top: Tokens.spacing-large * 2;
+                            spacing: Tokens.spacing-medium;
+
+                            Text {
+                                text: root.progress-heading;
+                                color: Tokens.text-primary;
+                                font-size: Tokens.font-size-normal;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                            }
+
+                            ProgressBar {
+                                indeterminate: true;
+                                ground: Ground.background;
+                            }
+
+                            Text {
+                                text: root.progress-wait-note;
+                                color: Tokens.on(Ground.background).text-secondary;
+                                font-size: Tokens.font-size-small;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        // --- PAGE: FINISH ---
+                        if root.current-page == "finish": VerticalLayout {
+                            spacing: Tokens.spacing-medium;
+
+                            Section {
+                                badges: [
+                                    {
+                                        text: root.finished-ok ? root.txt-finish-badge-ok : root.txt-finish-badge-err,
+                                        variant: root.finished-ok ? "success" : "neutral",
+                                    },
+                                ];
+
+                                VerticalLayout {
+                                    spacing: Tokens.spacing-small;
+
+                                    Text {
+                                        text: root.finish-title;
+                                        color: root.finished-ok ? Tokens.text-primary : Tokens.destructive;
+                                        font-size: Tokens.font-size-normal;
+                                        font-weight: 600;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if root.finish-detail != "": Text {
+                                        text: root.finish-detail;
+                                        color: Tokens.on(Ground.surface).text-secondary;
+                                        font-size: Tokens.font-size-small;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            if root.finished-ok && root.can-open-gui: Section {
+                                PropertyRow {
+                                    label: root.txt-finish-launch-label;
+                                    description: root.txt-finish-launch-desc;
+
+                                    ToggleSwitch {
+                                        checked <=> root.launch-gui-on-finish;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
-        Separator { }
+        // Bottom navigation bar
+        Separator {
+            ground: Ground.background;
+        }
 
-        // Action footer
         HorizontalLayout {
+            padding-left: Tokens.spacing-large;
+            padding-right: Tokens.spacing-large;
+            padding-top: Tokens.spacing-medium;
+            padding-bottom: Tokens.spacing-medium;
             alignment: space-between;
-            spacing: Tokens.spacing-small;
 
             HorizontalLayout {
-                spacing: Tokens.spacing-small;
-
-                if root.is-installed && !root.finished: ActionButton {
-                    text: "Uninstall";
-                    emphasis: ButtonEmphasis.destructive;
-                    enabled: !root.busy;
-                    clicked => { root.run-uninstall(); }
-                }
-
-                if root.can-repair && !root.finished: ActionButton {
-                    text: "Repair";
+                if root.show-cancel: ActionButton {
+                    text: root.txt-btn-cancel;
                     emphasis: ButtonEmphasis.normal;
-                    enabled: !root.busy;
-                    clicked => { root.run-repair(); }
+                    enabled: !root.is-busy;
+                    clicked => { root.cancel-wizard(); }
                 }
             }
 
             HorizontalLayout {
                 spacing: Tokens.spacing-small;
 
-                if root.finished && root.can-open-gui: ActionButton {
-                    text: "Open omniput";
-                    emphasis: ButtonEmphasis.primary;
-                    clicked => { root.open-gui(); }
-                }
-
-                if !root.finished: ActionButton {
-                    text: root.primary-label;
-                    emphasis: ButtonEmphasis.primary;
-                    enabled: !root.busy;
-                    clicked => { root.run-primary(); }
+                if root.can-go-back: ActionButton {
+                    text: root.txt-btn-back;
+                    emphasis: ButtonEmphasis.normal;
+                    enabled: !root.is-busy;
+                    clicked => { root.go-back(); }
                 }
 
                 ActionButton {
-                    text: "Close";
-                    emphasis: (root.finished && !root.can-open-gui) ? ButtonEmphasis.primary : ButtonEmphasis.normal;
-                    enabled: !root.busy;
-                    clicked => { root.close-window(); }
+                    text: root.txt-btn-primary;
+                    emphasis: root.primary-destructive ? ButtonEmphasis.destructive : ButtonEmphasis.primary;
+                    enabled: !root.is-busy;
+                    clicked => { root.go-next(); }
                 }
             }
         }

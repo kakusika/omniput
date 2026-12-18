@@ -7,7 +7,7 @@
   after `wix eula accept wix7`:
     wix build packaging/wix/omniput.wxs -arch x64
       -ext WixToolset.Util.wixext -ext WixToolset.Firewall.wixext
-      -d Version=<x.y.z> -d ProductCode=<{GUID}> -d BinDir=<dir with .exe files>
+      -d Version=<x.y.z> -d ProductCode=<{GUID}> -d BinDir=<dir with .exe files> -d LicenseFile=LICENSE
       -o omniput.msi
 
   The MSI owns the files, the Start Menu entry, the firewall rules, the
@@ -59,6 +59,9 @@
           <fw:FirewallException Id="DaemonDomain" Name="omniput (domain networks)"
                                 Protocol="udp" Port="24950,5353" Profile="domain" Scope="any" />
         </File>
+      </Component>
+      <Component Directory="INSTALLFOLDER">
+        <File Id="LicenseFile" Source="$(LicenseFile)" KeyPath="yes" />
       </Component>
       <Component Directory="INSTALLFOLDER">
         <RegistryKey Root="HKLM" Key="SOFTWARE\omniput">

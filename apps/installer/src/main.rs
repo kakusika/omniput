@@ -1,20 +1,30 @@
-//! `omniput-installer`: Slint + `origiri` Windows installer that embeds the
-//! headless WiX MSI and drives `msiexec` silently.
+//! `omniput-installer`: Slint + `origiri` Windows installer wizard that embeds
+//! the headless WiX MSI and drives `msiexec` silently.
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod i18n;
 mod msi;
 mod theme;
 #[cfg(target_os = "windows")]
 mod win;
+mod wizard;
 
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "windows")]
+use std::time::Instant;
 
-use slint::{ComponentHandle, SharedString, Timer, TimerMode};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
+use crate::i18n::{
+    Language, action_summary_text, confirm_title_and_button, format_removed_components,
+    format_selected_components, progress_heading, step_label, strings, welcome_title,
+};
 use crate::msi::{FeatureSelection, InstallMode, InstalledState, MsiOperation};
+use crate::wizard::{MaintenanceChoice, StepId, WizardState};
 
 slint::include_modules!();
 
@@ -25,12 +35,57 @@ mod embedded {
 
 const BUNDLED_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewScenario {
+    Fresh,
+    Maintenance,
+    Update,
+    Downgrade,
+    Error,
+}
+
+fn parse_preview_arg() -> Option<PreviewScenario> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let value = if arg == "--preview" {
+            args.next()
+        } else {
+            arg.strip_prefix("--preview=").map(str::to_string)
+        };
+        if let Some(raw) = value {
+            return Some(match raw.to_ascii_lowercase().as_str() {
+                "maintenance" | "maint" => PreviewScenario::Maintenance,
+                "update" | "upgrade" => PreviewScenario::Update,
+                "downgrade" => PreviewScenario::Downgrade,
+                "error" | "fail" => PreviewScenario::Error,
+                _ => PreviewScenario::Fresh,
+            });
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Some(PreviewScenario::Fresh)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        None
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Outcome {
     ok: bool,
     title: String,
     detail: String,
     can_open_gui: bool,
+}
+
+struct AppState {
+    lang: Language,
+    preview: Option<PreviewScenario>,
+    installed: Option<InstalledState>,
+    wizard: WizardState,
+    outcome: Option<Outcome>,
 }
 
 fn default_install_dir() -> PathBuf {
@@ -48,14 +103,61 @@ fn default_install_dir() -> PathBuf {
     }
 }
 
-fn detect_installed() -> Option<InstalledState> {
+fn detect_installed(preview: Option<PreviewScenario>) -> (Option<InstalledState>, bool) {
+    if let Some(kind) = preview {
+        return match kind {
+            PreviewScenario::Fresh | PreviewScenario::Error => (None, false),
+            PreviewScenario::Maintenance => (
+                Some(InstalledState {
+                    version: Some(BUNDLED_VERSION.to_string()),
+                    product_code: Some("{PREVIEW-PRODUCT-CODE}".to_string()),
+                    install_dir: PathBuf::from(r"C:\Program Files\omniput"),
+                    features: FeatureSelection {
+                        clipboard: true,
+                        gui: true,
+                        overlay: true,
+                        ref_board: false,
+                        drop_mod: false,
+                    },
+                }),
+                true,
+            ),
+            PreviewScenario::Update => (
+                Some(InstalledState {
+                    version: Some("0.0.9".to_string()),
+                    product_code: Some("{PREVIOUS-PRODUCT-CODE}".to_string()),
+                    install_dir: PathBuf::from(r"C:\Program Files\omniput"),
+                    features: FeatureSelection::default(),
+                }),
+                false,
+            ),
+            PreviewScenario::Downgrade => (
+                Some(InstalledState {
+                    version: Some("0.2.0".to_string()),
+                    product_code: Some("{NEWER-PRODUCT-CODE}".to_string()),
+                    install_dir: PathBuf::from(r"C:\Program Files\omniput"),
+                    features: FeatureSelection::default(),
+                }),
+                false,
+            ),
+        };
+    }
+
     #[cfg(target_os = "windows")]
     {
-        win::detect_installed_state()
+        let installed = win::detect_installed_state();
+        let same_pkg = installed
+            .as_ref()
+            .and_then(|s| s.product_code.as_deref())
+            .is_some_and(|code| {
+                embedded::EMBEDDED_PRODUCT_CODE
+                    .is_some_and(|bundled| code.eq_ignore_ascii_case(bundled))
+            });
+        (installed, same_pkg)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        None
+        (None, false)
     }
 }
 
@@ -77,65 +179,236 @@ fn apply_selection(window: &InstallerWindow, sel: FeatureSelection) {
     window.set_opt_drop(sel.drop_mod);
 }
 
-fn is_same_package(installed: Option<&InstalledState>) -> bool {
-    let Some(installed_code) = installed.and_then(|s| s.product_code.as_deref()) else {
-        return false;
-    };
-    embedded::EMBEDDED_PRODUCT_CODE
-        .is_some_and(|bundled| installed_code.eq_ignore_ascii_case(bundled))
-}
+fn sync_ui(window: &InstallerWindow, app: &AppState) {
+    let lang = app.lang;
+    let s = strings(lang);
+    let w = &app.wizard;
+    let sel = read_selection(window);
+    let installed_ver = app.installed.as_ref().and_then(|st| st.version.as_deref());
+    let finished_ok = app.outcome.as_ref().is_some_and(|o| o.ok);
 
-fn sync_header_and_buttons(
-    window: &InstallerWindow,
-    installed: Option<&InstalledState>,
-    mode: InstallMode,
-) {
-    let current_sel = read_selection(window);
-    let changed = installed.is_some_and(|st| st.features != current_sel);
-    let same_pkg = is_same_package(installed);
-
-    let (badge_text, badge_variant) = match (mode, installed) {
-        (InstallMode::FreshInstall, _) => ("Not Installed".to_string(), "neutral"),
-        (InstallMode::SameVersion, Some(st)) => (
-            match st.version.as_deref() {
-                Some(v) => format!("Installed v{v}"),
-                None => "Installed".to_string(),
-            },
-            "success",
-        ),
-        (InstallMode::Upgrade, Some(st)) => (
-            format!(
-                "Update from v{}",
-                st.version.as_deref().unwrap_or("unknown")
-            ),
-            "success",
-        ),
-        (InstallMode::Downgrade, Some(st)) => (
-            format!(
-                "Downgrade from v{}",
-                st.version.as_deref().unwrap_or("unknown")
-            ),
-            "neutral",
-        ),
-        _ => ("Not Installed".to_string(), "neutral"),
-    };
-
-    let primary_label = if mode == InstallMode::SameVersion && !same_pkg {
-        "Reinstall"
-    } else {
-        mode.primary_label(changed)
-    };
-
+    // Chrome & localized labels
+    window.set_txt_window_title(SharedString::from(s.window_title));
+    window.set_txt_language_label(SharedString::from(s.language_label));
+    window.set_txt_btn_cancel(SharedString::from(s.btn_cancel));
+    window.set_txt_btn_back(SharedString::from(s.btn_back));
+    window.set_language_code(SharedString::from(lang.as_code()));
     window.set_bundled_version(SharedString::from(BUNDLED_VERSION));
-    window.set_status_badge_text(SharedString::from(badge_text));
-    window.set_status_badge_variant(SharedString::from(badge_variant));
-    window.set_is_installed(installed.and_then(|s| s.product_code.as_ref()).is_some());
-    window.set_can_repair(mode == InstallMode::SameVersion && same_pkg && changed);
-    window.set_primary_label(SharedString::from(primary_label));
-    let dir = installed
-        .map(|s| s.install_dir.clone())
+
+    let sidebar_status = match (lang, w.mode, installed_ver) {
+        (Language::En, InstallMode::SameVersion, Some(v)) => format!("Installed v{v}"),
+        (Language::Ja, InstallMode::SameVersion, Some(v)) => format!("インストール済み v{v}"),
+        (Language::En, InstallMode::Upgrade | InstallMode::Downgrade, Some(v)) => {
+            format!("v{v} -> v{BUNDLED_VERSION}")
+        }
+        (Language::Ja, InstallMode::Upgrade | InstallMode::Downgrade, Some(v)) => {
+            format!("v{v} -> v{BUNDLED_VERSION}")
+        }
+        _ => String::new(),
+    };
+    window.set_sidebar_status(SharedString::from(sidebar_status));
+
+    // Dynamic step sidebar
+    let steps = w.steps();
+    let step_count = steps.len();
+    let current_idx = w.current_index();
+    let step_rows: Vec<StepItem> = steps
+        .iter()
+        .enumerate()
+        .map(|(idx, &step)| {
+            let kind = match step {
+                StepId::Progress => {
+                    if w.is_uninstall() {
+                        "destructive"
+                    } else {
+                        "action"
+                    }
+                }
+                StepId::Finish => "finish",
+                _ => "normal",
+            };
+            let state = if w.current == StepId::Finish && step == StepId::Finish {
+                if finished_ok { "done" } else { "error" }
+            } else if idx < current_idx {
+                "done"
+            } else if idx == current_idx {
+                "active"
+            } else {
+                "pending"
+            };
+            StepItem {
+                number: SharedString::from((idx + 1).to_string()),
+                label: SharedString::from(step_label(
+                    lang,
+                    step,
+                    w.mode,
+                    w.maintenance,
+                    w.same_package,
+                )),
+                kind: SharedString::from(kind),
+                state: SharedString::from(state),
+                is_first: idx == 0,
+                has_next: idx + 1 < step_count,
+                prev_connector_done: idx > 0 && idx <= current_idx,
+                connector_done: idx < current_idx,
+            }
+        })
+        .collect();
+    window.set_steps(ModelRc::from(Rc::new(VecModel::from(step_rows))));
+
+    // Shared page properties
+    window.set_current_page(SharedString::from(w.current.as_page_id()));
+    window.set_can_go_back(w.can_go_back(finished_ok));
+    window.set_show_cancel(w.current != StepId::Finish);
+    window.set_is_busy(w.current == StepId::Progress);
+
+    let dir = app
+        .installed
+        .as_ref()
+        .map(|st| st.install_dir.clone())
         .unwrap_or_else(default_install_dir);
     window.set_install_dir(SharedString::from(dir.to_string_lossy().as_ref()));
+
+    // Welcome copy
+    window.set_txt_label_install_folder(SharedString::from(s.label_install_folder));
+    window.set_txt_label_license(SharedString::from(s.label_license));
+    window.set_txt_license_value(SharedString::from(s.license_value));
+    let welcome_body = match w.mode {
+        InstallMode::FreshInstall => s.welcome_body_fresh,
+        InstallMode::Upgrade => s.welcome_body_update,
+        InstallMode::Downgrade => s.welcome_body_downgrade,
+        InstallMode::SameVersion => s.welcome_body_reinstall,
+    };
+    window.set_welcome_body(SharedString::from(welcome_body));
+
+    // Maintenance copy
+    window.set_maintenance_choice(SharedString::from(w.maintenance.as_str()));
+    window.set_txt_maint_change_title(SharedString::from(s.maint_change_title));
+    window.set_txt_maint_change_desc(SharedString::from(s.maint_change_desc));
+    window.set_txt_maint_repair_title(SharedString::from(s.maint_repair_title));
+    window.set_txt_maint_repair_desc(SharedString::from(s.maint_repair_desc));
+    window.set_txt_maint_uninstall_title(SharedString::from(s.maint_uninstall_title));
+    window.set_txt_maint_uninstall_desc(SharedString::from(s.maint_uninstall_desc));
+
+    // Components copy
+    window.set_txt_comp_required(SharedString::from(s.comp_required));
+    window.set_txt_comp_core_label(SharedString::from(s.comp_core_label));
+    window.set_txt_comp_core_desc(SharedString::from(s.comp_core_desc));
+    window.set_txt_comp_clipboard_label(SharedString::from(s.comp_clipboard_label));
+    window.set_txt_comp_clipboard_desc(SharedString::from(s.comp_clipboard_desc));
+    window.set_txt_comp_gui_label(SharedString::from(s.comp_gui_label));
+    window.set_txt_comp_gui_desc(SharedString::from(s.comp_gui_desc));
+    window.set_txt_comp_overlay_label(SharedString::from(s.comp_overlay_label));
+    window.set_txt_comp_overlay_desc(SharedString::from(s.comp_overlay_desc));
+    window.set_txt_comp_ref_label(SharedString::from(s.comp_ref_label));
+    window.set_txt_comp_ref_desc(SharedString::from(s.comp_ref_desc));
+    window.set_txt_comp_drop_label(SharedString::from(s.comp_drop_label));
+    window.set_txt_comp_drop_desc(SharedString::from(s.comp_drop_desc));
+
+    // Confirm copy
+    window.set_txt_label_action(SharedString::from(s.label_action));
+    window.set_txt_label_components(SharedString::from(s.label_components));
+    window.set_txt_label_removing(SharedString::from(s.label_removing));
+    window.set_confirm_action_text(SharedString::from(action_summary_text(
+        lang,
+        w.mode,
+        w.same_package,
+        w.maintenance,
+        installed_ver,
+        BUNDLED_VERSION,
+    )));
+    let show_components_summary = !w.is_uninstall()
+        && !(w.mode == InstallMode::SameVersion
+            && w.same_package
+            && w.maintenance == MaintenanceChoice::Repair);
+    window.set_confirm_components_text(SharedString::from(if show_components_summary {
+        format_selected_components(lang, sel)
+    } else {
+        String::new()
+    }));
+    let removing_text = if w.is_change_flow() {
+        let prev = app
+            .installed
+            .as_ref()
+            .map(|st| st.features)
+            .unwrap_or_default();
+        format_removed_components(lang, prev, sel)
+    } else {
+        String::new()
+    };
+    window.set_confirm_removing_text(SharedString::from(removing_text));
+    if w.is_uninstall() {
+        window.set_confirm_note_primary(SharedString::from(s.note_uac_uninstall));
+        window.set_confirm_note_secondary(SharedString::from(s.note_settings_kept));
+    } else {
+        window.set_confirm_note_primary(SharedString::from(s.note_uac_autostart));
+        window.set_confirm_note_secondary(SharedString::from(s.note_settings_kept));
+    }
+
+    // Progress & Finish copy
+    window.set_progress_wait_note(SharedString::from(s.progress_wait_note));
+    window.set_txt_finish_badge_ok(SharedString::from(s.finish_badge_ok));
+    window.set_txt_finish_badge_err(SharedString::from(s.finish_badge_err));
+    window.set_txt_finish_launch_label(SharedString::from(s.finish_launch_gui_label));
+    window.set_txt_finish_launch_desc(SharedString::from(s.finish_launch_gui_desc));
+    if let Some(out) = &app.outcome {
+        window.set_finished_ok(out.ok);
+        window.set_finish_title(SharedString::from(out.title.as_str()));
+        window.set_finish_detail(SharedString::from(out.detail.as_str()));
+        window.set_can_open_gui(out.can_open_gui);
+    }
+
+    // Page header + primary action button per step
+    let (page_title, page_subtitle, primary_btn, primary_destructive) = match w.current {
+        StepId::Welcome => (
+            welcome_title(lang, w.mode, installed_ver, BUNDLED_VERSION),
+            s.welcome_subtitle.to_string(),
+            s.btn_next.to_string(),
+            false,
+        ),
+        StepId::Maintenance => (
+            s.maint_title.to_string(),
+            s.maint_subtitle.to_string(),
+            s.btn_next.to_string(),
+            false,
+        ),
+        StepId::Components => (
+            s.comp_title.to_string(),
+            s.comp_subtitle.to_string(),
+            s.btn_next.to_string(),
+            false,
+        ),
+        StepId::Confirm => {
+            let (title, btn, destructive) =
+                confirm_title_and_button(lang, w.mode, w.same_package, w.maintenance);
+            let sub = if w.is_uninstall() {
+                s.confirm_subtitle_uninstall
+            } else {
+                s.confirm_subtitle_install
+            };
+            (title.to_string(), sub.to_string(), btn.to_string(), destructive)
+        }
+        StepId::Progress => (
+            step_label(lang, StepId::Progress, w.mode, w.maintenance, w.same_package).to_string(),
+            String::new(),
+            s.btn_next.to_string(),
+            false,
+        ),
+        StepId::Finish => {
+            let btn = if finished_ok { s.btn_finish } else { s.btn_close };
+            (
+                step_label(lang, StepId::Finish, w.mode, w.maintenance, w.same_package).to_string(),
+                String::new(),
+                btn.to_string(),
+                false,
+            )
+        }
+    };
+
+    window.set_page_title(SharedString::from(page_title));
+    window.set_page_subtitle(SharedString::from(page_subtitle));
+    window.set_txt_btn_primary(SharedString::from(primary_btn));
+    window.set_primary_destructive(primary_destructive);
 }
 
 #[cfg(target_os = "windows")]
@@ -153,9 +426,71 @@ fn wait_for_daemon_ipc(timeout: Duration) -> Option<String> {
     None
 }
 
+fn simulate_preview_operation(
+    preview: PreviewScenario,
+    lang: Language,
+    is_uninstall: bool,
+    gui_selected: bool,
+    weak: slint::Weak<InstallerWindow>,
+) -> Outcome {
+    std::thread::sleep(Duration::from_millis(750));
+    if preview == PreviewScenario::Error {
+        return match lang {
+            Language::En => Outcome {
+                ok: false,
+                title: "Installation failed (preview error, code 1603).".to_string(),
+                detail: "Simulated MSI error for UI testing. Click Back to return to the confirmation screen.".to_string(),
+                can_open_gui: false,
+            },
+            Language::Ja => Outcome {
+                ok: false,
+                title: "インストールに失敗しました（プレビュー確認用エラー 1603）".to_string(),
+                detail: "UI 確認用の疑似エラーです。「戻る」で確認画面へ戻れます。".to_string(),
+                can_open_gui: false,
+            },
+        };
+    }
+
+    if !is_uninstall {
+        let starting = strings(lang).progress_starting_daemon;
+        let _ = weak.upgrade_in_event_loop(move |w| {
+            w.set_progress_heading(SharedString::from(starting));
+        });
+        std::thread::sleep(Duration::from_millis(650));
+    }
+
+    match (lang, is_uninstall) {
+        (Language::En, true) => Outcome {
+            ok: true,
+            title: "omniput has been uninstalled (preview).".to_string(),
+            detail: "Your settings and paired devices in %LOCALAPPDATA%\\omniput were kept.".to_string(),
+            can_open_gui: false,
+        },
+        (Language::Ja, true) => Outcome {
+            ok: true,
+            title: "omniput をアンインストールしました（プレビュー）".to_string(),
+            detail: "%LOCALAPPDATA%\\omniput の設定とペアリング情報は保持されています。".to_string(),
+            can_open_gui: false,
+        },
+        (Language::En, false) => Outcome {
+            ok: true,
+            title: format!("omniput v{BUNDLED_VERSION} is installed (preview)."),
+            detail: "omniput-daemon is running and registered for logon autostart.".to_string(),
+            can_open_gui: gui_selected,
+        },
+        (Language::Ja, false) => Outcome {
+            ok: true,
+            title: format!("omniput v{BUNDLED_VERSION} のインストールが完了しました（プレビュー）"),
+            detail: "omniput-daemon が起動し、ログオン時の自動起動タスクを登録しました。".to_string(),
+            can_open_gui: gui_selected,
+        },
+    }
+}
+
 #[cfg(target_os = "windows")]
-fn execute_operation(
+fn execute_real_operation(
     operation: MsiOperation,
+    lang: Language,
     weak: slint::Weak<InstallerWindow>,
     gui_selected: bool,
 ) -> Outcome {
@@ -169,7 +504,10 @@ fn execute_operation(
     if embedded::EMBEDDED_MSI.is_empty() {
         return Outcome {
             ok: false,
-            title: "No installer package is embedded in this build.".to_string(),
+            title: match lang {
+                Language::En => "No installer package is embedded in this build.".to_string(),
+                Language::Ja => "このビルドには MSI パッケージが埋め込まれていません。".to_string(),
+            },
             detail: "Build with OMNIPUT_EMBEDDED_MSI pointing to omniput.msi.".to_string(),
             can_open_gui: false,
         };
@@ -179,7 +517,10 @@ fn execute_operation(
     if let Err(err) = fs::create_dir_all(&tmp_dir) {
         return Outcome {
             ok: false,
-            title: "Could not prepare temporary installer directory.".to_string(),
+            title: match lang {
+                Language::En => "Could not prepare temporary installer directory.".to_string(),
+                Language::Ja => "一時フォルダの準備に失敗しました。".to_string(),
+            },
             detail: err.to_string(),
             can_open_gui: false,
         };
@@ -191,7 +532,10 @@ fn execute_operation(
         let _ = fs::remove_dir_all(&tmp_dir);
         return Outcome {
             ok: false,
-            title: "Could not extract the embedded MSI package.".to_string(),
+            title: match lang {
+                Language::En => "Could not extract the embedded MSI package.".to_string(),
+                Language::Ja => "内蔵 MSI パッケージの展開に失敗しました。".to_string(),
+            },
             detail: err.to_string(),
             can_open_gui: false,
         };
@@ -213,59 +557,104 @@ fn execute_operation(
     match exec_res {
         Err(win::ElevateError::Cancelled) => Outcome {
             ok: false,
-            title: "Operation cancelled.".to_string(),
-            detail: "Administrator approval was cancelled at the UAC prompt.".to_string(),
+            title: match lang {
+                Language::En => "Operation cancelled.".to_string(),
+                Language::Ja => "キャンセルされました。".to_string(),
+            },
+            detail: match lang {
+                Language::En => "Administrator approval was cancelled at the UAC prompt.".to_string(),
+                Language::Ja => "管理者権限（UAC）の確認がキャンセルされました。".to_string(),
+            },
             can_open_gui: false,
         },
         Err(win::ElevateError::Io(err)) => Outcome {
             ok: false,
-            title: "Failed to launch Windows Installer.".to_string(),
+            title: match lang {
+                Language::En => "Failed to launch Windows Installer.".to_string(),
+                Language::Ja => "Windows インストーラーの起動に失敗しました。".to_string(),
+            },
             detail: err.to_string(),
             can_open_gui: false,
         },
         Ok(MSI_USER_EXIT) => Outcome {
             ok: false,
-            title: "Operation cancelled.".to_string(),
-            detail: "Windows Installer was cancelled before completing.".to_string(),
+            title: match lang {
+                Language::En => "Operation cancelled.".to_string(),
+                Language::Ja => "キャンセルされました。".to_string(),
+            },
+            detail: match lang {
+                Language::En => "Windows Installer was cancelled before completing.".to_string(),
+                Language::Ja => "Windows インストーラーの処理が途中でキャンセルされました。".to_string(),
+            },
             can_open_gui: false,
         },
         Ok(code @ (MSI_SUCCESS | MSI_REBOOT_REQUIRED | MSI_REBOOT_INITIATED)) => {
             let needs_reboot = code != MSI_SUCCESS;
             if is_uninstall {
-                let detail = if needs_reboot {
-                    "Restart Windows to finish removing files in use. Your settings in %LOCALAPPDATA%\\omniput were kept."
-                } else {
-                    "Your settings and paired devices in %LOCALAPPDATA%\\omniput were kept."
+                let (title, detail) = match (lang, needs_reboot) {
+                    (Language::En, false) => (
+                        "omniput has been uninstalled.".to_string(),
+                        "Your settings and paired devices in %LOCALAPPDATA%\\omniput were kept.".to_string(),
+                    ),
+                    (Language::En, true) => (
+                        "omniput has been uninstalled.".to_string(),
+                        "Restart Windows to finish removing files in use. Your settings in %LOCALAPPDATA%\\omniput were kept.".to_string(),
+                    ),
+                    (Language::Ja, false) => (
+                        "omniput をアンインストールしました。".to_string(),
+                        "%LOCALAPPDATA%\\omniput の設定とペアリング情報は残されています。".to_string(),
+                    ),
+                    (Language::Ja, true) => (
+                        "omniput をアンインストールしました。".to_string(),
+                        "使用中ファイルの削除を完了するため Windows を再起動してください。%LOCALAPPDATA%\\omniput の設定は残されています。".to_string(),
+                    ),
                 };
                 return Outcome {
                     ok: true,
-                    title: "omniput has been uninstalled.".to_string(),
-                    detail: detail.to_string(),
+                    title,
+                    detail,
                     can_open_gui: false,
                 };
             }
 
-            let _ = weak.upgrade_in_event_loop(|w| {
-                w.set_busy_text(SharedString::from("Starting omniput daemon..."));
+            let starting = strings(lang).progress_starting_daemon;
+            let _ = weak.upgrade_in_event_loop(move |w| {
+                w.set_progress_heading(SharedString::from(starting));
             });
             let daemon_name = wait_for_daemon_ipc(Duration::from_secs(6));
-            let detail = match (daemon_name, needs_reboot) {
-                (Some(name), false) => {
+            let detail = match (lang, daemon_name, needs_reboot) {
+                (Language::En, Some(name), false) => {
                     format!("omniput-daemon (`{name}`) is running and registered for logon autostart.")
                 }
-                (Some(name), true) => {
+                (Language::En, Some(name), true) => {
                     format!("omniput-daemon (`{name}`) is running. Restart Windows to finish replacing files in use.")
                 }
-                (None, true) => {
+                (Language::En, None, true) => {
                     "Restart Windows to finish replacing files and start omniput automatically.".to_string()
                 }
-                (None, false) => {
+                (Language::En, None, false) => {
                     "Files and autostart tasks were installed, but omniput-daemon did not answer IPC yet. Check Task Scheduler or %LOCALAPPDATA%\\omniput\\logs\\omniput-daemon.log.".to_string()
                 }
+                (Language::Ja, Some(name), false) => {
+                    format!("omniput-daemon（{name}）が起動し、ログオン時の自動起動タスクを登録しました。")
+                }
+                (Language::Ja, Some(name), true) => {
+                    format!("omniput-daemon（{name}）は起動しています。使用中ファイルの置換を完了するため Windows を再起動してください。")
+                }
+                (Language::Ja, None, true) => {
+                    "ファイルの置換と自動起動を完了するため Windows を再起動してください。".to_string()
+                }
+                (Language::Ja, None, false) => {
+                    "ファイルと自動起動タスクの登録は完了しましたが、omniput-daemon からの IPC 応答を確認できませんでした。タスクスケジューラーまたは %LOCALAPPDATA%\\omniput\\logs\\omniput-daemon.log を確認してください。".to_string()
+                }
+            };
+            let title = match lang {
+                Language::En => format!("omniput v{BUNDLED_VERSION} is installed."),
+                Language::Ja => format!("omniput v{BUNDLED_VERSION} のセットアップが完了しました。"),
             };
             Outcome {
                 ok: true,
-                title: format!("omniput v{BUNDLED_VERSION} is installed."),
+                title,
                 detail,
                 can_open_gui: gui_selected,
             }
@@ -275,9 +664,13 @@ fn execute_operation(
                 .as_deref()
                 .and_then(extract_msi_error_summary)
                 .unwrap_or_else(|| format!("Windows Installer exited with code {code}."));
+            let title = match lang {
+                Language::En => format!("Operation failed (code {code})."),
+                Language::Ja => format!("処理に失敗しました（コード {code}）"),
+            };
             Outcome {
                 ok: false,
-                title: format!("Installation failed (code {code})."),
+                title,
                 detail,
                 can_open_gui: false,
             }
@@ -285,103 +678,98 @@ fn execute_operation(
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-fn execute_operation(
-    _operation: MsiOperation,
-    _weak: slint::Weak<InstallerWindow>,
-    _gui_selected: bool,
-) -> Outcome {
-    Outcome {
-        ok: false,
-        title: "Windows-only installer preview.".to_string(),
-        detail: "Running the installer modifies Windows services via msiexec.exe on Windows."
-            .to_string(),
-        can_open_gui: false,
-    }
-}
-
 fn start_worker(
     window: &InstallerWindow,
-    state_cell: &Arc<Mutex<Option<InstalledState>>>,
+    state_cell: &Arc<Mutex<AppState>>,
     operation: MsiOperation,
-    busy_label: &'static str,
+    lang: Language,
+    preview: Option<PreviewScenario>,
+    heading: &'static str,
     gui_selected: bool,
 ) {
-    window.set_busy(true);
-    window.set_busy_text(SharedString::from(busy_label));
-    window.set_feedback_title(SharedString::from(""));
-    window.set_feedback_detail(SharedString::from(""));
-
+    window.set_progress_heading(SharedString::from(heading));
     let weak = window.as_weak();
     let state_cell = Arc::clone(state_cell);
+    let is_uninstall = matches!(operation, MsiOperation::Uninstall { .. });
+
     std::thread::spawn(move || {
-        let outcome = execute_operation(operation, weak.clone(), gui_selected);
-        let refreshed = detect_installed();
-        let mode = InstallMode::detect(refreshed.as_ref(), BUNDLED_VERSION);
-        if let Ok(mut guard) = state_cell.lock() {
-            *guard = refreshed.clone();
-        }
-        let _ = weak.upgrade_in_event_loop(move |w| {
-            w.set_busy(false);
-            w.set_busy_text(SharedString::from(""));
-            w.set_finished(outcome.ok);
-            w.set_finished_ok(outcome.ok);
-            w.set_can_open_gui(outcome.can_open_gui);
-            w.set_feedback_title(SharedString::from(outcome.title));
-            w.set_feedback_detail(SharedString::from(outcome.detail));
-            if let Some(st) = refreshed.as_ref() {
-                apply_selection(&w, st.features);
+        let outcome = if let Some(kind) = preview {
+            simulate_preview_operation(kind, lang, is_uninstall, gui_selected, weak.clone())
+        } else {
+            #[cfg(target_os = "windows")]
+            {
+                execute_real_operation(operation, lang, weak.clone(), gui_selected)
             }
-            sync_header_and_buttons(&w, refreshed.as_ref(), mode);
+            #[cfg(not(target_os = "windows"))]
+            {
+                simulate_preview_operation(
+                    PreviewScenario::Fresh,
+                    lang,
+                    is_uninstall,
+                    gui_selected,
+                    weak.clone(),
+                )
+            }
+        };
+
+        let _ = weak.upgrade_in_event_loop(move |w| {
+            if let Ok(mut guard) = state_cell.lock() {
+                guard.outcome = Some(outcome);
+                guard.wizard.current = StepId::Finish;
+                sync_ui(&w, &guard);
+            }
         });
     });
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    let preview = parse_preview_arg();
+    let (installed, same_pkg) = detect_installed(preview);
+    let mode = InstallMode::detect(installed.as_ref(), BUNDLED_VERSION);
+    let initial_sel = installed.as_ref().map(|s| s.features).unwrap_or_default();
+
     let window = InstallerWindow::new()?;
     theme::apply_system(&window);
     let _theme_watch = theme::follow_system(&window);
 
-    let initial_installed = detect_installed();
-    let initial_mode = InstallMode::detect(initial_installed.as_ref(), BUNDLED_VERSION);
-    let initial_selection = initial_installed
-        .as_ref()
-        .map(|s| s.features)
-        .unwrap_or_default();
-    apply_selection(&window, initial_selection);
-    sync_header_and_buttons(&window, initial_installed.as_ref(), initial_mode);
+    let initial_app = AppState {
+        lang: Language::detect_system(),
+        preview,
+        installed,
+        wizard: WizardState::new(mode, same_pkg),
+        outcome: None,
+    };
 
-    let state_cell = Arc::new(Mutex::new(initial_installed));
+    let lang_items = vec![
+        ToggleItem {
+            id: SharedString::from("en"),
+            label: SharedString::from("English"),
+            icon: slint::Image::default(),
+            has_icon: false,
+        },
+        ToggleItem {
+            id: SharedString::from("ja"),
+            label: SharedString::from("日本語"),
+            icon: slint::Image::default(),
+            has_icon: false,
+        },
+    ];
+    window.set_language_items(ModelRc::from(Rc::new(VecModel::from(lang_items))));
 
-    // Smooth indeterminate progress bar animation while `busy` is true.
-    let pulse_timer = Timer::default();
-    let pulse_weak = window.as_weak();
-    let start_time = Instant::now();
-    pulse_timer.start(TimerMode::Repeated, Duration::from_millis(33), move || {
-        if let Some(w) = pulse_weak.upgrade()
-            && w.get_busy()
-        {
-            let secs = start_time.elapsed().as_secs_f32();
-            // Triangle wave in [0, 1] over a 1.4s cycle.
-            let phase = (secs / 1.4) % 1.0;
-            let pos = if phase < 0.5 {
-                phase * 2.0
-            } else {
-                (1.0 - phase) * 2.0
-            };
-            w.set_busy_pulse(pos);
-        }
-    });
+    apply_selection(&window, initial_sel);
+    sync_ui(&window, &initial_app);
+
+    let state_cell = Arc::new(Mutex::new(initial_app));
 
     {
         let weak = window.as_weak();
         let state = Arc::clone(&state_cell);
-        window.on_selection_changed(move || {
+        window.on_set_language(move |code| {
             if let Some(w) = weak.upgrade()
-                && let Ok(guard) = state.lock()
+                && let Ok(mut guard) = state.lock()
             {
-                let mode = InstallMode::detect(guard.as_ref(), BUNDLED_VERSION);
-                sync_header_and_buttons(&w, guard.as_ref(), mode);
+                guard.lang = Language::from_code(code.as_str());
+                sync_ui(&w, &guard);
             }
         });
     }
@@ -389,117 +777,92 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let weak = window.as_weak();
         let state = Arc::clone(&state_cell);
-        window.on_run_primary(move || {
+        window.on_set_maintenance_choice(move |choice| {
+            if let Some(w) = weak.upgrade()
+                && let Ok(mut guard) = state.lock()
+            {
+                guard.wizard.maintenance = MaintenanceChoice::from_str_id(choice.as_str());
+                sync_ui(&w, &guard);
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let state = Arc::clone(&state_cell);
+        window.on_go_back(move || {
+            if let Some(w) = weak.upgrade()
+                && let Ok(mut guard) = state.lock()
+            {
+                let finished_ok = guard.outcome.as_ref().is_some_and(|o| o.ok);
+                guard.wizard.go_back(finished_ok);
+                sync_ui(&w, &guard);
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let state = Arc::clone(&state_cell);
+        window.on_go_next(move || {
             let Some(w) = weak.upgrade() else {
                 return;
             };
-            let sel = read_selection(&w);
-            let installed = state.lock().ok().and_then(|g| g.clone());
-            let mode = InstallMode::detect(installed.as_ref(), BUNDLED_VERSION);
-            let (op, label) = match (mode, installed.as_ref()) {
-                (InstallMode::FreshInstall, _) => (
-                    MsiOperation::InstallOrUpgrade { features: sel },
-                    "Installing omniput...",
-                ),
-                (InstallMode::Upgrade, _) => (
-                    MsiOperation::InstallOrUpgrade { features: sel },
-                    "Updating omniput...",
-                ),
-                (InstallMode::Downgrade, _) => (
-                    MsiOperation::InstallOrUpgrade { features: sel },
-                    "Downgrading omniput...",
-                ),
-                (InstallMode::SameVersion, Some(st)) => {
-                    if !is_same_package(Some(st)) {
-                        (
-                            MsiOperation::InstallOrUpgrade { features: sel },
-                            "Reinstalling omniput...",
-                        )
-                    } else if st.features == sel {
-                        (MsiOperation::Repair, "Repairing omniput...")
-                    } else {
-                        (
-                            MsiOperation::Modify {
-                                features: sel,
-                                previous: st.features,
-                            },
-                            "Updating components...",
-                        )
+            let launch_info = {
+                let Ok(mut guard) = state.lock() else {
+                    return;
+                };
+                if guard.wizard.current == StepId::Finish {
+                    let should_open_gui = guard.outcome.as_ref().is_some_and(|o| o.ok && o.can_open_gui)
+                        && w.get_launch_gui_on_finish()
+                        && guard.preview.is_none();
+                    let dir = guard
+                        .installed
+                        .as_ref()
+                        .map(|s| s.install_dir.clone())
+                        .unwrap_or_else(default_install_dir);
+                    drop(guard);
+                    if should_open_gui {
+                        #[cfg(target_os = "windows")]
+                        let _ = win::launch_gui(&dir);
+                        #[cfg(not(target_os = "windows"))]
+                        let _ = dir;
                     }
+                    let _ = w.hide();
+                    return;
                 }
-                (InstallMode::SameVersion, None) => (
-                    MsiOperation::InstallOrUpgrade { features: sel },
-                    "Installing omniput...",
-                ),
+
+                let start_progress = guard.wizard.advance();
+                let info = if start_progress {
+                    let sel = read_selection(&w);
+                    let op = guard.wizard.to_operation(sel, guard.installed.as_ref());
+                    let heading = progress_heading(
+                        guard.lang,
+                        guard.wizard.mode,
+                        guard.wizard.same_package,
+                        guard.wizard.maintenance,
+                    );
+                    let gui_sel = sel.gui && !guard.wizard.is_uninstall();
+                    Some((op, guard.lang, guard.preview, heading, gui_sel))
+                } else {
+                    None
+                };
+                sync_ui(&w, &guard);
+                info
             };
-            start_worker(&w, &state, op, label, sel.gui);
-        });
-    }
 
-    {
-        let weak = window.as_weak();
-        let state = Arc::clone(&state_cell);
-        window.on_run_repair(move || {
-            if let Some(w) = weak.upgrade() {
-                let sel = read_selection(&w);
-                start_worker(
-                    &w,
-                    &state,
-                    MsiOperation::Repair,
-                    "Repairing omniput...",
-                    sel.gui,
-                );
+            if let Some((op, lang, preview, heading, gui_sel)) = launch_info {
+                start_worker(&w, &state, op, lang, preview, heading, gui_sel);
             }
         });
     }
 
     {
         let weak = window.as_weak();
-        let state = Arc::clone(&state_cell);
-        window.on_run_uninstall(move || {
-            if let Some(w) = weak.upgrade() {
-                let product_code = state
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().and_then(|s| s.product_code.clone()));
-                start_worker(
-                    &w,
-                    &state,
-                    MsiOperation::Uninstall { product_code },
-                    "Uninstalling omniput...",
-                    false,
-                );
-            }
-        });
-    }
-
-    {
-        let weak = window.as_weak();
-        let state = Arc::clone(&state_cell);
-        window.on_open_gui(move || {
-            #[cfg(target_os = "windows")]
+        window.on_cancel_wizard(move || {
+            if let Some(w) = weak.upgrade()
+                && !w.get_is_busy()
             {
-                let dir = state
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|s| s.install_dir.clone()))
-                    .unwrap_or_else(default_install_dir);
-                let _ = win::launch_gui(&dir);
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let _ = &state;
-            }
-            if let Some(w) = weak.upgrade() {
-                let _ = w.hide();
-            }
-        });
-    }
-
-    {
-        let weak = window.as_weak();
-        window.on_close_window(move || {
-            if let Some(w) = weak.upgrade() {
                 let _ = w.hide();
             }
         });

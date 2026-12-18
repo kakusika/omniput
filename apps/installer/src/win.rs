@@ -16,6 +16,7 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_CANCELLED, ERROR_SUCCESS, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
     WAIT_OBJECT_0,
 };
+use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 use windows_sys::Win32::Security::{
     GetTokenInformation, LookupAccountSidW, SID_NAME_USE, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
@@ -302,6 +303,13 @@ pub fn run_elevated_msiexec(parameters: &str) -> Result<u32, ElevateError> {
         return Err(ElevateError::Io(io::Error::last_os_error()));
     }
     Ok(exit_code)
+}
+
+/// Returns `true` when the active Windows UI language is Japanese (`LANG_JAPANESE`).
+pub fn is_japanese_ui_language() -> bool {
+    // SAFETY: `GetUserDefaultUILanguage` takes no pointers and returns a LANGID.
+    let lang_id = unsafe { GetUserDefaultUILanguage() };
+    (lang_id & 0x03ff) == 0x11
 }
 
 /// Launches `omniput-gui.exe` in the current user session without elevation.
