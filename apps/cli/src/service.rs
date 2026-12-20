@@ -1222,7 +1222,21 @@ pub(crate) fn install_windows_service(
     stop_windows_tasks(ctx, &install_dir, "install")?;
 
     let user_id = match &opts.user {
-        Some(user) => user.clone(),
+        Some(user) => {
+            #[cfg(target_os = "windows")]
+            if user.starts_with("S-1-")
+                && let Ok(sam) = crate::sys::resolve_sid_to_sam_name(user)
+                && !sam.trim().is_empty()
+            {
+                sam
+            } else {
+                user.clone()
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                user.clone()
+            }
+        }
         None => resolve_windows_user_id(ctx.env)?,
     };
     let daemon_args = opts.to_daemon_args();

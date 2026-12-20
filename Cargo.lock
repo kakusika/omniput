@@ -4509,6 +4509,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "omniput-installer"
+version = "0.1.0"
+dependencies = [
+ "omniput-ipc",
+ "origiri",
+ "origiri-build",
+ "origiri-theme",
+ "origiri-windows",
+ "slint",
+ "slint-build",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "omniput-ipc"
 version = "0.1.0"
 dependencies = [

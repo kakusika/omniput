@@ -1,40 +1,45 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  omniput Windows installer (WiX v7). See tmtroot/architecture.tmt,
-  "Windows の管理者権限と自動起動" (Windows admin rights and autostart).
+  omniput headless Windows MSI package (WiX v7), embedded inside
+  `apps/installer` (`omniput-installer.exe`).
 
   Build (on Windows; GitHub Actions, .github/workflows/windows-installer.yml),
   after `wix eula accept wix7`:
     wix build packaging/wix/omniput.wxs -arch x64
-      -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext -ext WixToolset.Firewall.wixext
-      -d Version=<x.y.z> -d BinDir=<dir with the .exe files> -d LicenseRtf=<license.rtf>
-      -o omniput-<x.y.z>-x86_64.msi
+      -ext WixToolset.Util.wixext -ext WixToolset.Firewall.wixext
+      -d Version=<x.y.z> -d ProductCode=<{GUID}> -d BinDir=<dir with .exe files>
+      -o omniput.msi
 
-  The MSI owns the files, the Start Menu entry, the firewall rules and the
-  Apps & Features entry. Logon tasks belong to `omniput service`, which the
-  custom actions below call; this package never writes Task Scheduler XML itself.
+  The MSI owns the files, the Start Menu entry, the firewall rules, the
+  HKLM\SOFTWARE\omniput metadata key, and the Apps & Features entry. Logon
+  tasks belong to `omniput service`, which the custom actions below call;
+  this package never writes Task Scheduler XML itself.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
-     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
      xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall">
   <Package Name="omniput"
            Manufacturer="omniput"
            Version="$(Version)"
+           ProductCode="$(ProductCode)"
            UpgradeCode="D63C0DC2-6793-4E77-AB3C-67ED2BC835E6"
            Scope="perMachine"
            Compressed="yes">
 
-    <!-- Any other version replaces the installed one, older included:
-         running the previous MSI is how a bad update is undone. -->
+    <!-- Any other build replaces the installed one, older or same-version included. -->
     <MajorUpgrade AllowDowngrades="yes" />
     <MediaTemplate EmbedCab="yes" />
 
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/kakusika/omniput" />
+    <!-- Apps & Features offers Uninstall; running omniput-installer.exe handles Change / Repair. -->
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPNOREPAIR" Value="1" />
+    <!-- Optional DOMAIN\User supplied by omniput-installer.exe so tasks always
+         belong to the logged-in desktop user even across UAC boundaries. -->
+    <Property Id="OMNIPUT_INSTALL_USER" Secure="yes" />
 
     <!-- The install folder is fixed: an elevated autostart binary must live
          where only administrators can write, and `omniput service install`
-         refuses binaries anywhere else. No feature sets ConfigurableDirectory,
-         so the wizard offers no Browse button. -->
+         refuses binaries anywhere else. -->
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="omniput" />
     </StandardDirectory>
@@ -55,6 +60,13 @@
                                 Protocol="udp" Port="24950,5353" Profile="domain" Scope="any" />
         </File>
       </Component>
+      <Component Directory="INSTALLFOLDER">
+        <RegistryKey Root="HKLM" Key="SOFTWARE\omniput">
+          <RegistryValue Name="Version" Type="string" Value="$(Version)" KeyPath="yes" />
+          <RegistryValue Name="ProductCode" Type="string" Value="[ProductCode]" />
+          <RegistryValue Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
+        </RegistryKey>
+      </Component>
     </Feature>
 
     <Feature Id="Clipboard" Title="Clipboard sharing" Level="1"
@@ -74,7 +86,7 @@
       </Component>
     </Feature>
 
-    <!-- Level 2 is above the default INSTALLLEVEL of 1: listed, not selected. -->
+    <!-- Level 2 is above the default INSTALLLEVEL of 1: optional unless requested. -->
     <Feature Id="Overlay" Title="Radial menu overlay" Level="2"
              Description="Radial and grid menus opened with a hotkey.">
       <Component Directory="INSTALLFOLDER">
@@ -97,16 +109,22 @@
     </Feature>
 
     <!--
-      Logon tasks. Deferred, non-impersonated actions run as SYSTEM, so the
-      tasks are registered for UserSID: the user who ran the installer.
-      Without it they would belong to SYSTEM, never start at the user's
-      logon, run outside the user's desktop and read SYSTEM's profile.
+      Logon tasks. Deferred, non-impersonated actions run as SYSTEM, so tasks
+      are registered for OMNIPUT_INSTALL_USER (passed by omniput-installer.exe)
+      or fall back to MSI's UserSID when msiexec is invoked directly.
 
       A feature ends up installed when it is requested (&F=3) or already
       installed and not being removed (!F=3 AND &F<>2).
     -->
+    <SetProperty Id="OMNIPUT_TASK_USER" Action="SetTaskUserFromProp"
+                 Value="[OMNIPUT_INSTALL_USER]" Sequence="execute" After="CostFinalize"
+                 Condition="OMNIPUT_INSTALL_USER" />
+    <SetProperty Id="OMNIPUT_TASK_USER" Action="SetTaskUserFromSid"
+                 Value="[UserSID]" Sequence="execute" After="SetTaskUserFromProp"
+                 Condition="NOT OMNIPUT_INSTALL_USER" />
+
     <SetProperty Id="OMNIPUT_TASK_FLAGS" Action="SetTaskFlagsNoClipboard"
-                 Value="[OMNIPUT_TASK_FLAGS] --no-clipboard" Sequence="execute" After="CostFinalize"
+                 Value="[OMNIPUT_TASK_FLAGS] --no-clipboard" Sequence="execute" After="SetTaskUserFromSid"
                  Condition="NOT ((&amp;Clipboard=3) OR (!Clipboard=3 AND &amp;Clipboard&lt;&gt;2))" />
     <SetProperty Id="OMNIPUT_TASK_FLAGS" Action="SetTaskFlagsGui"
                  Value="[OMNIPUT_TASK_FLAGS] --gui" Sequence="execute" After="SetTaskFlagsNoClipboard"
@@ -128,9 +146,11 @@
     <CustomAction Id="StopTasks" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec"
                   Execute="deferred" Impersonate="no" Return="ignore" />
 
+    <!-- NOTE: Parentheses around (REMOVE~="ALL") are mandatory in MSI because
+         unary NOT binds tighter than ~=! -->
     <SetProperty Id="RegisterTasks"
-                 Value="&quot;[INSTALLFOLDER]omniput.exe&quot; service install --user [UserSID][OMNIPUT_TASK_FLAGS]"
-                 Sequence="execute" Before="RegisterTasks" Condition="NOT REMOVE~=&quot;ALL&quot;" />
+                 Value="&quot;[INSTALLFOLDER]omniput.exe&quot; service install --user &quot;[OMNIPUT_TASK_USER]&quot;[OMNIPUT_TASK_FLAGS]"
+                 Sequence="execute" Before="RegisterTasks" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
     <CustomAction Id="RegisterTasks" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec"
                   Execute="deferred" Impersonate="no" Return="check" />
 
@@ -147,20 +167,17 @@
          version replaces this one. -->
     <SetProperty Id="UnregisterTasks" Value="&quot;[INSTALLFOLDER]omniput.exe&quot; service uninstall"
                  Sequence="execute" Before="UnregisterTasks"
-                 Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+                 Condition="(REMOVE~=&quot;ALL&quot;) AND NOT UPGRADINGPRODUCTCODE" />
     <CustomAction Id="UnregisterTasks" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec"
                   Execute="deferred" Impersonate="no" Return="ignore" />
 
     <InstallExecuteSequence>
       <Custom Action="StopTasks" Before="RemoveFiles" Condition="Installed" />
       <Custom Action="UnregisterTasks" After="StopTasks"
-              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+              Condition="(REMOVE~=&quot;ALL&quot;) AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="RollbackRegisterTasks" After="InstallFiles"
               Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
-      <Custom Action="RegisterTasks" After="RollbackRegisterTasks" Condition="NOT REMOVE~=&quot;ALL&quot;" />
+      <Custom Action="RegisterTasks" After="RollbackRegisterTasks" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
     </InstallExecuteSequence>
-
-    <ui:WixUI Id="WixUI_FeatureTree" />
-    <WixVariable Id="WixUILicenseRtf" Value="$(LicenseRtf)" />
   </Package>
 </Wix>

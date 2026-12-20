@@ -1,12 +1,7 @@
-//! Update command (`omniput update <FILE.msi>`).
+//! Update command (`omniput update <INSTALLER>`).
 //!
-//! - **Windows:** the installer is the only thing that changes installed
-//!   binaries, so updating means running a newer omniput MSI. This opens the
-//!   given `.msi` with `msiexec /i` and waits for it. Windows Installer asks
-//!   for elevation itself, the package stops the running tasks before it
-//!   replaces files, registers them again afterwards, and rolls the whole
-//!   change back if the install fails. Running an older MSI the same way
-//!   downgrades.
+//! - **Windows:** runs the omniput Windows installer (`.exe` directly, or
+//!   `.msi` via `msiexec /i`) and waits for it to finish.
 //! - **Linux:** prints package-manager / local-build guidance and service
 //!   restart commands without modifying any files.
 
@@ -30,16 +25,16 @@ const MSI_REBOOT_INITIATED: i32 = 1641;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const MSI_REBOOT_REQUIRED: i32 = 3010;
 
-/// Checks that `path` names an existing `.msi` file and returns it absolute,
-/// since `msiexec` resolves relative paths against its own directory.
+/// Checks that `path` names an existing `.exe` or `.msi` installer and returns
+/// it absolute, since `msiexec` resolves relative paths against its own directory.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn resolve_installer_path(path: &Path, cwd: &Path) -> Result<PathBuf, String> {
-    let is_msi = path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("msi"));
-    if !is_msi {
+    let is_supported = path.extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("msi")
+    });
+    if !is_supported {
         return Err(format!(
-            "`{}` is not an installer; pass the omniput `.msi` file",
+            "`{}` is not an installer; pass the omniput `.exe` or `.msi` installer",
             path.display()
         ));
     }
@@ -54,13 +49,32 @@ pub(crate) fn resolve_installer_path(path: &Path, cwd: &Path) -> Result<PathBuf,
     Ok(absolute)
 }
 
-/// Runs `msiexec /i <installer>` and reports how it ended.
+/// Runs the Windows installer (`.exe` directly, or `.msi` via `msiexec /i`) and
+/// reports how it ended.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn run_windows_installer(
     runner: &dyn CommandRunner,
     installer: &Path,
     out: &mut dyn Write,
 ) -> Result<(), String> {
+    let is_exe = installer
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+    if is_exe {
+        let program = installer.to_string_lossy().into_owned();
+        let result = runner
+            .run(&program, &[])
+            .map_err(|e| format!("failed to run `{}`: {e}", installer.display()))?;
+        return match result.status_code {
+            Some(0) => {
+                let _ = writeln!(out, "omniput installer finished.");
+                Ok(())
+            }
+            Some(code) => Err(format!("the installer exited with code {code}")),
+            None => Err("the installer was terminated before it finished".to_string()),
+        };
+    }
+
     let args = vec!["/i".to_string(), installer.to_string_lossy().into_owned()];
     let result = runner
         .run("msiexec.exe", &args)
@@ -116,7 +130,7 @@ pub(crate) fn run_update_command(
     #[cfg(target_os = "windows")]
     {
         let installer = installer.ok_or_else(|| {
-            "pass the omniput installer to run: `omniput update <FILE.msi>`".to_string()
+            "pass the omniput installer to run: `omniput update <INSTALLER>`".to_string()
         })?;
         let cwd = std::env::current_dir()
             .map_err(|e| format!("cannot determine the current directory: {e}"))?;
@@ -173,18 +187,23 @@ mod tests {
     }
 
     #[test]
-    fn installer_path_must_be_an_existing_msi_and_becomes_absolute() {
+    fn installer_path_must_be_an_existing_installer_and_becomes_absolute() {
         let dir = std::env::temp_dir().join(format!("omniput-update-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("omniput-0.2.0-x86_64.MSI"), b"msi").unwrap();
-        fs::write(dir.join("omniput.exe"), b"exe").unwrap();
+        fs::write(dir.join("omniput-0.2.0-x86_64-installer.exe"), b"exe").unwrap();
+        fs::write(dir.join("notes.txt"), b"txt").unwrap();
 
         assert_eq!(
             resolve_installer_path(Path::new("omniput-0.2.0-x86_64.MSI"), &dir).unwrap(),
             dir.join("omniput-0.2.0-x86_64.MSI")
         );
+        assert_eq!(
+            resolve_installer_path(Path::new("omniput-0.2.0-x86_64-installer.exe"), &dir).unwrap(),
+            dir.join("omniput-0.2.0-x86_64-installer.exe")
+        );
         assert!(
-            resolve_installer_path(Path::new("omniput.exe"), &dir)
+            resolve_installer_path(Path::new("notes.txt"), &dir)
                 .unwrap_err()
                 .contains("not an installer")
         );
@@ -194,6 +213,20 @@ mod tests {
                 .contains("does not exist")
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_update_runs_exe_installer_directly() {
+        let installer = Path::new(r"C:\Users\alice\Downloads\omniput-0.2.0-x86_64-installer.exe");
+        let ok = ExitWith::new(Some(0));
+        run_windows_installer(&ok, installer, &mut Vec::new()).unwrap();
+        assert_eq!(
+            ok.calls.lock().unwrap()[0],
+            (installer.to_string_lossy().into_owned(), Vec::new())
+        );
+
+        let failed = run_windows_installer(&ExitWith::new(Some(2)), installer, &mut Vec::new());
+        assert!(failed.unwrap_err().contains("code 2"));
     }
 
     #[test]

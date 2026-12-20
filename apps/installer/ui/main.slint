@@ -1,0 +1,321 @@
+import { ScrollView } from "std-widgets.slint";
+import { Tokens, Ground } from "@origiri/tokens.slint";
+import {
+    ActionButton,
+    Badge,
+    ButtonEmphasis,
+    PropertyRow,
+    Section,
+    Separator,
+    ToggleSwitch,
+} from "@origiri/widgets.slint";
+
+export { Tokens }
+
+export component InstallerWindow inherits Window {
+    title: "omniput Installer";
+    preferred-width: 560px;
+    preferred-height: 640px;
+    min-width: 480px;
+    min-height: 520px;
+    background: Tokens.window-background;
+
+    in property <string> bundled-version: "0.1.0";
+    in property <string> status-badge-text: "Not Installed";
+    in property <string> status-badge-variant: "neutral";
+    in property <string> install-dir: "C:\\Program Files\\omniput";
+    in property <bool> is-installed: false;
+    in property <bool> can-repair: false;
+    in property <string> primary-label: "Install";
+
+    in-out property <bool> opt-clipboard: true;
+    in-out property <bool> opt-gui: true;
+    in-out property <bool> opt-overlay: false;
+    in-out property <bool> opt-ref: false;
+    in-out property <bool> opt-drop: false;
+
+    in property <bool> busy: false;
+    in property <string> busy-text: "";
+    in property <float> busy-pulse: 0.0;
+
+    in property <bool> finished: false;
+    in property <bool> finished-ok: false;
+    in property <bool> can-open-gui: false;
+    in property <string> feedback-title: "";
+    in property <string> feedback-detail: "";
+
+    callback selection-changed();
+    callback run-primary();
+    callback run-repair();
+    callback run-uninstall();
+    callback open-gui();
+    callback close-window();
+
+    VerticalLayout {
+        padding: Tokens.spacing-large;
+        spacing: Tokens.spacing-medium;
+
+        // Header
+        VerticalLayout {
+            spacing: Tokens.spacing-small;
+
+            HorizontalLayout {
+                spacing: Tokens.spacing-small;
+                alignment: start;
+
+                Text {
+                    text: "omniput";
+                    color: Tokens.text-primary;
+                    font-size: 22px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                Badge {
+                    text: "v" + root.bundled-version;
+                    variant: "neutral";
+                }
+
+                Badge {
+                    text: root.status-badge-text;
+                    variant: root.status-badge-variant;
+                }
+            }
+
+            Text {
+                text: "Share keyboard, mouse, clipboard, and files across PCs.";
+                color: Tokens.on(Ground.background).text-secondary;
+                font-size: Tokens.font-size-small;
+                wrap: word-wrap;
+            }
+        }
+
+        // Scrollable body
+        ScrollView {
+            vertical-stretch: 1;
+
+            VerticalLayout {
+                spacing: Tokens.spacing-medium;
+                alignment: start;
+
+                Section {
+                    title: "Components";
+
+                    PropertyRow {
+                        label: "Core (Daemon & CLI)";
+                        description: "Input sharing daemon, firewall rules, and command-line tool";
+
+                        Badge {
+                            text: "Required";
+                            variant: "neutral";
+                        }
+                    }
+
+                    Separator { }
+
+                    PropertyRow {
+                        label: "Clipboard Sharing";
+                        description: "Sync text and images between paired PCs";
+
+                        if !root.busy && !root.finished: ToggleSwitch {
+                            checked <=> root.opt-clipboard;
+                            toggled => { root.selection-changed(); }
+                        }
+                        if root.busy || root.finished: Badge {
+                            text: root.opt-clipboard ? "Included" : "Skipped";
+                            variant: root.opt-clipboard ? "success" : "neutral";
+                        }
+                    }
+
+                    PropertyRow {
+                        label: "Tray & Settings";
+                        description: "System tray icon, Start Menu shortcut, and settings window";
+
+                        if !root.busy && !root.finished: ToggleSwitch {
+                            checked <=> root.opt-gui;
+                            toggled => { root.selection-changed(); }
+                        }
+                        if root.busy || root.finished: Badge {
+                            text: root.opt-gui ? "Included" : "Skipped";
+                            variant: root.opt-gui ? "success" : "neutral";
+                        }
+                    }
+
+                    Separator { }
+
+                    PropertyRow {
+                        label: "Radial Menu Overlay";
+                        description: "Radial and grid shortcut menus opened with a hotkey";
+
+                        if !root.busy && !root.finished: ToggleSwitch {
+                            checked <=> root.opt-overlay;
+                            toggled => { root.selection-changed(); }
+                        }
+                        if root.busy || root.finished: Badge {
+                            text: root.opt-overlay ? "Included" : "Skipped";
+                            variant: root.opt-overlay ? "success" : "neutral";
+                        }
+                    }
+
+                    PropertyRow {
+                        label: "Reference Image Pinboard";
+                        description: "Floating reference images pinned above other windows";
+
+                        if !root.busy && !root.finished: ToggleSwitch {
+                            checked <=> root.opt-ref;
+                            toggled => { root.selection-changed(); }
+                        }
+                        if root.busy || root.finished: Badge {
+                            text: root.opt-ref ? "Included" : "Skipped";
+                            variant: root.opt-ref ? "success" : "neutral";
+                        }
+                    }
+
+                    PropertyRow {
+                        label: "File Drop";
+                        description: "Send files to another PC by dragging to a screen edge";
+
+                        if !root.busy && !root.finished: ToggleSwitch {
+                            checked <=> root.opt-drop;
+                            toggled => { root.selection-changed(); }
+                        }
+                        if root.busy || root.finished: Badge {
+                            text: root.opt-drop ? "Included" : "Skipped";
+                            variant: root.opt-drop ? "success" : "neutral";
+                        }
+                    }
+                }
+
+                // Install metadata
+                VerticalLayout {
+                    spacing: 2px;
+
+                    Text {
+                        text: "Install folder: " + root.install-dir;
+                        color: Tokens.on(Ground.background).text-secondary;
+                        font-size: Tokens.font-size-small;
+                    }
+
+                    Text {
+                        text: "Settings and paired devices in %LOCALAPPDATA%\\omniput are kept on update and uninstall.";
+                        color: Tokens.on(Ground.background).text-secondary;
+                        font-size: Tokens.font-size-small;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // Busy indicator
+                if root.busy: Section {
+                    title: "Working";
+
+                    VerticalLayout {
+                        spacing: Tokens.spacing-small;
+
+                        Text {
+                            text: root.busy-text;
+                            color: Tokens.text-primary;
+                            font-size: Tokens.font-size-normal;
+                            wrap: word-wrap;
+                        }
+
+                        Rectangle {
+                            height: 6px;
+                            border-radius: 3px;
+                            background: Tokens.surface-raised;
+                            clip: true;
+
+                            Rectangle {
+                                x: (parent.width - self.width) * root.busy-pulse;
+                                y: 0px;
+                                width: parent.width * 0.35;
+                                height: parent.height;
+                                border-radius: 3px;
+                                background: Tokens.accent;
+                            }
+                        }
+                    }
+                }
+
+                // Completion / Error feedback
+                if root.feedback-title != "": Section {
+                    title: root.finished-ok ? "Done" : "Result";
+                    badges: [
+                        {
+                            text: root.finished-ok ? "Success" : "Error",
+                            variant: root.finished-ok ? "success" : "neutral",
+                        },
+                    ];
+
+                    VerticalLayout {
+                        spacing: Tokens.spacing-small;
+
+                        Text {
+                            text: root.feedback-title;
+                            color: root.finished-ok ? Tokens.text-primary : Tokens.destructive;
+                            font-size: Tokens.font-size-normal;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+
+                        if root.feedback-detail != "": Text {
+                            text: root.feedback-detail;
+                            color: Tokens.on(Ground.surface).text-secondary;
+                            font-size: Tokens.font-size-small;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+
+        Separator { }
+
+        // Action footer
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: Tokens.spacing-small;
+
+            HorizontalLayout {
+                spacing: Tokens.spacing-small;
+
+                if root.is-installed && !root.finished: ActionButton {
+                    text: "Uninstall";
+                    emphasis: ButtonEmphasis.destructive;
+                    enabled: !root.busy;
+                    clicked => { root.run-uninstall(); }
+                }
+
+                if root.can-repair && !root.finished: ActionButton {
+                    text: "Repair";
+                    emphasis: ButtonEmphasis.normal;
+                    enabled: !root.busy;
+                    clicked => { root.run-repair(); }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Tokens.spacing-small;
+
+                if root.finished && root.can-open-gui: ActionButton {
+                    text: "Open omniput";
+                    emphasis: ButtonEmphasis.primary;
+                    clicked => { root.open-gui(); }
+                }
+
+                if !root.finished: ActionButton {
+                    text: root.primary-label;
+                    emphasis: ButtonEmphasis.primary;
+                    enabled: !root.busy;
+                    clicked => { root.run-primary(); }
+                }
+
+                ActionButton {
+                    text: "Close";
+                    emphasis: (root.finished && !root.can-open-gui) ? ButtonEmphasis.primary : ButtonEmphasis.normal;
+                    enabled: !root.busy;
+                    clicked => { root.close-window(); }
+                }
+            }
+        }
+    }
+}

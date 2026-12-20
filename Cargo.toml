@@ -22,6 +22,7 @@ members = [
   "apps/daemon",
   "apps/gui",
   "apps/inputd",
+  "apps/installer",
 ]
 default-members = [
   "apps/cli",

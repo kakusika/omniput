@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_CANCELLED, ERROR_INSUFFICIENT_BUFFER, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
+use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::{
     GetTokenInformation, LookupAccountSidW, SID_NAME_USE, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
     TokenElevation, TokenUser,
@@ -106,33 +107,7 @@ pub(crate) fn is_process_elevated() -> io::Result<bool> {
     }
 }
 
-/// Resolves the current process user's SAM account name (`DOMAIN\User`).
-pub(crate) fn current_user_sam_name() -> io::Result<String> {
-    let token = open_current_process_token()?;
-    let mut needed: u32 = 0;
-    // SAFETY: Passing null/0 queries the required byte length into `needed`.
-    unsafe {
-        GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut needed);
-    }
-    let mut buf = vec![0u8; (needed as usize).max(size_of::<TOKEN_USER>())];
-    // SAFETY: `token.0` is valid and `buf` holds `buf.len()` writable bytes.
-    let ok = unsafe {
-        GetTokenInformation(
-            token.0,
-            TokenUser,
-            buf.as_mut_ptr().cast::<c_void>(),
-            buf.len() as u32,
-            &mut needed,
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `GetTokenInformation(..., TokenUser, ...)` initialized `TOKEN_USER`
-    // at the start of `buf`.
-    let token_user = unsafe { buf.as_ptr().cast::<TOKEN_USER>().read_unaligned() };
-    let sid = token_user.User.Sid;
-
+fn lookup_sid_sam_name(sid: *mut c_void) -> io::Result<String> {
     let mut name_len: u32 = 0;
     let mut domain_len: u32 = 0;
     let mut use_kind: SID_NAME_USE = 0;
@@ -154,8 +129,8 @@ pub(crate) fn current_user_sam_name() -> io::Result<String> {
 
     let mut name_buf = vec![0u16; name_len as usize];
     let mut domain_buf = vec![0u16; (domain_len as usize).max(1)];
-    // SAFETY: `sid` points into `buf` which stays alive; output buffers match
-    // `name_len` and `domain_len`.
+    // SAFETY: `sid` stays valid for the duration of the call; output buffers
+    // match `name_len` and `domain_len`.
     let ok2 = unsafe {
         LookupAccountSidW(
             null(),
@@ -182,6 +157,53 @@ pub(crate) fn current_user_sam_name() -> io::Result<String> {
     } else {
         Ok(format!("{domain}\\{name}"))
     }
+}
+
+/// Resolves a string SID (e.g. `S-1-5-21-...`) to `DOMAIN\User` when the
+/// local system can map it.
+pub(crate) fn resolve_sid_to_sam_name(sid_str: &str) -> io::Result<String> {
+    let wide = to_wide_nul(std::ffi::OsStr::new(sid_str));
+    let mut sid: *mut c_void = null_mut();
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `sid` receives a LocalAlloc
+    // buffer freed below via `LocalFree`.
+    let ok = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) };
+    if ok == 0 || sid.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let res = lookup_sid_sam_name(sid);
+    // SAFETY: `sid` was allocated by `ConvertStringSidToSidW`.
+    unsafe {
+        LocalFree(sid);
+    }
+    res
+}
+
+/// Resolves the current process user's SAM account name (`DOMAIN\User`).
+pub(crate) fn current_user_sam_name() -> io::Result<String> {
+    let token = open_current_process_token()?;
+    let mut needed: u32 = 0;
+    // SAFETY: Passing null/0 queries the required byte length into `needed`.
+    unsafe {
+        GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut needed);
+    }
+    let mut buf = vec![0u8; (needed as usize).max(size_of::<TOKEN_USER>())];
+    // SAFETY: `token.0` is valid and `buf` holds `buf.len()` writable bytes.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            buf.as_mut_ptr().cast::<c_void>(),
+            buf.len() as u32,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `GetTokenInformation(..., TokenUser, ...)` initialized `TOKEN_USER`
+    // at the start of `buf`, and `buf` remains alive across `lookup_sid_sam_name`.
+    let token_user = unsafe { buf.as_ptr().cast::<TOKEN_USER>().read_unaligned() };
+    lookup_sid_sam_name(token_user.User.Sid)
 }
 
 /// Relaunches `exe` elevated via `ShellExecuteExW` (`runas` verb), waits for

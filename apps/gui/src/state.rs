@@ -443,6 +443,7 @@ pub enum GuiCommand {
     StartDaemon,
     StopDaemon,
     ShowWindow,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     OpenOverlaySettings(String),
     TogglePinnedHud(String),
     SetAllPinnedHudsVisible(bool),
