@@ -4,7 +4,7 @@
 //! (`OmniputGuiTrayWindow`) that `single_instance` uses to ask an existing
 //! instance to show its main window.
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
@@ -18,11 +18,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_CHECKED,
     MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY, WM_LBUTTONUP,
-    WM_RBUTTONUP, WNDCLASSW,
+    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY,
+    WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
 };
 
+use crate::gui_warn;
 use crate::ipc::CommandSender;
 use crate::state::{DropAction, FocusTarget, GuiCommand, GuiState, RefBoardAction};
 
@@ -31,6 +32,7 @@ pub const WM_APP_SHOW_WINDOW: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
 const WM_APP_SHUTDOWN: u32 = WM_APP + 3;
 const TRAY_ICON_ID: u32 = 1;
+static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 const CMD_RETURN_HOME: u32 = 1001;
 const CMD_ACCEPT_PAIRING: u32 = 1002;
@@ -142,6 +144,12 @@ fn run_tray_thread(hwnd_cell: Arc<AtomicIsize>) {
         };
         RegisterClassW(&wc);
 
+        let taskbar_created_w = to_wide_null("TaskbarCreated");
+        WM_TASKBAR_CREATED.store(
+            RegisterWindowMessageW(taskbar_created_w.as_ptr()),
+            Ordering::Release,
+        );
+
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -157,6 +165,10 @@ fn run_tray_thread(hwnd_cell: Arc<AtomicIsize>) {
             std::ptr::null(),
         );
         if hwnd.is_null() {
+            gui_warn!(
+                "failed to create Windows tray window `{WINDOW_CLASS_NAME}`: {}",
+                std::io::Error::last_os_error()
+            );
             return;
         }
 
@@ -184,7 +196,12 @@ unsafe fn add_tray_icon(hwnd: HWND) {
         nid.uCallbackMessage = WM_APP_TRAY;
         nid.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
         copy_wide_into(&mut nid.szTip, "omniput");
-        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
+            gui_warn!(
+                "Shell_NotifyIconW(NIM_ADD) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
     }
 }
 
@@ -264,7 +281,16 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             0
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        _ => {
+            let taskbar_created = WM_TASKBAR_CREATED.load(Ordering::Acquire);
+            if taskbar_created != 0 && msg == taskbar_created {
+                unsafe {
+                    add_tray_icon(hwnd);
+                }
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
     }
 }
 

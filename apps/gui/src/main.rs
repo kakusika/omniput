@@ -1704,7 +1704,20 @@ fn wire_overlay_editor_callbacks(
 
 fn main() -> Result<(), slint::PlatformError> {
     log::init();
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        gui_warn!("panic: {info}");
+        prev_hook(info);
+    }));
 
+    let res = run_gui();
+    if let Err(ref err) = res {
+        gui_warn!("fatal error: {err}");
+    }
+    res
+}
+
+fn run_gui() -> Result<(), slint::PlatformError> {
     let cli = parse_cli_args(std::env::args());
 
     let window = MainWindow::new()?;

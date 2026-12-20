@@ -28,7 +28,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, INFINITE, OpenProcess,
     OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    QueryFullProcessImageNameW, WaitForSingleObject,
+    PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
     SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -305,6 +305,70 @@ fn query_process_image_path(proc_handle: &OwnedHandle) -> Option<String> {
         }
         return None;
     }
+}
+
+/// Terminates every running process (other than the current process) whose
+/// executable image path matches `exe_path`.
+///
+/// Used as a fallback after `schtasks /End` so binaries launched outside Task
+/// Scheduler (for example `omniput-gui.exe` opened from the Start Menu or
+/// installer Finish screen) do not remain locked and get renamed to
+/// `C:\Config.Msi\*.rbf` during an MSI upgrade or reinstall.
+pub(crate) fn terminate_processes_by_path(exe_path: &Path) -> io::Result<usize> {
+    let target_norm = normalize_win_path_for_cmp(exe_path);
+    let Some(target_name) = exe_path.file_name() else {
+        return Ok(0);
+    };
+    let target_name_lower = target_name.to_string_lossy().to_ascii_lowercase();
+    // SAFETY: `GetCurrentProcessId` takes no pointers and returns current PID.
+    let self_pid = unsafe { GetCurrentProcessId() };
+
+    // SAFETY: `CreateToolhelp32Snapshot` creates a process snapshot handle.
+    let snap_raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap_raw == INVALID_HANDLE_VALUE || snap_raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let snap = OwnedHandle(snap_raw);
+
+    // SAFETY: `PROCESSENTRY32W` is a POD Win32 struct zero-initialized before
+    // setting `dwSize`.
+    let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+
+    let mut terminated = 0usize;
+    // SAFETY: `snap.0` is a valid snapshot and `entry.dwSize` is set.
+    let mut has_more = unsafe { Process32FirstW(snap.0, &raw mut entry) } != 0;
+    while has_more {
+        if entry.th32ProcessID != 0 && entry.th32ProcessID != self_pid {
+            let exe_name = wide_nul_slice_to_os_string(&entry.szExeFile)
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            if exe_name == target_name_lower {
+                // SAFETY: Opens target PID with terminate + query access.
+                let h = unsafe {
+                    OpenProcess(
+                        PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                        0,
+                        entry.th32ProcessID,
+                    )
+                };
+                if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                    let owned = OwnedHandle(h);
+                    // Re-verify full image path after opening to guard against PID reuse.
+                    if query_process_image_path(&owned).as_deref() == Some(target_norm.as_str()) {
+                        // SAFETY: `owned.0` is an open handle with `PROCESS_TERMINATE`
+                        // verified to point at `exe_path`.
+                        if unsafe { TerminateProcess(owned.0, 0) } != 0 {
+                            terminated += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // SAFETY: Advances the process snapshot iteration.
+        has_more = unsafe { Process32NextW(snap.0, &raw mut entry) } != 0;
+    }
+    Ok(terminated)
 }
 
 /// Waits until no running process (other than the current process) has an

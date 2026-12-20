@@ -110,6 +110,7 @@ mod platform {
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
 
+    use crate::gui_warn;
     use crate::ipc::CommandSender;
     use crate::tray::{WINDOW_CLASS_NAME, WM_APP_SHOW_WINDOW};
 
@@ -145,6 +146,10 @@ mod platform {
                 let hwnd = FindWindowW(class_w.as_ptr(), std::ptr::null());
                 if !hwnd.is_null() {
                     let _ = PostMessageW(hwnd, WM_APP_SHOW_WINDOW, 0, 0);
+                } else {
+                    gui_warn!(
+                        "existing omniput-gui mutex is held, but tray window `{WINDOW_CLASS_NAME}` was not found"
+                    );
                 }
                 return None;
             }

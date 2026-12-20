@@ -39,6 +39,7 @@ pub(crate) const OVERLAY_BINARY_BASE: &str = "omniput-overlay";
 pub(crate) const REF_BINARY_BASE: &str = "omniput-ref";
 pub(crate) const DROP_BINARY_BASE: &str = "omniput-drop";
 
+const GRACEFUL_EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const PROCESS_EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 
 // Parsed once per CLI invocation, so the size of the install variant costs nothing.
@@ -399,6 +400,12 @@ pub(crate) fn write_ipc_and_clipboard_status(
 /// Process exit waiter abstraction for Windows `stop`/`restart`/`update`.
 pub(crate) trait ProcessWaiter {
     fn wait_for_exit(&self, exe_path: &Path, timeout: Duration) -> io::Result<bool>;
+
+    /// Terminates any remaining process whose image path matches `exe_path`
+    /// (for example a binary launched outside Task Scheduler).
+    fn terminate_matching(&self, _exe_path: &Path) -> io::Result<usize> {
+        Ok(0)
+    }
 }
 
 pub(crate) struct PlatformProcessWaiter;
@@ -413,6 +420,18 @@ impl ProcessWaiter for PlatformProcessWaiter {
         {
             let _ = (exe_path, timeout);
             Ok(true)
+        }
+    }
+
+    fn terminate_matching(&self, exe_path: &Path) -> io::Result<usize> {
+        #[cfg(target_os = "windows")]
+        {
+            crate::sys::terminate_processes_by_path(exe_path)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = exe_path;
+            Ok(0)
         }
     }
 }
@@ -997,6 +1016,34 @@ fn register_windows_task(
     Ok(())
 }
 
+fn stop_and_wait_process(
+    waiter: &dyn ProcessWaiter,
+    exe_path: &Path,
+    label: &str,
+    phase: &str,
+) -> Result<(), String> {
+    let exited = waiter
+        .wait_for_exit(exe_path, GRACEFUL_EXIT_WAIT_TIMEOUT)
+        .map_err(|e| format!("failed waiting for {label} to exit: {e}"))?;
+    if exited {
+        return Ok(());
+    }
+    // Any remaining instance was likely started outside Task Scheduler (e.g.
+    // Start Menu, installer Finish checkbox, or tray auto-launch); terminate it
+    // so MSI does not rename the locked binary into `C:\Config.Msi\*.rbf`.
+    let _ = waiter.terminate_matching(exe_path);
+    let exited_after_term = waiter
+        .wait_for_exit(exe_path, PROCESS_EXIT_WAIT_TIMEOUT)
+        .map_err(|e| format!("failed waiting for {label} to exit: {e}"))?;
+    if !exited_after_term {
+        return Err(format!(
+            "timed out waiting for `{}` to exit before {phase}",
+            exe_path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn wait_if_exe_exists(
     waiter: &dyn ProcessWaiter,
     exe_path: &Path,
@@ -1004,15 +1051,7 @@ fn wait_if_exe_exists(
     phase: &str,
 ) -> Result<(), String> {
     if exe_path.exists() {
-        let exited = waiter
-            .wait_for_exit(exe_path, PROCESS_EXIT_WAIT_TIMEOUT)
-            .map_err(|e| format!("failed waiting for {label} to exit: {e}"))?;
-        if !exited {
-            return Err(format!(
-                "timed out waiting for `{}` to exit before {phase}",
-                exe_path.display()
-            ));
-        }
+        stop_and_wait_process(waiter, exe_path, label, phase)?;
     }
     Ok(())
 }
@@ -1394,6 +1433,13 @@ pub(crate) fn control_windows_service(
             for (task_name, exe_path, exe_name) in [
                 (WINDOWS_DROP_TASK_NAME, &dst_drop, "omniput-drop.exe"),
                 (WINDOWS_REF_TASK_NAME, &dst_ref, "omniput-ref.exe"),
+                (WINDOWS_OVERLAY_TASK_NAME, &dst_overlay, "omniput-overlay.exe"),
+                (WINDOWS_GUI_TASK_NAME, &dst_gui, "omniput-gui.exe"),
+                (
+                    WINDOWS_CLIPBOARD_TASK_NAME,
+                    &dst_clipboard,
+                    "omniput-clipboard.exe",
+                ),
             ] {
                 if is_windows_task_registered(ctx.runner, task_name)? {
                     let res = schtasks_run(ctx.runner, &["/End", "/TN", task_name])?;
@@ -1405,69 +1451,17 @@ pub(crate) fn control_windows_service(
                     }
                     wait_if_exe_exists(ctx.waiter, exe_path, exe_name, "stop")?;
                     let _ = writeln!(out, "Stopped Task Scheduler task `{task_name}`.");
+                } else {
+                    // Stop any instance launched outside Task Scheduler (e.g.
+                    // Start Menu or tray auto-launch) so MSI can replace it cleanly.
+                    wait_if_exe_exists(ctx.waiter, exe_path, exe_name, "stop")?;
                 }
-            }
-            let has_overlay = is_windows_task_registered(ctx.runner, WINDOWS_OVERLAY_TASK_NAME)?;
-            if has_overlay {
-                let ov_res = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_OVERLAY_TASK_NAME])?;
-                if !ov_res.success() {
-                    return Err(format!(
-                        "schtasks /End ({WINDOWS_OVERLAY_TASK_NAME}) failed: {}",
-                        ov_res.combined_detail()
-                    ));
-                }
-                wait_if_exe_exists(ctx.waiter, &dst_overlay, "omniput-overlay.exe", "stop")?;
-                let _ = writeln!(
-                    out,
-                    "Stopped Task Scheduler task `{WINDOWS_OVERLAY_TASK_NAME}`."
-                );
-            }
-            let has_gui = is_windows_task_registered(ctx.runner, WINDOWS_GUI_TASK_NAME)?;
-            if has_gui {
-                let gui_res = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_GUI_TASK_NAME])?;
-                if !gui_res.success() {
-                    return Err(format!(
-                        "schtasks /End ({WINDOWS_GUI_TASK_NAME}) failed: {}",
-                        gui_res.combined_detail()
-                    ));
-                }
-                wait_if_exe_exists(ctx.waiter, &dst_gui, "omniput-gui.exe", "stop")?;
-                let _ = writeln!(
-                    out,
-                    "Stopped Task Scheduler task `{WINDOWS_GUI_TASK_NAME}`."
-                );
-            }
-            let has_clipboard =
-                is_windows_task_registered(ctx.runner, WINDOWS_CLIPBOARD_TASK_NAME)?;
-            if has_clipboard {
-                let clip_res =
-                    schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_CLIPBOARD_TASK_NAME])?;
-                if !clip_res.success() {
-                    return Err(format!(
-                        "schtasks /End ({WINDOWS_CLIPBOARD_TASK_NAME}) failed: {}",
-                        clip_res.combined_detail()
-                    ));
-                }
-                wait_if_exe_exists(ctx.waiter, &dst_clipboard, "omniput-clipboard.exe", "stop")?;
-                let _ = writeln!(
-                    out,
-                    "Stopped Task Scheduler task `{WINDOWS_CLIPBOARD_TASK_NAME}`."
-                );
             }
             let res = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_TASK_NAME])?;
             if !res.success() {
                 return Err(format!("schtasks /End failed: {}", res.combined_detail()));
             }
-            let exited = ctx
-                .waiter
-                .wait_for_exit(&dst_daemon, PROCESS_EXIT_WAIT_TIMEOUT)
-                .map_err(|e| format!("failed waiting for omniput-daemon.exe to exit: {e}"))?;
-            if !exited {
-                return Err(format!(
-                    "timed out waiting for `{}` to exit",
-                    dst_daemon.display()
-                ));
-            }
+            stop_and_wait_process(ctx.waiter, &dst_daemon, "omniput-daemon.exe", "stop")?;
             let _ = writeln!(out, "Stopped Task Scheduler task `{WINDOWS_TASK_NAME}`.");
             Ok(())
         }
@@ -1475,45 +1469,36 @@ pub(crate) fn control_windows_service(
             let has_drop = is_windows_task_registered(ctx.runner, WINDOWS_DROP_TASK_NAME)?;
             if has_drop {
                 let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_DROP_TASK_NAME]);
-                wait_if_exe_exists(ctx.waiter, &dst_drop, "omniput-drop.exe", "restart")?;
             }
+            wait_if_exe_exists(ctx.waiter, &dst_drop, "omniput-drop.exe", "restart")?;
             let has_ref = is_windows_task_registered(ctx.runner, WINDOWS_REF_TASK_NAME)?;
             if has_ref {
                 let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_REF_TASK_NAME]);
-                wait_if_exe_exists(ctx.waiter, &dst_ref, "omniput-ref.exe", "restart")?;
             }
+            wait_if_exe_exists(ctx.waiter, &dst_ref, "omniput-ref.exe", "restart")?;
             let has_overlay = is_windows_task_registered(ctx.runner, WINDOWS_OVERLAY_TASK_NAME)?;
             if has_overlay {
                 let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_OVERLAY_TASK_NAME]);
-                wait_if_exe_exists(ctx.waiter, &dst_overlay, "omniput-overlay.exe", "restart")?;
             }
+            wait_if_exe_exists(ctx.waiter, &dst_overlay, "omniput-overlay.exe", "restart")?;
             let has_gui = is_windows_task_registered(ctx.runner, WINDOWS_GUI_TASK_NAME)?;
             if has_gui {
                 let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_GUI_TASK_NAME]);
-                wait_if_exe_exists(ctx.waiter, &dst_gui, "omniput-gui.exe", "restart")?;
             }
+            wait_if_exe_exists(ctx.waiter, &dst_gui, "omniput-gui.exe", "restart")?;
             let has_clipboard =
                 is_windows_task_registered(ctx.runner, WINDOWS_CLIPBOARD_TASK_NAME)?;
             if has_clipboard {
                 let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_CLIPBOARD_TASK_NAME]);
-                wait_if_exe_exists(
-                    ctx.waiter,
-                    &dst_clipboard,
-                    "omniput-clipboard.exe",
-                    "restart",
-                )?;
             }
+            wait_if_exe_exists(
+                ctx.waiter,
+                &dst_clipboard,
+                "omniput-clipboard.exe",
+                "restart",
+            )?;
             let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_TASK_NAME]);
-            let exited = ctx
-                .waiter
-                .wait_for_exit(&dst_daemon, PROCESS_EXIT_WAIT_TIMEOUT)
-                .map_err(|e| format!("failed waiting for omniput-daemon.exe to exit: {e}"))?;
-            if !exited {
-                return Err(format!(
-                    "timed out waiting for `{}` to exit before restart",
-                    dst_daemon.display()
-                ));
-            }
+            stop_and_wait_process(ctx.waiter, &dst_daemon, "omniput-daemon.exe", "restart")?;
             let res = schtasks_run(ctx.runner, &["/Run", "/TN", WINDOWS_TASK_NAME])?;
             if !res.success() {
                 return Err(format!("schtasks /Run failed: {}", res.combined_detail()));
@@ -2925,5 +2910,80 @@ mod tests {
             r#""C:\Program Files\omniput\\""#
         );
         assert_eq!(quote_windows_arg(r#"say "hi""#), r#""say \"hi\"""#);
+    }
+
+    #[test]
+    fn windows_stop_terminates_unmanaged_gui_process_even_when_task_absent() {
+        struct StubbornGuiWaiter {
+            terminated: Mutex<Vec<PathBuf>>,
+        }
+        impl ProcessWaiter for StubbornGuiWaiter {
+            fn wait_for_exit(&self, exe_path: &Path, _timeout: Duration) -> io::Result<bool> {
+                let is_gui = exe_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("omniput-gui.exe"));
+                if !is_gui {
+                    return Ok(true);
+                }
+                let done = self
+                    .terminated
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p == exe_path);
+                Ok(done)
+            }
+
+            fn terminate_matching(&self, exe_path: &Path) -> io::Result<usize> {
+                self.terminated.lock().unwrap().push(exe_path.to_path_buf());
+                Ok(1)
+            }
+        }
+
+        let root = temp_dir_for("win-stop-unmanaged-gui");
+        let pf = root.join("ProgramFiles");
+        let install_dir = pf.join("omniput");
+        fs::create_dir_all(&install_dir).unwrap();
+        let gui_exe = install_dir.join("omniput-gui.exe");
+        fs::write(&gui_exe, b"gui").unwrap();
+
+        let env = MapEnv::new(&[("ProgramFiles", pf.to_str().unwrap())]);
+        // Only the core daemon task exists; all optional tasks (including GUI)
+        // report not-found on /Query.
+        let not_found = CommandOutput {
+            status_code: Some(1),
+            stdout: String::new(),
+            stderr: "ERROR: The system cannot find the file specified.".to_string(),
+        };
+        let ok = CommandOutput {
+            status_code: Some(0),
+            stdout: "SUCCESS".to_string(),
+            stderr: String::new(),
+        };
+        let runner = MockRunner::new(vec![
+            not_found.clone(), // Query Drop
+            not_found.clone(), // Query Ref
+            not_found.clone(), // Query Overlay
+            not_found.clone(), // Query Gui
+            not_found,         // Query Clipboard
+            ok,                // End Omniput
+        ]);
+        let waiter = StubbornGuiWaiter {
+            terminated: Mutex::new(Vec::new()),
+        };
+        let ctx = WindowsServiceEnv {
+            env: &env,
+            runner: &runner,
+            waiter: &waiter,
+            ipc_probe: &MockIpcProbe(Err("not running".into())),
+        };
+        let endpoint = IpcEndpoint::from_path(PathBuf::from(r"\\.\pipe\omniput-test"));
+
+        control_windows_service(&ServiceCommand::Stop, &ctx, &endpoint, &mut Vec::new()).unwrap();
+
+        let terminated = waiter.terminated.lock().unwrap();
+        assert_eq!(terminated.as_slice(), &[gui_exe]);
+        let _ = fs::remove_dir_all(&root);
     }
 }
