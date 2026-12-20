@@ -81,6 +81,7 @@ thiserror = "2.0"
 # --- Git ---
 origiri = { git = "https://github.com/kakusika/origiri-frameworks.git", package = "origiri" }
 origiri-build = { git = "https://github.com/kakusika/origiri-frameworks.git", package = "origiri-build" }
+origiri-installer = { git = "https://github.com/kakusika/origiri-frameworks.git", package = "origiri-installer" }
 origiri-keyboard = { git = "https://github.com/kakusika/origiri-frameworks.git", package = "origiri-keyboard" }
 origiri-overlay = { git = "https://github.com/kakusika/origiri-frameworks.git", package = "origiri-overlay" }
 origiri-theme = { git = "https://github.com/kakusika/origiri-frameworks.git", package = "origiri-theme", features = [
