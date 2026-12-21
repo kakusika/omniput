@@ -31,12 +31,18 @@ jobs:
           Invoke-WebRequest "https://github.com/protocolbuffers/protobuf/releases/download/v$version/protoc-$version-win64.zip" -OutFile "$dir.zip"
           Expand-Archive "$dir.zip" -DestinationPath $dir
           "PROTOC=$dir\bin\protoc.exe" >> $env:GITHUB_ENV
-      - name: Build binaries
-        # The programs the installer ships (packaging/wix/omniput.wxs).
+      - name: Build binaries (LAN sharing + modules)
+        # Networked daemon + CLI + GUI + optional modules (packaging/wix/omniput.wxs).
         run: >
           cargo build --release --locked
           -p omniput-cli -p omniput-daemon -p omniput-clipboard -p omniput-gui
           -p omniput-overlay -p omniput-ref -p omniput-drop
+      - name: Build local-only daemon (zero network crates)
+        # Installed by the required Core feature when LAN Sharing is not selected.
+        run: >
+          cargo build --release --locked
+          -p omniput-daemon --no-default-features
+          --target-dir target-local
       - name: Install WiX
         run: |
           dotnet tool install --global wix --version 7.0.0
@@ -63,7 +69,10 @@ jobs:
           $msiPath = Join-Path $env:RUNNER_TEMP "omniput-$version-x86_64.msi"
           wix build packaging/wix/omniput.wxs -arch x64 `
             -ext WixToolset.Util.wixext -ext WixToolset.Firewall.wixext `
-            -d Version=$version -d ProductCode=$productCode -d BinDir=target/release -d LicenseFile=LICENSE `
+            -d Version=$version -d ProductCode=$productCode `
+            -d BinDir=target/release `
+            -d LocalDaemonExe=target-local/release/omniput-daemon.exe `
+            -d LicenseFile=LICENSE `
             -o $msiPath
           $env:OMNIPUT_EMBEDDED_MSI = $msiPath
           $env:OMNIPUT_EMBEDDED_PRODUCT_CODE = $productCode

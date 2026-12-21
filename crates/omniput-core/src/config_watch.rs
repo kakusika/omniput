@@ -20,7 +20,24 @@ use std::thread::{self, JoinHandle};
 use omniput_config::{ConfigError, MergedUserConfig, load_layered_user_config};
 
 use crate::DaemonLogger;
-use crate::daemon::CoreMsg;
+
+pub(crate) enum ConfigWatchEvent {
+    ConfigWatched {
+        changed_path: Option<PathBuf>,
+        write_seq: u64,
+        result: Box<Result<MergedUserConfig, ConfigError>>,
+    },
+    RulesWatched {
+        changed_path: Option<PathBuf>,
+        write_seq: u64,
+    },
+    WorkerFatal {
+        worker: &'static str,
+        detail: String,
+    },
+}
+
+pub(crate) type ConfigWatchSink = Arc<dyn Fn(ConfigWatchEvent) -> bool + Send + Sync>;
 
 type WatchChangeCallback = Arc<dyn Fn(Option<PathBuf>) -> bool + Send + Sync>;
 
@@ -34,7 +51,7 @@ impl ConfigWatcherHandle {
     pub(crate) fn spawn(
         base_paths: Vec<PathBuf>,
         top_path: Option<PathBuf>,
-        core_tx: mpsc::Sender<CoreMsg>,
+        sink: ConfigWatchSink,
         write_seq: Arc<AtomicU64>,
         logger: DaemonLogger,
     ) -> std::io::Result<Self> {
@@ -42,28 +59,28 @@ impl ConfigWatcherHandle {
         if watch_paths.is_empty() {
             return Ok(Self::noop());
         }
-        let core_tx_cb = core_tx.clone();
+        let sink_cb = Arc::clone(&sink);
         let on_change: WatchChangeCallback = Arc::new(move |changed_path| {
             reload_and_send(
                 &base_paths,
                 top_path.as_deref(),
                 changed_path,
                 &write_seq,
-                &core_tx_cb,
+                &sink_cb,
             )
         });
         spawn_platform_watcher(
             watch_paths,
             "omniput-core-config",
             on_change,
-            core_tx,
+            sink,
             logger,
         )
     }
 
     pub(crate) fn spawn_rules(
         rule_paths: Vec<PathBuf>,
-        core_tx: mpsc::Sender<CoreMsg>,
+        sink: ConfigWatchSink,
         write_seq: Arc<AtomicU64>,
         logger: DaemonLogger,
     ) -> std::io::Result<Self> {
@@ -71,25 +88,23 @@ impl ConfigWatcherHandle {
         if watch_paths.is_empty() {
             return Ok(Self::noop());
         }
-        let core_tx_cb = core_tx.clone();
+        let sink_cb = Arc::clone(&sink);
         let on_change: WatchChangeCallback = Arc::new(move |changed_path| {
             let seq = write_seq.load(Ordering::Acquire);
             if (seq & 1) != 0 {
                 // Concurrent IPC rule write in flight; ignore transient change.
                 return true;
             }
-            core_tx_cb
-                .send(CoreMsg::RulesWatched {
-                    changed_path,
-                    write_seq: seq,
-                })
-                .is_ok()
+            (sink_cb)(ConfigWatchEvent::RulesWatched {
+                changed_path,
+                write_seq: seq,
+            })
         });
         spawn_platform_watcher(
             watch_paths,
             "omniput-core-rules",
             on_change,
-            core_tx,
+            sink,
             logger,
         )
     }
@@ -133,7 +148,7 @@ fn reload_and_send(
     top_path: Option<&Path>,
     changed_path: Option<PathBuf>,
     write_seq: &AtomicU64,
-    core_tx: &mpsc::Sender<CoreMsg>,
+    sink: &ConfigWatchSink,
 ) -> bool {
     let seq_before = write_seq.load(Ordering::Acquire);
     let result: Result<MergedUserConfig, ConfigError> =
@@ -144,18 +159,16 @@ fn reload_and_send(
         // trigger a clean reload on the new even generation.
         return true;
     }
-    core_tx
-        .send(CoreMsg::ConfigWatched {
-            changed_path,
-            write_seq: seq_after,
-            result: Box::new(result),
-        })
-        .is_ok()
+    (sink)(ConfigWatchEvent::ConfigWatched {
+        changed_path,
+        write_seq: seq_after,
+        result: Box::new(result),
+    })
 }
 
 struct WatcherPanicGuard {
     shutdown: Arc<AtomicBool>,
-    core_tx: mpsc::Sender<CoreMsg>,
+    sink: ConfigWatchSink,
     worker: &'static str,
     disarmed: bool,
 }
@@ -168,7 +181,7 @@ impl Drop for WatcherPanicGuard {
             } else {
                 "config watcher thread exited unexpectedly".to_string()
             };
-            let _ = self.core_tx.send(CoreMsg::WorkerFatal {
+            let _ = (self.sink)(ConfigWatchEvent::WorkerFatal {
                 worker: self.worker,
                 detail,
             });
@@ -181,7 +194,7 @@ fn spawn_platform_watcher(
     watch_paths: Vec<PathBuf>,
     thread_name: &'static str,
     on_change: WatchChangeCallback,
-    core_tx: mpsc::Sender<CoreMsg>,
+    sink: ConfigWatchSink,
     _logger: DaemonLogger,
 ) -> std::io::Result<ConfigWatcherHandle> {
     use std::collections::HashMap;
@@ -245,7 +258,7 @@ fn spawn_platform_watcher(
         pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC).map_err(std::io::Error::from)?;
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_t = Arc::clone(&shutdown);
-    let core_tx_guard = core_tx.clone();
+    let sink_guard = Arc::clone(&sink);
     let (ready_tx, ready_rx) = mpsc::sync_channel::<std::io::Result<()>>(1);
 
     let thread = thread::Builder::new()
@@ -253,7 +266,7 @@ fn spawn_platform_watcher(
         .spawn(move || {
             let mut panic_guard = WatcherPanicGuard {
                 shutdown: Arc::clone(&shutdown_t),
-                core_tx: core_tx_guard,
+                sink: sink_guard,
                 worker: thread_name,
                 disarmed: false,
             };
@@ -362,7 +375,7 @@ fn spawn_platform_watcher(
                     Err(Errno::INTR) => continue,
                     Err(err) => {
                         panic_guard.disarmed = true;
-                        let _ = core_tx.send(CoreMsg::WorkerFatal {
+                        let _ = (sink)(ConfigWatchEvent::WorkerFatal {
                             worker: thread_name,
                             detail: format!("inotify poll failed: {err}"),
                         });
@@ -445,7 +458,7 @@ fn spawn_platform_watcher(
                         .collect();
                     if sync_watches(&inot, &mut targets, &mut dir_to_wd, true).is_err() {
                         panic_guard.disarmed = true;
-                        let _ = core_tx.send(CoreMsg::WorkerFatal {
+                        let _ = (sink)(ConfigWatchEvent::WorkerFatal {
                             worker: thread_name,
                             detail: "failed to re-arm config inotify watches".to_string(),
                         });
@@ -496,7 +509,7 @@ fn spawn_platform_watcher(
     watch_paths: Vec<PathBuf>,
     thread_name: &'static str,
     on_change: WatchChangeCallback,
-    core_tx: mpsc::Sender<CoreMsg>,
+    sink: ConfigWatchSink,
     logger: DaemonLogger,
 ) -> std::io::Result<ConfigWatcherHandle> {
     use std::sync::Mutex;
@@ -513,7 +526,7 @@ fn spawn_platform_watcher(
         let shutdown_t = Arc::clone(&shutdown);
         let reload_lock_t = Arc::clone(&reload_lock);
         let on_change_t = Arc::clone(&on_change);
-        let core_tx_t = core_tx.clone();
+        let sink_t = Arc::clone(&sink);
         let logger_t = logger.clone();
         let (ready_tx, ready_rx) =
             mpsc::sync_channel::<std::io::Result<WindowsConfigWatcherWaker>>(1);
@@ -523,7 +536,7 @@ fn spawn_platform_watcher(
             .spawn(move || {
                 let mut panic_guard = WatcherPanicGuard {
                     shutdown: Arc::clone(&shutdown_t),
-                    core_tx: core_tx_t.clone(),
+                    sink: Arc::clone(&sink_t),
                     worker: thread_name,
                     disarmed: false,
                 };
@@ -554,7 +567,7 @@ fn spawn_platform_watcher(
                             logger_t.log(&format!("omniput-core: {thread_name} stopped: {err}"));
                             if !shutdown_t.load(Ordering::Acquire) {
                                 panic_guard.disarmed = true;
-                                let _ = core_tx_t.send(CoreMsg::WorkerFatal {
+                                let _ = (sink_t)(ConfigWatchEvent::WorkerFatal {
                                     worker: thread_name,
                                     detail: err.to_string(),
                                 });
@@ -616,7 +629,7 @@ fn spawn_platform_watcher(
     _watch_paths: Vec<PathBuf>,
     _thread_name: &'static str,
     _on_change: WatchChangeCallback,
-    _core_tx: mpsc::Sender<CoreMsg>,
+    _sink: ConfigWatchSink,
     _logger: DaemonLogger,
 ) -> std::io::Result<ConfigWatcherHandle> {
     Ok(ConfigWatcherHandle::noop())

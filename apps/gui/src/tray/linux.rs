@@ -106,36 +106,39 @@ impl Tray for OmniputTray {
         let hud_controls_enabled =
             snapshot.connected && snapshot.overlay_config.registered && snapshot.overlay_config.enabled;
 
-        let mut items = vec![
-            MenuItem::Standard(StandardItem {
-                label: status_label,
-                enabled: false,
-                ..Default::default()
-            }),
-            MenuItem::Separator,
-            MenuItem::Standard(StandardItem {
-                label: "Return Home".to_string(),
-                enabled: snapshot.connected && is_remote,
-                activate: Box::new(|tray: &mut Self| {
-                    tray.send(GuiCommand::ReturnHome);
+        let mut items = vec![MenuItem::Standard(StandardItem {
+            label: status_label,
+            enabled: false,
+            ..Default::default()
+        })];
+
+        if snapshot.network_capable {
+            items.extend([
+                MenuItem::Separator,
+                MenuItem::Standard(StandardItem {
+                    label: "Return Home".to_string(),
+                    enabled: snapshot.connected && is_remote,
+                    activate: Box::new(|tray: &mut Self| {
+                        tray.send(GuiCommand::ReturnHome);
+                    }),
+                    ..Default::default()
                 }),
-                ..Default::default()
-            }),
-            MenuItem::SubMenu(SubMenu {
-                label: "Go to".to_string(),
-                enabled: snapshot.connected,
-                submenu: peer_items,
-                ..Default::default()
-            }),
-            MenuItem::Standard(StandardItem {
-                label: accept_label,
-                enabled: snapshot.connected && !snapshot.pairing_window_open,
-                activate: Box::new(|tray: &mut Self| {
-                    tray.send(GuiCommand::AcceptPairing);
+                MenuItem::SubMenu(SubMenu {
+                    label: "Go to".to_string(),
+                    enabled: snapshot.connected,
+                    submenu: peer_items,
+                    ..Default::default()
                 }),
-                ..Default::default()
-            }),
-        ];
+                MenuItem::Standard(StandardItem {
+                    label: accept_label,
+                    enabled: snapshot.connected && !snapshot.pairing_window_open,
+                    activate: Box::new(|tray: &mut Self| {
+                        tray.send(GuiCommand::AcceptPairing);
+                    }),
+                    ..Default::default()
+                }),
+            ]);
+        }
 
         if snapshot.pinned_huds.len() == 1 {
             let hud = &snapshot.pinned_huds[0];
@@ -244,30 +247,32 @@ impl Tray for OmniputTray {
             ..Default::default()
         }));
 
-        let drop_items = vec![
-            MenuItem::Standard(StandardItem {
-                label: "Open Drop Zone".to_string(),
-                enabled: snapshot.connected,
-                activate: Box::new(|tray: &mut Self| {
-                    tray.send(GuiCommand::Drop(DropAction::OpenZone));
+        if snapshot.network_capable {
+            let drop_items = vec![
+                MenuItem::Standard(StandardItem {
+                    label: "Open Drop Zone".to_string(),
+                    enabled: snapshot.connected,
+                    activate: Box::new(|tray: &mut Self| {
+                        tray.send(GuiCommand::Drop(DropAction::OpenZone));
+                    }),
+                    ..Default::default()
                 }),
-                ..Default::default()
-            }),
-            MenuItem::Standard(StandardItem {
-                label: "Send Files...".to_string(),
-                enabled: snapshot.connected,
-                activate: Box::new(|tray: &mut Self| {
-                    tray.send(GuiCommand::Drop(DropAction::PickAndSend));
+                MenuItem::Standard(StandardItem {
+                    label: "Send Files...".to_string(),
+                    enabled: snapshot.connected,
+                    activate: Box::new(|tray: &mut Self| {
+                        tray.send(GuiCommand::Drop(DropAction::PickAndSend));
+                    }),
+                    ..Default::default()
                 }),
+            ];
+            items.push(MenuItem::SubMenu(SubMenu {
+                label: "Drop".to_string(),
+                enabled: snapshot.connected,
+                submenu: drop_items,
                 ..Default::default()
-            }),
-        ];
-        items.push(MenuItem::SubMenu(SubMenu {
-            label: "Drop".to_string(),
-            enabled: snapshot.connected,
-            submenu: drop_items,
-            ..Default::default()
-        }));
+            }));
+        }
 
         items.extend([
             MenuItem::Separator,

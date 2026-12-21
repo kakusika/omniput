@@ -11,6 +11,7 @@ import { ModuleRow, PeerRow } from "../types.slint";
 
 export component OverviewPage inherits ScrollView {
     in property <bool> daemon-connected: false;
+    in property <bool> network-capable: false;
     in property <string> local-name: "";
     in property <string> local-fingerprint-short: "";
     in property <string> listen-addr: "";
@@ -38,19 +39,27 @@ export component OverviewPage inherits ScrollView {
                 VerticalLayout {
                     spacing: Tokens.spacing-small;
                     Text {
-                        text: root.daemon-connected ? root.local-name + " (" + root.local-fingerprint-short + ")" : "Daemon is not running";
+                        text: root.daemon-connected
+                            ? (root.network-capable && root.local-fingerprint-short != ""
+                                ? root.local-name + " (" + root.local-fingerprint-short + ")"
+                                : root.local-name)
+                            : "Daemon is not running";
                         color: Tokens.text-primary;
                         font-size: Tokens.font-size-normal;
                     }
 
                     Text {
-                        text: root.daemon-connected ? "Focus: " + root.focus-label + (root.listen-addr != "" ? "  |  Listen: " + root.listen-addr : "") : "Waiting for omniput-daemon on local IPC...";
+                        text: root.daemon-connected
+                            ? (root.network-capable
+                                ? "Focus: " + root.focus-label + (root.listen-addr != "" ? "  |  Listen: " + root.listen-addr : "")
+                                : "Local mode — OS UI extensions active")
+                            : "Waiting for omniput-daemon on local IPC...";
                         color: Tokens.on(Ground.surface).text-secondary;
                         font-size: Tokens.font-size-small;
                     }
                 }
 
-                if root.is-remote: ActionButton {
+                if root.network-capable && root.is-remote: ActionButton {
                     text: "Return Home";
                     emphasis: ButtonEmphasis.primary;
                     clicked => { root.return-home(); }
@@ -58,7 +67,7 @@ export component OverviewPage inherits ScrollView {
             }
         }
 
-        Section {
+        if root.network-capable: Section {
             title: "Trusted Peers";
 
             if root.peers.length == 0: Text {

@@ -14,7 +14,7 @@ use omniput_config::{
     LayoutDirection, MAX_EMERGENCY_COUNT, NamedRule, Rule, RuleSet, Target, UserConfig,
     validate_ruleset,
 };
-use omniput_net::EvdevBitset;
+use omniput_proto::EvdevBitset;
 use omniput_proto::ipc_wire::ipc;
 use omniput_proto::{ButtonCode, Event, KeyCode, KeyState};
 use omniput_remap_engine::{
@@ -500,9 +500,10 @@ pub struct BuiltStageChains {
 ///   [`SwapStage`] and [`ChordMapStage`] instances.
 #[must_use]
 pub fn build_all_stage_chains(local_name: &str, rulesets: &[RuleSet]) -> BuiltStageChains {
-    let mut global_entries: Vec<(Option<&str>, &[Action])> = Vec::new();
-    let mut target_entries: Vec<(Option<&str>, &[Action])> = Vec::new();
-    let mut per_target_entries: HashMap<String, Vec<(Option<&str>, &[Action])>> = HashMap::new();
+    type ScopedActions<'a> = Vec<(Option<&'a str>, &'a [Action])>;
+    let mut global_entries: ScopedActions<'_> = Vec::new();
+    let mut target_entries: ScopedActions<'_> = Vec::new();
+    let mut per_target_entries: HashMap<String, ScopedActions<'_>> = HashMap::new();
     let mut local_remap_keys = EvdevBitset::new();
 
     for ruleset in rulesets {

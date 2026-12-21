@@ -50,7 +50,34 @@ use crate::overlay_editor::{
 use crate::state::{FocusTarget, GuiCommand, GuiNotification, GuiState};
 use crate::tray::TrayHandle;
 
-const OVERLAYS_TAB_INDEX: i32 = 4;
+fn overlays_tab_index(network_capable: bool) -> i32 {
+    if network_capable { 4 } else { 2 }
+}
+
+fn remap_tab_index_on_capability_change(current_tab: i32, from_net: bool, to_net: bool) -> i32 {
+    if from_net == to_net {
+        return current_tab;
+    }
+    if to_net {
+        match current_tab {
+            0 => 0,
+            1 => 3,
+            2 => 4,
+            3 => 5,
+            4 => 6,
+            _ => 0,
+        }
+    } else {
+        match current_tab {
+            0 => 0,
+            3 => 1,
+            4 => 2,
+            5 => 3,
+            6 => 4,
+            _ => 0,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct GuiCliArgs {
@@ -356,6 +383,13 @@ fn apply_state_to_window(
     state: &GuiState,
     positioned_nodes: &[PositionedNode],
 ) {
+    let prev_net = window.get_network_capable();
+    if prev_net != state.network_capable {
+        let next_tab =
+            remap_tab_index_on_capability_change(window.get_active_tab(), prev_net, state.network_capable);
+        window.set_network_capable(state.network_capable);
+        window.set_active_tab(next_tab);
+    }
     window.set_daemon_connected(state.connected);
     window.set_local_name(SharedString::from(&state.local_name));
     window.set_local_fingerprint_short(SharedString::from(short_fp(&state.local_fingerprint)));
@@ -1244,8 +1278,17 @@ fn wire_overlay_editor_callbacks(
         let peers = Arc::clone(known_peers_cache);
         let weak = window.as_weak();
         window.on_ov_ed_add_item(move |sec_idx| {
+            let network_capable = weak
+                .upgrade()
+                .map(|w| w.get_network_capable())
+                .unwrap_or(false);
+            let default_action = if network_capable {
+                "home"
+            } else {
+                "toggle_remap"
+            };
             if let Ok(mut guard) = ed.lock() {
-                guard.add_item(sec_idx.max(0) as usize);
+                guard.add_item_with_default_action(sec_idx.max(0) as usize, default_action);
             }
             sync_now(&weak, &ed, &peers, true);
         });
@@ -1547,13 +1590,25 @@ fn wire_overlay_editor_callbacks(
         let peers = Arc::clone(known_peers_cache);
         let weak = window.as_weak();
         window.on_ov_ed_set_item_action_kind_index(move |idx| {
-            let kind = match idx {
-                0 => ActionKind::ReturnHome,
-                1 => ActionKind::OnlinePeers,
-                2 => ActionKind::GoToPeer,
-                3 => ActionKind::ToggleRemap,
-                4 => ActionKind::ToggleOverlay,
-                _ => ActionKind::SendKeys,
+            let network_capable = weak
+                .upgrade()
+                .map(|w| w.get_network_capable())
+                .unwrap_or(false);
+            let kind = if network_capable {
+                match idx {
+                    0 => ActionKind::ReturnHome,
+                    1 => ActionKind::OnlinePeers,
+                    2 => ActionKind::GoToPeer,
+                    3 => ActionKind::ToggleRemap,
+                    4 => ActionKind::ToggleOverlay,
+                    _ => ActionKind::SendKeys,
+                }
+            } else {
+                match idx {
+                    0 => ActionKind::ToggleRemap,
+                    1 => ActionKind::ToggleOverlay,
+                    _ => ActionKind::SendKeys,
+                }
             };
             let first_peer = peers.lock().ok().and_then(|p| p.first().cloned());
             if let Ok(mut guard) = ed.lock() {
@@ -1748,7 +1803,7 @@ fn run_gui() -> Result<(), slint::PlatformError> {
         sync_overlay_editor_to_window(&window, &guard, &[], true);
     }
     if cli.open_overlay.is_some() {
-        window.set_active_tab(OVERLAYS_TAB_INDEX);
+        window.set_active_tab(overlays_tab_index(window.get_network_capable()));
     }
 
     let _instance_guard = match single_instance::acquire(
@@ -1804,7 +1859,7 @@ fn run_gui() -> Result<(), slint::PlatformError> {
                         let weak = router_weak.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(w) = weak.upgrade() {
-                                w.set_active_tab(OVERLAYS_TAB_INDEX);
+                                w.set_active_tab(overlays_tab_index(w.get_network_capable()));
                                 if let Some(snap) = snapshot.as_ref() {
                                     sync_overlay_editor_to_window(&w, snap, &peers, true);
                                 }

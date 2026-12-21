@@ -27,7 +27,9 @@ use origiri_installer::{
 use origiri_installer::{ExecuteResult, MsiBackend};
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, VecModel};
 
-use crate::spec::{BUNDLED_VERSION, default_install_dir, omniput_spec};
+use crate::spec::{
+    BUNDLED_VERSION, default_install_dir, omniput_spec, toggle_component_with_dependencies,
+};
 
 slint::include_modules!();
 
@@ -104,7 +106,7 @@ fn detect_installed(
                     product_code: Some("{PREVIEW-PRODUCT-CODE}".to_string()),
                     install_dir: default_install_dir(),
                     features: FeatureSelection::from_ids(
-                        ["clipboard", "gui", "overlay"],
+                        ["gui", "overlay", "lan_sharing", "clipboard"],
                         &spec.components,
                     ),
                 }),
@@ -303,7 +305,26 @@ fn sync_ui(window: &InstallerWindow, app: &AppState) {
         window.set_confirm_note_secondary(SharedString::from(data_note));
     } else {
         window.set_confirm_note_primary(SharedString::from(s.note_install_primary.as_str()));
-        window.set_confirm_note_secondary(SharedString::from(s.note_data_kept.as_str()));
+        let secondary_note = if app.selection.is_selected("lan_sharing") {
+            match lang {
+                Language::En => {
+                    "LAN Sharing is enabled: Windows Firewall rules for private/domain networks will be configured."
+                }
+                Language::Ja => {
+                    "LAN 共有が有効です：プライベート／ドメインネットワーク用のファイアウォール規則が登録されます。"
+                }
+            }
+        } else {
+            match lang {
+                Language::En => {
+                    "Local-only installation: no network binaries or Windows Firewall rules will be installed."
+                }
+                Language::Ja => {
+                    "ローカル専用インストール：ネットワーク用バイナリやファイアウォール規則は一切インストールされません。"
+                }
+            }
+        };
+        window.set_confirm_note_secondary(SharedString::from(secondary_note));
     }
 
     // Progress & Finish copy
@@ -848,7 +869,12 @@ fn main() -> Result<(), slint::PlatformError> {
                 && let Ok(mut guard) = state.lock()
             {
                 let components = guard.spec.components.clone();
-                guard.selection.set(id.as_str(), enabled, &components);
+                toggle_component_with_dependencies(
+                    &mut guard.selection,
+                    id.as_str(),
+                    enabled,
+                    &components,
+                );
                 sync_ui(&w, &guard);
             }
         });

@@ -28,6 +28,7 @@
 //! - All hot-path encoding functions write into a caller-provided `&mut Vec<u8>`
 //!   (`clear()` + encode), avoiding per-event heap allocation.
 
+pub mod bitset;
 pub mod event;
 pub mod ipc_wire;
 pub mod key;
@@ -35,6 +36,7 @@ pub mod module;
 pub mod net_wire;
 pub mod wire;
 
+pub use bitset::EvdevBitset;
 pub use event::{Event, KeyState, SCROLL_DETENT};
 pub use ipc_wire::{
     decode_client_message, decode_daemon_message, encode_client_message_into,

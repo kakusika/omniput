@@ -79,15 +79,25 @@
 //!     mapping (`omniput-config`), and are skipped with a warning rather than
 //!     worked around.
 
+mod common;
 mod config_watch;
+#[cfg(feature = "network")]
 pub mod daemon;
+#[cfg(not(feature = "network"))]
+pub mod local_daemon;
 mod module;
+#[cfg(feature = "network")]
 pub mod net_watch;
 pub mod pipeline;
 mod pointer;
+#[cfg(feature = "network")]
 mod sync;
 
-pub use daemon::{CoreDaemon, CoreError, DaemonConfig, DaemonLogger, FocusTarget};
+pub use common::{CoreError, DaemonLogger, FatalCallback, ShutdownCallback};
+#[cfg(feature = "network")]
+pub use daemon::{CoreDaemon, DaemonConfig, FocusTarget};
+#[cfg(not(feature = "network"))]
+pub use local_daemon::{CoreDaemon, DaemonConfig, FocusTarget};
 pub use pipeline::{
     EmergencyConfigHandle, EmergencyHomeGuard, EmergencyTrigger, HotkeyAction, HotkeyDetector,
     HotkeyOutcome, MOUSE_EMERGENCY_HOLD,

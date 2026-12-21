@@ -505,6 +505,7 @@ message StatusResponse {
   ConfigStatusInfo config = 14;
   repeated ModuleStatusInfo local_modules = 15;
   bool remap_paused = 16;
+  bool network_capable = 17;
 }
 
 enum AccelVerdict {

@@ -63,6 +63,7 @@ export component MainWindow inherits Window {
 
     // Connection & local state
     in property <bool> daemon-connected: false;
+    in property <bool> network-capable: false;
     in property <string> local-name: "";
     in property <string> local-fingerprint-short: "";
     in property <string> listen-addr: "";
@@ -298,6 +299,20 @@ export component MainWindow inherits Window {
     callback keymap-apply-layer-key(string);
     callback refresh();
 
+    property <string> active-tab-id: root.network-capable
+        ? (root.active-tab == 0 ? "overview"
+            : root.active-tab == 1 ? "layout"
+            : root.active-tab == 2 ? "pairing"
+            : root.active-tab == 3 ? "keymap"
+            : root.active-tab == 4 ? "overlays"
+            : root.active-tab == 5 ? "modules"
+            : "config")
+        : (root.active-tab == 0 ? "overview"
+            : root.active-tab == 1 ? "keymap"
+            : root.active-tab == 2 ? "overlays"
+            : root.active-tab == 3 ? "modules"
+            : "config");
+
     VerticalLayout {
         padding: 0px;
         spacing: 0px;
@@ -340,10 +355,16 @@ export component MainWindow inherits Window {
                     }
 
                     VerticalTabBar {
-                        tabs: [
+                        tabs: root.network-capable ? [
                             { id: "overview", title: "Overview" },
                             { id: "layout", title: "Layout" },
                             { id: "pairing", title: "Peers & Pairing" },
+                            { id: "keymap", title: "Keymap" },
+                            { id: "overlays", title: "Overlays" },
+                            { id: "modules", title: "Modules" },
+                            { id: "config", title: "Config" },
+                        ] : [
+                            { id: "overview", title: "Overview" },
                             { id: "keymap", title: "Keymap" },
                             { id: "overlays", title: "Overlays" },
                             { id: "modules", title: "Modules" },
@@ -374,11 +395,12 @@ export component MainWindow inherits Window {
                     padding: Tokens.spacing-large;
                     spacing: 0px;
 
-                    // Tab 0: Overview
-                    if root.active-tab == 0: OverviewPage {
+                    // Overview
+                    if root.active-tab-id == "overview": OverviewPage {
                         horizontal-stretch: 1;
                         vertical-stretch: 1;
                         daemon-connected: root.daemon-connected;
+                        network-capable: root.network-capable;
                         local-name: root.local-name;
                         local-fingerprint-short: root.local-fingerprint-short;
                         listen-addr: root.listen-addr;
@@ -393,8 +415,8 @@ export component MainWindow inherits Window {
                         go-peer(fp) => { root.go-peer(fp); }
                     }
 
-                    // Tab 1: Layout
-                    if root.active-tab == 1: LayoutPage {
+                    // Layout (network-capable only)
+                    if root.network-capable && root.active-tab-id == "layout": LayoutPage {
                         horizontal-stretch: 1;
                         vertical-stretch: 1;
                         daemon-connected: root.daemon-connected;
@@ -409,8 +431,8 @@ export component MainWindow inherits Window {
                         set-layout-relation(subject, rel, anchor) => { root.set-layout-relation(subject, rel, anchor); }
                     }
 
-                    // Tab 2: Peers & Pairing
-                    if root.active-tab == 2: PairingPage {
+                    // Peers & Pairing (network-capable only)
+                    if root.network-capable && root.active-tab-id == "pairing": PairingPage {
                         horizontal-stretch: 1;
                         vertical-stretch: 1;
                         daemon-connected: root.daemon-connected;
@@ -425,8 +447,8 @@ export component MainWindow inherits Window {
                         remove-peer(fp) => { root.remove-peer(fp); }
                     }
 
-                    // Tab 3: Keymap
-                    if root.active-tab == 3: KeymapPage {
+                    // Keymap
+                    if root.active-tab-id == "keymap": KeymapPage {
                         horizontal-stretch: 1;
                         vertical-stretch: 1;
                         daemon-connected: root.daemon-connected;
@@ -496,11 +518,12 @@ export component MainWindow inherits Window {
                         apply-layer-key(layer) => { root.keymap-apply-layer-key(layer); }
                     }
 
-                    // Tab 4: Overlays
-                    if root.active-tab == 4: OverlaysPage {
+                    // Overlays
+                    if root.active-tab-id == "overlays": OverlaysPage {
                         horizontal-stretch: 1;
                         vertical-stretch: 1;
                         daemon-connected: root.daemon-connected;
+                        network-capable: root.network-capable;
                         module-enabled: root.overlay-enabled-input;
                         dirty: root.ov-ed-dirty;
                         status-message: root.ov-ed-status-message;
@@ -600,11 +623,12 @@ export component MainWindow inherits Window {
                         clear-item-chord-keys => { root.ov-ed-clear-item-chord-keys(); }
                     }
 
-                    // Tab 5: Modules
-                    if root.active-tab == 5: ModulesPage {
+                    // Modules
+                    if root.active-tab-id == "modules": ModulesPage {
                         horizontal-stretch: 1;
                         vertical-stretch: 1;
                         daemon-connected: root.daemon-connected;
+                        network-capable: root.network-capable;
                         overlay-registered: root.overlay-registered;
                         overlay-enabled-input <=> root.overlay-enabled-input;
                         overlay-summary-text: root.overlay-summary-text;
@@ -631,15 +655,15 @@ export component MainWindow inherits Window {
                             root.toggle-overlay-module-enabled(enabled);
                         }
                         open-overlay-editor => {
-                            root.active-tab = 4;
+                            root.active-tab = root.network-capable ? 4 : 2;
                         }
                         save-audio-config(enabled, listen, send) => {
                             root.save-audio-config(enabled, listen, send);
                         }
                     }
 
-                    // Tab 6: Config
-                    if root.active-tab == 6: ConfigPage {
+                    // Config
+                    if root.active-tab-id == "config": ConfigPage {
                         horizontal-stretch: 1;
                         vertical-stretch: 1;
                         daemon-connected: root.daemon-connected;
@@ -659,10 +683,16 @@ export component MainWindow inherits Window {
 
         // Bottom status bar
         StatusBar {
-            status-text: root.daemon-connected ? root.focus-label : "Daemon disconnected";
-            status-type: !root.daemon-connected ? "error" : (root.config-is-error ? "error" : (root.is-remote ? "busy" : "success"));
+            status-text: root.daemon-connected
+                ? (root.network-capable ? root.focus-label : "Local (" + root.local-name + ")")
+                : "Daemon disconnected";
+            status-type: !root.daemon-connected ? "error" : (root.config-is-error ? "error" : (root.network-capable && root.is-remote ? "busy" : "success"));
             center-text: root.config-is-error ? "Config error" : (root.config-restart-required != "" ? "Restart required" : "");
-            right-info-text: root.local-name != "" ? (root.local-name + " (" + root.local-fingerprint-short + ")") : "";
+            right-info-text: root.local-name != ""
+                ? (root.network-capable && root.local-fingerprint-short != ""
+                    ? root.local-name + " (" + root.local-fingerprint-short + ")"
+                    : root.local-name)
+                : "";
         }
     }
 

@@ -92,6 +92,7 @@ pub fn build_overlay_sections(
     entry: &OverlayEntryConfig,
     status: Option<&StatusResponse>,
 ) -> Vec<OverlaySection> {
+    let network_capable = status.is_none_or(|st| st.network_capable);
     let local_focused = status.is_none_or(|st| {
         st.focus.as_ref().is_none_or(|f| {
             f.kind == FocusKind::Local as i32 || f.kind == FocusKind::Unspecified as i32
@@ -115,6 +116,9 @@ pub fn build_overlay_sections(
             let icon = resolve_item_icon(cfg_item.icon.as_deref(), &action);
             match action {
                 OverlayAction::OnlinePeers => {
+                    if !network_capable {
+                        continue;
+                    }
                     if let Some(st) = status {
                         for peer in &st.peers {
                             let is_focused = focused_peer == Some(peer.name.as_str());
@@ -151,6 +155,9 @@ pub fn build_overlay_sections(
                     }
                 }
                 OverlayAction::ReturnHome => {
+                    if !network_capable {
+                        continue;
+                    }
                     if let Some(st) = status {
                         let use_local_name = cfg_item.label.trim().is_empty()
                             || cfg_item.label.eq_ignore_ascii_case("home");
@@ -223,6 +230,9 @@ pub fn build_overlay_sections(
                     });
                 }
                 OverlayAction::GoToPeer(peer_name) => {
+                    if !network_capable {
+                        continue;
+                    }
                     if let Some(st) = status {
                         let is_focused = focused_peer == Some(peer_name.as_str());
                         let matched = st.peers.iter().find(|p| p.name == peer_name);
@@ -449,6 +459,7 @@ mod tests {
         let status = StatusResponse {
             local_name: "linux-box".to_string(),
             remap_paused: true,
+            network_capable: true,
             focus: Some(FocusState {
                 kind: FocusKind::Remote as i32,
                 peer_name: "win-pc".to_string(),
@@ -506,6 +517,26 @@ mod tests {
         assert_eq!(sections[1].items[4].label, "Remap");
         assert_eq!(sections[1].items[4].subtitle, "Paused");
         assert!(sections[1].items[4].active);
+    }
+
+    #[test]
+    fn build_overlay_sections_omits_network_actions_when_daemon_is_local_only() {
+        let entry = sample_entry();
+        let status = StatusResponse {
+            local_name: "local-box".to_string(),
+            remap_paused: false,
+            network_capable: false,
+            ..Default::default()
+        };
+
+        let sections = build_overlay_sections(&entry, Some(&status));
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].title, "Macros");
+        assert_eq!(sections[0].items.len(), 1);
+        assert_eq!(sections[1].title, "Targets");
+        // Home and OnlinePeers are omitted; only Remap remains.
+        assert_eq!(sections[1].items.len(), 1);
+        assert_eq!(sections[1].items[0].label, "Remap");
     }
 
     #[test]

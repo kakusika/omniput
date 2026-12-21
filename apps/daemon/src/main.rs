@@ -16,10 +16,12 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use std::ffi::OsString;
+#[cfg(feature = "network")]
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+#[cfg(feature = "network")]
 use std::time::Duration;
 
 use clap::Parser;
@@ -31,12 +33,13 @@ mod logging;
 #[allow(unsafe_code)]
 mod sys;
 
+#[cfg(feature = "network")]
+const DAEMON_ABOUT: &str = "Core daemon for omniput OS UI extension and LAN input sharing";
+#[cfg(not(feature = "network"))]
+const DAEMON_ABOUT: &str = "Core daemon for omniput local OS UI extension (no LAN sharing)";
+
 #[derive(Debug, Parser)]
-#[command(
-    name = "omniput-daemon",
-    version,
-    about = "Core daemon for omniput keyboard, mouse, and input sharing"
-)]
+#[command(name = "omniput-daemon", version, about = DAEMON_ABOUT)]
 struct DaemonCli {
     /// Override local IPC socket (Unix) or named pipe (Windows).
     #[arg(long, value_name = "PATH")]
@@ -48,21 +51,26 @@ struct DaemonCli {
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
     /// Path to core-managed state.ctmt.
+    #[cfg(feature = "network")]
     #[arg(long, value_name = "PATH")]
     state: Option<PathBuf>,
     /// Path to trust.ctmt.
+    #[cfg(feature = "network")]
     #[arg(long, value_name = "PATH")]
     trust_store: Option<PathBuf>,
     /// Override this PC's advertised name.
     #[arg(long, value_name = "NAME")]
     name: Option<String>,
     /// Override UDP listen address (`ip:port`).
+    #[cfg(feature = "network")]
     #[arg(long, value_name = "ADDR")]
     listen: Option<SocketAddr>,
     /// Test-only safety option: release any exclusive grab automatically after N seconds.
+    #[cfg(feature = "network")]
     #[arg(long, value_name = "SECONDS")]
     max_grab: Option<u64>,
     /// Disable mDNS/DNS-SD LAN advertisement and browsing.
+    #[cfg(feature = "network")]
     #[arg(long)]
     no_mdns: bool,
 }
@@ -120,6 +128,7 @@ fn run_daemon(
     logger: DaemonLogger,
     log_dir: Option<PathBuf>,
 ) -> Result<(), String> {
+    #[cfg(feature = "network")]
     if cli.max_grab == Some(0) {
         return Err("--max-grab must be at least 1 second".to_string());
     }
@@ -128,18 +137,25 @@ fn run_daemon(
     validate_wayland_env_with(|k| std::env::var_os(k))?;
 
     let ipc_ep = cli.ipc.map(IpcEndpoint::from_path);
-    let mut cfg = DaemonConfig::load(
-        cli.base_config,
-        cli.config,
-        cli.state,
-        cli.trust_store,
-        ipc_ep,
-        cli.name,
-        cli.listen,
-    )
-    .map_err(|e| e.to_string())?;
-    cfg.enable_mdns = !cli.no_mdns;
-    cfg.max_grab = cli.max_grab.map(Duration::from_secs);
+    #[cfg(feature = "network")]
+    let mut cfg = {
+        let mut cfg = DaemonConfig::load(
+            cli.base_config,
+            cli.config,
+            cli.state,
+            cli.trust_store,
+            ipc_ep,
+            cli.name,
+            cli.listen,
+        )
+        .map_err(|e| e.to_string())?;
+        cfg.enable_mdns = !cli.no_mdns;
+        cfg.max_grab = cli.max_grab.map(Duration::from_secs);
+        cfg
+    };
+    #[cfg(not(feature = "network"))]
+    let mut cfg = DaemonConfig::load(cli.base_config, cli.config, ipc_ep, cli.name)
+        .map_err(|e| e.to_string())?;
     cfg.logger = logger.clone();
 
     #[cfg(any(unix, target_os = "windows"))]
@@ -160,16 +176,25 @@ fn run_daemon(
     }
 
     let name = cfg.device_name.clone();
+    #[cfg(feature = "network")]
     let max_grab = cfg.max_grab;
     let daemon = start_platform_daemon(cfg).map_err(|e| e.to_string())?;
 
     logger.log(&format!("omniput-daemon `{name}` started"));
-    logger.log(&format!("  UDP listen : {}", daemon.local_addr()));
-    logger.log(&format!("  Fingerprint: {}", daemon.local_fingerprint()));
+    #[cfg(feature = "network")]
+    {
+        logger.log(&format!("  UDP listen : {}", daemon.local_addr()));
+        logger.log(&format!("  Fingerprint: {}", daemon.local_fingerprint()));
+    }
+    #[cfg(not(feature = "network"))]
+    {
+        logger.log("  Mode       : local-only (LAN sharing not installed)");
+    }
     logger.log(&format!("  IPC        : {}", daemon.ipc_endpoint()));
     if let Some(dir) = log_dir {
         logger.log(&format!("  Logs       : {}", dir.display()));
     }
+    #[cfg(feature = "network")]
     if let Some(d) = max_grab {
         logger.log(&format!(
             "  Safety     : --max-grab {}s active (any grab releases automatically)",
@@ -303,6 +328,7 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "network")]
     #[test]
     fn daemon_cli_parses_all_daemon_flags() {
         let cli = DaemonCli::try_parse_from([
@@ -343,6 +369,30 @@ mod tests {
         assert_eq!(cli.listen, Some("0.0.0.0:24950".parse().unwrap()));
         assert_eq!(cli.max_grab, Some(15));
         assert!(cli.no_mdns);
+    }
+
+    #[cfg(not(feature = "network"))]
+    #[test]
+    fn local_daemon_cli_parses_local_flags_and_rejects_network_flags() {
+        let cli = DaemonCli::try_parse_from([
+            "omniput-daemon",
+            "--name",
+            "desktop",
+            "--ipc",
+            "/tmp/omniput.sock",
+            "--base-config",
+            "/nix/store/aaa-base.ctmt",
+            "--config",
+            "/tmp/config.ctmt",
+        ])
+        .unwrap();
+        assert_eq!(cli.name.as_deref(), Some("desktop"));
+        assert_eq!(cli.ipc, Some(PathBuf::from("/tmp/omniput.sock")));
+        assert_eq!(cli.base_config, vec![PathBuf::from("/nix/store/aaa-base.ctmt")]);
+        assert_eq!(cli.config, Some(PathBuf::from("/tmp/config.ctmt")));
+
+        assert!(DaemonCli::try_parse_from(["omniput-daemon", "--listen", "0.0.0.0:24950"]).is_err());
+        assert!(DaemonCli::try_parse_from(["omniput-daemon", "--no-mdns"]).is_err());
     }
 
     #[test]

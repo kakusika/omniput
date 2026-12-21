@@ -308,71 +308,79 @@ unsafe fn show_context_menu(hwnd: HWND) {
 
         let summary_w = to_wide_null(&snapshot.summary_text());
         let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, summary_w.as_ptr());
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
 
-        let is_remote = matches!(snapshot.focus, FocusTarget::Remote { .. });
-        let home_flags = if snapshot.connected && is_remote {
-            MF_STRING
+        let online_peers: Vec<_> = if snapshot.network_capable {
+            snapshot
+                .peers
+                .iter()
+                .filter(|p| p.trusted && p.connected)
+                .collect()
         } else {
-            MF_STRING | MF_GRAYED
+            Vec::new()
         };
-        let home_w = to_wide_null("Return Home");
-        let _ = AppendMenuW(menu, home_flags, CMD_RETURN_HOME as usize, home_w.as_ptr());
 
-        let online_peers: Vec<_> = snapshot
-            .peers
-            .iter()
-            .filter(|p| p.trusted && p.connected)
-            .collect();
-        let peers_menu = CreatePopupMenu();
-        if !peers_menu.is_null() {
-            if online_peers.is_empty() {
-                let empty_w = to_wide_null("(No online peers)");
-                let _ = AppendMenuW(peers_menu, MF_STRING | MF_GRAYED, 0, empty_w.as_ptr());
+        if snapshot.network_capable {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+
+            let is_remote = matches!(snapshot.focus, FocusTarget::Remote { .. });
+            let home_flags = if snapshot.connected && is_remote {
+                MF_STRING
             } else {
-                for (idx, peer) in online_peers.iter().enumerate() {
-                    let label = match peer.rtt_ms {
-                        Some(rtt) => format!("{} ({} ms)", peer.name, rtt),
-                        None => peer.name.clone(),
-                    };
-                    let label_w = to_wide_null(&label);
-                    let _ = AppendMenuW(
-                        peers_menu,
-                        MF_STRING,
-                        (CMD_PEER_BASE + idx as u32) as usize,
-                        label_w.as_ptr(),
-                    );
-                }
-            }
-            let go_w = to_wide_null("Go to");
-            let go_flags = if snapshot.connected {
-                MF_POPUP
-            } else {
-                MF_POPUP | MF_GRAYED
+                MF_STRING | MF_GRAYED
             };
-            let _ = AppendMenuW(menu, go_flags, peers_menu as usize, go_w.as_ptr());
-        }
+            let home_w = to_wide_null("Return Home");
+            let _ = AppendMenuW(menu, home_flags, CMD_RETURN_HOME as usize, home_w.as_ptr());
 
-        let accept_label = if snapshot.pairing_window_open {
-            format!(
-                "Accepting Pairing ({}s)",
-                snapshot.pairing_window_remaining_secs
-            )
-        } else {
-            "Accept Pairing (2m)".to_string()
-        };
-        let accept_flags = if snapshot.connected && !snapshot.pairing_window_open {
-            MF_STRING
-        } else {
-            MF_STRING | MF_GRAYED
-        };
-        let accept_w = to_wide_null(&accept_label);
-        let _ = AppendMenuW(
-            menu,
-            accept_flags,
-            CMD_ACCEPT_PAIRING as usize,
-            accept_w.as_ptr(),
-        );
+            let peers_menu = CreatePopupMenu();
+            if !peers_menu.is_null() {
+                if online_peers.is_empty() {
+                    let empty_w = to_wide_null("(No online peers)");
+                    let _ = AppendMenuW(peers_menu, MF_STRING | MF_GRAYED, 0, empty_w.as_ptr());
+                } else {
+                    for (idx, peer) in online_peers.iter().enumerate() {
+                        let label = match peer.rtt_ms {
+                            Some(rtt) => format!("{} ({} ms)", peer.name, rtt),
+                            None => peer.name.clone(),
+                        };
+                        let label_w = to_wide_null(&label);
+                        let _ = AppendMenuW(
+                            peers_menu,
+                            MF_STRING,
+                            (CMD_PEER_BASE + idx as u32) as usize,
+                            label_w.as_ptr(),
+                        );
+                    }
+                }
+                let go_w = to_wide_null("Go to");
+                let go_flags = if snapshot.connected {
+                    MF_POPUP
+                } else {
+                    MF_POPUP | MF_GRAYED
+                };
+                let _ = AppendMenuW(menu, go_flags, peers_menu as usize, go_w.as_ptr());
+            }
+
+            let accept_label = if snapshot.pairing_window_open {
+                format!(
+                    "Accepting Pairing ({}s)",
+                    snapshot.pairing_window_remaining_secs
+                )
+            } else {
+                "Accept Pairing (2m)".to_string()
+            };
+            let accept_flags = if snapshot.connected && !snapshot.pairing_window_open {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
+            let accept_w = to_wide_null(&accept_label);
+            let _ = AppendMenuW(
+                menu,
+                accept_flags,
+                CMD_ACCEPT_PAIRING as usize,
+                accept_w.as_ptr(),
+            );
+        }
 
         let hud_controls_enabled = snapshot.connected
             && snapshot.overlay_config.registered
@@ -500,34 +508,36 @@ unsafe fn show_context_menu(hwnd: HWND) {
             let _ = AppendMenuW(menu, MF_POPUP, ref_menu as usize, ref_top_w.as_ptr());
         }
 
-        let drop_menu = CreatePopupMenu();
-        if !drop_menu.is_null() {
-            let drop_item_flags = if snapshot.connected {
-                MF_STRING
-            } else {
-                MF_STRING | MF_GRAYED
-            };
-            let open_w = to_wide_null("Open Drop Zone");
-            let _ = AppendMenuW(
-                drop_menu,
-                drop_item_flags,
-                CMD_DROP_OPEN as usize,
-                open_w.as_ptr(),
-            );
-            let send_w = to_wide_null("Send Files...");
-            let _ = AppendMenuW(
-                drop_menu,
-                drop_item_flags,
-                CMD_DROP_PICK_SEND as usize,
-                send_w.as_ptr(),
-            );
-            let drop_top_w = to_wide_null("Drop");
-            let drop_top_flags = if snapshot.connected {
-                MF_POPUP
-            } else {
-                MF_POPUP | MF_GRAYED
-            };
-            let _ = AppendMenuW(menu, drop_top_flags, drop_menu as usize, drop_top_w.as_ptr());
+        if snapshot.network_capable {
+            let drop_menu = CreatePopupMenu();
+            if !drop_menu.is_null() {
+                let drop_item_flags = if snapshot.connected {
+                    MF_STRING
+                } else {
+                    MF_STRING | MF_GRAYED
+                };
+                let open_w = to_wide_null("Open Drop Zone");
+                let _ = AppendMenuW(
+                    drop_menu,
+                    drop_item_flags,
+                    CMD_DROP_OPEN as usize,
+                    open_w.as_ptr(),
+                );
+                let send_w = to_wide_null("Send Files...");
+                let _ = AppendMenuW(
+                    drop_menu,
+                    drop_item_flags,
+                    CMD_DROP_PICK_SEND as usize,
+                    send_w.as_ptr(),
+                );
+                let drop_top_w = to_wide_null("Drop");
+                let drop_top_flags = if snapshot.connected {
+                    MF_POPUP
+                } else {
+                    MF_POPUP | MF_GRAYED
+                };
+                let _ = AppendMenuW(menu, drop_top_flags, drop_menu as usize, drop_top_w.as_ptr());
+            }
         }
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());

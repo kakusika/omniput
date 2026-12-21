@@ -338,30 +338,35 @@ fn run_status(endpoint: &IpcEndpoint, out: &mut dyn Write) -> Result<(), String>
     let mut client = IpcClient::connect(endpoint).map_err(|e| e.to_string())?;
     let st = client.status().map_err(|e| e.to_string())?;
 
-    let focus_str = match st.focus.as_ref() {
-        Some(f) if f.kind == FocusKind::Remote as i32 => {
-            format!("remote -> `{}` ({})", f.peer_name, f.peer_fingerprint)
-        }
-        _ => format!("local (`{}`)", st.local_name),
-    };
-    let _ = writeln!(
-        out,
-        "PC         : {} ({})",
-        st.local_name, st.local_fingerprint
-    );
-    let _ = writeln!(out, "Listen     : {}", st.listen_addr);
-    let _ = writeln!(out, "Focus      : {focus_str}");
-    if !st.group_id.is_empty() {
-        let _ = writeln!(out, "Group      : {} ({})", st.group_name, st.group_id);
-    }
-    if st.pairing_window_open {
+    if st.network_capable {
+        let focus_str = match st.focus.as_ref() {
+            Some(f) if f.kind == FocusKind::Remote as i32 => {
+                format!("remote -> `{}` ({})", f.peer_name, f.peer_fingerprint)
+            }
+            _ => format!("local (`{}`)", st.local_name),
+        };
         let _ = writeln!(
             out,
-            "Pairing    : open ({}s remaining)",
-            st.pairing_window_remaining_secs
+            "PC         : {} ({})",
+            st.local_name, st.local_fingerprint
         );
+        let _ = writeln!(out, "Listen     : {}", st.listen_addr);
+        let _ = writeln!(out, "Focus      : {focus_str}");
+        if !st.group_id.is_empty() {
+            let _ = writeln!(out, "Group      : {} ({})", st.group_name, st.group_id);
+        }
+        if st.pairing_window_open {
+            let _ = writeln!(
+                out,
+                "Pairing    : open ({}s remaining)",
+                st.pairing_window_remaining_secs
+            );
+        } else {
+            let _ = writeln!(out, "Pairing    : closed");
+        }
     } else {
-        let _ = writeln!(out, "Pairing    : closed");
+        let _ = writeln!(out, "PC         : {}", st.local_name);
+        let _ = writeln!(out, "Mode       : local-only (LAN sharing not installed)");
     }
     if let Some(cfg) = &st.config {
         match ConfigLoadState::try_from(cfg.state) {
@@ -468,6 +473,10 @@ fn run_status(endpoint: &IpcEndpoint, out: &mut dyn Write) -> Result<(), String>
                 }
             }
         }
+    }
+
+    if !st.network_capable {
+        return Ok(());
     }
 
     let _ = writeln!(out, "Peers ({}):", st.peers.len());
@@ -2148,6 +2157,7 @@ mod tests {
                                 local_name: "laptop".into(),
                                 local_fingerprint: "11".repeat(16),
                                 listen_addr: "127.0.0.1:24950".into(),
+                                network_capable: true,
                                 focus: Some(FocusState {
                                     kind: FocusKind::Local as i32,
                                     peer_name: String::new(),
@@ -2461,6 +2471,7 @@ mod tests {
                                 local_name: "hyprland".into(),
                                 local_fingerprint: "11".repeat(16),
                                 listen_addr: "0.0.0.0:24950".into(),
+                                network_capable: true,
                                 focus: Some(FocusState {
                                     kind: FocusKind::Local as i32,
                                     ..Default::default()
@@ -2610,6 +2621,7 @@ mod tests {
                                 local_name: "hyprland".into(),
                                 local_fingerprint: "11".repeat(16),
                                 listen_addr: "192.168.1.10:24950".into(),
+                                network_capable: true,
                                 focus: Some(FocusState {
                                     kind: FocusKind::Local as i32,
                                     peer_name: String::new(),
@@ -2890,6 +2902,7 @@ mod tests {
                                 local_name: "alice".into(),
                                 local_fingerprint: "11".repeat(16),
                                 listen_addr: "127.0.0.1:24950".into(),
+                                network_capable: true,
                                 focus: Some(FocusState {
                                     kind: FocusKind::Local as i32,
                                     ..Default::default()

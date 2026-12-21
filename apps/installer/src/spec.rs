@@ -34,20 +34,20 @@ pub fn omniput_spec() -> InstallerSpec {
             "GPL-3.0-or-later（インストール先フォルダに LICENSE を配置します）",
         ),
         tagline: LocalizedText::new(
-            "Share keyboard, mouse, clipboard, and files across PCs.",
-            "PC 間でキーボード・マウス・クリップボード・ファイルを共有します。",
+            "Extend your OS input and UI — with optional LAN sharing across PCs.",
+            "OS の入力・UI を拡張し、必要に応じて LAN 内の別 PC とも共有します。",
         ),
         welcome_fresh_body: Some(LocalizedText::new(
-            "This wizard will install omniput on your PC, configure Windows Firewall for local network sharing, and register logon autostart tasks for your account.",
-            "このウィザードでは、omniput をインストールし、ローカルネットワーク共有用のファイアウォール規則とログオン時の自動起動タスクを登録します。",
+            "This wizard will install omniput on your PC and register logon autostart tasks for your account. LAN sharing and Windows Firewall rules are optional and off by default.",
+            "このウィザードでは、omniput をインストールし、ログオン時の自動起動タスクを登録します。LAN 共有とファイアウォール規則は任意オプションで、既定ではオフです。",
         )),
         maintenance_change_desc: Some(LocalizedText::new(
-            "Add or remove optional modules such as Clipboard, Tray & Settings, Overlay, Ref, or Drop.",
-            "クリップボード・トレイと設定・Overlay・Ref・Drop などの機能を追加または削除します。",
+            "Add or remove optional features such as Tray & Settings, Overlay, Ref, LAN Sharing, Clipboard, or Drop.",
+            "トレイと設定・Overlay・Ref・LAN 共有・クリップボード・Drop などの機能を追加または削除します。",
         )),
         maintenance_repair_desc: Some(LocalizedText::new(
-            "Reinstall program files, firewall rules, and logon autostart tasks.",
-            "プログラムファイル・ファイアウォール規則・自動起動タスクを再登録します。",
+            "Reinstall program files, logon autostart tasks, and firewall rules (if LAN Sharing is installed).",
+            "プログラムファイル・自動起動タスク・ファイアウォール規則（LAN 共有が有効な場合）を再登録します。",
         )),
         // Use origiri-installer's default Uninstall description so it reflects
         // the opt-in user-data removal choice on the Confirm step.
@@ -67,23 +67,11 @@ pub fn omniput_spec() -> InstallerSpec {
                 "Core",
                 LocalizedText::new("Core (Daemon & CLI)", "コア（デーモン & CLI）"),
                 LocalizedText::new(
-                    "Input sharing daemon, firewall rules, and command-line tool",
-                    "入力共有デーモン・ファイアウォール規則・コマンドラインツール",
+                    "Local input remapping daemon and command-line tool (no network sockets or firewall rules)",
+                    "ローカル入力リマップデーモンとコマンドラインツール（ネットワーク接続・ファイアウォール規則なし）",
                 ),
             )
             .with_group(0),
-            ComponentSpec::optional(
-                "clipboard",
-                "Clipboard",
-                true,
-                LocalizedText::new("Clipboard Sharing", "クリップボード共有"),
-                LocalizedText::new(
-                    "Sync text and images between paired PCs",
-                    "ペアリングした PC 間でテキストや画像を同期します",
-                ),
-            )
-            .with_group(1)
-            .with_probe_binary("omniput-clipboard.exe"),
             ComponentSpec::optional(
                 "gui",
                 "Gui",
@@ -106,7 +94,7 @@ pub fn omniput_spec() -> InstallerSpec {
                     "ホットキーで開くラジアル／グリッドメニュー",
                 ),
             )
-            .with_group(2)
+            .with_group(1)
             .with_probe_binary("omniput-overlay.exe"),
             ComponentSpec::optional(
                 "ref",
@@ -118,16 +106,40 @@ pub fn omniput_spec() -> InstallerSpec {
                     "他ウィンドウの最前面に参考画像をピン留めします",
                 ),
             )
-            .with_group(2)
+            .with_group(1)
             .with_probe_binary("omniput-ref.exe"),
+            ComponentSpec::optional(
+                "lan_sharing",
+                "LanSharing",
+                false,
+                LocalizedText::new("LAN Sharing (Network)", "LAN 共有（ネットワーク機能）"),
+                LocalizedText::new(
+                    "Share keyboard and mouse across PCs on your LAN (adds private/domain firewall rules)",
+                    "LAN 内の別 PC とキーボード・マウスを共有します（プライベート／ドメインのファイアウォール規則を追加）",
+                ),
+            )
+            .with_group(2)
+            .with_probe_binary("omniput-daemon-lan.exe"),
+            ComponentSpec::optional(
+                "clipboard",
+                "Clipboard",
+                false,
+                LocalizedText::new("Clipboard Sharing", "クリップボード共有"),
+                LocalizedText::new(
+                    "Sync text and images between paired PCs (requires LAN Sharing)",
+                    "ペアリングした PC 間でテキストや画像を同期します（LAN 共有が必要）",
+                ),
+            )
+            .with_group(2)
+            .with_probe_binary("omniput-clipboard.exe"),
             ComponentSpec::optional(
                 "drop",
                 "Drop",
                 false,
                 LocalizedText::new("File Drop", "ファイルドロップ (Drop)"),
                 LocalizedText::new(
-                    "Send files to another PC by dragging to a screen edge",
-                    "画面端へのドラッグ＆ドロップで別 PC にファイルを送ります",
+                    "Send files to another PC by dragging to a screen edge (requires LAN Sharing)",
+                    "画面端へのドラッグ＆ドロップで別 PC にファイルを送ります（LAN 共有が必要）",
                 ),
             )
             .with_group(2)
@@ -160,16 +172,57 @@ pub fn omniput_spec() -> InstallerSpec {
     }
 }
 
+/// Applies a user toggle on a component and keeps LAN-sharing dependencies
+/// consistent:
+/// - Enabling `clipboard` or `drop` automatically enables `lan_sharing`.
+/// - Disabling `lan_sharing` automatically disables `clipboard` and `drop`.
+pub fn toggle_component_with_dependencies(
+    selection: &mut origiri_installer::FeatureSelection,
+    id: &str,
+    enabled: bool,
+    components: &[ComponentSpec],
+) {
+    selection.set(id, enabled, components);
+    if enabled && matches!(id, "clipboard" | "drop") {
+        selection.set("lan_sharing", true, components);
+    } else if !enabled && id == "lan_sharing" {
+        selection.set("clipboard", false, components);
+        selection.set("drop", false, components);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use origiri_installer::FeatureSelection;
 
     #[test]
-    fn default_features_select_core_clipboard_and_gui() {
+    fn default_features_select_local_only_core_and_gui() {
         let spec = omniput_spec();
         let sel = FeatureSelection::from_defaults(&spec.components);
-        assert_eq!(sel.addlocal_csv(&spec.components), "Core,Clipboard,Gui");
+        assert_eq!(sel.addlocal_csv(&spec.components), "Core,Gui");
+        assert!(!sel.is_selected("lan_sharing"));
+        assert!(!sel.is_selected("clipboard"));
+        assert!(!sel.is_selected("drop"));
+    }
+
+    #[test]
+    fn lan_sharing_dependency_rules_stay_consistent() {
+        let spec = omniput_spec();
+        let mut sel = FeatureSelection::from_defaults(&spec.components);
+
+        toggle_component_with_dependencies(&mut sel, "clipboard", true, &spec.components);
+        assert!(sel.is_selected("lan_sharing"));
+        assert!(sel.is_selected("clipboard"));
+
+        toggle_component_with_dependencies(&mut sel, "drop", true, &spec.components);
+        assert!(sel.is_selected("lan_sharing"));
+        assert!(sel.is_selected("drop"));
+
+        toggle_component_with_dependencies(&mut sel, "lan_sharing", false, &spec.components);
+        assert!(!sel.is_selected("lan_sharing"));
+        assert!(!sel.is_selected("clipboard"));
+        assert!(!sel.is_selected("drop"));
     }
 
     #[test]

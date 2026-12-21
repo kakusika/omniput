@@ -1092,7 +1092,12 @@ impl OverlayEditorState {
         self.mark_dirty();
     }
 
+    #[cfg(test)]
     pub fn add_item(&mut self, sec_idx: usize) {
+        self.add_item_with_default_action(sec_idx, "home");
+    }
+
+    pub fn add_item_with_default_action(&mut self, sec_idx: usize, default_action: &str) {
         let Some(ov) = self.current_overlay_mut() else {
             return;
         };
@@ -1104,7 +1109,7 @@ impl OverlayEditorState {
             label: format!("Action {num}"),
             subtitle: String::new(),
             icon: String::new(),
-            action: "home".to_string(),
+            action: default_action.to_string(),
         });
         let item_idx = sec.items.len() - 1;
         self.selection = Some(OverlaySelection::Item(sec_idx, item_idx));

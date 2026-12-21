@@ -10,6 +10,7 @@ import {
 
 export component ModulesPage inherits ScrollView {
     in property <bool> daemon-connected: false;
+    in property <bool> network-capable: false;
     in property <bool> overlay-registered: false;
     in-out property <bool> overlay-enabled-input: true;
     in property <string> overlay-summary-text: "1 overlay configured";
@@ -128,7 +129,7 @@ export component ModulesPage inherits ScrollView {
             }
         }
 
-        Section {
+        if root.network-capable: Section {
             title: "Drop";
             badges: [
                 {
@@ -207,7 +208,7 @@ export component ModulesPage inherits ScrollView {
             }
         }
 
-        Section {
+        if root.network-capable: Section {
             title: "Audio";
             badges: [
                 {

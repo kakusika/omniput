@@ -461,6 +461,7 @@ pub struct PendingDisconnect {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct GuiState {
     pub connected: bool,
+    pub network_capable: bool,
     pub local_name: String,
     pub local_fingerprint: String,
     pub listen_addr: String,
@@ -490,6 +491,7 @@ pub struct GuiState {
 impl GuiState {
     pub fn mark_disconnected(&mut self) {
         self.connected = false;
+        self.network_capable = false;
         self.local_outputs.clear();
         self.focus = FocusTarget::Local;
         self.pairing_window_open = false;
@@ -573,6 +575,7 @@ impl GuiState {
 
     pub fn apply_status(&mut self, status: StatusResponse) {
         self.connected = true;
+        self.network_capable = status.network_capable;
         self.local_name = status.local_name;
         self.local_fingerprint = status.local_fingerprint;
         self.listen_addr = status.listen_addr;
@@ -1099,6 +1102,9 @@ impl GuiState {
         if !self.connected {
             return "Daemon: Disconnected (reconnecting...)".to_string();
         }
+        if !self.network_capable {
+            return format!("Local ({})", self.local_name);
+        }
         let focus = match &self.focus {
             FocusTarget::Local => format!("Local ({})", self.local_name),
             FocusTarget::Remote { peer_name, .. } => format!("Remote -> {peer_name}"),
@@ -1113,6 +1119,9 @@ impl GuiState {
     pub fn tray_tooltip(&self) -> String {
         if !self.connected {
             return "omniput (disconnected)".to_string();
+        }
+        if !self.network_capable {
+            return format!("omniput — {}", self.local_name);
         }
         match &self.focus {
             FocusTarget::Local => format!("omniput — Local ({})", self.local_name),
@@ -1217,10 +1226,12 @@ mod tests {
                 rtt_ms: 4,
                 ..Default::default()
             }],
+            network_capable: true,
             ..Default::default()
         });
 
         assert!(state.connected);
+        assert!(state.network_capable);
         assert_eq!(
             state.focus,
             FocusTarget::Remote {
@@ -1231,6 +1242,20 @@ mod tests {
         assert_eq!(state.peers.len(), 1);
         assert_eq!(state.peers[0].rtt_ms, Some(4));
         assert!(state.summary_text().contains("Remote -> win"));
+    }
+
+    #[test]
+    fn apply_status_local_only_hides_peer_summary_and_focus_jargon() {
+        let mut state = GuiState::default();
+        state.apply_status(StatusResponse {
+            local_name: "desktop".into(),
+            network_capable: false,
+            ..Default::default()
+        });
+        assert!(state.connected);
+        assert!(!state.network_capable);
+        assert_eq!(state.summary_text(), "Local (desktop)");
+        assert_eq!(state.tray_tooltip(), "omniput — desktop");
     }
 
     #[test]

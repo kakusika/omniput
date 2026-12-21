@@ -7,33 +7,39 @@
 //! and blobs over `omniput-net` for the same module name on the target peer.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use omniput_config::{
     UserConfig, UserConfigProvenance, ValueOrigin, is_core_config_key, parse_module_section_value,
     render_module_section_value,
 };
 use omniput_ipc::ClientHandle;
+#[cfg(feature = "network")]
 use omniput_net::{
-    BootTime, Fingerprint, ModuleDropReason, NetBlobOutcome, NetError, NetModuleInfo, NetNode,
+    Fingerprint, ModuleDropReason, NetBlobOutcome, NetError, NetModuleInfo, NetNode,
+};
+#[cfg(feature = "network")]
+use omniput_proto::ipc_wire::ipc::{
+    ModuleBlobFinishedEvent, ModuleBlobIncomingEvent, ModuleBlobOutcome, ModuleBlobProgressEvent,
+    ModuleBlobReceiveChunkEvent, ModuleInfo, ModulePresenceChangedEvent, ModuleStartBlobResponse,
 };
 use omniput_proto::ipc_wire::ipc::{
     self, CheckModuleConfigsResponse, ConfigValueSource, DaemonResponse, ErrorCode, ErrorResponse,
-    IpcEvent, ModuleBlobFinishedEvent, ModuleBlobIncomingEvent, ModuleBlobOutcome,
-    ModuleBlobProgressEvent, ModuleBlobReceiveChunkEvent, ModuleConfigError, ModuleConfigLayer,
-    ModuleConfigSection, ModuleConfigUpdatedEvent, ModuleInfo, ModuleNoticeEvent,
-    ModuleNoticeSeverity, ModulePeerInfo, ModulePresenceChangedEvent, ModuleStartBlobResponse,
-    ModuleStatusInfo, ModuleValidateConfigEvent, ModuleValidationReport, RegisterModuleResponse,
-    daemon_response, ipc_event,
+    IpcEvent, ModuleConfigError, ModuleConfigLayer, ModuleConfigSection, ModuleConfigUpdatedEvent,
+    ModuleNoticeEvent, ModuleNoticeSeverity, ModulePeerInfo, ModuleStatusInfo,
+    ModuleValidateConfigEvent, ModuleValidationReport, RegisterModuleResponse, daemon_response,
+    ipc_event,
 };
-use omniput_proto::{
-    IPC_BLOB_CHUNK_BYTES, MAX_BLOB_BYTES, MAX_MODULE_MESSAGE_BYTES, validate_module_name,
-};
+#[cfg(feature = "network")]
+use omniput_proto::{IPC_BLOB_CHUNK_BYTES, MAX_MODULE_MESSAGE_BYTES};
+use omniput_proto::{MAX_BLOB_BYTES, validate_module_name};
 
 /// Maximum total bytes buffered concurrently across in-flight IPC blob uploads
 /// waiting for final chunk delivery before handing off to `omniput-net`.
+#[cfg(feature = "network")]
 const MAX_STAGED_IPC_BLOB_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum concurrent in-flight IPC blob uploads accepted from modules.
+#[cfg(feature = "network")]
 const MAX_STAGED_IPC_BLOBS: usize = 8;
 /// How long `check_module_configs` waits for registered modules to reply.
 pub(crate) const MODULE_CONFIG_VALIDATE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -63,6 +69,7 @@ type SectionSignature = (bool, String, Vec<(i32, String, String)>);
 pub(crate) struct RegisteredModule {
     pub(crate) name: String,
     pub(crate) protocol_version: u32,
+    #[cfg(feature = "network")]
     pub(crate) max_blob_bytes: u64,
     pub(crate) client: ClientHandle,
     pub(crate) config_generation: u64,
@@ -70,6 +77,7 @@ pub(crate) struct RegisteredModule {
     pub(crate) config_errors: Vec<ModuleConfigError>,
 }
 
+#[cfg(feature = "network")]
 struct StagedOutboundBlob {
     module_name: String,
     peer_fp: Fingerprint,
@@ -78,6 +86,7 @@ struct StagedOutboundBlob {
     data: Vec<u8>,
 }
 
+#[cfg(feature = "network")]
 struct ActiveInboundBlob {
     ipc_id: u64,
     module_name: String,
@@ -87,7 +96,7 @@ struct PendingConfigCheck {
     validation_id: u64,
     client: ClientHandle,
     request_id: u64,
-    deadline: BootTime,
+    deadline: Instant,
     remaining_modules: HashSet<String>,
     reports: BTreeMap<String, Vec<ModuleConfigError>>,
     unclaimed_sections: Vec<String>,
@@ -97,12 +106,18 @@ struct PendingConfigCheck {
 pub(crate) struct ModuleRegistry {
     pub(crate) modules: BTreeMap<String, RegisteredModule>,
     by_client_id: HashMap<u64, String>,
+    #[cfg(feature = "network")]
     next_ipc_transfer_id: u64,
     next_validation_id: u64,
+    #[cfg(feature = "network")]
     staged_outbound: HashMap<u64, StagedOutboundBlob>,
+    #[cfg(feature = "network")]
     outbound_ipc_to_net: HashMap<u64, u64>,
+    #[cfg(feature = "network")]
     outbound_net_to_ipc: HashMap<u64, (u64, String)>,
+    #[cfg(feature = "network")]
     inbound_net: HashMap<u64, ActiveInboundBlob>,
+    #[cfg(feature = "network")]
     inbound_ipc_to_net: HashMap<u64, u64>,
     pending_checks: Vec<PendingConfigCheck>,
 }
@@ -112,12 +127,18 @@ impl Default for ModuleRegistry {
         Self {
             modules: BTreeMap::new(),
             by_client_id: HashMap::new(),
+            #[cfg(feature = "network")]
             next_ipc_transfer_id: 1,
             next_validation_id: 1,
+            #[cfg(feature = "network")]
             staged_outbound: HashMap::new(),
+            #[cfg(feature = "network")]
             outbound_ipc_to_net: HashMap::new(),
+            #[cfg(feature = "network")]
             outbound_net_to_ipc: HashMap::new(),
+            #[cfg(feature = "network")]
             inbound_net: HashMap::new(),
+            #[cfg(feature = "network")]
             inbound_ipc_to_net: HashMap::new(),
             pending_checks: Vec::new(),
         }
@@ -125,6 +146,7 @@ impl Default for ModuleRegistry {
 }
 
 impl ModuleRegistry {
+    #[cfg(feature = "network")]
     fn alloc_transfer_id(&mut self) -> u64 {
         let id = self.next_ipc_transfer_id;
         self.next_ipc_transfer_id = self.next_ipc_transfer_id.wrapping_add(1).max(1);
@@ -148,6 +170,7 @@ impl ModuleRegistry {
     }
 
     /// Returns local modules formatted for `omniput-net` presence sync.
+    #[cfg(feature = "network")]
     pub(crate) fn net_module_infos(&self) -> Vec<NetModuleInfo> {
         self.modules
             .values()
@@ -205,7 +228,7 @@ impl ModuleRegistry {
         protocol_version: u32,
         requested_max_blob_bytes: u64,
         local_name: &str,
-        local_fp: Fingerprint,
+        local_fingerprint_hex: &str,
         focus: ipc::FocusState,
         peers: Vec<ModulePeerInfo>,
         cfg: &UserConfig,
@@ -229,7 +252,7 @@ impl ModuleRegistry {
             });
         }
 
-        let max_blob_bytes = if requested_max_blob_bytes == 0 {
+        let _max_blob_bytes = if requested_max_blob_bytes == 0 {
             MAX_BLOB_BYTES as u64
         } else {
             requested_max_blob_bytes.min(MAX_BLOB_BYTES as u64)
@@ -240,7 +263,8 @@ impl ModuleRegistry {
         let reg = RegisteredModule {
             name: name.clone(),
             protocol_version,
-            max_blob_bytes,
+            #[cfg(feature = "network")]
+            max_blob_bytes: _max_blob_bytes,
             client: client.clone(),
             config_generation: 1,
             last_delivered_sig: Some(sig),
@@ -251,7 +275,7 @@ impl ModuleRegistry {
 
         Ok(RegisterModuleResponse {
             local_name: local_name.to_string(),
-            local_fingerprint: local_fp.to_hex(),
+            local_fingerprint: local_fingerprint_hex.to_string(),
             focus: Some(focus),
             peers,
             config_generation: 1,
@@ -259,8 +283,19 @@ impl ModuleRegistry {
         })
     }
 
+    /// Cleans up a disconnected IPC client in local-only mode (no network blob
+    /// transfers exist).
+    #[cfg(not(feature = "network"))]
+    pub(crate) fn unregister_by_client_id_local(&mut self, client_id: u64) -> Option<String> {
+        let name = self.by_client_id.remove(&client_id)?;
+        self.modules.remove(&name);
+        self.finish_checks_for_disconnected_module(&name);
+        Some(name)
+    }
+
     /// Cleans up a disconnected IPC client if it was a registered module.
     /// Returns the removed module name when one was registered on this client.
+    #[cfg(feature = "network")]
     pub(crate) fn unregister_by_client_id(
         &mut self,
         client_id: u64,
@@ -295,11 +330,16 @@ impl ModuleRegistry {
             let _ = net_node.cancel_module_blob(net_id, "local module disconnected");
         }
 
+        self.finish_checks_for_disconnected_module(&name);
+        Some(name)
+    }
+
+    fn finish_checks_for_disconnected_module(&mut self, name: &str) {
         let mut completed_idx = Vec::new();
         for (idx, chk) in self.pending_checks.iter_mut().enumerate() {
-            if chk.remaining_modules.remove(&name) {
+            if chk.remaining_modules.remove(name) {
                 chk.reports.insert(
-                    name.clone(),
+                    name.to_string(),
                     vec![ModuleConfigError {
                         file_path: String::new(),
                         key_path: String::new(),
@@ -315,8 +355,6 @@ impl ModuleRegistry {
             let chk = self.pending_checks.remove(idx);
             send_validation_response(chk);
         }
-
-        Some(name)
     }
 
     /// Re-delivers updated config sections to every registered module whose section changed.
@@ -374,7 +412,7 @@ impl ModuleRegistry {
         client: &ClientHandle,
         request_id: u64,
         sections: Vec<ModuleConfigSection>,
-        now: BootTime,
+        now: Instant,
     ) {
         let validation_id = self.alloc_validation_id();
         let mut remaining_modules = HashSet::new();
@@ -494,14 +532,17 @@ impl ModuleRegistry {
         Ok(())
     }
 
-    /// Returns the earliest deadline across pending config validation checks.
-    pub(crate) fn next_check_deadline(&self) -> Option<BootTime> {
-        self.pending_checks.iter().map(|c| c.deadline).min()
+    /// Returns the shortest remaining duration until a pending config validation check times out.
+    pub(crate) fn next_check_remaining(&self, now: Instant) -> Option<Duration> {
+        self.pending_checks
+            .iter()
+            .map(|c| c.deadline.saturating_duration_since(now))
+            .min()
     }
 
     /// Flushes any timed-out pending `CheckModuleConfigsRequest`s and returns the
     /// earliest remaining deadline, if any.
-    pub(crate) fn drive_check_timeouts(&mut self, now: BootTime) -> Option<BootTime> {
+    pub(crate) fn drive_check_timeouts(&mut self, now: Instant) -> Option<Duration> {
         let mut done_indices = Vec::new();
         for (idx, chk) in self.pending_checks.iter().enumerate() {
             if now >= chk.deadline {
@@ -524,7 +565,7 @@ impl ModuleRegistry {
             }
             send_validation_response(chk);
         }
-        self.next_check_deadline()
+        self.next_check_remaining(now)
     }
 
     /// Builds an IPC-visible [`ModuleNoticeEvent`] for a registered module.
@@ -535,7 +576,7 @@ impl ModuleRegistry {
         severity: i32,
         peer_fingerprint: &str,
         reason: &str,
-        peer_name_lookup: impl Fn(&Fingerprint) -> String,
+        resolve_peer: impl Fn(&str) -> Result<(String, String), ModuleOpError>,
     ) -> Result<IpcEvent, ModuleOpError> {
         let Some(module_name) = self.by_client_id.get(&client_id).cloned() else {
             return Err(ModuleOpError::simple(
@@ -554,8 +595,7 @@ impl ModuleRegistry {
         let (peer_name, norm_fp) = if peer_fingerprint.is_empty() {
             (String::new(), String::new())
         } else {
-            let fp = decode_peer_fp(peer_fingerprint)?;
-            (peer_name_lookup(&fp), fp.to_hex())
+            resolve_peer(peer_fingerprint)?
         };
         let sev = match ModuleNoticeSeverity::try_from(severity) {
             Ok(ModuleNoticeSeverity::Info) => ModuleNoticeSeverity::Info,
@@ -574,7 +614,10 @@ impl ModuleRegistry {
             })),
         })
     }
+}
 
+#[cfg(feature = "network")]
+impl ModuleRegistry {
     /// Relays a small reliable message from a registered module to a peer.
     pub(crate) fn handle_send_message(
         &self,
@@ -1185,7 +1228,8 @@ fn origin_to_ipc(origin: &ValueOrigin) -> (ConfigValueSource, String) {
     }
 }
 
-fn decode_peer_fp(hex: &str) -> Result<Fingerprint, ModuleOpError> {
+#[cfg(feature = "network")]
+pub(crate) fn decode_peer_fp(hex: &str) -> Result<Fingerprint, ModuleOpError> {
     Fingerprint::from_hex(hex).map_err(|_| ModuleOpError {
         code: ErrorCode::UnknownTarget,
         message: format!("invalid peer fingerprint `{hex}`"),
@@ -1194,6 +1238,7 @@ fn decode_peer_fp(hex: &str) -> Result<Fingerprint, ModuleOpError> {
     })
 }
 
+#[cfg(feature = "network")]
 fn net_outcome_to_ipc(o: NetBlobOutcome) -> ModuleBlobOutcome {
     match o {
         NetBlobOutcome::Completed => ModuleBlobOutcome::Completed,
@@ -1208,6 +1253,7 @@ fn net_outcome_to_ipc(o: NetBlobOutcome) -> ModuleBlobOutcome {
     }
 }
 
+#[cfg(feature = "network")]
 fn map_net_error(err: NetError, module: &str) -> ModuleOpError {
     match err {
         NetError::NotConnected(peer) => ModuleOpError {

@@ -1,33 +1,49 @@
 //! Pointer speed measurement worker and protobuf conversion helpers for
 //! `omniput-core`.
 
+#[cfg(feature = "network")]
 use std::sync::Arc;
+#[cfg(feature = "network")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "network")]
 use std::sync::mpsc;
+#[cfg(feature = "network")]
 use std::thread::{self, JoinHandle};
+#[cfg(feature = "network")]
 use std::time::{Duration, Instant};
 
+use omniput_backend::{OsPointerSettings, PointerEnvironment};
+#[cfg(feature = "network")]
 use omniput_backend::{
-    AccelVerdict, OsPointerSettings, PointerEnvironment, PointerMeasureAnalyzer,
-    PointerMeasureReport, PointerMeasureTap,
+    AccelVerdict, PointerMeasureAnalyzer, PointerMeasureReport, PointerMeasureTap,
 };
+#[cfg(feature = "network")]
 use omniput_net::Fingerprint;
 use omniput_proto::ipc_wire::ipc::{
-    AccelVerdict as IpcAccelVerdict, HyprlandDevicePointerInfo, HyprlandPointerSettingsInfo,
-    MeasurePointerResponse, PointerSettingsInfo, PointerSpeedBucket, ScreenOutputInfo,
+    HyprlandDevicePointerInfo, HyprlandPointerSettingsInfo, PointerSettingsInfo, ScreenOutputInfo,
     WindowsPointerSettingsInfo,
 };
+#[cfg(feature = "network")]
+use omniput_proto::ipc_wire::ipc::{
+    AccelVerdict as IpcAccelVerdict, MeasurePointerResponse, PointerSpeedBucket,
+};
+#[cfg(feature = "network")]
 use omniput_proto::net_wire::net::{
     NetAccelVerdict, NetHyprlandDevicePointer, NetHyprlandPointerSettings, NetPointerSettings,
     NetPointerSpeedBucket, NetScreenOutput, NetWindowsPointerSettings, PointerMeasureResult,
 };
 
+#[cfg(feature = "network")]
 use crate::daemon::{CoreMsg, EmitCmd};
 
+#[cfg(feature = "network")]
 const SAMPLE_POLL_STEP: Duration = Duration::from_millis(15);
+#[cfg(feature = "network")]
 const END_SETTLE_WAIT: Duration = Duration::from_millis(20);
+#[cfg(feature = "network")]
 const EMIT_QUERY_TIMEOUT: Duration = Duration::from_secs(1);
 
+#[cfg(feature = "network")]
 pub(crate) struct MeasureWorkerParams {
     pub controller_fp: Fingerprint,
     pub session_id: u64,
@@ -39,6 +55,7 @@ pub(crate) struct MeasureWorkerParams {
     pub cancel: Arc<AtomicBool>,
 }
 
+#[cfg(feature = "network")]
 pub(crate) fn spawn_measure_worker(params: MeasureWorkerParams) -> std::io::Result<JoinHandle<()>> {
     let MeasureWorkerParams {
         controller_fp,
@@ -99,10 +116,12 @@ pub(crate) fn spawn_measure_worker(params: MeasureWorkerParams) -> std::io::Resu
         })
 }
 
+#[cfg(feature = "network")]
 pub(crate) fn pointer_env_to_net(env: &PointerEnvironment) -> NetPointerSettings {
     os_settings_to_net(&env.settings, &env.outputs)
 }
 
+#[cfg(feature = "network")]
 pub(crate) fn os_settings_to_net(
     settings: &OsPointerSettings,
     outputs: &[omniput_backend::ScreenOutput],
@@ -144,6 +163,7 @@ pub(crate) fn os_settings_to_net(
     }
 }
 
+#[cfg(feature = "network")]
 fn screen_output_to_net(o: &omniput_backend::ScreenOutput) -> NetScreenOutput {
     NetScreenOutput {
         name: o.name.clone(),
@@ -157,6 +177,7 @@ fn screen_output_to_net(o: &omniput_backend::ScreenOutput) -> NetScreenOutput {
     }
 }
 
+#[cfg(feature = "network")]
 fn net_output_to_ipc(o: &NetScreenOutput) -> ScreenOutputInfo {
     ScreenOutputInfo {
         name: o.name.clone(),
@@ -170,6 +191,7 @@ fn net_output_to_ipc(o: &NetScreenOutput) -> ScreenOutputInfo {
     }
 }
 
+#[cfg(feature = "network")]
 pub(crate) fn net_settings_to_ipc(net: &NetPointerSettings) -> PointerSettingsInfo {
     PointerSettingsInfo {
         os: net.os.clone(),
@@ -202,10 +224,61 @@ pub(crate) fn net_settings_to_ipc(net: &NetPointerSettings) -> PointerSettingsIn
     }
 }
 
-pub(crate) fn pointer_env_to_ipc(env: &PointerEnvironment) -> PointerSettingsInfo {
-    net_settings_to_ipc(&pointer_env_to_net(env))
+pub(crate) fn os_settings_to_ipc(
+    settings: &OsPointerSettings,
+    outputs: &[omniput_backend::ScreenOutput],
+) -> PointerSettingsInfo {
+    PointerSettingsInfo {
+        os: settings.os.clone(),
+        windows: settings.windows.as_ref().map(|w| WindowsPointerSettingsInfo {
+            speed: w.speed,
+            enhance_pointer_precision: w.enhance_pointer_precision,
+            threshold1: w.threshold1,
+            threshold2: w.threshold2,
+        }),
+        hyprland: settings
+            .hyprland
+            .as_ref()
+            .map(|h| HyprlandPointerSettingsInfo {
+                sensitivity: h.sensitivity.unwrap_or(0.0),
+                sensitivity_set: h.sensitivity.is_some(),
+                accel_profile: h.accel_profile.clone().unwrap_or_default(),
+                accel_profile_set: h.accel_profile.is_some(),
+                devices: h
+                    .devices
+                    .iter()
+                    .map(|d| HyprlandDevicePointerInfo {
+                        name: d.name.clone(),
+                        default_speed: d.default_speed.unwrap_or(0.0),
+                        has_default_speed: d.default_speed.is_some(),
+                        sensitivity: d.sensitivity.unwrap_or(0.0),
+                        sensitivity_set: d.sensitivity.is_some(),
+                        accel_profile: d.accel_profile.clone().unwrap_or_default(),
+                        accel_profile_set: d.accel_profile.is_some(),
+                    })
+                    .collect(),
+            }),
+        outputs: outputs
+            .iter()
+            .map(|o| ScreenOutputInfo {
+                name: o.name.clone(),
+                x: o.x,
+                y: o.y,
+                width: o.width,
+                height: o.height,
+                scale: o.scale,
+                dpi: o.dpi,
+                primary: o.primary,
+            })
+            .collect(),
+    }
 }
 
+pub(crate) fn pointer_env_to_ipc(env: &PointerEnvironment) -> PointerSettingsInfo {
+    os_settings_to_ipc(&env.settings, &env.outputs)
+}
+
+#[cfg(feature = "network")]
 pub(crate) fn report_to_net_result(
     session_id: u64,
     report: &PointerMeasureReport,
@@ -256,6 +329,7 @@ pub(crate) fn report_to_net_result(
     }
 }
 
+#[cfg(feature = "network")]
 pub(crate) fn net_result_to_ipc_response(
     peer_name: String,
     peer_fingerprint: String,

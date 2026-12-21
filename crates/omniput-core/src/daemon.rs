@@ -11,22 +11,6 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const DAEMON_SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
-
-fn join_thread_bounded(handle: JoinHandle<()>, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    let mut step = Duration::from_micros(50);
-    while !handle.is_finished() {
-        let now = Instant::now();
-        if now >= deadline {
-            return;
-        }
-        thread::sleep((deadline - now).min(step));
-        step = (step * 2).min(Duration::from_millis(5));
-    }
-    let _ = handle.join();
-}
-
 use omniput_backend::{
     BackendError, CannotInjectReason, CaptureBackend, ControlledState, Edge, EdgeMonitor,
     EmitAlert, EmitBackend, EnvironmentReaderWaker, ExitReason, GrabControl, GrabFocus, GrabReport,
@@ -42,11 +26,11 @@ use omniput_config::{
 };
 use omniput_net::discovery::DiscoveryEvent;
 use omniput_net::{
-    BootTime, Clock, DisconnectKind, DiscoveredPeer, EvdevBitset, Fingerprint, MdnsDiscovery,
-    NetConfig, NetEdge, NetError, NetEvent, NetFocusReturnReason, NetNode, PAIRING_WINDOW_DURATION,
-    PairingFailure, PairingId, PairingReplacement, ResumeDetector, SendScratch,
-    ServiceAdvertisement, TrustStore, default_trust_store_path, derive_group_id,
-    enumerate_local_addr_hints, enumerate_local_unicast_ips, rank_peer_candidates,
+    BootTime, Clock, DisconnectKind, DiscoveredPeer, Fingerprint, MdnsDiscovery, NetConfig,
+    NetEdge, NetEvent, NetFocusReturnReason, NetNode, PAIRING_WINDOW_DURATION, PairingFailure,
+    PairingId, PairingReplacement, ResumeDetector, SendScratch, ServiceAdvertisement, TrustStore,
+    default_trust_store_path, derive_group_id, enumerate_local_addr_hints,
+    enumerate_local_unicast_ips, rank_peer_candidates,
 };
 use omniput_proto::ipc_wire::ipc::{
     self, AcceptPairingResponse, ConfigErrorInfo, ConfigLayerInfo, ConfigLoadState,
@@ -55,19 +39,23 @@ use omniput_proto::ipc_wire::ipc::{
     DuplicateNameWarning, EffectiveConfigEntry, ErrorCode, ErrorResponse, FocusChangeReason,
     FocusChangedEvent, FocusEndpoint, FocusKind, FocusReturnReason, FocusReturnedEvent, FocusState,
     GetRemapRulesResponse, GroupMemberJoinedEvent, GroupMemberRemovedEvent, GroupNotice, IpcEvent,
-    LayoutChangedEvent, ListPeersResponse, ModuleInfo, ModulePeerInfo, OkResponse,
+    LayoutChangedEvent, ListPeersResponse, ModuleInfo, ModulePeerInfo,
     PairingFailedEvent, PairingRequestedEvent, PairingSucceededEvent, PeerChangedEvent, PeerStatus,
     RemapRulesChangedEvent, SetLayoutResponse, SetModuleConfigResponse, SetPointerSpeedResponse,
     SetRemapPausedResponse, SetRemapRulesResponse, StartPairingResponse, StatusResponse,
     SubscribeResponse, TargetCandidate, client_message, daemon_response, ipc_event,
 };
 use omniput_proto::net_wire::net::{GroupStateSync, NetPointerSettings, PointerMeasureResult};
-use omniput_proto::{Event, KeyCode, KeyState};
+use omniput_proto::{EvdevBitset, Event, KeyCode, KeyState};
 use omniput_remap_engine::{FocusChange, PointerFactorHandle, Stage, StageChain, StageCx};
-use thiserror::Error;
 
-use crate::config_watch::ConfigWatcherHandle;
-use crate::module::{ModuleRegistry, module_err_resp, unclaimed_module_names};
+pub use crate::common::{CoreError, DaemonLogger, FatalCallback, ShutdownCallback};
+use crate::common::{
+    DAEMON_SHUTDOWN_JOIN_TIMEOUT, DEFAULT_GRAB_STEP, DEFAULT_IDLE_STEP, MAX_INJECT_KEY_CHORD_LEN,
+    error_resp, join_thread_bounded, normalize_config_path, ok_resp, sync_local_remap_keys,
+};
+use crate::config_watch::{ConfigWatchEvent, ConfigWatchSink, ConfigWatcherHandle};
+use crate::module::{ModuleRegistry, decode_peer_fp, module_err_resp, unclaimed_module_names};
 use crate::net_watch::{NetWatchHandle, NetworkWatcherSource};
 use crate::pipeline::{
     EmergencyConfigHandle, EmergencyHomeGuard, EmergencyTrigger, HotkeyAction, HotkeyDetector,
@@ -82,12 +70,9 @@ use crate::sync::{
     decode_hex_32, encode_hex_32, managed_state_to_proto, proto_to_managed_state, states_equivalent,
 };
 use omniput_ipc::{
-    ClientHandle, IncomingRequest, IpcEndpoint, IpcError, IpcServer, SendEventStatus,
-    default_ipc_endpoint,
+    ClientHandle, IncomingRequest, IpcEndpoint, IpcServer, SendEventStatus, default_ipc_endpoint,
 };
 
-const DEFAULT_IDLE_STEP: Duration = Duration::from_millis(25);
-const DEFAULT_GRAB_STEP: Duration = Duration::from_millis(25);
 const MAX_GROUP_NOTICES: usize = 32;
 /// Base delay for indefinite exponential reconnect backoff (`100 ms`).
 pub const RECONNECT_BASE_DELAY: Duration = Duration::from_millis(100);
@@ -98,8 +83,34 @@ const MAX_MEASURE_SECS: u32 = 300;
 const MEASURE_RESULT_GRACE: Duration = Duration::from_secs(5);
 const MAX_PRE_ENTER_INPUTS: usize = 64;
 const MAX_PENDING_CONTROLLED_INPUTS: usize = 256;
-const MAX_INJECT_KEY_CHORD_LEN: usize = 8;
 const PRE_ENTER_TTL: Duration = Duration::from_millis(500);
+
+fn config_watch_sink(core_tx: mpsc::Sender<CoreMsg>) -> ConfigWatchSink {
+    Arc::new(move |ev| {
+        let msg = match ev {
+            ConfigWatchEvent::ConfigWatched {
+                changed_path,
+                write_seq,
+                result,
+            } => CoreMsg::ConfigWatched {
+                changed_path,
+                write_seq,
+                result,
+            },
+            ConfigWatchEvent::RulesWatched {
+                changed_path,
+                write_seq,
+            } => CoreMsg::RulesWatched {
+                changed_path,
+                write_seq,
+            },
+            ConfigWatchEvent::WorkerFatal { worker, detail } => {
+                CoreMsg::WorkerFatal { worker, detail }
+            }
+        };
+        core_tx.send(msg).is_ok()
+    })
+}
 
 struct PreEnterInput {
     peer: Fingerprint,
@@ -170,21 +181,6 @@ pub fn default_platform_clock() -> Arc<dyn Clock> {
     }
 }
 
-/// Errors returned by [`CoreDaemon`].
-#[derive(Debug, Error)]
-pub enum CoreError {
-    #[error("configuration error: {0}")]
-    Config(#[from] omniput_config::ConfigError),
-    #[error("network error: {0}")]
-    Net(#[from] NetError),
-    #[error("local IPC error: {0}")]
-    Ipc(#[from] IpcError),
-    #[error("backend initialization failed: {0}")]
-    Backend(String),
-    #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error),
-}
-
 /// Active focus destination on the local daemon's capture pipeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FocusTarget {
@@ -193,72 +189,6 @@ pub enum FocusTarget {
         peer_fp: Fingerprint,
         peer_name: String,
     },
-}
-
-/// Thread-safe diagnostic logger used by [`CoreDaemon`] off the input hot path.
-#[derive(Clone)]
-pub struct DaemonLogger {
-    log: Arc<dyn Fn(&str) + Send + Sync>,
-    flush: Arc<dyn Fn() + Send + Sync>,
-}
-
-impl DaemonLogger {
-    /// Creates a logger backed by a custom thread-safe sink.
-    pub fn new<F>(f: F) -> Self
-    where
-        F: Fn(&str) + Send + Sync + 'static,
-    {
-        Self {
-            log: Arc::new(f),
-            flush: Arc::new(|| {}),
-        }
-    }
-
-    /// Creates a logger backed by custom line-emit and flush callbacks.
-    pub fn with_flush<F, G>(log: F, flush: G) -> Self
-    where
-        F: Fn(&str) + Send + Sync + 'static,
-        G: Fn() + Send + Sync + 'static,
-    {
-        Self {
-            log: Arc::new(log),
-            flush: Arc::new(flush),
-        }
-    }
-
-    /// Creates a logger that writes each line to `stderr`.
-    #[must_use]
-    pub fn stderr() -> Self {
-        Self::with_flush(
-            |msg| eprintln!("{msg}"),
-            || {
-                use std::io::Write as _;
-                let _ = std::io::stderr().flush();
-            },
-        )
-    }
-
-    /// Emits a single diagnostic line.
-    pub fn log(&self, msg: &str) {
-        (self.log)(msg);
-    }
-
-    /// Flushes buffered log output to durable storage if supported.
-    pub fn flush(&self) {
-        (self.flush)();
-    }
-}
-
-impl Default for DaemonLogger {
-    fn default() -> Self {
-        Self::stderr()
-    }
-}
-
-impl std::fmt::Debug for DaemonLogger {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("DaemonLogger(..)")
-    }
 }
 
 /// Configuration used to start [`CoreDaemon`].
@@ -294,12 +224,6 @@ pub struct DaemonConfig {
     /// shutdown (e.g. Windows `WM_ENDSESSION` during sign-out/shutdown).
     pub on_shutdown: Option<ShutdownCallback>,
 }
-
-/// Callback invoked once when a daemon worker terminates with a fatal error or panic.
-pub type FatalCallback = Arc<dyn Fn(&str) + Send + Sync>;
-
-/// Callback invoked when the daemon initiates an orderly shutdown cleanly.
-pub type ShutdownCallback = Arc<dyn Fn() + Send + Sync>;
 
 impl std::fmt::Debug for DaemonConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -509,7 +433,7 @@ pub(crate) enum EmitCmd {
     Input(Event),
     LocalInject(Event),
     ReleaseAll,
-    UpdateTargetChain(StageChain),
+    UpdateTargetChain(Box<StageChain>),
     SetRemapPaused(bool),
     StartPointerMeasure(mpsc::Sender<()>),
     StopPointerMeasure(mpsc::Sender<()>),
@@ -859,7 +783,7 @@ impl CoreDaemon {
             Some(ConfigWatcherHandle::spawn(
                 normalized_base_paths.clone(),
                 normalized_config_path.clone(),
-                core_tx.clone(),
+                config_watch_sink(core_tx.clone()),
                 Arc::clone(&config_write_seq),
                 logger.clone(),
             )?)
@@ -872,7 +796,7 @@ impl CoreDaemon {
         } else {
             match ConfigWatcherHandle::spawn_rules(
                 watched_rule_files.clone(),
-                core_tx.clone(),
+                config_watch_sink(core_tx.clone()),
                 Arc::clone(&rules_write_seq),
                 logger.clone(),
             ) {
@@ -1400,6 +1324,12 @@ impl CoreDaemon {
             .clone()
     }
 
+    /// Returns `true` because this build includes LAN sharing (`feature = "network"`).
+    #[must_use]
+    pub fn network_capable(&self) -> bool {
+        true
+    }
+
     /// Returns `true` if a fatal worker error or panic triggered daemon shutdown.
     #[must_use]
     pub fn is_fatal(&self) -> bool {
@@ -1581,21 +1511,21 @@ struct ControlLoop {
 }
 
 impl ControlLoop {
-    fn next_deadline(&self) -> Option<BootTime> {
-        let mut min_dl = [
+    fn next_timeout(&self) -> Option<Duration> {
+        let now_boot = self.clock.now();
+        let boot_rem = [
             self.next_reconnect_deadline(),
             self.pending_measure.as_ref().map(|m| m.deadline),
         ]
         .into_iter()
         .flatten()
-        .min();
-        if let Some(mod_dl) = self.module_registry.next_check_deadline() {
-            min_dl = Some(match min_dl {
-                Some(cur) => cur.min(mod_dl),
-                None => mod_dl,
-            });
+        .min()
+        .map(|dl| dl.saturating_duration_since(now_boot));
+        let mod_rem = self.module_registry.next_check_remaining(Instant::now());
+        match (boot_rem, mod_rem) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
-        min_dl
     }
 
     fn run(&mut self) {
@@ -1603,24 +1533,21 @@ impl ControlLoop {
             if self.resume_detector.poll(self.clock.as_ref()).is_some() {
                 self.handle_system_resume();
             }
-            let msg = match self.next_deadline() {
-                Some(dl) => {
-                    let rem = dl.saturating_duration_since(self.clock.now());
-                    match self.core_rx.recv_timeout(rem) {
-                        Ok(m) => m,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if self.resume_detector.poll(self.clock.as_ref()).is_some() {
-                                self.handle_system_resume();
-                            }
-                            let now = self.clock.now();
-                            self.drive_reconnects();
-                            self.check_pending_measure_timeout(now);
-                            self.module_registry.drive_check_timeouts(now);
-                            continue;
+            let msg = match self.next_timeout() {
+                Some(rem) => match self.core_rx.recv_timeout(rem) {
+                    Ok(m) => m,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if self.resume_detector.poll(self.clock.as_ref()).is_some() {
+                            self.handle_system_resume();
                         }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        let now = self.clock.now();
+                        self.drive_reconnects();
+                        self.check_pending_measure_timeout(now);
+                        self.module_registry.drive_check_timeouts(Instant::now());
+                        continue;
                     }
-                }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                },
                 None => match self.core_rx.recv() {
                     Ok(m) => m,
                     Err(_) => break,
@@ -1634,7 +1561,7 @@ impl ControlLoop {
                     let now = self.clock.now();
                     self.drive_reconnects();
                     self.check_pending_measure_timeout(now);
-                    self.module_registry.drive_check_timeouts(now);
+                    self.module_registry.drive_check_timeouts(Instant::now());
                 }
                 CoreMsg::IpcDisconnected(cid) => {
                     self.subscribers.retain(|sub| sub.id() != cid);
@@ -2914,13 +2841,14 @@ impl ControlLoop {
             client_message::Kind::RegisterModule(msg) => {
                 let peers = self.collect_module_peers(&msg.name);
                 let focus = focus_to_proto(&self.current_focus);
+                let local_fp_hex = self.local_fingerprint.to_hex();
                 match self.module_registry.register(
                     &client,
                     msg.name,
                     msg.protocol_version,
                     msg.max_blob_bytes,
                     &self.local_name,
-                    self.local_fingerprint,
+                    &local_fp_hex,
                     focus,
                     peers,
                     &self.active_user_config,
@@ -2963,9 +2891,12 @@ impl ControlLoop {
                 }
             }
             client_message::Kind::CheckModuleConfigs(msg) => {
-                let now = self.clock.now();
-                self.module_registry
-                    .start_config_check(&client, req_id, msg.sections, now);
+                self.module_registry.start_config_check(
+                    &client,
+                    req_id,
+                    msg.sections,
+                    Instant::now(),
+                );
             }
             client_message::Kind::ModuleSendMessage(msg) => {
                 match self.module_registry.handle_send_message(
@@ -3049,12 +2980,14 @@ impl ControlLoop {
                     msg.severity,
                     &msg.peer_fingerprint,
                     &msg.reason,
-                    |fp| {
-                        trust_peers
+                    |hex| {
+                        let fp = decode_peer_fp(hex)?;
+                        let name = trust_peers
                             .iter()
-                            .find(|p| &p.fingerprint == fp)
+                            .find(|p| p.fingerprint == fp)
                             .map(|p| p.name.clone())
-                            .unwrap_or_else(|| fp.to_hex())
+                            .unwrap_or_else(|| fp.to_hex());
+                        Ok((name, fp.to_hex()))
                     },
                 ) {
                     Ok(ev) => {
@@ -3905,7 +3838,7 @@ impl ControlLoop {
         self.capture_ctrl.dirty.store(true, Ordering::Release);
         let _ = self
             .emit_tx
-            .send(EmitCmd::UpdateTargetChain(built.target_chain));
+            .send(EmitCmd::UpdateTargetChain(Box::new(built.target_chain)));
     }
 
     fn refresh_rules_watcher(&mut self) {
@@ -3919,7 +3852,7 @@ impl ControlLoop {
         if !next_paths.is_empty() {
             match ConfigWatcherHandle::spawn_rules(
                 next_paths.clone(),
-                self.core_tx.clone(),
+                config_watch_sink(self.core_tx.clone()),
                 Arc::clone(&self.rules_write_seq),
                 self.logger.clone(),
             ) {
@@ -4353,6 +4286,7 @@ impl ControlLoop {
                 .module_registry
                 .status_infos(&self.active_user_config, &self.active_provenance),
             remap_paused: self.remap_paused,
+            network_capable: true,
         }
     }
 
@@ -5641,23 +5575,6 @@ fn reconcile_trust_and_state_on_startup(
         trust.save_atomic()?;
     }
     Ok(())
-}
-
-fn sync_local_remap_keys<C: EdgeMonitor>(
-    backend: &mut C,
-    local_remap_keys: &EvdevBitset,
-    paused: bool,
-) -> Result<(), C::Error> {
-    if paused {
-        return backend.set_local_remap_keys(&[]);
-    }
-    let mut raw_codes = Vec::new();
-    local_remap_keys.collect_u32_into(&mut raw_codes);
-    let keys: Vec<KeyCode> = raw_codes
-        .into_iter()
-        .filter_map(|c| u16::try_from(c).ok().map(KeyCode::from_raw))
-        .collect();
-    backend.set_local_remap_keys(&keys)
 }
 
 fn flush_local_chain(
@@ -7292,7 +7209,7 @@ fn run_emit_thread<E, EF>(
                         return;
                     }
                 }
-                target_chain = next_chain;
+                target_chain = *next_chain;
             }
             EmitCmd::SetRemapPaused(paused) => {
                 if paused && !remap_paused {
@@ -7424,16 +7341,6 @@ const fn net_to_edge(edge: NetEdge) -> Edge {
     }
 }
 
-fn normalize_config_path(path: PathBuf) -> PathBuf {
-    if path.is_absolute() {
-        return path;
-    }
-    match std::env::current_dir() {
-        Ok(cwd) => cwd.join(path),
-        Err(_) => path,
-    }
-}
-
 fn focus_to_proto(focus: &FocusTarget) -> FocusState {
     match focus {
         FocusTarget::Local => FocusState {
@@ -7467,23 +7374,6 @@ fn proto_to_layout_relation(raw: i32) -> Option<LayoutRelation> {
         Ok(ipc::LayoutRelation::Above) => Some(LayoutRelation::Above),
         Ok(ipc::LayoutRelation::Below) => Some(LayoutRelation::Below),
         _ => None,
-    }
-}
-
-fn ok_resp(request_id: u64) -> DaemonResponse {
-    DaemonResponse {
-        request_id,
-        result: Some(daemon_response::Result::Ok(OkResponse {})),
-    }
-}
-
-fn error_resp(request_id: u64, message: &str) -> DaemonResponse {
-    DaemonResponse {
-        request_id,
-        result: Some(daemon_response::Result::Error(ErrorResponse {
-            message: message.to_string(),
-            ..Default::default()
-        })),
     }
 }
 
@@ -8360,7 +8250,7 @@ mod tests {
         assert_eq!(st.on_tick(t0 + Duration::from_secs(1)), None);
     }
 
-    #[derive(Debug, Error)]
+    #[derive(Debug, thiserror::Error)]
     #[error("{0}")]
     struct RepeatFakeError(&'static str);
 

@@ -18,6 +18,7 @@ import { OverlaySectionEditor } from "../components/overlay_section_editor.slint
 
 export component OverlaysPage inherits Rectangle {
     in property <bool> daemon-connected: false;
+    in property <bool> network-capable: false;
     // Whether the overlay module is enabled (switched on the Modules page).
     in property <bool> module-enabled: true;
     in property <bool> dirty: false;
@@ -697,10 +698,14 @@ export component OverlaysPage inherits Rectangle {
                                 DropdownButton {
                                     width: 155px;
                                     text: root.selected-item-action-label;
-                                    options: [
+                                    options: root.network-capable ? [
                                         "Return Home",
                                         "Online Peers (Dynamic)",
                                         "Go to Peer",
+                                        "Toggle Remap",
+                                        "Toggle Overlay",
+                                        "Send Key Chord",
+                                    ] : [
                                         "Toggle Remap",
                                         "Toggle Overlay",
                                         "Send Key Chord",

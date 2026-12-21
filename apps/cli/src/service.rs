@@ -324,6 +324,7 @@ pub(crate) struct RegisteredModuleSummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct IpcStatusReport {
     pub(crate) summary: String,
+    pub(crate) network_capable: bool,
     pub(crate) local_modules: Vec<RegisteredModuleSummary>,
 }
 
@@ -345,11 +346,17 @@ impl IpcProbe for RealIpcProbe {
     fn check_status(&self, endpoint: &IpcEndpoint) -> Result<IpcStatusReport, String> {
         let mut client = IpcClient::connect(endpoint).map_err(|e| e.to_string())?;
         let st = client.status().map_err(|e| e.to_string())?;
-        Ok(IpcStatusReport {
-            summary: format!(
+        let summary = if st.network_capable {
+            format!(
                 "answering (device={}, fp={}, listen={})",
                 st.local_name, st.local_fingerprint, st.listen_addr
-            ),
+            )
+        } else {
+            format!("answering (device={}, mode=local-only)", st.local_name)
+        };
+        Ok(IpcStatusReport {
+            summary,
+            network_capable: st.network_capable,
             local_modules: st
                 .local_modules
                 .into_iter()
@@ -386,9 +393,10 @@ pub(crate) fn write_ipc_and_clipboard_status(
                         m.protocol_version
                     );
                 }
-                None => {
+                None if report.network_capable => {
                     let _ = writeln!(out, "Clipboard module: not registered with core");
                 }
+                None => {}
             }
         }
         Err(err) => {
@@ -1195,6 +1203,12 @@ fn stop_windows_tasks(
     let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_TASK_NAME]);
     wait_if_exe_exists(
         ctx.waiter,
+        &install_dir.join("omniput-daemon-lan.exe"),
+        "omniput-daemon-lan.exe",
+        phase,
+    )?;
+    wait_if_exe_exists(
+        ctx.waiter,
         &install_dir.join("omniput-daemon.exe"),
         "omniput-daemon.exe",
         phase,
@@ -1240,7 +1254,14 @@ pub(crate) fn install_windows_service(
         ));
     }
 
-    let daemon_exe = install_dir.join("omniput-daemon.exe");
+    // Prefer the LAN-capable daemon when the optional `LanSharing` feature is
+    // installed; otherwise register the local-only `omniput-daemon.exe`.
+    let lan_daemon_exe = install_dir.join("omniput-daemon-lan.exe");
+    let daemon_exe = if lan_daemon_exe.is_file() {
+        lan_daemon_exe
+    } else {
+        install_dir.join("omniput-daemon.exe")
+    };
     let selected: Vec<OptionalTask> = OptionalTask::ALL
         .into_iter()
         .filter(|task| task.selected(&opts))
@@ -1362,6 +1383,7 @@ pub(crate) fn control_windows_service(
 ) -> Result<(), String> {
     let install_dir = windows_install_dir(ctx.env);
     let dst_daemon = install_dir.join("omniput-daemon.exe");
+    let dst_daemon_lan = install_dir.join("omniput-daemon-lan.exe");
     let dst_clipboard = install_dir.join("omniput-clipboard.exe");
     let dst_gui = install_dir.join("omniput-gui.exe");
     let dst_overlay = install_dir.join("omniput-overlay.exe");
@@ -1461,6 +1483,7 @@ pub(crate) fn control_windows_service(
             if !res.success() {
                 return Err(format!("schtasks /End failed: {}", res.combined_detail()));
             }
+            wait_if_exe_exists(ctx.waiter, &dst_daemon_lan, "omniput-daemon-lan.exe", "stop")?;
             stop_and_wait_process(ctx.waiter, &dst_daemon, "omniput-daemon.exe", "stop")?;
             let _ = writeln!(out, "Stopped Task Scheduler task `{WINDOWS_TASK_NAME}`.");
             Ok(())
@@ -1498,6 +1521,12 @@ pub(crate) fn control_windows_service(
                 "restart",
             )?;
             let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_TASK_NAME]);
+            wait_if_exe_exists(
+                ctx.waiter,
+                &dst_daemon_lan,
+                "omniput-daemon-lan.exe",
+                "restart",
+            )?;
             stop_and_wait_process(ctx.waiter, &dst_daemon, "omniput-daemon.exe", "restart")?;
             let res = schtasks_run(ctx.runner, &["/Run", "/TN", WINDOWS_TASK_NAME])?;
             if !res.success() {
@@ -2335,6 +2364,7 @@ mod tests {
         };
         Ok(IpcStatusReport {
             summary: summary.to_string(),
+            network_capable: true,
             local_modules,
         })
     }
@@ -2985,5 +3015,115 @@ mod tests {
         let terminated = waiter.terminated.lock().unwrap();
         assert_eq!(terminated.as_slice(), &[gui_exe]);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_install_selects_lan_daemon_when_present_and_local_when_absent() {
+        struct XmlCaptureRunner {
+            captured_xml: Mutex<Vec<String>>,
+        }
+        impl CommandRunner for XmlCaptureRunner {
+            fn run(&self, _program: &str, args: &[String]) -> io::Result<CommandOutput> {
+                if let Some(pos) = args.iter().position(|a| a == "/XML")
+                    && let Some(path) = args.get(pos + 1)
+                    && let Ok(bytes) = fs::read(path)
+                {
+                    let units: Vec<u16> = bytes
+                        .chunks_exact(2)
+                        .skip(1) // skip UTF-16LE BOM
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    if let Ok(xml) = String::from_utf16(&units) {
+                        self.captured_xml.lock().unwrap().push(xml);
+                    }
+                }
+                Ok(CommandOutput {
+                    status_code: Some(0),
+                    stdout: "SUCCESS".to_string(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let root = temp_dir_for("win-daemon-select");
+        let pf = root.join("ProgramFiles");
+        let install_dir = pf.join("omniput");
+        let tmp = root.join("tmp");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(&tmp).unwrap();
+
+        let cli_exe = install_dir.join("omniput.exe");
+        let local_daemon = install_dir.join("omniput-daemon.exe");
+        let lan_daemon = install_dir.join("omniput-daemon-lan.exe");
+        fs::write(&cli_exe, b"cli").unwrap();
+        fs::write(&local_daemon, b"local").unwrap();
+
+        let env = MapEnv::new(&[
+            ("ProgramFiles", pf.to_str().unwrap()),
+            ("USERDOMAIN", "WORKGROUP"),
+            ("USERNAME", "alice"),
+        ]);
+        let opts = DaemonInstallOptions {
+            no_clipboard: true,
+            ..Default::default()
+        };
+
+        // 1. Local-only install (no omniput-daemon-lan.exe): registers omniput-daemon.exe.
+        let runner_local = XmlCaptureRunner {
+            captured_xml: Mutex::new(Vec::new()),
+        };
+        let ctx_local = WindowsServiceEnv {
+            env: &env,
+            runner: &runner_local,
+            waiter: &OkWaiter,
+            ipc_probe: &MockIpcProbe(Err("not running".into())),
+        };
+        install_windows_service(&cli_exe, opts.clone(), &ctx_local, &tmp, &mut Vec::new()).unwrap();
+        let xml_local = runner_local.captured_xml.lock().unwrap().join("\n");
+        assert!(
+            xml_local.contains("omniput-daemon.exe</Command>"),
+            "expected local daemon in XML, got: {xml_local}"
+        );
+        assert!(!xml_local.contains("omniput-daemon-lan.exe"));
+
+        // 2. LAN Sharing installed (omniput-daemon-lan.exe present): registers omniput-daemon-lan.exe.
+        fs::write(&lan_daemon, b"lan").unwrap();
+        let runner_lan = XmlCaptureRunner {
+            captured_xml: Mutex::new(Vec::new()),
+        };
+        let ctx_lan = WindowsServiceEnv {
+            env: &env,
+            runner: &runner_lan,
+            waiter: &OkWaiter,
+            ipc_probe: &MockIpcProbe(Err("not running".into())),
+        };
+        install_windows_service(&cli_exe, opts, &ctx_lan, &tmp, &mut Vec::new()).unwrap();
+        let xml_lan = runner_lan.captured_xml.lock().unwrap().join("\n");
+        assert!(
+            xml_lan.contains("omniput-daemon-lan.exe</Command>"),
+            "expected LAN daemon in XML, got: {xml_lan}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ipc_status_local_only_omits_missing_clipboard_warning() {
+        struct LocalOnlyProbe;
+        impl IpcProbe for LocalOnlyProbe {
+            fn check_status(&self, _endpoint: &IpcEndpoint) -> Result<IpcStatusReport, String> {
+                Ok(IpcStatusReport {
+                    summary: "answering (device=desktop, mode=local-only)".to_string(),
+                    network_capable: false,
+                    local_modules: Vec::new(),
+                })
+            }
+        }
+        let ep = IpcEndpoint::from_path(PathBuf::from(r"\\.\pipe\omniput-test"));
+        let mut out = Vec::new();
+        write_ipc_and_clipboard_status(&LocalOnlyProbe, &ep, &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("mode=local-only"));
+        assert!(!text.contains("Clipboard module"));
     }
 }

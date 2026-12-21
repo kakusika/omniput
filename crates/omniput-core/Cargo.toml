@@ -7,11 +7,15 @@ license.workspace = true
 [lints.rust]
 unsafe_code = "forbid"
 
+[features]
+default = ["network"]
+network = ["dep:omniput-net"]
+
 [dependencies]
 omniput-backend      = { workspace = true }
 omniput-config       = { workspace = true }
 omniput-ipc          = { workspace = true }
-omniput-net          = { workspace = true }
+omniput-net          = { workspace = true, optional = true }
 omniput-proto        = { workspace = true }
 omniput-remap-engine = { workspace = true }
 thiserror            = { workspace = true }

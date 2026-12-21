@@ -7,13 +7,16 @@
   after `wix eula accept wix7`:
     wix build packaging/wix/omniput.wxs -arch x64
       -ext WixToolset.Util.wixext -ext WixToolset.Firewall.wixext
-      -d Version=<x.y.z> -d ProductCode=<{GUID}> -d BinDir=<dir with .exe files> -d LicenseFile=LICENSE
+      -d Version=<x.y.z> -d ProductCode=<{GUID}>
+      -d BinDir=<dir with networked .exe files>
+      -d LocalDaemonExe=<path to local-only omniput-daemon.exe>
+      -d LicenseFile=LICENSE
       -o omniput.msi
 
-  The MSI owns the files, the Start Menu entry, the firewall rules, the
-  HKLM\SOFTWARE\omniput metadata key, and the Apps & Features entry. Logon
-  tasks belong to `omniput service`, which the custom actions below call;
-  this package never writes Task Scheduler XML itself.
+  The MSI owns the files, the Start Menu entry, the optional LAN-sharing
+  firewall rules, the HKLM\SOFTWARE\omniput metadata key, and the Apps &
+  Features entry. Logon tasks belong to `omniput service`, which the custom
+  actions below call; this package never writes Task Scheduler XML itself.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall">
@@ -46,19 +49,12 @@
     <StandardDirectory Id="ProgramMenuFolder" />
 
     <Feature Id="Core" Title="omniput" Level="1" AllowAbsent="no"
-             Description="The input-sharing daemon and the omniput command-line tool.">
+             Description="The local-only input daemon and the omniput command-line tool (no network code or firewall rules).">
       <Component Directory="INSTALLFOLDER">
         <File Id="CliExe" Source="$(BinDir)\omniput.exe" KeyPath="yes" />
       </Component>
       <Component Directory="INSTALLFOLDER">
-        <File Id="DaemonExe" Source="$(BinDir)\omniput-daemon.exe" KeyPath="yes">
-          <!-- Peers reach the daemon on UDP 24950; mDNS discovery uses 5353.
-               Public networks stay closed. -->
-          <fw:FirewallException Id="DaemonPrivate" Name="omniput (private networks)"
-                                Protocol="udp" Port="24950,5353" Profile="private" Scope="any" />
-          <fw:FirewallException Id="DaemonDomain" Name="omniput (domain networks)"
-                                Protocol="udp" Port="24950,5353" Profile="domain" Scope="any" />
-        </File>
+        <File Id="DaemonLocalExe" Name="omniput-daemon.exe" Source="$(LocalDaemonExe)" KeyPath="yes" />
       </Component>
       <Component Directory="INSTALLFOLDER">
         <File Id="LicenseFile" Source="$(LicenseFile)" KeyPath="yes" />
@@ -69,13 +65,6 @@
           <RegistryValue Name="ProductCode" Type="string" Value="[ProductCode]" />
           <RegistryValue Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
         </RegistryKey>
-      </Component>
-    </Feature>
-
-    <Feature Id="Clipboard" Title="Clipboard sharing" Level="1"
-             Description="Share the clipboard with the other PCs.">
-      <Component Directory="INSTALLFOLDER">
-        <File Id="ClipboardExe" Source="$(BinDir)\omniput-clipboard.exe" KeyPath="yes" />
       </Component>
     </Feature>
 
@@ -104,8 +93,31 @@
       </Component>
     </Feature>
 
+    <!-- Optional LAN sharing (default OFF): installs the network-capable daemon
+         and opens UDP 24950/5353 on Private and Domain networks only. -->
+    <Feature Id="LanSharing" Title="LAN sharing" Level="2"
+             Description="Share keyboard and mouse across PCs on your local network (adds Private/Domain firewall rules).">
+      <Component Directory="INSTALLFOLDER">
+        <File Id="DaemonLanExe" Name="omniput-daemon-lan.exe" Source="$(BinDir)\omniput-daemon.exe" KeyPath="yes">
+          <!-- Peers reach the daemon on UDP 24950; mDNS discovery uses 5353.
+               Public networks stay closed. -->
+          <fw:FirewallException Id="DaemonPrivate" Name="omniput (private networks)"
+                                Protocol="udp" Port="24950,5353" Profile="private" Scope="any" />
+          <fw:FirewallException Id="DaemonDomain" Name="omniput (domain networks)"
+                                Protocol="udp" Port="24950,5353" Profile="domain" Scope="any" />
+        </File>
+      </Component>
+    </Feature>
+
+    <Feature Id="Clipboard" Title="Clipboard sharing" Level="2"
+             Description="Share the clipboard with the other PCs (requires LAN sharing).">
+      <Component Directory="INSTALLFOLDER">
+        <File Id="ClipboardExe" Source="$(BinDir)\omniput-clipboard.exe" KeyPath="yes" />
+      </Component>
+    </Feature>
+
     <Feature Id="Drop" Title="File drop" Level="2"
-             Description="Send files to another PC by dropping them on a screen edge.">
+             Description="Send files to another PC by dropping them on a screen edge (requires LAN sharing).">
       <Component Directory="INSTALLFOLDER">
         <File Id="DropExe" Source="$(BinDir)\omniput-drop.exe" KeyPath="yes" />
       </Component>
