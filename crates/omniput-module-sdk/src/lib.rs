@@ -38,7 +38,7 @@ use std::time::Duration;
 pub use cotomet;
 use omniput_config::{is_core_config_key, parse_module_section_value};
 use omniput_ipc::{IpcClient, IpcClientWriter, IpcEventReceiver};
-pub use omniput_ipc::{IpcEndpoint, IpcError, default_ipc_endpoint};
+pub use omniput_ipc::{IpcEndpoint, IpcError, control, default_ipc_endpoint};
 use omniput_proto::ipc_wire::ipc::{
     self, ConfigValueSource, FocusKind, ModuleBlobOutcome as ProtoBlobOutcome,
     ModuleConfigError as ProtoConfigError, ModuleConfigSection as ProtoConfigSection,

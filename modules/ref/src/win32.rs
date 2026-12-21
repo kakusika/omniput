@@ -15,6 +15,8 @@ mod platform {
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
 
+    use omniput_module_sdk::control::{DEFAULT_CONTROL_TIMEOUT_MS, send_copydata_command};
+    use omniput_surface::picker;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
@@ -33,14 +35,14 @@ mod platform {
     };
     use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
-        GetCursorPos, GetMessageW, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL, IDC_SIZENESW,
-        IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW, MA_NOACTIVATE, MSG, PostQuitMessage,
-        RegisterClassW, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SendMessageTimeoutW, SetCursor, SetWindowPos, ShowWindow, TranslateMessage,
-        ULW_ALPHA, UpdateLayeredWindow, WM_COPYDATA, WM_DESTROY, WM_DROPFILES, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETCURSOR, WNDCLASSW,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+        GetMessageW, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+        IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW, MA_NOACTIVATE, MSG, PostQuitMessage, RegisterClassW,
+        SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursor,
+        SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_COPYDATA,
+        WM_DESTROY, WM_DROPFILES, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP,
     };
 
     const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -50,7 +52,6 @@ mod platform {
         ImageStore, MAX_FOLDER_IMPORT, collect_image_paths, decode_image_bytes, decode_image_file,
         save_cached_png,
     };
-    use crate::picker;
     use crate::render::{
         ChromeButton, HANDLE_PAD, HitZone, ResizeEdge, hit_test_pin, padded_surface_size,
         render_pin_bgra,
@@ -64,46 +65,20 @@ mod platform {
     const PIN_WINDOW_CLASS_NAME: &str = "OmniputRefPinWindow";
     const COPYDATA_REF_CMD: usize = 0x4F50_5246; // "OPRF"
     const MAX_CMD_BYTES: usize = 4096;
-    const SEND_TIMEOUT_MS: u32 = 500;
+    const PICK_FILES_TITLE: &str = "Pin Reference Images";
+    const PICK_FOLDER_TITLE: &str = "Pin Reference Folder";
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
     pub fn send_control_command(command: &str) -> io::Result<()> {
-        let class_w = to_wide_null(CONTROL_WINDOW_CLASS_NAME);
-        // SAFETY: `class_w` is NUL-terminated UTF-16.
-        let hwnd = unsafe { FindWindowW(class_w.as_ptr(), null()) };
-        if hwnd.is_null() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "no running omniput-ref instance found",
-            ));
-        }
-        let bytes = command.as_bytes();
-        let cds = COPYDATASTRUCT {
-            dwData: COPYDATA_REF_CMD,
-            cbData: bytes.len() as u32,
-            lpData: bytes.as_ptr() as *mut c_void,
-        };
-        let mut result: usize = 0;
-        // SAFETY: `cds` and `bytes` remain alive across `SendMessageTimeoutW`.
-        let ok = unsafe {
-            SendMessageTimeoutW(
-                hwnd,
-                WM_COPYDATA,
-                0,
-                (&raw const cds) as LPARAM,
-                SMTO_ABORTIFHUNG,
-                SEND_TIMEOUT_MS,
-                &raw mut result,
-            )
-        };
-        if ok == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
+        send_copydata_command(
+            CONTROL_WINDOW_CLASS_NAME,
+            COPYDATA_REF_CMD,
+            command,
+            DEFAULT_CONTROL_TIMEOUT_MS,
+        )
     }
 
     #[derive(Debug, Clone)]
@@ -383,14 +358,14 @@ mod platform {
                 RefCommand::PinPath(p) => self.pin_image_file(Path::new(&p)),
                 RefCommand::PickFiles => {
                     std::thread::spawn(|| {
-                        for p in picker::pick_image_files() {
+                        for p in picker::pick_image_files(PICK_FILES_TITLE) {
                             let _ = send_control_command(&format!("pin-path {}", p.display()));
                         }
                     });
                 }
                 RefCommand::PickFolder => {
                     std::thread::spawn(|| {
-                        if let Some(dir) = picker::pick_image_folder() {
+                        if let Some(dir) = picker::pick_folder(PICK_FOLDER_TITLE) {
                             let _ = send_control_command(&format!("pin-path {}", dir.display()));
                         }
                     });
@@ -492,7 +467,7 @@ mod platform {
             if !dib.is_null() && !bits.is_null() {
                 let dst = std::slice::from_raw_parts_mut(bits as *mut u8, bgra.len());
                 dst.copy_from_slice(bgra);
-                let old = SelectObject(mem_dc, dib as *mut c_void);
+                let old = SelectObject(mem_dc, dib);
                 let pt_dst = POINT { x, y };
                 let pt_src = POINT { x: 0, y: 0 };
                 let size = SIZE {
@@ -517,7 +492,7 @@ mod platform {
                     ULW_ALPHA,
                 );
                 SelectObject(mem_dc, old);
-                DeleteObject(dib as *mut c_void);
+                DeleteObject(dib);
             }
             DeleteDC(mem_dc);
             ReleaseDC(null_mut(), screen_dc);

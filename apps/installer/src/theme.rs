@@ -3,19 +3,13 @@
 
 use std::sync::OnceLock;
 
-use origiri_theme::os::{ColorScheme, OsTheme, Watch};
-use origiri_theme::{
-    BorderWidth, MaterialSettings, MaterialVariant, ResolvedTheme, Rgba, ThemeSettings,
-};
+use omniput_surface::theme::{ResolvedTheme, system_theme_settings, to_slint_color};
+use origiri_theme::os::{OsTheme, Watch};
 use origiri_windows::backdrop::{self, Backdrop};
+use slint::ComponentHandle;
 use slint::winit_030::WinitWindowAccessor;
-use slint::{Color, ComponentHandle};
 
 use crate::{InstallerWindow, Tokens};
-
-fn to_slint_color(rgba: Rgba) -> Color {
-    Color::from_argb_u8(rgba.a, rgba.r, rgba.g, rgba.b)
-}
 
 fn apply_resolved(window: &InstallerWindow, theme: &ResolvedTheme) {
     let tokens = window.global::<Tokens>();
@@ -40,31 +34,6 @@ fn backdrop_active() -> bool {
     *ACTIVE.get_or_init(backdrop::is_supported)
 }
 
-fn system_theme_settings(os: &OsTheme) -> (ThemeSettings, bool) {
-    let is_dark = os.color_scheme == ColorScheme::Dark;
-
-    let mut settings = if let Some(full_palette) = os.full_palette {
-        let variant = if is_dark { "dark" } else { "light" };
-        let mut s = ThemeSettings::preset(variant, os.accent);
-        s.preset_override = Some(full_palette);
-        s
-    } else if let Some(seed) = os.accent {
-        ThemeSettings::material(MaterialSettings {
-            seed,
-            variant: MaterialVariant::TonalSpot,
-            is_dark,
-            ..Default::default()
-        })
-    } else {
-        let variant = if is_dark { "dark" } else { "light" };
-        ThemeSettings::preset(variant, None)
-    };
-
-    settings.border_width = BorderWidth::Disabled;
-    settings.backdrop = backdrop_active();
-    (settings, is_dark)
-}
-
 pub fn apply_system(window: &InstallerWindow) {
     apply_os(window, &origiri_theme::os::detect());
 }
@@ -78,7 +47,7 @@ pub fn follow_system(window: &InstallerWindow) -> Option<Watch> {
 }
 
 fn apply_os(window: &InstallerWindow, os: &OsTheme) {
-    let (settings, is_dark) = system_theme_settings(os);
+    let (settings, is_dark) = system_theme_settings(os, backdrop_active());
     let resolved = origiri_theme::resolve(&settings);
     apply_resolved(window, &resolved);
     if backdrop_active() {

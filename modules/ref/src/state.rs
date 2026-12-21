@@ -1,12 +1,12 @@
 //! Persistent per-PC session state (`ref-state.ctmt`) and geometry helpers for `omniput-ref`.
 
-use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use omniput_module_sdk::control::user_state_file_path;
 use serde::{Deserialize, Serialize};
 
 const STATE_FILE_NAME: &str = "ref-state.ctmt";
@@ -273,40 +273,12 @@ impl RefState {
     }
 }
 
-/// Returns the default per-user state directory:
-/// - Linux / Unix: `$XDG_STATE_HOME/omniput` (fallback `$HOME/.local/state/omniput`)
-/// - Windows: `%LOCALAPPDATA%\omniput`
-pub fn default_state_dir() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        let local = env::var_os("LOCALAPPDATA")?;
-        if local.is_empty() {
-            return None;
-        }
-        Some(PathBuf::from(local).join("omniput"))
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        if let Some(state_home) = env::var_os("XDG_STATE_HOME")
-            && !state_home.is_empty()
-        {
-            return Some(PathBuf::from(state_home).join("omniput"));
-        }
-        let home = env::var_os("HOME")?;
-        if home.is_empty() {
-            return None;
-        }
-        Some(PathBuf::from(home).join(".local").join("state").join("omniput"))
-    }
-}
-
 pub fn default_state_path() -> Option<PathBuf> {
-    default_state_dir().map(|d| d.join(STATE_FILE_NAME))
+    user_state_file_path(STATE_FILE_NAME)
 }
 
 pub fn default_cache_dir() -> Option<PathBuf> {
-    default_state_dir().map(|d| d.join(CACHE_DIR_NAME))
+    user_state_file_path(CACHE_DIR_NAME)
 }
 
 /// Loads [`RefState`] from `path`, returning default state if absent or malformed.
@@ -414,7 +386,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        env::temp_dir()
+        std::env::temp_dir()
             .join(format!("omniput-ref-state-{tag}-{}-{stamp}", std::process::id()))
             .join(STATE_FILE_NAME)
     }

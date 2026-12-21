@@ -6,23 +6,24 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::env;
-use std::fs::{self, Permissions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsFd, BorrowedFd};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::fs;
+use std::io::{self, Read};
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use memfd::{FileSeal, Memfd, MemfdOptions};
 use omniput_ipc::IpcEndpoint;
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use slint::platform::software_renderer::{
-    MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
+use omniput_module_sdk::control::{
+    DEFAULT_CONTROL_TIMEOUT, UnixControlServer, runtime_socket_path, send_unix_command,
 };
-use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
+use omniput_surface::picker;
+use omniput_surface::slint_sw::MultiWindowPlatform;
+use omniput_surface::wayland_shm::ShmBuffer;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use slint::platform::software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor};
+use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{
     ComponentHandle, LogicalPosition, ModelRc, PhysicalSize, Rgba8Pixel, SharedPixelBuffer,
     SharedString, VecModel,
@@ -35,7 +36,7 @@ use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
 use wayland_client::protocol::wl_pointer::{self, ButtonState, WlPointer};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
-use wayland_client::protocol::wl_shm::{Format, WlShm};
+use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
@@ -49,11 +50,9 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
 use crate::config::DropEdge;
 use crate::control::{DropCommand, parse_command};
 use crate::engine::{DropUiSnapshot, EngineAction, EngineHandle, spawn_engine};
-use crate::picker;
 use crate::storage::{open_file, parse_uri_list, pin_in_ref, reveal_in_folder};
 use crate::{DropPeerItem, DropReceiveToast, DropSenderOverlay, theme};
 
-const CONTROL_IO_TIMEOUT: Duration = Duration::from_millis(500);
 const SENDER_W: u32 = 360;
 const SENDER_H: u32 = 264;
 const TOAST_W: u32 = 344;
@@ -62,160 +61,14 @@ const EDGE_STRIP_THICKNESS: u32 = 4;
 const EDGE_STRIP_HORIZONTAL_LEN: u32 = 420;
 const EDGE_STRIP_VERTICAL_LEN: u32 = 360;
 const BTN_LEFT: u32 = 0x110;
+const PICK_TITLE: &str = "Send Files via omniput-drop";
 
 pub fn control_socket_path() -> PathBuf {
-    if let Some(dir) = env::var_os("XDG_RUNTIME_DIR")
-        && !dir.is_empty()
-    {
-        return PathBuf::from(dir).join("omniput-drop.sock");
-    }
-    let uid = rustix::process::getuid().as_raw();
-    PathBuf::from(format!("/tmp/omniput-drop-{uid}.sock"))
+    runtime_socket_path("omniput-drop.sock")
 }
 
 pub fn send_control_command(command: &str) -> io::Result<()> {
-    let path = control_socket_path();
-    let mut stream = UnixStream::connect(&path)?;
-    let _ = stream.set_write_timeout(Some(CONTROL_IO_TIMEOUT));
-    stream.write_all(command.as_bytes())?;
-    stream.write_all(b"\n")?;
-    stream.flush()
-}
-
-struct ControlServer {
-    path: PathBuf,
-    listener: UnixListener,
-}
-
-impl ControlServer {
-    fn bind(path: PathBuf) -> io::Result<Self> {
-        if path.exists() {
-            if UnixStream::connect(&path).is_ok() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrInUse,
-                    format!(
-                        "another omniput-drop instance is already listening on {}",
-                        path.display()
-                    ),
-                ));
-            }
-            let _ = fs::remove_file(&path);
-        }
-        let listener = UnixListener::bind(&path)?;
-        fs::set_permissions(&path, Permissions::from_mode(0o600))?;
-        listener.set_nonblocking(true)?;
-        Ok(Self { path, listener })
-    }
-
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.listener.as_fd()
-    }
-
-    fn try_accept(&self) -> (Vec<DropCommand>, bool) {
-        let mut cmds = Vec::new();
-        let mut woke = false;
-        loop {
-            match self.listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(CONTROL_IO_TIMEOUT));
-                    let mut buf = [0u8; 4096];
-                    if let Ok(n) = stream.read(&mut buf)
-                        && let Ok(text) = std::str::from_utf8(&buf[..n])
-                    {
-                        for line in text.lines() {
-                            if line.trim().eq_ignore_ascii_case("refresh") {
-                                woke = true;
-                            } else if let Some(cmd) = parse_command(line) {
-                                cmds.push(cmd);
-                            }
-                        }
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
-            }
-        }
-        (cmds, woke)
-    }
-}
-
-impl Drop for ControlServer {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-struct MultiWindowPlatform {
-    windows: Rc<RefCell<VecDeque<Rc<MinimalSoftwareWindow>>>>,
-    start: Instant,
-}
-
-impl Platform for MultiWindowPlatform {
-    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-        let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-        self.windows.borrow_mut().push_back(Rc::clone(&win));
-        Ok(win)
-    }
-
-    fn duration_since_start(&self) -> Duration {
-        self.start.elapsed()
-    }
-}
-
-struct ShmBuffer {
-    _memfd: Memfd,
-    pool: WlShmPool,
-    buffer: WlBuffer,
-}
-
-impl ShmBuffer {
-    fn from_pixels(
-        shm: &WlShm,
-        qh: &QueueHandle<WaylandDrop>,
-        width: u32,
-        height: u32,
-        pixels: &[PremultipliedRgbaColor],
-    ) -> io::Result<Self> {
-        let mut bgra = Vec::with_capacity(pixels.len() * 4);
-        for px in pixels {
-            bgra.push(px.blue);
-            bgra.push(px.green);
-            bgra.push(px.red);
-            bgra.push(px.alpha);
-        }
-        let mfd = MemfdOptions::default()
-            .allow_sealing(true)
-            .create("omniput-drop-shm")
-            .map_err(io::Error::other)?;
-        let mut file = mfd.as_file();
-        file.set_len(bgra.len() as u64)?;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(&bgra)?;
-        file.flush()?;
-        let _ = mfd.add_seal(FileSeal::SealShrink);
-        let pool = shm.create_pool(mfd.as_file().as_fd(), bgra.len() as i32, qh, ());
-        let buffer = pool.create_buffer(
-            0,
-            width as i32,
-            height as i32,
-            (width * 4) as i32,
-            Format::Argb8888,
-            qh,
-            (),
-        );
-        Ok(Self {
-            _memfd: mfd,
-            pool,
-            buffer,
-        })
-    }
-}
-
-impl Drop for ShmBuffer {
-    fn drop(&mut self) {
-        self.buffer.destroy();
-        self.pool.destroy();
-    }
+    send_unix_command(&control_socket_path(), command, DEFAULT_CONTROL_TIMEOUT)
 }
 
 struct LayerWindow {
@@ -517,9 +370,10 @@ impl WaylandDrop {
                 rendered = true;
             });
             if (rendered || self.needs_redraw)
-                && let Ok(buf) = ShmBuffer::from_pixels(shm, qh, w, h, &pixels)
+                && let Ok(buf) =
+                    ShmBuffer::from_premultiplied_rgba(shm, qh, w, h, &pixels, "omniput-drop-shm")
             {
-                win.surface.attach(Some(&buf.buffer), 0, 0);
+                win.surface.attach(Some(buf.wl_buffer()), 0, 0);
                 win.surface.damage_buffer(0, 0, w as i32, h as i32);
                 win.surface.commit();
                 win.buffer = Some(buf);
@@ -539,17 +393,26 @@ impl WaylandDrop {
                     rendered = true;
                 });
                 if (rendered || self.needs_redraw || win.buffer.is_none())
-                    && let Ok(buf) = ShmBuffer::from_pixels(shm, qh, w, h, &pixels)
+                    && let Ok(buf) = ShmBuffer::from_premultiplied_rgba(
+                        shm,
+                        qh,
+                        w,
+                        h,
+                        &pixels,
+                        "omniput-drop-shm",
+                    )
                 {
-                    win.surface.attach(Some(&buf.buffer), 0, 0);
+                    win.surface.attach(Some(buf.wl_buffer()), 0, 0);
                     win.surface.damage_buffer(0, 0, w as i32, h as i32);
                     win.surface.commit();
                     win.buffer = Some(buf);
                 }
             } else if win.buffer.is_none() || self.edge_buffer_dirty {
                 let pixels = vec![PremultipliedRgbaColor::default(); (w * h) as usize];
-                if let Ok(buf) = ShmBuffer::from_pixels(shm, qh, w, h, &pixels) {
-                    win.surface.attach(Some(&buf.buffer), 0, 0);
+                if let Ok(buf) =
+                    ShmBuffer::from_premultiplied_rgba(shm, qh, w, h, &pixels, "omniput-drop-shm")
+                {
+                    win.surface.attach(Some(buf.wl_buffer()), 0, 0);
                     win.surface.damage_buffer(0, 0, w as i32, h as i32);
                     win.surface.commit();
                     win.buffer = Some(buf);
@@ -570,9 +433,10 @@ impl WaylandDrop {
                 rendered = true;
             });
             if (rendered || self.needs_redraw)
-                && let Ok(buf) = ShmBuffer::from_pixels(shm, qh, w, h, &pixels)
+                && let Ok(buf) =
+                    ShmBuffer::from_premultiplied_rgba(shm, qh, w, h, &pixels, "omniput-drop-shm")
             {
-                win.surface.attach(Some(&buf.buffer), 0, 0);
+                win.surface.attach(Some(buf.wl_buffer()), 0, 0);
                 win.surface.damage_buffer(0, 0, w as i32, h as i32);
                 win.surface.commit();
                 win.buffer = Some(buf);
@@ -1060,17 +924,17 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
         eprintln!("omniput-drop: failed to connect to Wayland display: {err}");
         std::process::exit(1);
     });
-    let control = ControlServer::bind(control_socket_path()).unwrap_or_else(|err| {
-        eprintln!("omniput-drop: failed to bind control socket: {err}");
-        std::process::exit(1);
-    });
+    let control =
+        UnixControlServer::bind(control_socket_path(), "omniput-drop").unwrap_or_else(|err| {
+            eprintln!("omniput-drop: failed to bind control socket: {err}");
+            std::process::exit(1);
+        });
 
     let windows_queue: Rc<RefCell<VecDeque<Rc<MinimalSoftwareWindow>>>> =
         Rc::new(RefCell::new(VecDeque::new()));
-    slint::platform::set_platform(Box::new(MultiWindowPlatform {
-        windows: Rc::clone(&windows_queue),
-        start: Instant::now(),
-    }))
+    slint::platform::set_platform(Box::new(MultiWindowPlatform::new(Rc::clone(
+        &windows_queue,
+    ))))
     .expect("failed to install Slint platform");
 
     let resolved_theme = theme::resolve_system();
@@ -1101,7 +965,7 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
     {
         sender_ui.on_pick_files_requested(|| {
             std::thread::spawn(|| {
-                for p in picker::pick_files() {
+                for p in picker::pick_files(PICK_TITLE) {
                     let _ = send_control_command(&format!("send {}", p.display()));
                 }
             });
@@ -1196,23 +1060,27 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
     while !should_quit {
         slint::platform::update_timers_and_animations();
 
-        let (cmds, _woke) = control.try_accept();
-        for cmd in cmds {
-            match cmd {
-                DropCommand::Open => engine.send(EngineAction::OpenSender),
-                DropCommand::Close => engine.send(EngineAction::CloseSender),
-                DropCommand::SendPath(p) => {
-                    engine.send(EngineAction::QueueFiles(vec![PathBuf::from(p)]));
-                }
-                DropCommand::PickAndSend => {
-                    std::thread::spawn(|| {
-                        for p in picker::pick_files() {
-                            let _ = send_control_command(&format!("send {}", p.display()));
-                        }
-                    });
-                }
-                DropCommand::Quit => {
-                    should_quit = true;
+        for line in control.try_accept_lines() {
+            if line.eq_ignore_ascii_case("refresh") {
+                continue;
+            }
+            if let Some(cmd) = parse_command(&line) {
+                match cmd {
+                    DropCommand::Open => engine.send(EngineAction::OpenSender),
+                    DropCommand::Close => engine.send(EngineAction::CloseSender),
+                    DropCommand::SendPath(p) => {
+                        engine.send(EngineAction::QueueFiles(vec![PathBuf::from(p)]));
+                    }
+                    DropCommand::PickAndSend => {
+                        std::thread::spawn(|| {
+                            for p in picker::pick_files(PICK_TITLE) {
+                                let _ = send_control_command(&format!("send {}", p.display()));
+                            }
+                        });
+                    }
+                    DropCommand::Quit => {
+                        should_quit = true;
+                    }
                 }
             }
         }

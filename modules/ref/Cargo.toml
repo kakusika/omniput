@@ -18,14 +18,13 @@ cotomet            = { workspace = true }
 image              = { workspace = true }
 omniput-ipc        = { workspace = true }
 omniput-module-sdk = { workspace = true }
+omniput-surface    = { workspace = true }
 origiri            = { workspace = true }
-origiri-theme      = { workspace = true }
 serde              = { workspace = true }
 slint              = { workspace = true, features = ["std", "backend-winit"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-memfd = "0.6.6"
-rustix = { version = "1.1.6", features = ["event", "process"] }
+rustix = { version = "1.1.6", features = ["event"] }
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = [
   "client",
@@ -38,15 +37,12 @@ wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 windows-sys = { version = "0.101.0", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
-  "Win32_System_Com",
   "Win32_System_DataExchange",
   "Win32_System_LibraryLoader",
   "Win32_System_Memory",
   "Win32_System_Ole",
-  "Win32_UI_Controls_Dialogs",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",
-  "Win32_UI_Shell_Common",
   "Win32_UI_WindowsAndMessaging",
 ] }
 

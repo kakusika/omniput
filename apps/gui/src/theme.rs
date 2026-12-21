@@ -2,21 +2,17 @@
 //! the Windows 11 system backdrop (Mica) behind the main window via
 //! `origiri-windows`.
 
-use origiri_theme::os::{ColorScheme, OsTheme, Watch};
-use origiri_theme::{
-    BorderWidth, MaterialSettings, MaterialVariant, ResolvedTheme, Rgba, ThemeSettings,
-};
 use std::sync::OnceLock;
 
+use omniput_surface::theme::{
+    ResolvedTheme, ThemeSettings, system_theme_settings as surface_theme_settings, to_slint_color,
+};
+use origiri_theme::os::{OsTheme, Watch};
 use origiri_windows::backdrop::{self, Backdrop};
+use slint::ComponentHandle;
 use slint::winit_030::WinitWindowAccessor;
-use slint::{Color, ComponentHandle};
 
 use crate::{MainWindow, Tokens};
-
-fn to_slint_color(rgba: Rgba) -> Color {
-    Color::from_argb_u8(rgba.a, rgba.r, rgba.g, rgba.b)
-}
 
 fn apply_resolved(window: &MainWindow, theme: &ResolvedTheme) {
     let tokens = window.global::<Tokens>();
@@ -47,28 +43,7 @@ pub fn backdrop_active() -> bool {
 /// The theme for the OS's current appearance `os`, and whether it is dark
 /// (the backdrop's tint follows it).
 pub fn system_theme_settings(os: &OsTheme) -> (ThemeSettings, bool) {
-    let is_dark = os.color_scheme == ColorScheme::Dark;
-
-    let mut settings = if let Some(full_palette) = os.full_palette {
-        let variant = if is_dark { "dark" } else { "light" };
-        let mut s = ThemeSettings::preset(variant, os.accent);
-        s.preset_override = Some(full_palette);
-        s
-    } else if let Some(seed) = os.accent {
-        ThemeSettings::material(MaterialSettings {
-            seed,
-            variant: MaterialVariant::TonalSpot,
-            is_dark,
-            ..Default::default()
-        })
-    } else {
-        let variant = if is_dark { "dark" } else { "light" };
-        ThemeSettings::preset(variant, None)
-    };
-
-    settings.border_width = BorderWidth::Disabled;
-    settings.backdrop = backdrop_active();
-    (settings, is_dark)
+    surface_theme_settings(os, backdrop_active())
 }
 
 /// Applies the OS's current appearance.

@@ -10,6 +10,7 @@ members = [
   "crates/omniput-backend-windows",
   "crates/omniput-ipc",
   "crates/omniput-module-sdk",
+  "crates/omniput-surface",
   "crates/omniput-core",
   "modules/clipboard-core",
   "modules/clipboard",
@@ -54,6 +55,7 @@ omniput-module-sdk     = { path = "crates/omniput-module-sdk" }
 omniput-net            = { path = "crates/omniput-net" }
 omniput-proto          = { path = "crates/omniput-proto" }
 omniput-remap-engine   = { path = "crates/omniput-remap-engine" }
+omniput-surface        = { path = "crates/omniput-surface" }
 # --- Crates.io ---
 clap = { version = "4.6", features = ["derive"] }
 cotomet = { git = "https://github.com/tomet-lang/tomet.git", package = "cotomet" }

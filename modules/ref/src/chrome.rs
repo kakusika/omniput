@@ -5,19 +5,14 @@
 //! `Tokens`, caching premultiplied BGRA8 sprites for zero-cost compositing.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::OnceLock;
-use std::time::Instant;
 
-use origiri_theme::os::ColorScheme;
-use origiri_theme::{
-    BorderWidth, MaterialSettings, MaterialVariant, ResolvedTheme, Rgba, ThemeSettings,
-};
-use slint::platform::software_renderer::{
-    MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
-};
-use slint::platform::{Platform, WindowAdapter};
-use slint::{Color, ComponentHandle, PhysicalSize};
+use omniput_surface::slint_sw::{MultiWindowPlatform, premultiplied_rgba_to_bgra};
+use omniput_surface::theme::{ResolvedTheme, resolve_system, to_slint_color};
+use slint::platform::software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor};
+use slint::{ComponentHandle, PhysicalSize};
 
 use crate::render::ChromeButton;
 use crate::{RefChromeButton, Tokens};
@@ -52,34 +47,6 @@ pub fn chrome_assets() -> &'static ChromeAssets {
     CHROME_ASSETS.get_or_init(render_chrome_assets)
 }
 
-fn to_slint_color(rgba: Rgba) -> Color {
-    Color::from_argb_u8(rgba.a, rgba.r, rgba.g, rgba.b)
-}
-
-fn resolve_system_theme() -> ResolvedTheme {
-    let os = origiri_theme::os::detect();
-    let is_dark = os.color_scheme == ColorScheme::Dark;
-
-    let mut settings = if let Some(full_palette) = os.full_palette {
-        let variant = if is_dark { "dark" } else { "light" };
-        let mut s = ThemeSettings::preset(variant, os.accent);
-        s.preset_override = Some(full_palette);
-        s
-    } else if let Some(seed) = os.accent {
-        ThemeSettings::material(MaterialSettings {
-            seed,
-            variant: MaterialVariant::TonalSpot,
-            is_dark,
-            ..Default::default()
-        })
-    } else {
-        let variant = if is_dark { "dark" } else { "light" };
-        ThemeSettings::preset(variant, None)
-    };
-    settings.border_width = BorderWidth::Disabled;
-    origiri_theme::resolve(&settings)
-}
-
 fn apply_tokens(window: &RefChromeButton, theme: &ResolvedTheme) {
     let tokens = window.global::<Tokens>();
     origiri::push_color_tokens!(&tokens, theme.colors, to_slint_color);
@@ -92,23 +59,6 @@ fn apply_tokens(window: &RefChromeButton, theme: &ResolvedTheme) {
     tokens.set_anim_short(theme.animation.short_ms);
     tokens.set_anim_long(theme.animation.long_ms);
     tokens.set_anim_very_long(theme.animation.very_long_ms);
-}
-
-struct OffscreenPlatform {
-    window: Rc<RefCell<Option<Rc<MinimalSoftwareWindow>>>>,
-    start: Instant,
-}
-
-impl Platform for OffscreenPlatform {
-    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-        let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-        *self.window.borrow_mut() = Some(Rc::clone(&win));
-        Ok(win)
-    }
-
-    fn duration_since_start(&self) -> std::time::Duration {
-        self.start.elapsed()
-    }
 }
 
 fn render_variant(
@@ -130,26 +80,19 @@ fn render_variant(
         renderer.render(&mut pixels, CHROME_BTN_SIZE as usize);
     });
 
-    let mut bgra = Vec::with_capacity(pixels.len() * 4);
-    for px in pixels {
-        bgra.push(px.blue);
-        bgra.push(px.green);
-        bgra.push(px.red);
-        bgra.push(px.alpha);
-    }
+    let mut bgra = vec![0u8; pixels.len() * 4];
+    premultiplied_rgba_to_bgra(&pixels, &mut bgra);
     bgra
 }
 
 fn render_chrome_assets() -> ChromeAssets {
-    let theme = resolve_system_theme();
+    let theme = resolve_system();
     let accent = theme.colors.accent;
     let accent_bgra = [accent.b, accent.g, accent.r, 240];
 
-    let win_slot: Rc<RefCell<Option<Rc<MinimalSoftwareWindow>>>> = Rc::new(RefCell::new(None));
-    let _ = slint::platform::set_platform(Box::new(OffscreenPlatform {
-        window: Rc::clone(&win_slot),
-        start: Instant::now(),
-    }));
+    let windows: Rc<RefCell<VecDeque<Rc<MinimalSoftwareWindow>>>> =
+        Rc::new(RefCell::new(VecDeque::new()));
+    let _ = slint::platform::set_platform(Box::new(MultiWindowPlatform::new(Rc::clone(&windows))));
 
     let Ok(component) = RefChromeButton::new() else {
         let empty = vec![0u8; (CHROME_BTN_SIZE * CHROME_BTN_SIZE * 4) as usize];
@@ -165,7 +108,7 @@ fn render_chrome_assets() -> ChromeAssets {
     apply_tokens(&component, &theme);
     let _ = component.show();
 
-    let Some(sw_win) = win_slot.borrow().clone() else {
+    let Some(sw_win) = windows.borrow_mut().pop_front() else {
         let empty = vec![0u8; (CHROME_BTN_SIZE * CHROME_BTN_SIZE * 4) as usize];
         return ChromeAssets {
             accent_bgra,

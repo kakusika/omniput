@@ -9,7 +9,6 @@
 mod chrome;
 mod control;
 mod image_store;
-mod picker;
 mod render;
 mod state;
 #[cfg(target_os = "linux")]

@@ -10,7 +10,6 @@
 mod config;
 mod control;
 mod engine;
-mod picker;
 mod protocol;
 mod storage;
 mod theme;

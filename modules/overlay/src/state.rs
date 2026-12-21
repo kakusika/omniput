@@ -5,11 +5,11 @@
 //! NixOS / home-manager).
 
 use std::collections::BTreeMap;
-use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use omniput_module_sdk::control::user_state_file_path;
 use serde::{Deserialize, Serialize};
 
 const STATE_FILE_NAME: &str = "overlay-state.ctmt";
@@ -156,38 +156,7 @@ impl OverlayState {
 ///   (fallback `$HOME/.local/state/omniput/overlay-state.ctmt`)
 /// - Windows: `%LOCALAPPDATA%\omniput\overlay-state.ctmt`
 pub fn default_state_path() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        let local = env::var_os("LOCALAPPDATA")?;
-        if local.is_empty() {
-            return None;
-        }
-        Some(PathBuf::from(local).join("omniput").join(STATE_FILE_NAME))
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        if let Some(state_home) = env::var_os("XDG_STATE_HOME")
-            && !state_home.is_empty()
-        {
-            return Some(
-                PathBuf::from(state_home)
-                    .join("omniput")
-                    .join(STATE_FILE_NAME),
-            );
-        }
-        let home = env::var_os("HOME")?;
-        if home.is_empty() {
-            return None;
-        }
-        Some(
-            PathBuf::from(home)
-                .join(".local")
-                .join("state")
-                .join("omniput")
-                .join(STATE_FILE_NAME),
-        )
-    }
+    user_state_file_path(STATE_FILE_NAME)
 }
 
 /// Loads [`OverlayState`] from `path`, returning [`OverlayState::default()`]
@@ -297,7 +266,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        env::temp_dir()
+        std::env::temp_dir()
             .join(format!(
                 "omniput-overlay-state-{tag}-{}-{stamp}",
                 std::process::id()

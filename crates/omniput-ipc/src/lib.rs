@@ -34,6 +34,7 @@
 //!   guards.
 
 mod client;
+pub mod control;
 mod endpoint;
 pub mod framing;
 mod server;

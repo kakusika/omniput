@@ -7,17 +7,18 @@
 //! `wl_data_device` file/image drag-and-drop with zero `unsafe` code.
 
 use std::collections::HashMap;
-use std::env;
-use std::fs::{self, Permissions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsFd, BorrowedFd};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::io::{self, Read};
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use memfd::{FileSeal, Memfd, MemfdOptions};
+use omniput_module_sdk::control::{
+    DEFAULT_CONTROL_TIMEOUT, UnixControlServer, runtime_socket_path, send_unix_command,
+};
+use omniput_surface::picker;
+use omniput_surface::wayland_shm::ShmBuffer;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_compositor::WlCompositor;
@@ -29,7 +30,7 @@ use wayland_client::protocol::wl_pointer::{self, Axis, ButtonState, WlPointer};
 use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
-use wayland_client::protocol::wl_shm::{Format, WlShm};
+use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
 use wayland_client::protocol::wl_subsurface::WlSubsurface;
@@ -53,7 +54,6 @@ use crate::image_store::{
     ImageStore, MAX_FOLDER_IMPORT, collect_image_paths, decode_image_bytes, decode_image_file,
     parse_uri_list, save_cached_png,
 };
-use crate::picker;
 use crate::render::{
     ChromeButton, HANDLE_PAD, HitZone, ResizeEdge, hit_test_pin, padded_surface_size,
     render_pin_bgra,
@@ -63,137 +63,18 @@ use crate::state::{
     cleanup_cached_entry, generate_pin_id, load_ref_state, save_ref_state,
 };
 
-const CONTROL_IO_TIMEOUT: Duration = Duration::from_millis(500);
 const BTN_LEFT: u32 = 0x110;
+const PICK_FILES_TITLE: &str = "Pin Reference Images";
+const PICK_FOLDER_TITLE: &str = "Pin Reference Folder";
 
 /// Resolves the per-user Unix socket path for `omniput-ref` control.
 pub fn control_socket_path() -> PathBuf {
-    if let Some(dir) = env::var_os("XDG_RUNTIME_DIR")
-        && !dir.is_empty()
-    {
-        return PathBuf::from(dir).join("omniput-ref.sock");
-    }
-    let uid = rustix::process::getuid().as_raw();
-    PathBuf::from(format!("/tmp/omniput-ref-{uid}.sock"))
+    runtime_socket_path("omniput-ref.sock")
 }
 
 /// Sends a control command string to the running `omniput-ref` instance.
 pub fn send_control_command(command: &str) -> io::Result<()> {
-    let path = control_socket_path();
-    let mut stream = UnixStream::connect(&path)?;
-    let _ = stream.set_write_timeout(Some(CONTROL_IO_TIMEOUT));
-    stream.write_all(command.as_bytes())?;
-    stream.write_all(b"\n")?;
-    stream.flush()
-}
-
-struct ControlServer {
-    path: PathBuf,
-    listener: UnixListener,
-}
-
-impl ControlServer {
-    fn bind(path: PathBuf) -> io::Result<Self> {
-        if path.exists() {
-            if UnixStream::connect(&path).is_ok() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrInUse,
-                    format!(
-                        "another omniput-ref instance is already listening on {}",
-                        path.display()
-                    ),
-                ));
-            }
-            let _ = fs::remove_file(&path);
-        }
-        let listener = UnixListener::bind(&path)?;
-        fs::set_permissions(&path, Permissions::from_mode(0o600))?;
-        listener.set_nonblocking(true)?;
-        Ok(Self { path, listener })
-    }
-
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.listener.as_fd()
-    }
-
-    fn try_accept_commands(&self) -> Vec<RefCommand> {
-        let mut out = Vec::new();
-        loop {
-            match self.listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(CONTROL_IO_TIMEOUT));
-                    let mut buf = [0u8; 4096];
-                    if let Ok(n) = stream.read(&mut buf)
-                        && let Ok(text) = std::str::from_utf8(&buf[..n])
-                    {
-                        for line in text.lines() {
-                            if let Some(cmd) = parse_command(line) {
-                                out.push(cmd);
-                            }
-                        }
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
-            }
-        }
-        out
-    }
-}
-
-impl Drop for ControlServer {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-struct ShmBuffer {
-    _memfd: Memfd,
-    pool: WlShmPool,
-    buffer: WlBuffer,
-}
-
-impl ShmBuffer {
-    fn from_bgra(
-        shm: &WlShm,
-        qh: &QueueHandle<WaylandApp>,
-        width: u32,
-        height: u32,
-        bgra: &[u8],
-    ) -> io::Result<Self> {
-        let mfd = MemfdOptions::default()
-            .allow_sealing(true)
-            .create("omniput-ref-shm")
-            .map_err(io::Error::other)?;
-        let mut file = mfd.as_file();
-        file.set_len(bgra.len() as u64)?;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(bgra)?;
-        file.flush()?;
-        let _ = mfd.add_seal(FileSeal::SealShrink);
-        let pool = shm.create_pool(mfd.as_file().as_fd(), bgra.len() as i32, qh, ());
-        let buffer = pool.create_buffer(
-            0,
-            width as i32,
-            height as i32,
-            (width * 4) as i32,
-            Format::Argb8888,
-            qh,
-            (),
-        );
-        Ok(Self {
-            _memfd: mfd,
-            pool,
-            buffer,
-        })
-    }
-}
-
-impl Drop for ShmBuffer {
-    fn drop(&mut self) {
-        self.buffer.destroy();
-        self.pool.destroy();
-    }
+    send_unix_command(&control_socket_path(), command, DEFAULT_CONTROL_TIMEOUT)
 }
 
 struct PinSurface {
@@ -470,14 +351,14 @@ impl WaylandApp {
             RefCommand::PinPath(path) => self.pin_image_file(Path::new(&path)),
             RefCommand::PickFiles => {
                 std::thread::spawn(|| {
-                    for path in picker::pick_image_files() {
+                    for path in picker::pick_image_files(PICK_FILES_TITLE) {
                         let _ = send_control_command(&format!("pin-path {}", path.display()));
                     }
                 });
             }
             RefCommand::PickFolder => {
                 std::thread::spawn(|| {
-                    if let Some(dir) = picker::pick_image_folder() {
+                    if let Some(dir) = picker::pick_folder(PICK_FOLDER_TITLE) {
                         let _ = send_control_command(&format!("pin-path {}", dir.display()));
                     }
                 });
@@ -583,7 +464,9 @@ impl WaylandApp {
             .as_ref()
             .map(|vp| vp.get_viewport(&surface, qh, ()));
 
-        let Ok(transparent_buf) = ShmBuffer::from_bgra(shm, qh, 1, 1, &[0, 0, 0, 0]) else {
+        let Ok(transparent_buf) =
+            ShmBuffer::from_bgra(shm, qh, 1, 1, &[0, 0, 0, 0], "omniput-ref-shm")
+        else {
             layer_surface.destroy();
             surface.destroy();
             return;
@@ -749,7 +632,8 @@ impl WaylandApp {
                 pin.locked,
                 interacting,
             );
-            let Ok(buf) = ShmBuffer::from_bgra(shm, qh, surf_w, surf_h, &bgra) else {
+            let Ok(buf) = ShmBuffer::from_bgra(shm, qh, surf_w, surf_h, &bgra, "omniput-ref-shm")
+            else {
                 continue;
             };
 
@@ -762,7 +646,7 @@ impl WaylandApp {
 
             ps.subsurface
                 .set_position(pin.x - HANDLE_PAD, pin.y - HANDLE_PAD);
-            ps.surface.attach(Some(&buf.buffer), 0, 0);
+            ps.surface.attach(Some(buf.wl_buffer()), 0, 0);
             ps.surface
                 .damage_buffer(0, 0, surf_w as i32, surf_h as i32);
             ps.surface.commit();
@@ -1158,7 +1042,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for WaylandApp {
                     }
                     parent
                         .surface
-                        .attach(Some(&parent._transparent_buf.buffer), 0, 0);
+                        .attach(Some(parent._transparent_buf.wl_buffer()), 0, 0);
                     parent.surface.commit();
                     parent.configured = true;
                 }
@@ -1373,10 +1257,11 @@ pub fn run() {
         eprintln!("omniput-ref: failed to connect to Wayland display: {err}");
         std::process::exit(1);
     });
-    let control = ControlServer::bind(control_socket_path()).unwrap_or_else(|err| {
-        eprintln!("omniput-ref: failed to bind control socket: {err}");
-        std::process::exit(1);
-    });
+    let control =
+        UnixControlServer::bind(control_socket_path(), "omniput-ref").unwrap_or_else(|err| {
+            eprintln!("omniput-ref: failed to bind control socket: {err}");
+            std::process::exit(1);
+        });
 
     let mut event_queue: EventQueue<WaylandApp> = conn.new_event_queue();
     let qh = event_queue.handle();
@@ -1388,8 +1273,10 @@ pub fn run() {
     app.restore_saved_session();
 
     while !app.should_quit {
-        for cmd in control.try_accept_commands() {
-            app.apply_command(cmd);
+        for line in control.try_accept_lines() {
+            if let Some(cmd) = parse_command(&line) {
+                app.apply_command(cmd);
+            }
         }
         app.process_pending_drops();
         if app.needs_reconcile {

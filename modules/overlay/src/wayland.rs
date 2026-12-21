@@ -16,11 +16,9 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::env;
-use std::fs::{self, Permissions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsFd, BorrowedFd};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -28,12 +26,14 @@ use std::time::{Duration, Instant};
 
 use memfd::{Memfd, MemfdOptions};
 use omniput_ipc::IpcEndpoint;
+use omniput_module_sdk::control::{UnixControlServer, runtime_socket_path, send_unix_command};
+use omniput_surface::slint_sw::{PreseededWindowPlatform, premultiplied_rgba_to_bgra};
 use rustix::event::{PollFd, PollFlags, Timespec};
 use serde::Deserialize;
 use slint::platform::software_renderer::{
     MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
 };
-use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
+use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, PhysicalSize};
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm,
@@ -341,14 +341,7 @@ fn configure_sw_window_size(
 /// Converts Slint premultiplied RGBA pixels into Wayland `wl_shm::Format::Argb8888`
 /// bytes (native-endian `0xAARRGGBB`, i.e. `[B, G, R, A]` on little-endian hosts).
 pub fn premultiplied_to_argb8888_bytes(pixels: &[PremultipliedRgbaColor], out: &mut [u8]) {
-    let (chunks, _) = out.as_chunks_mut::<4>();
-    for (px, dst) in pixels.iter().zip(chunks) {
-        let word = (u32::from(px.alpha) << 24)
-            | (u32::from(px.red) << 16)
-            | (u32::from(px.green) << 8)
-            | u32::from(px.blue);
-        *dst = word.to_ne_bytes();
-    }
+    premultiplied_rgba_to_bgra(pixels, out);
 }
 
 // ---------------------------------------------------------------------------
@@ -360,23 +353,13 @@ pub use crate::control::ControlCommand as ToggleCommand;
 
 /// Resolves the per-user Unix socket path for `--toggle` control.
 pub fn toggle_socket_path() -> PathBuf {
-    if let Some(dir) = env::var_os("XDG_RUNTIME_DIR")
-        && !dir.is_empty()
-    {
-        return PathBuf::from(dir).join("omniput-overlay.sock");
-    }
-    let uid = rustix::process::getuid().as_raw();
-    PathBuf::from(format!("/tmp/omniput-overlay-{uid}.sock"))
+    runtime_socket_path("omniput-overlay.sock")
 }
 
 /// Sends a control command (`"toggle [id]"`, `"open [id]"`, `"close"`, `"press [id]"`,
 /// `"release [id]"`, `"reload"`, or `"refresh"`) to `socket_path`.
 pub fn send_control_command(socket_path: &Path, command: &str) -> io::Result<()> {
-    let mut stream = UnixStream::connect(socket_path)?;
-    let _ = stream.set_write_timeout(Some(TOGGLE_IO_TIMEOUT));
-    stream.write_all(command.as_bytes())?;
-    stream.write_all(b"\n")?;
-    stream.flush()
+    send_unix_command(socket_path, command, TOGGLE_IO_TIMEOUT)
 }
 
 /// Sends `"toggle"` (or `"toggle <id>"` when `overlay_id` is `Some`) to the
@@ -393,97 +376,30 @@ pub fn send_toggle_to_running_instance(overlay_id: Option<&str>) -> io::Result<(
 ///
 /// Removes the socket file cleanly on [`Drop`].
 pub struct ToggleServer {
-    path: PathBuf,
-    listener: UnixListener,
+    inner: UnixControlServer,
 }
 
 impl ToggleServer {
     /// Binds a user-only (`0600`) Unix listener at `path`, safely replacing any
     /// stale socket left behind by a crashed process.
     pub fn bind(path: PathBuf) -> io::Result<Self> {
-        if path.exists() {
-            if UnixStream::connect(&path).is_ok() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrInUse,
-                    format!(
-                        "another omniput-overlay instance is already listening on {}",
-                        path.display()
-                    ),
-                ));
-            }
-            let _ = fs::remove_file(&path);
-        }
-
-        let listener = UnixListener::bind(&path)?;
-        fs::set_permissions(&path, Permissions::from_mode(0o600))?;
-        listener.set_nonblocking(true)?;
-        Ok(Self { path, listener })
+        Ok(Self {
+            inner: UnixControlServer::bind(path, "omniput-overlay")?,
+        })
     }
 
     /// Borrows the underlying socket descriptor for `poll()`.
     pub fn as_fd(&self) -> BorrowedFd<'_> {
-        self.listener.as_fd()
+        self.inner.as_fd()
     }
 
     /// Drains all pending client connections and returns parsed commands.
     pub fn try_accept_commands(&self) -> Vec<ToggleCommand> {
-        let mut cmds = Vec::new();
-        loop {
-            match self.listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(TOGGLE_IO_TIMEOUT));
-                    let mut buf = [0u8; 256];
-                    if let Ok(n) = stream.read(&mut buf)
-                        && let Ok(text) = std::str::from_utf8(&buf[..n])
-                        && let Some(cmd) = crate::control::parse_control_command(text)
-                    {
-                        cmds.push(cmd);
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
-            }
-        }
-        cmds
-    }
-}
-
-impl Drop for ToggleServer {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Slint Custom Platform (Multi-Window MinimalSoftwareWindow)
-// ---------------------------------------------------------------------------
-
-struct WaylandPlatform {
-    windows: Rc<RefCell<VecDeque<Rc<MinimalSoftwareWindow>>>>,
-    start_time: Instant,
-}
-
-impl WaylandPlatform {
-    fn new(windows: Rc<RefCell<VecDeque<Rc<MinimalSoftwareWindow>>>>) -> Self {
-        Self {
-            windows,
-            start_time: Instant::now(),
-        }
-    }
-}
-
-impl Platform for WaylandPlatform {
-    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-        let sw = self
-            .windows
-            .borrow_mut()
-            .pop_front()
-            .unwrap_or_else(|| MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer));
-        Ok(sw as Rc<dyn WindowAdapter>)
-    }
-
-    fn duration_since_start(&self) -> Duration {
-        self.start_time.elapsed()
+        self.inner
+            .try_accept_lines()
+            .into_iter()
+            .filter_map(|line| crate::control::parse_control_command(&line))
+            .collect()
     }
 }
 
@@ -2108,7 +2024,9 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool, pin_now: bool) {
         ]),
     ));
 
-    slint::platform::set_platform(Box::new(WaylandPlatform::new(Rc::clone(&platform_queue))))
+    slint::platform::set_platform(Box::new(PreseededWindowPlatform::new(Rc::clone(
+        &platform_queue,
+    ))))
         .expect("failed to install Slint Wayland software platform");
 
     let popup_radial_ui = RadialOverlay::new().expect("failed to create RadialOverlay");

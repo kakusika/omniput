@@ -3029,9 +3029,11 @@ mod tests {
                     && let Ok(bytes) = fs::read(path)
                 {
                     let units: Vec<u16> = bytes
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .skip(1) // skip UTF-16LE BOM
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .map(|c| u16::from_le_bytes(*c))
                         .collect();
                     if let Ok(xml) = String::from_utf16(&units) {
                         self.captured_xml.lock().unwrap().push(xml);

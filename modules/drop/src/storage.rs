@@ -184,52 +184,7 @@ pub fn pin_in_ref(path: &Path) {
 /// Parses a `text/uri-list` payload (Wayland D&D) into local file paths.
 #[cfg(any(target_os = "linux", test))]
 pub fn parse_uri_list(raw: &str) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let Some(rest) = trimmed
-            .strip_prefix("file://localhost")
-            .or_else(|| trimmed.strip_prefix("file://"))
-        else {
-            continue;
-        };
-        if let Some(decoded) = percent_decode(rest) {
-            paths.push(PathBuf::from(decoded));
-        }
-    }
-    paths
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn percent_decode(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hi = hex_val(bytes[i + 1])?;
-            let lo = hex_val(bytes[i + 2])?;
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-#[cfg(any(target_os = "linux", test))]
-const fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+    omniput_surface::uri_list::parse_uri_list(raw)
 }
 
 #[cfg(test)]

@@ -6,18 +6,21 @@
 //! checkmarks synchronized with actual pinned HUD visibility.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use omniput_ipc::control::{send_control_command, user_state_file_path};
 use serde::Deserialize;
 
 use crate::overlay_editor::OverlayEditorState;
 use crate::state::PinnedHudSummary;
 
 const STATE_FILE_NAME: &str = "overlay-state.ctmt";
+const OVERLAY_SOCKET: &str = "omniput-overlay.sock";
+const OVERLAY_WIN_CLASS: &str = "OmniputOverlayControlWindow";
+const OVERLAY_WIN_MAGIC: usize = 0x4F50_4F56; // "OPOV"
 
 #[derive(Debug, Default, Deserialize)]
 struct PinnedWindowStateRaw {
@@ -34,38 +37,7 @@ struct OverlayStateRaw {
 /// Returns the default per-user path for `overlay-state.ctmt`, matching
 /// `modules/overlay/src/state.rs`.
 pub fn default_overlay_state_path() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        let local = env::var_os("LOCALAPPDATA")?;
-        if local.is_empty() {
-            return None;
-        }
-        Some(PathBuf::from(local).join("omniput").join(STATE_FILE_NAME))
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        if let Some(state_home) = env::var_os("XDG_STATE_HOME")
-            && !state_home.is_empty()
-        {
-            return Some(
-                PathBuf::from(state_home)
-                    .join("omniput")
-                    .join(STATE_FILE_NAME),
-            );
-        }
-        let home = env::var_os("HOME")?;
-        if home.is_empty() {
-            return None;
-        }
-        Some(
-            PathBuf::from(home)
-                .join(".local")
-                .join("state")
-                .join("omniput")
-                .join(STATE_FILE_NAME),
-        )
-    }
+    user_state_file_path(STATE_FILE_NAME)
 }
 
 /// Lightweight file metadata stamp `(len, modified)` for detecting external
@@ -148,92 +120,8 @@ pub fn set_all_pinned_huds_visible(visible: bool) -> io::Result<()> {
     send_overlay_command(cmd)
 }
 
-#[cfg(target_os = "linux")]
-fn overlay_socket_path() -> PathBuf {
-    if let Some(dir) = env::var_os("XDG_RUNTIME_DIR")
-        && !dir.is_empty()
-    {
-        return PathBuf::from(dir).join("omniput-overlay.sock");
-    }
-    let uid = rustix::process::getuid().as_raw();
-    PathBuf::from(format!("/tmp/omniput-overlay-{uid}.sock"))
-}
-
-#[cfg(target_os = "linux")]
 pub fn send_overlay_command(command: &str) -> io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::net::UnixStream;
-    use std::time::Duration;
-
-    let path = overlay_socket_path();
-    let mut stream = UnixStream::connect(&path)?;
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-    stream.write_all(command.as_bytes())?;
-    stream.write_all(b"\n")?;
-    stream.flush()
-}
-
-#[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
-pub fn send_overlay_command(command: &str) -> io::Result<()> {
-    use std::ffi::c_void;
-    use std::ptr::null;
-
-    use windows_sys::Win32::Foundation::LPARAM;
-    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_COPYDATA,
-    };
-
-    const CONTROL_WINDOW_CLASS_NAME: &str = "OmniputOverlayControlWindow";
-    const COPYDATA_CONTROL_CMD: usize = 0x4F50_4F56; // "OPOV"
-    const SEND_TIMEOUT_MS: u32 = 500;
-
-    let class_w: Vec<u16> = CONTROL_WINDOW_CLASS_NAME
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: `class_w` is NUL-terminated UTF-16.
-    let hwnd = unsafe { FindWindowW(class_w.as_ptr(), null()) };
-    if hwnd.is_null() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "omniput-overlay is not running",
-        ));
-    }
-
-    let bytes = command.as_bytes();
-    let cds = COPYDATASTRUCT {
-        dwData: COPYDATA_CONTROL_CMD,
-        cbData: bytes.len() as u32,
-        lpData: bytes.as_ptr() as *mut c_void,
-    };
-    let mut result: usize = 0;
-    // SAFETY: `cds` and `bytes` remain alive for the duration of `SendMessageTimeoutW`.
-    let ok = unsafe {
-        SendMessageTimeoutW(
-            hwnd,
-            WM_COPYDATA,
-            0,
-            (&raw const cds) as LPARAM,
-            SMTO_ABORTIFHUNG,
-            SEND_TIMEOUT_MS,
-            &raw mut result,
-        )
-    };
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
-pub fn send_overlay_command(_command: &str) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "overlay control is only supported on Linux and Windows",
-    ))
+    send_control_command(OVERLAY_SOCKET, OVERLAY_WIN_CLASS, OVERLAY_WIN_MAGIC, command)
 }
 
 #[cfg(test)]
@@ -246,7 +134,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        env::temp_dir()
+        std::env::temp_dir()
             .join(format!(
                 "omniput-gui-hud-state-{tag}-{}-{stamp}",
                 std::process::id()

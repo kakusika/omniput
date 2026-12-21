@@ -20,6 +20,10 @@ mod platform {
     use std::time::Instant;
 
     use omniput_ipc::IpcEndpoint;
+    use omniput_module_sdk::control::{
+        DEFAULT_CONTROL_TIMEOUT_MS, send_copydata_command, spawn_copydata_listener,
+    };
+    use omniput_surface::picker;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use slint::{
         ComponentHandle, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel,
@@ -31,7 +35,6 @@ mod platform {
         GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
     };
     use windows_sys::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL};
-    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Ole::{
         CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_NONE, OleInitialize, OleUninitialize,
@@ -39,12 +42,11 @@ mod platform {
     };
     use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW,
-        GWL_EXSTYLE, GWLP_WNDPROC, GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST,
-        LWA_ALPHA, MSG, RegisterClassW, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWNOACTIVATE,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-        SendMessageTimeoutW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, TranslateMessage, WM_COPYDATA, WM_DROPFILES, WM_TIMER, WNDCLASSW,
+        CallWindowProcW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_EXSTYLE,
+        GWLP_WNDPROC, GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, LWA_ALPHA, MSG,
+        RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE,
+        SWP_NOZORDER, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, TranslateMessage, WM_DROPFILES, WM_TIMER, WNDCLASSW,
         WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         WS_POPUP,
     };
@@ -53,15 +55,13 @@ mod platform {
     use crate::config::DropEdge;
     use crate::control::{DropCommand, parse_command};
     use crate::engine::{DropUiSnapshot, EngineAction, EngineHandle, spawn_engine};
-    use crate::picker;
     use crate::storage::{open_file, pin_in_ref, reveal_in_folder};
     use crate::{DropPeerItem, DropReceiveToast, DropSenderOverlay, theme};
 
     pub const CONTROL_WINDOW_CLASS_NAME: &str = "OmniputDropControlWindow";
     const EDGE_WINDOW_CLASS_NAME: &str = "OmniputDropEdgeSensorWindow";
     const COPYDATA_DROP_CMD: usize = 0x4F50_4452; // "OPDR"
-    const MAX_CMD_BYTES: usize = 4096;
-    const SEND_TIMEOUT_MS: u32 = 500;
+    const PICK_TITLE: &str = "Send Files via omniput-drop";
     const SENDER_W: i32 = 360;
     const SENDER_H: i32 = 264;
     const TOAST_W: i32 = 344;
@@ -71,8 +71,6 @@ mod platform {
     const EDGE_STRIP_VERTICAL_LEN: i32 = 360;
     const EDGE_TIMER_ID: usize = 1;
 
-    type ControlCb = Box<dyn Fn(String) + Send + Sync>;
-    static CONTROL_CB: OnceLock<ControlCb> = OnceLock::new();
     static DROP_ENGINE: OnceLock<EngineHandle> = OnceLock::new();
     static ORIG_SENDER_WNDPROC: AtomicIsize = AtomicIsize::new(0);
     static DESIRED_EDGE: AtomicU8 = AtomicU8::new(0);
@@ -102,63 +100,12 @@ mod platform {
     }
 
     pub fn send_control_command(command: &str) -> io::Result<()> {
-        let class_w = to_wide_null(CONTROL_WINDOW_CLASS_NAME);
-        let hwnd = unsafe { FindWindowW(class_w.as_ptr(), null()) };
-        if hwnd.is_null() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "no running omniput-drop instance found",
-            ));
-        }
-        let bytes = command.as_bytes();
-        let cds = COPYDATASTRUCT {
-            dwData: COPYDATA_DROP_CMD,
-            cbData: bytes.len() as u32,
-            lpData: bytes.as_ptr() as *mut c_void,
-        };
-        let mut result: usize = 0;
-        let ok = unsafe {
-            SendMessageTimeoutW(
-                hwnd,
-                WM_COPYDATA,
-                0,
-                (&raw const cds) as LPARAM,
-                SMTO_ABORTIFHUNG,
-                SEND_TIMEOUT_MS,
-                &raw mut result,
-            )
-        };
-        if ok == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-
-    unsafe extern "system" fn control_wnd_proc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        if msg == WM_COPYDATA && lparam != 0 {
-            let cds = unsafe { &*(lparam as *const COPYDATASTRUCT) };
-            let len = cds.cbData as usize;
-            if cds.dwData == COPYDATA_DROP_CMD
-                && !cds.lpData.is_null()
-                && len > 0
-                && len <= MAX_CMD_BYTES
-            {
-                let bytes = unsafe { std::slice::from_raw_parts(cds.lpData as *const u8, len) };
-                if let Ok(text) = std::str::from_utf8(bytes)
-                    && let Some(cb) = CONTROL_CB.get()
-                {
-                    cb(text.to_string());
-                }
-                return 1;
-            }
-        }
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        send_copydata_command(
+            CONTROL_WINDOW_CLASS_NAME,
+            COPYDATA_DROP_CMD,
+            command,
+            DEFAULT_CONTROL_TIMEOUT_MS,
+        )
     }
 
     unsafe extern "system" fn sender_subclass_proc(
@@ -203,42 +150,12 @@ mod platform {
     where
         F: Fn(String) + Send + Sync + 'static,
     {
-        let _ = CONTROL_CB.set(Box::new(on_cmd));
-        let _ = std::thread::Builder::new()
-            .name("drop-win-control".into())
-            .spawn(|| unsafe {
-                let hinstance = GetModuleHandleW(null());
-                let class_w = to_wide_null(CONTROL_WINDOW_CLASS_NAME);
-                let wc = WNDCLASSW {
-                    lpfnWndProc: Some(control_wnd_proc),
-                    hInstance: hinstance,
-                    lpszClassName: class_w.as_ptr(),
-                    ..std::mem::zeroed()
-                };
-                RegisterClassW(&raw const wc);
-                let hwnd = CreateWindowExW(
-                    0,
-                    class_w.as_ptr(),
-                    class_w.as_ptr(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    null_mut(),
-                    null_mut(),
-                    hinstance,
-                    null(),
-                );
-                if hwnd.is_null() {
-                    return;
-                }
-                let mut msg: MSG = std::mem::zeroed();
-                while GetMessageW(&raw mut msg, null_mut(), 0, 0) > 0 {
-                    TranslateMessage(&raw const msg);
-                    DispatchMessageW(&raw const msg);
-                }
-            });
+        spawn_copydata_listener(
+            "drop-win-control",
+            CONTROL_WINDOW_CLASS_NAME,
+            COPYDATA_DROP_CMD,
+            on_cmd,
+        );
     }
 
     fn hwnd_from_slint(window: &slint::Window) -> Option<HWND> {
@@ -917,7 +834,7 @@ mod platform {
                             DropCommand::PickAndSend => {
                                 let eng2 = eng.clone();
                                 std::thread::spawn(move || {
-                                    let files = picker::pick_files();
+                                    let files = picker::pick_files(PICK_TITLE);
                                     if !files.is_empty() {
                                         eng2.send(EngineAction::QueueFiles(files));
                                     }
@@ -943,7 +860,7 @@ mod platform {
             sender_ui.on_pick_files_requested(move || {
                 let eng2 = eng.clone();
                 std::thread::spawn(move || {
-                    let files = picker::pick_files();
+                    let files = picker::pick_files(PICK_TITLE);
                     if !files.is_empty() {
                         eng2.send(EngineAction::QueueFiles(files));
                     }

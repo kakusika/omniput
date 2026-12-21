@@ -13,6 +13,7 @@ unsafe_code            = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 
 [dependencies]
+omniput-surface   = { workspace = true }
 origiri           = { workspace = true }
 origiri-installer = { workspace = true }
 origiri-theme     = { workspace = true }
