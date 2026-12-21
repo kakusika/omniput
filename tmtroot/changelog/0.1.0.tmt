@@ -1,0 +1,100 @@
+=[ 0.1.0 ]
+
+Released on 2026-12-21.
+
+==[ Features ]
+
+- @strong[installer,ipc]: add toggleable LAN Sharing section using composable origiri-installer
+- @strong[core,gui,installer]: separate local-only mode from opt-in LAN sharing
+- @strong[installer]: switch to MSI External UI worker, add cancel confirm and data removal
+- @strong[installer]: redesign Windows installer as a bilingual step-by-step wizard
+- @strong[installer,packaging]: replace WiX UI with Slint installer and fix task registration
+- @strong[cli,packaging]: ship Windows as one MSI that owns files and updates
+- @strong[backend-wayland,core]: log a per-grab report of how the compositor routes input
+- @strong[drop,gui]: add screen-edge file-drag auto-expand trigger
+- @strong[gui,cli,nix]: integrate omniput-ref and omniput-drop into Modules UI, services, and packaging
+- @strong[drop,gui]: add standalone overlay file-drop module and fix wayland D&D offer dispatch
+- @strong[ref,gui,overlay]: add standalone reference image pinboard module and fix HUD icon-only layout
+- @strong[gui,overlay]: toggle pinned HUDs from system tray
+- @strong[gui,overlay]: polish overlay editor reorder/collapse and GUI widgets
+- @strong[gui,deps]: show Mica behind the window on Windows 11 and follow OS theme changes
+- @strong[gui,deps]: bump origiri-frameworks to 9ddad4ac, adopt Section, rework the overlay editor, and drop the sidebar divider
+- @strong[overlay]: add resizable grid HUD, action icons, and lock-coupled hover chrome
+- @strong[overlay,gui]: adopt origiri-overlay and add PieMenu popup style
+- @strong[overlay,gui]: make radial menu geometry configurable and extract RadialMenu
+- @strong[gui]: add multi-overlay OverlaysPage editor with origiri-icons
+- @strong[overlay,inputd]: support multiple popup/pinned overlays with customizable sections
+- @strong[gui]: open and focus window on single-click of system tray
+- @strong[gui]: split ModulesPage from ConfigPage and adopt CollapsibleSection
+- @strong[gui]: replace top TabBar with origiri SidebarCategoryList and StatusBar
+- @strong[overlay]: adopt origiri-theme tokens, widgets, and non-overlapping radial sectors
+- @strong[overlay]: add non-focus-stealing draggable pinned HUD with position persistence
+- @strong[overlay,core,gui]: add grid/sectioned-grid layouts, pinned non-focus-stealing HUD, and InjectKeyChord
+- @strong[inputd,overlay,core]: add hold-to-select overlay hotkey, focus-aware passthrough, and center cursor on GoPeer
+- @strong[overlay,inputd,nix]: add Linux layer-shell radial overlay, omniput-inputd, and Nix modules
+- @strong[remap,gui]: add KeymapStage layers, tap-hold timers, and GUI layer editor
+- @strong[gui]: load QMK info.json keyboards and extract generic KeyboardView
+- @strong[remap,gui]: add rules.ctmt hot-reload, Windows local remap, and data-driven keyboard GUI
+- @strong[audio,gui]: add audio streaming module, direct module key derivation, and GUI settings
+- @strong[overlay,gui]: add overlay config, service install, and GUI settings
+- @strong[overlay]: add Windows-first radial menu overlay prototype
+- @strong[gui]: add debounced peer notifications and tray daemon control
+- @strong[emit]: synthesize key repeat on Windows from its own settings
+- @strong[gui]: add Slint GUI with tray, notifications, layout canvas, and system theme
+- @strong[clipboard]: share the clipboard between Linux and Windows
+- @strong[module]: add the module SDK, module channels and config sections
+- split the CLI and daemon binaries, add autostart and layered config
+- @strong[pointer]: per-PC pointer speed factor with live config reload
+- @strong[core]: give several ways home that do not depend on one device
+- @strong[core]: keep PC names unique within a group
+- @strong[pointer]: measure pointer speed and show OS pointer settings
+- @strong[core]: cross screen edges in both directions with matching positions
+- @strong[core]: sync layout and membership across the group and extend trust group-wide
+- @strong[core]: add the core daemon, the local IPC crate and the CLI
+- @strong[net]: add Noise-over-UDP transport, reliable input delivery, pairing and discovery
+- @strong[backend-windows]: add Windows capture and emit backend
+- @strong[backend-wayland]: add Hyprland capture and emit backend
+- scaffold workspace crates (proto, config, remap-engine, backend, cli)
+
+==[ Fixes ]
+
+- @strong[cli,gui]: stop unmanaged Windows processes before upgrade and log GUI tray/startup errors
+- @strong[overlay]: keep the pen driving the cursor over Windows overlay windows
+- @strong[gui]: make the Modules page the only overlay module switch and drop NumberInput labels duplicated by their rows
+- @strong[overlay,core]: ignore repeat WM_HOTKEY in hold mode and allow controlled GoPeer to return focus
+- @strong[nix]: put the dlopened Wayland libraries on omniput-gui's RPATH
+- @strong[cli]: forward --gui and --no-clipboard to the elevated install
+- @strong[net]: treat a replaced session as a disconnect before reconnecting
+- follow monitor changes, bound IPC backlogs and answer every go
+- @strong[net]: keep trust persistence off the handshake path
+- @strong[edge]: replace the retrigger timer with an event-order barrier
+- keep the identity and group state in the data directory
+- converge on one session per peer and keep Windows capture alive
+- harden input hand-off, Windows lock and network changes
+- recover from compositor loss, dead peers, sleep and lost hooks
+- @strong[cli]: write the Windows task XML as UTF-16
+
+==[ Other ]
+
+- @strong[nix,release]: add Nix/Cachix workflow and sisho-release config
+- @strong[ipc,surface]: extract shared module control channel and omniput-surface crate
+- @strong[installer]: migrate omniput-installer onto origiri-installer
+- @strong[packaging]: build Windows installer in one native MSVC job
+- @strong[architecture]: document omniput-ref and omniput-drop modules
+- @strong[deps]: bump origiri-frameworks to b3fd9ac4
+- @strong[deps]: drop direct origiri-icons deps via origiri-build UI_DIR resolution
+- @strong[workspace]: normalize Cargo.toml workspace deps and run nix fmt
+- @strong[gui]: split main.slint into types, components, and per-page modules
+- @strong[core,backend]: remove LocalTakeover auto-return and Hyprland cursor divergence polling
+- @strong[gui]: switch KeyboardView and QMK layouts to origiri-keyboard
+- @strong[workspace]: prefix crates with omniput- and move clipboard to modules/
+- update Cargo.toml formatting, .envrc, and design notes
+- @strong[architecture]: record module launch/config and clipboard design
+- @strong[nix]: package omniput-cli and omniput-daemon, add NixOS and home-manager modules
+- @strong[architecture]: design crossing screen edges in both directions
+- remove stray empty file
+- @strong[architecture]: sync only layout and membership; keep hotkeys per PC
+- @strong[architecture]: decide the guard chord, hotkeys and the config/state split
+- @strong[nix]: add Windows cross-compilation toolchain to the dev shell
+- @strong[architecture]: record transport, serialization, config and backend decisions
+- scaffold omniput workspace and record initial design
