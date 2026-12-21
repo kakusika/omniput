@@ -25,6 +25,8 @@ let
     pname = "omniput";
     version = (lib.importTOML (root + "/Cargo.toml")).workspace.package.version;
     strictDeps = true;
+    # The test suite runs in the dev shell; packages and deps only build release binaries.
+    doCheck = false;
 
     nativeBuildInputs = [
       pkg-config

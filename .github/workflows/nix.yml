@@ -8,6 +8,10 @@ on:
       - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: read
+  actions: write
+
 concurrency:
   group: nix-${{ github.ref }}
   cancel-in-progress: true
@@ -35,6 +39,21 @@ jobs:
           extra_nix_config: |
             extra-experimental-features = nix-command flakes
             accept-flake-config = true
+            keep-outputs = true
+            keep-derivations = true
+
+      - name: Restore and save Nix store cache
+        uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'flake.lock', 'nix/**/*.nix') }}
+          restore-prefixes-first-match: |
+            nix-${{ runner.os }}-
+          gc-max-store-size-linux: 6G
+          purge: true
+          purge-prefixes: |
+            nix-${{ runner.os }}-
+          purge-created: 0
+          purge-primary-key: never
 
       - name: Setup Cachix
         uses: cachix/cachix-action@v16
