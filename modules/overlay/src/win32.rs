@@ -18,6 +18,7 @@ mod platform {
     use std::io;
     use std::ptr::null_mut;
     use std::sync::{OnceLock, mpsc};
+    use std::time::{Duration, Instant};
 
     use omniput_module_sdk::control::{
         DEFAULT_CONTROL_TIMEOUT_MS, send_copydata_command, spawn_copydata_listener,
@@ -33,7 +34,7 @@ mod platform {
         UnregisterHotKey, VK_CONTROL, VK_ESCAPE, VK_F1, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RETURN,
         VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
     };
-    use windows_sys::Win32::UI::Input::Pointer::GetPointerType;
+    use windows_sys::Win32::UI::Input::Pointer::{GetPointerInfo, GetPointerType, POINTER_INFO};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallWindowProcW, DefWindowProcW, GWL_EXSTYLE, GWLP_WNDPROC, GetCursorPos,
         GetForegroundWindow, GetMessageW, GetPropW, GetWindowLongPtrW, HWND_TOPMOST, MSG,
@@ -246,6 +247,45 @@ mod platform {
         if ok != 0 { Some((pt.x, pt.y)) } else { None }
     }
 
+    const PEN_POS_TTL: Duration = Duration::from_millis(100);
+
+    static PEN_POINTER_POS: OnceLock<Mutex<Option<(i32, i32, Instant)>>> = OnceLock::new();
+
+    fn pen_pointer_pos_store() -> &'static Mutex<Option<(i32, i32, Instant)>> {
+        PEN_POINTER_POS.get_or_init(|| Mutex::new(None))
+    }
+
+    fn record_pen_pointer_pos(pointer_id: u32, msg: u32) {
+        if msg == WM_POINTERLEAVE || msg == WM_POINTERCAPTURECHANGED {
+            if let Ok(mut guard) = pen_pointer_pos_store().lock() {
+                *guard = None;
+            }
+            return;
+        }
+        // SAFETY: `POINTER_INFO` is a plain Win32 struct zero-initialized before
+        // `GetPointerInfo` populates it.
+        let mut info: POINTER_INFO = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a valid out-pointer for `GetPointerInfo`.
+        let ok = unsafe { GetPointerInfo(pointer_id, &mut info) };
+        if ok != 0
+            && let Ok(mut guard) = pen_pointer_pos_store().lock()
+        {
+            *guard = Some((info.ptPixelLocation.x, info.ptPixelLocation.y, Instant::now()));
+        }
+    }
+
+    /// Returns the most recent pen pointer screen position if a `PT_PEN`
+    /// message arrived recently, falling back to `GetCursorPos`.
+    pub fn effective_cursor_pos() -> Option<(i32, i32)> {
+        if let Ok(guard) = pen_pointer_pos_store().lock()
+            && let Some((x, y, at)) = *guard
+            && at.elapsed() <= PEN_POS_TTL
+        {
+            return Some((x, y));
+        }
+        cursor_pos()
+    }
+
     pub fn monitor_work_area(pt: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
         let point = POINT { x: pt.0, y: pt.1 };
         // SAFETY: `MonitorFromPoint` takes a value `POINT` and returns an `HMONITOR`.
@@ -343,6 +383,7 @@ mod platform {
                 RemovePropW(hwnd, pen_prev_wndproc_prop());
             }
         } else if is_pointer_id_message(msg) && is_pen_pointer(wparam) {
+            record_pen_pointer_pos((wparam & 0xFFFF) as u32, msg);
             // SAFETY: Default processing promotes the pen to mouse input.
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
@@ -379,6 +420,13 @@ mod platform {
             if SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wnd_proc as usize as isize) == 0 {
                 RemovePropW(hwnd, prop);
             }
+        }
+    }
+
+    /// Installs pen-to-mouse routing on `window` if its native HWND exists.
+    pub fn install_pen_routing(window: &slint::Window) {
+        if let Some(hwnd) = hwnd_from_slint(window) {
+            route_pen_to_default_proc(hwnd);
         }
     }
 
@@ -566,6 +614,12 @@ mod platform {
         None
     }
 
+    pub fn effective_cursor_pos() -> Option<(i32, i32)> {
+        None
+    }
+
+    pub fn install_pen_routing(_window: &slint::Window) {}
+
     pub fn monitor_work_area(_pt: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
         None
     }
@@ -617,8 +671,8 @@ mod platform {
 
 pub use platform::{
     HotkeyHandle, configure_overlay_window, configure_pinned_overlay_window, cursor_pos,
-    is_hotkey_held, is_left_mouse_button_down, is_overlay_foreground, monitor_work_area,
-    move_pinned_overlay_window, primary_monitor_work_area,
-    send_control_command_to_running_instance, set_pinned_window_bounds, spawn_control_listener,
-    spawn_hotkey_listener,
+    effective_cursor_pos, install_pen_routing, is_hotkey_held, is_left_mouse_button_down,
+    is_overlay_foreground, monitor_work_area, move_pinned_overlay_window,
+    primary_monitor_work_area, send_control_command_to_running_instance, set_pinned_window_bounds,
+    spawn_control_listener, spawn_hotkey_listener,
 };

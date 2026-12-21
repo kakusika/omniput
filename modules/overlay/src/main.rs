@@ -148,12 +148,7 @@ pub(crate) fn resolve_slint_icon(
 }
 
 /// Synchronizes a [`GridOverlay`] Slint component with a computed [`GridLayout`].
-pub(crate) fn sync_grid_ui(
-    window: &GridOverlay,
-    layout: &GridLayout,
-    pinned: bool,
-    locked: bool,
-) {
+pub(crate) fn sync_grid_ui(window: &GridOverlay, layout: &GridLayout, pinned: bool, locked: bool) {
     window.set_panel_width(layout.width);
     window.set_panel_height(layout.height);
     window.set_pinned(pinned);
@@ -574,8 +569,7 @@ mod winit_app {
                         None => ((cursor.0 - half_px, cursor.1 - half_px), cursor),
                     };
 
-                    let items =
-                        ipc::load_menu_items_for(self.radial.ipc_override.as_ref(), &entry);
+                    let items = ipc::load_menu_items_for(self.radial.ipc_override.as_ref(), &entry);
                     self.radial.session = Some(RadialSession::open(items, center));
                     self.radial.opened_at = Some(Instant::now());
                     self.active_popup_id = Some(entry.id);
@@ -588,13 +582,13 @@ mod winit_app {
                     radial_win
                         .window()
                         .set_position(PhysicalPosition::new(origin.0, origin.1));
+                    win32::install_pen_routing(radial_win.window());
                     let _ = radial_win.show();
                     win32::configure_overlay_window(radial_win.window());
                 }
                 OverlayStyle::Pie => {
                     let geom = pie_geometry_from_config(&entry.pie);
-                    let items =
-                        ipc::load_menu_items_for(self.radial.ipc_override.as_ref(), &entry);
+                    let items = ipc::load_menu_items_for(self.radial.ipc_override.as_ref(), &entry);
                     let (cw, ch) = geom.canvas_size_for(items.len());
                     self.radial.set_geometry(PopupPolarGeometry::Pie(geom));
                     let scale = pie_win.window().scale_factor().max(1.0);
@@ -619,6 +613,7 @@ mod winit_app {
                     pie_win
                         .window()
                         .set_position(PhysicalPosition::new(origin.0, origin.1));
+                    win32::install_pen_routing(pie_win.window());
                     let _ = pie_win.show();
                     win32::configure_overlay_window(pie_win.window());
                 }
@@ -650,6 +645,7 @@ mod winit_app {
                     grid_win
                         .window()
                         .set_position(PhysicalPosition::new(origin.0, origin.1));
+                    win32::install_pen_routing(grid_win.window());
                     let _ = grid_win.show();
                     win32::configure_overlay_window(grid_win.window());
 
@@ -719,10 +715,7 @@ mod winit_app {
                 let work_area = win32::monitor_work_area(entry.origin)
                     .or_else(win32::primary_monitor_work_area)
                     .unwrap_or((0, 0, 1920, 1080));
-                let min_w_logical = entry
-                    .layout
-                    .as_ref()
-                    .map_or(68.0, |l| l.min_width);
+                let min_w_logical = entry.layout.as_ref().map_or(68.0, |l| l.min_width);
                 let min_h_logical = match entry.grid.resize_mode {
                     GridResizeMode::Reflow => {
                         PINNED_BAR_HEIGHT
@@ -905,7 +898,10 @@ mod winit_app {
                             .is_some_and(|t| t.elapsed() <= DOUBLE_CLICK_WINDOW)
                         {
                             entry.last_grip_click = None;
-                            if self.overlay_state.get_pinned_position(&overlay_id).is_some()
+                            if self
+                                .overlay_state
+                                .get_pinned_position(&overlay_id)
+                                .is_some()
                                 || self.overlay_state.get_pinned_size(&overlay_id).is_some()
                             {
                                 self.overlay_state.reset_geometry(&overlay_id);
@@ -1400,6 +1396,9 @@ mod winit_app {
         let radial_window = RadialOverlay::new().expect("failed to create RadialOverlay");
         let pie_window = PieOverlay::new().expect("failed to create PieOverlay");
         let grid_window = GridOverlay::new().expect("failed to create popup GridOverlay");
+        win32::install_pen_routing(radial_window.window());
+        win32::install_pen_routing(pie_window.window());
+        win32::install_pen_routing(grid_window.window());
 
         let resolved_theme = crate::theme::resolve_system();
         crate::theme::apply_to_window(&radial_window, &resolved_theme);
@@ -1442,21 +1441,17 @@ mod winit_app {
         let hotkey_handle = {
             let weak = radial_window.as_weak();
             let toggle_ids = Arc::clone(&pending_toggle_ids);
-            win32::spawn_hotkey_listener(
-                initial_cfg.enabled,
-                initial_hotkeys,
-                move |overlay_id| {
-                    if let Ok(mut queue) = toggle_ids.lock() {
-                        queue.push_back(overlay_id);
+            win32::spawn_hotkey_listener(initial_cfg.enabled, initial_hotkeys, move |overlay_id| {
+                if let Ok(mut queue) = toggle_ids.lock() {
+                    queue.push_back(overlay_id);
+                }
+                let weak_inner = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = weak_inner.upgrade() {
+                        w.invoke_toggle_requested();
                     }
-                    let weak_inner = weak.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(w) = weak_inner.upgrade() {
-                            w.invoke_toggle_requested();
-                        }
-                    });
-                },
-            )
+                });
+            })
         };
 
         // Radial popup callbacks. The pointer position is not taken from the
@@ -1530,8 +1525,12 @@ mod winit_app {
                         ControlCommand::Hide(id) => {
                             st.borrow_mut().set_pinned_hidden(&id, true) == Some(true)
                         }
-                        ControlCommand::ShowAllPinned => st.borrow_mut().set_all_pinned_hidden(false),
-                        ControlCommand::HideAllPinned => st.borrow_mut().set_all_pinned_hidden(true),
+                        ControlCommand::ShowAllPinned => {
+                            st.borrow_mut().set_all_pinned_hidden(false)
+                        }
+                        ControlCommand::HideAllPinned => {
+                            st.borrow_mut().set_all_pinned_hidden(true)
+                        }
                         ControlCommand::ToggleAllPinned => st.borrow_mut().toggle_all_pinned(),
                         ControlCommand::Close => {
                             st.borrow_mut().close_popup(&rw, &pw, &gw);
@@ -1560,8 +1559,7 @@ mod winit_app {
                                 let same_popup = req_id.is_none()
                                     || (target_id.is_some() && s.active_popup_id == target_id);
                                 if same_popup
-                                    && (s.radial.session.is_some()
-                                        || s.grid_popup_layout.is_some())
+                                    && (s.radial.session.is_some() || s.grid_popup_layout.is_some())
                                 {
                                     s.close_popup(&rw, &pw, &gw);
                                 } else {
@@ -1795,7 +1793,7 @@ mod winit_app {
                             let mut finished_outcome = None;
                             let mut lost_focus = false;
                             if let Some(session) = s.radial.session.as_mut() {
-                                if let Some((cx, cy)) = win32::cursor_pos() {
+                                if let Some((cx, cy)) = win32::effective_cursor_pos() {
                                     let dx = (cx - session.center_screen.0) as f32 / scale;
                                     let dy = (cy - session.center_screen.1) as f32 / scale;
                                     selection_changed = session.on_pointer_move(dx, dy, &geom);
