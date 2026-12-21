@@ -22,6 +22,17 @@ fn default_match_pattern() -> String {
     "*".to_string()
 }
 
+/// Output pointer mode for a tablet pen device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointerMode {
+    /// Native tablet output (`BTN_TOOL_PEN`, pressure, tilt, `BTN_TOUCH`).
+    #[default]
+    Tablet,
+    /// Absolute mouse emulation (`ABS_X`/`ABS_Y`, `BTN_TOUCH` -> `BTN_LEFT`).
+    Mouse,
+}
+
 /// Overlay trigger mode for tablet buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,6 +50,7 @@ pub enum OverlayTriggerMode {
 pub struct ActionEntryConfig {
     pub keys: Option<String>,
     pub overlay: Option<String>,
+    pub action: Option<String>,
     pub mode: OverlayTriggerMode,
 }
 
@@ -68,6 +80,7 @@ impl Default for RingConfig {
 pub struct TabletDeviceConfig {
     #[serde(rename = "match", default = "default_match_pattern")]
     pub match_pattern: String,
+    pub pointer_mode: PointerMode,
     pub stylus_buttons: BTreeMap<String, ActionEntryConfig>,
     pub pad_buttons: BTreeMap<String, ActionEntryConfig>,
     pub ring: Option<RingConfig>,
@@ -77,6 +90,7 @@ impl Default for TabletDeviceConfig {
     fn default() -> Self {
         Self {
             match_pattern: default_match_pattern(),
+            pointer_mode: PointerMode::Tablet,
             stylus_buttons: BTreeMap::new(),
             pad_buttons: BTreeMap::new(),
             ring: None,
@@ -110,6 +124,7 @@ pub enum TabletAction {
         id: String,
         mode: OverlayTriggerMode,
     },
+    TogglePointerMode,
 }
 
 /// Validated ring configuration.
@@ -124,6 +139,7 @@ pub struct ResolvedRing {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedDeviceRules {
     pub match_pattern: String,
+    pub pointer_mode: PointerMode,
     pub stylus_buttons: BTreeMap<u16, TabletAction>,
     pub pad_buttons: BTreeMap<u16, TabletAction>,
     pub ring: Option<ResolvedRing>,
@@ -233,36 +249,43 @@ fn validate_action(
     file: &str,
     path: &str,
 ) -> Result<TabletAction, ModuleValidationError> {
-    match (&entry.keys, &entry.overlay) {
-        (Some(keys_str), None) => {
-            let keys = parse_key_chord(keys_str)
-                .map_err(|msg| ModuleValidationError::new(file, path, msg))?;
-            Ok(TabletAction::Keys(keys))
-        }
-        (None, Some(overlay_id)) => {
-            let id = overlay_id.trim();
-            if id.is_empty() {
-                return Err(ModuleValidationError::new(
-                    file,
-                    path,
-                    "overlay id cannot be empty",
-                ));
-            }
-            Ok(TabletAction::Overlay {
-                id: id.to_string(),
-                mode: entry.mode,
-            })
-        }
-        (Some(_), Some(_)) => Err(ModuleValidationError::new(
+    let count = usize::from(entry.keys.is_some())
+        + usize::from(entry.overlay.is_some())
+        + usize::from(entry.action.is_some());
+    if count != 1 {
+        return Err(ModuleValidationError::new(
             file,
             path,
-            "action must set either 'keys' or 'overlay', not both",
-        )),
-        (None, None) => Err(ModuleValidationError::new(
+            "action must set exactly one of 'keys', 'overlay', or 'action'",
+        ));
+    }
+    if let Some(keys_str) = &entry.keys {
+        let keys =
+            parse_key_chord(keys_str).map_err(|msg| ModuleValidationError::new(file, path, msg))?;
+        return Ok(TabletAction::Keys(keys));
+    }
+    if let Some(overlay_id) = &entry.overlay {
+        let id = overlay_id.trim();
+        if id.is_empty() {
+            return Err(ModuleValidationError::new(
+                file,
+                path,
+                "overlay id cannot be empty",
+            ));
+        }
+        return Ok(TabletAction::Overlay {
+            id: id.to_string(),
+            mode: entry.mode,
+        });
+    }
+    match entry.action.as_deref().map(str::trim) {
+        Some("toggle_pointer_mode") => Ok(TabletAction::TogglePointerMode),
+        Some(other) => Err(ModuleValidationError::new(
             file,
             path,
-            "action must set either 'keys' or 'overlay'",
+            format!("unknown tablet action '{other}'"),
         )),
+        None => unreachable!(),
     }
 }
 
@@ -361,6 +384,7 @@ pub fn validate_tablet_config(
 
         devices.push(ResolvedDeviceRules {
             match_pattern: dev.match_pattern.trim().to_string(),
+            pointer_mode: dev.pointer_mode,
             stylus_buttons,
             pad_buttons,
             ring,
@@ -435,11 +459,13 @@ mod tests {
             enabled: true,
             devices: vec![TabletDeviceConfig {
                 match_pattern: "Wacom*".into(),
+                pointer_mode: PointerMode::Mouse,
                 stylus_buttons: BTreeMap::from([(
                     "BTN_STYLUS".into(),
                     ActionEntryConfig {
                         keys: None,
                         overlay: Some("main".into()),
+                        action: None,
                         mode: OverlayTriggerMode::Hybrid,
                     },
                 )]),
@@ -448,6 +474,7 @@ mod tests {
                     ActionEntryConfig {
                         keys: Some("LeftCtrl+Z".into()),
                         overlay: None,
+                        action: None,
                         mode: OverlayTriggerMode::Hybrid,
                     },
                 )]),
@@ -455,11 +482,13 @@ mod tests {
                     cw: Some(ActionEntryConfig {
                         keys: Some("RightBrace".into()),
                         overlay: None,
+                        action: None,
                         mode: OverlayTriggerMode::Hybrid,
                     }),
                     ccw: Some(ActionEntryConfig {
                         keys: Some("LeftBrace".into()),
                         overlay: None,
+                        action: None,
                         mode: OverlayTriggerMode::Hybrid,
                     }),
                     step: 15,
@@ -470,6 +499,7 @@ mod tests {
         let resolved = validate_tablet_config(&valid, "config.ctmt").unwrap();
         assert!(resolved.enabled);
         assert_eq!(resolved.devices.len(), 1);
+        assert_eq!(resolved.devices[0].pointer_mode, PointerMode::Mouse);
         assert_eq!(
             resolved.devices[0].stylus_buttons.get(&0x14b),
             Some(&TabletAction::Overlay {
@@ -482,11 +512,13 @@ mod tests {
             enabled: true,
             devices: vec![TabletDeviceConfig {
                 match_pattern: "".into(),
+                pointer_mode: PointerMode::Tablet,
                 stylus_buttons: BTreeMap::from([(
                     "BAD_BTN".into(),
                     ActionEntryConfig {
                         keys: Some("Z".into()),
                         overlay: Some("main".into()),
+                        action: None,
                         mode: OverlayTriggerMode::Hybrid,
                     },
                 )]),

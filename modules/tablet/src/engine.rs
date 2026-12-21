@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 use omniput_proto::KeyCode;
 
-use crate::config::{OverlayTriggerMode, ResolvedTabletConfig, TabletAction, glob_matches};
+use crate::config::{
+    OverlayTriggerMode, PointerMode, ResolvedTabletConfig, TabletAction, glob_matches,
+};
 
 /// High-level output action emitted by [`TabletEngine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +17,7 @@ pub enum TabletOutputEvent {
     OverlayPress(String),
     OverlayRelease(String),
     OverlayToggle(String),
+    PointerModeChanged(usize, PointerMode),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,24 +81,47 @@ pub struct TabletEngine {
     config: ResolvedTabletConfig,
     active_buttons: BTreeMap<(usize, bool, u16), ActiveButtonKind>,
     rings: BTreeMap<usize, RingAccumulator>,
+    pointer_modes: BTreeMap<usize, PointerMode>,
 }
 
 impl TabletEngine {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(config: ResolvedTabletConfig) -> Self {
+        let pointer_modes = config
+            .devices
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (i, r.pointer_mode))
+            .collect();
         Self {
             config,
             active_buttons: BTreeMap::new(),
             rings: BTreeMap::new(),
+            pointer_modes,
         }
     }
 
     /// Replaces the active configuration, releasing any currently held outputs first.
     pub fn update_config(&mut self, config: ResolvedTabletConfig) -> Vec<TabletOutputEvent> {
         let released = self.release_all();
+        self.pointer_modes = config
+            .devices
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (i, r.pointer_mode))
+            .collect();
         self.config = config;
         self.rings.clear();
         released
+    }
+
+    /// Returns the active [`PointerMode`] for `rule_idx`.
+    pub fn pointer_mode(&self, rule_idx: usize) -> PointerMode {
+        self.pointer_modes
+            .get(&rule_idx)
+            .copied()
+            .or_else(|| self.config.devices.get(rule_idx).map(|r| r.pointer_mode))
+            .unwrap_or_default()
     }
 
     /// Returns the index of the first matching device rule for `device_name`, if enabled.
@@ -181,6 +207,14 @@ impl TabletEngine {
                 id,
                 mode: OverlayTriggerMode::Toggle,
             } => vec![TabletOutputEvent::OverlayToggle(id)],
+            TabletAction::TogglePointerMode => {
+                let next = match self.pointer_mode(rule_idx) {
+                    PointerMode::Tablet => PointerMode::Mouse,
+                    PointerMode::Mouse => PointerMode::Tablet,
+                };
+                self.pointer_modes.insert(rule_idx, next);
+                vec![TabletOutputEvent::PointerModeChanged(rule_idx, next)]
+            }
         }
     }
 
@@ -245,6 +279,7 @@ fn emit_ring_action(action: &TabletAction, out: &mut Vec<TabletOutputEvent>) {
     match action {
         TabletAction::Keys(keys) => out.push(TabletOutputEvent::KeyChordTap(keys.clone())),
         TabletAction::Overlay { id, .. } => out.push(TabletOutputEvent::OverlayToggle(id.clone())),
+        TabletAction::TogglePointerMode => {}
     }
 }
 
@@ -258,6 +293,7 @@ mod tests {
             enabled: true,
             devices: vec![ResolvedDeviceRules {
                 match_pattern: "Wacom*".into(),
+                pointer_mode: PointerMode::Tablet,
                 stylus_buttons: BTreeMap::from([(
                     0x14b,
                     TabletAction::Overlay {
@@ -265,10 +301,13 @@ mod tests {
                         mode: OverlayTriggerMode::Hybrid,
                     },
                 )]),
-                pad_buttons: BTreeMap::from([(
-                    0x100,
-                    TabletAction::Keys(vec![KeyCode::LEFT_CTRL, KeyCode::Z]),
-                )]),
+                pad_buttons: BTreeMap::from([
+                    (
+                        0x100,
+                        TabletAction::Keys(vec![KeyCode::LEFT_CTRL, KeyCode::Z]),
+                    ),
+                    (0x101, TabletAction::TogglePointerMode),
+                ]),
                 ring: Some(ResolvedRing {
                     cw: Some(TabletAction::Keys(vec![KeyCode::RIGHT_BRACE])),
                     ccw: Some(TabletAction::Keys(vec![KeyCode::LEFT_BRACE])),
@@ -326,5 +365,24 @@ mod tests {
             engine.on_wheel(0, 8, true, 71),
             vec![TabletOutputEvent::KeyChordTap(vec![KeyCode::LEFT_BRACE])]
         );
+    }
+
+    #[test]
+    fn toggle_pointer_mode_flips_state() {
+        let mut engine = TabletEngine::new(sample_config());
+        assert_eq!(engine.pointer_mode(0), PointerMode::Tablet);
+        assert_eq!(
+            engine.on_button(0, false, 0x101, true),
+            vec![TabletOutputEvent::PointerModeChanged(0, PointerMode::Mouse)]
+        );
+        assert_eq!(engine.pointer_mode(0), PointerMode::Mouse);
+        assert_eq!(
+            engine.on_button(0, false, 0x101, true),
+            vec![TabletOutputEvent::PointerModeChanged(
+                0,
+                PointerMode::Tablet
+            )]
+        );
+        assert_eq!(engine.pointer_mode(0), PointerMode::Tablet);
     }
 }

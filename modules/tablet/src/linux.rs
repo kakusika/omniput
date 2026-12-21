@@ -27,7 +27,7 @@ use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 use rustix::io::{Errno, read, write};
 use rustix::pipe::{PipeFlags, pipe_with};
 
-use crate::config::ResolvedTabletConfig;
+use crate::config::{PointerMode, ResolvedTabletConfig};
 use crate::engine::{TabletEngine, TabletOutputEvent};
 use crate::ipc;
 
@@ -127,6 +127,39 @@ fn build_virtual_pen(src: &Device, src_name: &str) -> io::Result<VirtualDevice> 
     builder.build()
 }
 
+fn build_virtual_mouse(src: &Device, src_name: &str) -> io::Result<VirtualDevice> {
+    let vname = format!("{VIRTUAL_PREFIX} mouse: {src_name}");
+    let mut keys = AttributeSet::<EvKey>::new();
+    keys.insert(EvKey::BTN_LEFT);
+    keys.insert(EvKey::BTN_RIGHT);
+    keys.insert(EvKey::BTN_MIDDLE);
+
+    let mut builder = VirtualDevice::builder()?.name(&vname).with_keys(&keys)?;
+    if let Ok(abs_state) = src.get_abs_state()
+        && let Some(axes) = src.supported_absolute_axes()
+    {
+        for axis in [AbsoluteAxisCode::ABS_X, AbsoluteAxisCode::ABS_Y] {
+            if axes.contains(axis)
+                && let Some(info) = abs_state.get(axis.0 as usize)
+            {
+                let setup = UinputAbsSetup::new(
+                    axis,
+                    AbsInfo::new(
+                        info.value,
+                        info.minimum,
+                        info.maximum,
+                        info.fuzz,
+                        info.flat,
+                        info.resolution,
+                    ),
+                );
+                builder = builder.with_absolute_axis(&setup)?;
+            }
+        }
+    }
+    builder.build()
+}
+
 struct ManagedDevice {
     path: PathBuf,
     rule_idx: usize,
@@ -134,6 +167,7 @@ struct ManagedDevice {
     wheel_max: i32,
     device: Device,
     virtual_pen: Option<VirtualDevice>,
+    virtual_mouse: Option<VirtualDevice>,
 }
 
 impl Drop for ManagedDevice {
@@ -157,9 +191,32 @@ fn emit_uinput_chord(vkbd: &mut VirtualDevice, keys: &[KeyCode], pressed: bool) 
     let _ = vkbd.emit(&batch);
 }
 
+fn release_virtual_pointer_buttons(managed: &mut [ManagedDevice], rule_idx: usize) {
+    for dev in managed
+        .iter_mut()
+        .filter(|d| d.is_stylus && d.rule_idx == rule_idx)
+    {
+        if let Some(vp) = dev.virtual_pen.as_mut() {
+            let _ = vp.emit(&[InputEvent::new(
+                EventType::KEY.0,
+                EvKey::BTN_TOUCH.code(),
+                0,
+            )]);
+        }
+        if let Some(vm) = dev.virtual_mouse.as_mut() {
+            let _ = vm.emit(&[
+                InputEvent::new(EventType::KEY.0, EvKey::BTN_LEFT.code(), 0),
+                InputEvent::new(EventType::KEY.0, EvKey::BTN_RIGHT.code(), 0),
+                InputEvent::new(EventType::KEY.0, EvKey::BTN_MIDDLE.code(), 0),
+            ]);
+        }
+    }
+}
+
 fn dispatch_outputs(
     outputs: Vec<TabletOutputEvent>,
     vkbd: &mut VirtualDevice,
+    managed: &mut [ManagedDevice],
     ipc_override: Option<&IpcEndpoint>,
 ) {
     for ev in outputs {
@@ -175,6 +232,10 @@ fn dispatch_outputs(
             TabletOutputEvent::OverlayPress(id) => ipc::send_overlay_command("press", &id),
             TabletOutputEvent::OverlayRelease(id) => ipc::send_overlay_command("release", &id),
             TabletOutputEvent::OverlayToggle(id) => ipc::send_overlay_command("toggle", &id),
+            TabletOutputEvent::PointerModeChanged(rule_idx, mode) => {
+                release_virtual_pointer_buttons(managed, rule_idx);
+                eprintln!("omniput-tablet: pointer_mode -> {mode:?}");
+            }
         }
     }
 }
@@ -215,16 +276,24 @@ fn scan_devices(engine: &TabletEngine, managed: &mut Vec<ManagedDevice>) {
             .and_then(|s| s.get(AbsoluteAxisCode::ABS_WHEEL.0 as usize).copied())
             .map_or(0, |i| i.maximum);
 
-        let virtual_pen = if is_pen {
-            match build_virtual_pen(&dev, &name) {
-                Ok(vp) => Some(vp),
+        let (virtual_pen, virtual_mouse) = if is_pen {
+            let vp = match build_virtual_pen(&dev, &name) {
+                Ok(vp) => vp,
                 Err(err) => {
                     eprintln!("omniput-tablet: failed to create virtual pen for '{name}': {err}");
                     continue;
                 }
-            }
+            };
+            let vm = match build_virtual_mouse(&dev, &name) {
+                Ok(vm) => vm,
+                Err(err) => {
+                    eprintln!("omniput-tablet: failed to create virtual mouse for '{name}': {err}");
+                    continue;
+                }
+            };
+            (Some(vp), Some(vm))
         } else {
-            None
+            (None, None)
         };
 
         if dev.set_nonblocking(true).is_err() || dev.grab().is_err() {
@@ -243,6 +312,7 @@ fn scan_devices(engine: &TabletEngine, managed: &mut Vec<ManagedDevice>) {
             wheel_max,
             device: dev,
             virtual_pen,
+            virtual_mouse,
         });
     }
 }
@@ -299,7 +369,7 @@ pub fn run(
         let mut rescan = false;
         while let Ok(new_cfg) = cfg_rx.try_recv() {
             let released = engine.update_config(new_cfg);
-            dispatch_outputs(released, &mut vkbd, ipc_override.as_ref());
+            dispatch_outputs(released, &mut vkbd, &mut managed, ipc_override.as_ref());
             managed.clear();
             rescan = true;
         }
@@ -314,9 +384,12 @@ pub fn run(
             continue;
         }
 
+        let mut pending_outputs = Vec::new();
         let mut disconnected = Vec::new();
         for (idx, dev) in managed.iter_mut().enumerate() {
-            let mut forward_batch = Vec::new();
+            let pointer_mode = engine.pointer_mode(dev.rule_idx);
+            let mut forward_pen_batch = Vec::new();
+            let mut forward_mouse_batch = Vec::new();
             match dev.device.fetch_events() {
                 Ok(events) => {
                     for ev in events {
@@ -326,39 +399,72 @@ pub fn run(
                                 let code = ev.code();
                                 if engine.handles_button(dev.rule_idx, dev.is_stylus, code) {
                                     intercepted = true;
-                                    let out = engine.on_button(
+                                    pending_outputs.extend(engine.on_button(
                                         dev.rule_idx,
                                         dev.is_stylus,
                                         code,
                                         ev.value() == 1,
-                                    );
-                                    dispatch_outputs(out, &mut vkbd, ipc_override.as_ref());
+                                    ));
                                 }
                             }
                             EventType::ABSOLUTE
                                 if !dev.is_stylus && ev.code() == AbsoluteAxisCode::ABS_WHEEL.0 =>
                             {
                                 let raw = ev.value();
-                                let out = engine.on_wheel(
+                                pending_outputs.extend(engine.on_wheel(
                                     dev.rule_idx,
                                     raw,
                                     raw != 0,
                                     dev.wheel_max,
-                                );
-                                dispatch_outputs(out, &mut vkbd, ipc_override.as_ref());
+                                ));
                                 intercepted = true;
                             }
                             _ => {}
                         }
-                        if !intercepted && dev.virtual_pen.is_some() {
-                            forward_batch.push(ev);
+                        if !intercepted && dev.is_stylus {
+                            match pointer_mode {
+                                PointerMode::Tablet => forward_pen_batch.push(ev),
+                                PointerMode::Mouse => match ev.event_type() {
+                                    EventType::ABSOLUTE
+                                        if ev.code() == AbsoluteAxisCode::ABS_X.0
+                                            || ev.code() == AbsoluteAxisCode::ABS_Y.0 =>
+                                    {
+                                        forward_mouse_batch.push(ev);
+                                    }
+                                    EventType::KEY if ev.value() != 2 => {
+                                        let mapped = if ev.code() == EvKey::BTN_TOUCH.code() {
+                                            Some(EvKey::BTN_LEFT.code())
+                                        } else if ev.code() == EvKey::BTN_STYLUS.code() {
+                                            Some(EvKey::BTN_RIGHT.code())
+                                        } else if ev.code() == EvKey::BTN_STYLUS2.code() {
+                                            Some(EvKey::BTN_MIDDLE.code())
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(btn) = mapped {
+                                            forward_mouse_batch.push(InputEvent::new(
+                                                EventType::KEY.0,
+                                                btn,
+                                                ev.value(),
+                                            ));
+                                        }
+                                    }
+                                    _ => {}
+                                },
+                            }
                         }
                     }
                     if let Some(vp) = dev.virtual_pen.as_mut()
-                        && !forward_batch.is_empty()
-                        && let Err(err) = vp.emit(&forward_batch)
+                        && !forward_pen_batch.is_empty()
+                        && let Err(err) = vp.emit(&forward_pen_batch)
                     {
                         eprintln!("omniput-tablet: virtual pen emit failed: {err}");
+                    }
+                    if let Some(vm) = dev.virtual_mouse.as_mut()
+                        && !forward_mouse_batch.is_empty()
+                        && let Err(err) = vm.emit(&forward_mouse_batch)
+                    {
+                        eprintln!("omniput-tablet: virtual mouse emit failed: {err}");
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
@@ -368,12 +474,15 @@ pub fn run(
                 }
             }
         }
+        if !pending_outputs.is_empty() {
+            dispatch_outputs(pending_outputs, &mut vkbd, &mut managed, ipc_override.as_ref());
+        }
         if !disconnected.is_empty() {
             for idx in disconnected.into_iter().rev() {
                 managed.swap_remove(idx);
             }
             let released = engine.release_all();
-            dispatch_outputs(released, &mut vkbd, ipc_override.as_ref());
+            dispatch_outputs(released, &mut vkbd, &mut managed, ipc_override.as_ref());
             scan_devices(&engine, &mut managed);
         }
     }
