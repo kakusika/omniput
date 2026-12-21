@@ -1,0 +1,3 @@
+::kind(release)
+
+packages.omniput.tag_prefix: v
