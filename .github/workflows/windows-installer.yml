@@ -36,7 +36,7 @@ jobs:
         run: >
           cargo build --release --locked
           -p omniput-cli -p omniput-daemon -p omniput-clipboard -p omniput-gui
-          -p omniput-overlay -p omniput-ref -p omniput-drop
+          -p omniput-overlay -p omniput-ref -p omniput-drop -p omniput-tablet
       - name: Build local-only daemon (zero network crates)
         # Installed by the required Core feature when LAN Sharing is not selected.
         run: >

@@ -95,6 +95,15 @@ pub fn omniput_spec() -> InstallerSpec {
             "他ウィンドウの最前面に参考画像をピン留めします。",
         )),
         Component::optional(
+            "tablet",
+            Text::en_ja("Tablet Bridge", "タブレット連携 (Tablet)"),
+            false,
+        )
+        .described(Text::en_ja(
+            "Tablet module registration and overlay bridge.",
+            "タブレットモジュール登録とオーバーレイ連携を行います。",
+        )),
+        Component::optional(
             "lan_sharing",
             Text::en_ja("LAN Sharing", "LAN 共有"),
             false,
@@ -200,6 +209,7 @@ pub fn omniput_msi_config(
         .feature("gui", "Gui")
         .feature("overlay", "Overlay")
         .feature("ref", "Ref")
+        .feature("tablet", "Tablet")
         .feature("lan_sharing", "LanSharing")
         .feature("clipboard", "Clipboard")
         .feature("drop", "Drop")

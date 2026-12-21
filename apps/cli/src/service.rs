@@ -25,6 +25,7 @@ pub(crate) const WINDOWS_GUI_TASK_NAME: &str = "Omniput GUI";
 pub(crate) const WINDOWS_OVERLAY_TASK_NAME: &str = "Omniput Overlay";
 pub(crate) const WINDOWS_REF_TASK_NAME: &str = "Omniput Ref";
 pub(crate) const WINDOWS_DROP_TASK_NAME: &str = "Omniput Drop";
+pub(crate) const WINDOWS_TABLET_TASK_NAME: &str = "Omniput Tablet";
 pub(crate) const SYSTEMD_UNIT_NAME: &str = "omniput.service";
 pub(crate) const CLIPBOARD_SYSTEMD_UNIT_NAME: &str = "omniput-clipboard.service";
 pub(crate) const GUI_SYSTEMD_UNIT_NAME: &str = "omniput-gui.service";
@@ -642,6 +643,19 @@ impl WindowsTaskSpec {
         )
     }
 
+    pub(crate) fn for_tablet(
+        user_id: String,
+        tablet_exe: PathBuf,
+        tablet_args: &[String],
+    ) -> Self {
+        Self::for_graphical_module(
+            "omniput tablet button/ring remapper and overlay bridge",
+            user_id,
+            tablet_exe,
+            tablet_args,
+        )
+    }
+
     fn for_graphical_module(
         description: &str,
         user_id: String,
@@ -1145,16 +1159,18 @@ enum OptionalTask {
     Overlay,
     Ref,
     Drop,
+    Tablet,
 }
 
 impl OptionalTask {
     /// Start order; tasks stop in the reverse order, before the daemon.
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Clipboard,
         Self::Gui,
         Self::Overlay,
         Self::Ref,
         Self::Drop,
+        Self::Tablet,
     ];
 
     const fn task_name(self) -> &'static str {
@@ -1164,6 +1180,7 @@ impl OptionalTask {
             Self::Overlay => WINDOWS_OVERLAY_TASK_NAME,
             Self::Ref => WINDOWS_REF_TASK_NAME,
             Self::Drop => WINDOWS_DROP_TASK_NAME,
+            Self::Tablet => WINDOWS_TABLET_TASK_NAME,
         }
     }
 
@@ -1174,6 +1191,7 @@ impl OptionalTask {
             Self::Overlay => "omniput-overlay.exe",
             Self::Ref => "omniput-ref.exe",
             Self::Drop => "omniput-drop.exe",
+            Self::Tablet => "omniput-tablet.exe",
         }
     }
 
@@ -1184,6 +1202,7 @@ impl OptionalTask {
             Self::Overlay => "overlay-task",
             Self::Ref => "ref-task",
             Self::Drop => "drop-task",
+            Self::Tablet => "tablet-task",
         }
     }
 
@@ -1194,6 +1213,7 @@ impl OptionalTask {
             Self::Overlay => opts.overlay,
             Self::Ref => opts.ref_board,
             Self::Drop => opts.drop_mod,
+            Self::Tablet => opts.tablet,
         }
     }
 
@@ -1205,6 +1225,7 @@ impl OptionalTask {
             Self::Overlay => WindowsTaskSpec::for_overlay(user_id, exe, &module_args),
             Self::Ref => WindowsTaskSpec::for_ref(user_id, exe, &module_args),
             Self::Drop => WindowsTaskSpec::for_drop(user_id, exe, &module_args),
+            Self::Tablet => WindowsTaskSpec::for_tablet(user_id, exe, &module_args),
         }
     }
 }
@@ -1414,6 +1435,7 @@ pub(crate) fn control_windows_service(
     let dst_overlay = install_dir.join("omniput-overlay.exe");
     let dst_ref = install_dir.join("omniput-ref.exe");
     let dst_drop = install_dir.join("omniput-drop.exe");
+    let dst_tablet = install_dir.join("omniput-tablet.exe");
 
     match action {
         ServiceCommand::Start => {
@@ -1462,7 +1484,11 @@ pub(crate) fn control_windows_service(
                     "Started Task Scheduler task `{WINDOWS_OVERLAY_TASK_NAME}`."
                 );
             }
-            for task_name in [WINDOWS_REF_TASK_NAME, WINDOWS_DROP_TASK_NAME] {
+            for task_name in [
+                WINDOWS_REF_TASK_NAME,
+                WINDOWS_DROP_TASK_NAME,
+                WINDOWS_TABLET_TASK_NAME,
+            ] {
                 if is_windows_task_registered(ctx.runner, task_name)? {
                     let res = schtasks_run(ctx.runner, &["/Run", "/TN", task_name])?;
                     if !res.success() {
@@ -1478,6 +1504,7 @@ pub(crate) fn control_windows_service(
         }
         ServiceCommand::Stop => {
             for (task_name, exe_path, exe_name) in [
+                (WINDOWS_TABLET_TASK_NAME, &dst_tablet, "omniput-tablet.exe"),
                 (WINDOWS_DROP_TASK_NAME, &dst_drop, "omniput-drop.exe"),
                 (WINDOWS_REF_TASK_NAME, &dst_ref, "omniput-ref.exe"),
                 (WINDOWS_OVERLAY_TASK_NAME, &dst_overlay, "omniput-overlay.exe"),
@@ -1514,6 +1541,11 @@ pub(crate) fn control_windows_service(
             Ok(())
         }
         ServiceCommand::Restart => {
+            let has_tablet = is_windows_task_registered(ctx.runner, WINDOWS_TABLET_TASK_NAME)?;
+            if has_tablet {
+                let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_TABLET_TASK_NAME]);
+            }
+            wait_if_exe_exists(ctx.waiter, &dst_tablet, "omniput-tablet.exe", "restart")?;
             let has_drop = is_windows_task_registered(ctx.runner, WINDOWS_DROP_TASK_NAME)?;
             if has_drop {
                 let _ = schtasks_run(ctx.runner, &["/End", "/TN", WINDOWS_DROP_TASK_NAME]);
@@ -1601,6 +1633,7 @@ pub(crate) fn control_windows_service(
             for (enabled, task_name) in [
                 (has_ref, WINDOWS_REF_TASK_NAME),
                 (has_drop, WINDOWS_DROP_TASK_NAME),
+                (has_tablet, WINDOWS_TABLET_TASK_NAME),
             ] {
                 if enabled {
                     let res = schtasks_run(ctx.runner, &["/Run", "/TN", task_name])?;
@@ -1623,6 +1656,7 @@ pub(crate) fn control_windows_service(
                 WINDOWS_OVERLAY_TASK_NAME,
                 WINDOWS_REF_TASK_NAME,
                 WINDOWS_DROP_TASK_NAME,
+                WINDOWS_TABLET_TASK_NAME,
             ] {
                 if is_windows_task_registered(ctx.runner, task_name)? {
                     print_windows_task_status(ctx.runner, task_name, out)?;
@@ -2836,27 +2870,30 @@ mod tests {
         .unwrap();
 
         let calls = runner.recorded();
-        assert_eq!(calls.len(), 18);
-        assert_eq!(calls[0].1, vec!["/End", "/TN", "Omniput Drop"]);
-        assert_eq!(calls[1].1, vec!["/End", "/TN", "Omniput Ref"]);
-        assert_eq!(calls[2].1, vec!["/End", "/TN", "Omniput Overlay"]);
-        assert_eq!(calls[3].1, vec!["/End", "/TN", "Omniput GUI"]);
-        assert_eq!(calls[4].1, vec!["/End", "/TN", "Omniput Clipboard"]);
-        assert_eq!(calls[5].1, vec!["/End", "/TN", "Omniput"]);
-        assert_eq!(calls[6].1[0], "/Create");
-        assert!(calls[6].1.contains(&"Omniput".to_string()));
+        assert_eq!(calls.len(), 21);
+        assert_eq!(calls[0].1, vec!["/End", "/TN", "Omniput Tablet"]);
+        assert_eq!(calls[1].1, vec!["/End", "/TN", "Omniput Drop"]);
+        assert_eq!(calls[2].1, vec!["/End", "/TN", "Omniput Ref"]);
+        assert_eq!(calls[3].1, vec!["/End", "/TN", "Omniput Overlay"]);
+        assert_eq!(calls[4].1, vec!["/End", "/TN", "Omniput GUI"]);
+        assert_eq!(calls[5].1, vec!["/End", "/TN", "Omniput Clipboard"]);
+        assert_eq!(calls[6].1, vec!["/End", "/TN", "Omniput"]);
         assert_eq!(calls[7].1[0], "/Create");
-        assert!(calls[7].1.contains(&"Omniput Clipboard".to_string()));
-        assert_eq!(calls[8].1, vec!["/Query", "/TN", "Omniput GUI"]);
-        assert_eq!(calls[9].1, vec!["/Delete", "/TN", "Omniput GUI", "/F"]);
-        assert_eq!(calls[10].1, vec!["/Query", "/TN", "Omniput Overlay"]);
-        assert_eq!(calls[11].1, vec!["/Delete", "/TN", "Omniput Overlay", "/F"]);
-        assert_eq!(calls[12].1, vec!["/Query", "/TN", "Omniput Ref"]);
-        assert_eq!(calls[13].1, vec!["/Delete", "/TN", "Omniput Ref", "/F"]);
-        assert_eq!(calls[14].1, vec!["/Query", "/TN", "Omniput Drop"]);
-        assert_eq!(calls[15].1, vec!["/Delete", "/TN", "Omniput Drop", "/F"]);
-        assert_eq!(calls[16].1, vec!["/Run", "/TN", "Omniput"]);
-        assert_eq!(calls[17].1, vec!["/Run", "/TN", "Omniput Clipboard"]);
+        assert!(calls[7].1.contains(&"Omniput".to_string()));
+        assert_eq!(calls[8].1[0], "/Create");
+        assert!(calls[8].1.contains(&"Omniput Clipboard".to_string()));
+        assert_eq!(calls[9].1, vec!["/Query", "/TN", "Omniput GUI"]);
+        assert_eq!(calls[10].1, vec!["/Delete", "/TN", "Omniput GUI", "/F"]);
+        assert_eq!(calls[11].1, vec!["/Query", "/TN", "Omniput Overlay"]);
+        assert_eq!(calls[12].1, vec!["/Delete", "/TN", "Omniput Overlay", "/F"]);
+        assert_eq!(calls[13].1, vec!["/Query", "/TN", "Omniput Ref"]);
+        assert_eq!(calls[14].1, vec!["/Delete", "/TN", "Omniput Ref", "/F"]);
+        assert_eq!(calls[15].1, vec!["/Query", "/TN", "Omniput Drop"]);
+        assert_eq!(calls[16].1, vec!["/Delete", "/TN", "Omniput Drop", "/F"]);
+        assert_eq!(calls[17].1, vec!["/Query", "/TN", "Omniput Tablet"]);
+        assert_eq!(calls[18].1, vec!["/Delete", "/TN", "Omniput Tablet", "/F"]);
+        assert_eq!(calls[19].1, vec!["/Run", "/TN", "Omniput"]);
+        assert_eq!(calls[20].1, vec!["/Run", "/TN", "Omniput Clipboard"]);
 
         // Start / Stop / Restart cover both tasks when registered
         let runner_ctl = MockRunner::new(Vec::new());

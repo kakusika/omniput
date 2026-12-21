@@ -93,6 +93,13 @@
       </Component>
     </Feature>
 
+    <Feature Id="Tablet" Title="Tablet button &amp; ring bridge" Level="2"
+             Description="Tablet module registration and overlay bridge.">
+      <Component Directory="INSTALLFOLDER">
+        <File Id="TabletExe" Source="$(BinDir)\omniput-tablet.exe" KeyPath="yes" />
+      </Component>
+    </Feature>
+
     <!-- Optional LAN sharing (default OFF): installs the network-capable daemon
          and opens UDP 24950/5353 on Private and Domain networks only. -->
     <Feature Id="LanSharing" Title="LAN sharing" Level="2"
@@ -153,6 +160,9 @@
     <SetProperty Id="OMNIPUT_TASK_FLAGS" Action="SetTaskFlagsDrop"
                  Value="[OMNIPUT_TASK_FLAGS] --drop" Sequence="execute" After="SetTaskFlagsRef"
                  Condition="(&amp;Drop=3) OR (!Drop=3 AND &amp;Drop&lt;&gt;2)" />
+    <SetProperty Id="OMNIPUT_TASK_FLAGS" Action="SetTaskFlagsTablet"
+                 Value="[OMNIPUT_TASK_FLAGS] --tablet" Sequence="execute" After="SetTaskFlagsDrop"
+                 Condition="(&amp;Tablet=3) OR (!Tablet=3 AND &amp;Tablet&lt;&gt;2)" />
 
     <!-- Stop the running tasks before any omniput file is replaced or removed.
          On a fresh install there is nothing to stop and no omniput.exe yet. -->
