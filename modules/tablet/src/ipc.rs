@@ -7,7 +7,7 @@ use std::time::Duration;
 use omniput_ipc::{IpcClient, IpcEndpoint, default_ipc_endpoint};
 use omniput_module_sdk::{ModuleClient, ModuleEvent, ModuleOptions};
 #[cfg(target_os = "linux")]
-use omniput_module_sdk::control::{runtime_socket_path, send_unix_command};
+use omniput_module_sdk::control::{UnixControlServer, runtime_socket_path, send_unix_command};
 use omniput_proto::KeyCode;
 
 use crate::config::{
@@ -16,6 +16,44 @@ use crate::config::{
 
 #[cfg(target_os = "linux")]
 const OVERLAY_CONTROL_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Control command sent to `omniput-tablet` over its local Unix socket.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TabletControlCommand {
+    TogglePointerMode,
+}
+
+#[cfg(target_os = "linux")]
+pub fn spawn_control_listener(
+    tx: Sender<TabletControlCommand>,
+    wake: impl Fn() + Send + Sync + 'static,
+) {
+    let sock_path = runtime_socket_path("omniput-tablet.sock");
+    let server = match UnixControlServer::bind(sock_path, "omniput-tablet") {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("omniput-tablet: failed to bind control socket: {err}");
+            return;
+        }
+    };
+    std::thread::Builder::new()
+        .name("tablet-control".into())
+        .spawn(move || {
+            loop {
+                let fd = server.as_fd();
+                let mut fds = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN)];
+                let _ = rustix::event::poll(&mut fds, None);
+                for line in server.try_accept_lines() {
+                    if line.eq_ignore_ascii_case("toggle_pointer_mode") {
+                        let _ = tx.send(TabletControlCommand::TogglePointerMode);
+                        wake();
+                    }
+                }
+            }
+        })
+        .expect("failed to spawn tablet control listener");
+}
 
 /// Spawns a background `omniput-module-sdk` worker that registers `"tablet"`
 /// with `omniput-daemon` and forwards validated configs over `tx`.

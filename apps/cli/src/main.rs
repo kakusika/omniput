@@ -318,6 +318,9 @@ fn build_elevated_child_args(
             if opts.drop_mod {
                 args.push("--drop".to_string());
             }
+            if opts.tablet {
+                args.push("--tablet".to_string());
+            }
             if let Some(user) = &opts.user {
                 args.push("--user".to_string());
                 args.push(user.clone());

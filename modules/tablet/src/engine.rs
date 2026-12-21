@@ -259,6 +259,23 @@ impl TabletEngine {
         out
     }
 
+    /// Toggles [`PointerMode`] for every configured device rule.
+    pub fn toggle_all_pointer_modes(&mut self) -> Vec<TabletOutputEvent> {
+        if !self.config.enabled {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(self.config.devices.len());
+        for idx in 0..self.config.devices.len() {
+            let next = match self.pointer_mode(idx) {
+                PointerMode::Tablet => PointerMode::Mouse,
+                PointerMode::Mouse => PointerMode::Tablet,
+            };
+            self.pointer_modes.insert(idx, next);
+            out.push(TabletOutputEvent::PointerModeChanged(idx, next));
+        }
+        out
+    }
+
     /// Releases all currently held keys and hybrid overlays.
     pub fn release_all(&mut self) -> Vec<TabletOutputEvent> {
         let held = std::mem::take(&mut self.active_buttons);

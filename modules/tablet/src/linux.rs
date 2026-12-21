@@ -29,7 +29,7 @@ use rustix::pipe::{PipeFlags, pipe_with};
 
 use crate::config::{PointerMode, ResolvedTabletConfig};
 use crate::engine::{TabletEngine, TabletOutputEvent};
-use crate::ipc;
+use crate::ipc::{self, TabletControlCommand};
 
 const DEV_INPUT_DIR: &str = "/dev/input";
 const VIRTUAL_PREFIX: &str = "omniput-tablet";
@@ -320,6 +320,7 @@ fn scan_devices(engine: &TabletEngine, managed: &mut Vec<ManagedDevice>) {
 pub fn run(
     wake_rx_fd: OwnedFd,
     cfg_rx: Receiver<ResolvedTabletConfig>,
+    ctrl_rx: Receiver<TabletControlCommand>,
     ipc_override: Option<IpcEndpoint>,
 ) {
     let mut vkbd = match build_virtual_keyboard() {
@@ -372,6 +373,14 @@ pub fn run(
             dispatch_outputs(released, &mut vkbd, &mut managed, ipc_override.as_ref());
             managed.clear();
             rescan = true;
+        }
+        while let Ok(cmd) = ctrl_rx.try_recv() {
+            match cmd {
+                TabletControlCommand::TogglePointerMode => {
+                    let out = engine.toggle_all_pointer_modes();
+                    dispatch_outputs(out, &mut vkbd, &mut managed, ipc_override.as_ref());
+                }
+            }
         }
         if let Some(fd) = &inotify_fd {
             let mut inotify_buf = [0u8; 1024];

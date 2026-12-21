@@ -31,6 +31,7 @@ pub(crate) const GUI_SYSTEMD_UNIT_NAME: &str = "omniput-gui.service";
 pub(crate) const OVERLAY_SYSTEMD_UNIT_NAME: &str = "omniput-overlay.service";
 pub(crate) const REF_SYSTEMD_UNIT_NAME: &str = "omniput-ref.service";
 pub(crate) const DROP_SYSTEMD_UNIT_NAME: &str = "omniput-drop.service";
+pub(crate) const TABLET_SYSTEMD_UNIT_NAME: &str = "omniput-tablet.service";
 pub(crate) const CLI_BINARY_BASE: &str = "omniput";
 pub(crate) const DAEMON_BINARY_BASE: &str = "omniput-daemon";
 pub(crate) const CLIPBOARD_BINARY_BASE: &str = "omniput-clipboard";
@@ -38,6 +39,7 @@ pub(crate) const GUI_BINARY_BASE: &str = "omniput-gui";
 pub(crate) const OVERLAY_BINARY_BASE: &str = "omniput-overlay";
 pub(crate) const REF_BINARY_BASE: &str = "omniput-ref";
 pub(crate) const DROP_BINARY_BASE: &str = "omniput-drop";
+pub(crate) const TABLET_BINARY_BASE: &str = "omniput-tablet";
 
 const GRACEFUL_EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const PROCESS_EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -102,6 +104,9 @@ pub(crate) struct ServiceInstallArgs {
     /// Also install and autostart `omniput-drop` (overlay-based peer file drop).
     #[arg(long = "drop")]
     pub(crate) drop_mod: bool,
+    /// Also install and autostart `omniput-tablet` (Linux tablet button/ring remapper).
+    #[arg(long)]
+    pub(crate) tablet: bool,
     /// Windows account (`DOMAIN\\name` or a SID) whose logon starts the tasks.
     /// Defaults to the account running this command. The installer passes the
     /// installing user, because its elevated steps run as SYSTEM.
@@ -125,6 +130,7 @@ pub(crate) struct DaemonInstallOptions {
     pub(crate) overlay: bool,
     pub(crate) ref_board: bool,
     pub(crate) drop_mod: bool,
+    pub(crate) tablet: bool,
     pub(crate) user: Option<String>,
 }
 
@@ -145,6 +151,7 @@ impl DaemonInstallOptions {
             overlay: args.overlay,
             ref_board: args.ref_board,
             drop_mod: args.drop_mod,
+            tablet: args.tablet,
             user: args.user.clone(),
         }
     }
@@ -508,6 +515,10 @@ pub(crate) fn linux_drop_systemd_unit_path(env: &dyn EnvLookup) -> Result<PathBu
     linux_systemd_unit_path_for(DROP_SYSTEMD_UNIT_NAME, env)
 }
 
+pub(crate) fn linux_tablet_systemd_unit_path(env: &dyn EnvLookup) -> Result<PathBuf, String> {
+    linux_systemd_unit_path_for(TABLET_SYSTEMD_UNIT_NAME, env)
+}
+
 pub(crate) fn sibling_binary_path(
     current_exe: &Path,
     binary_name: &str,
@@ -855,6 +866,20 @@ impl SystemdUnitSpec {
 
     pub(crate) fn for_drop(drop_bin: PathBuf, args: Vec<String>) -> Self {
         Self::for_graphical_module("omniput overlay-based peer file drop", drop_bin, args)
+    }
+
+    pub(crate) fn for_tablet(tablet_bin: PathBuf, args: Vec<String>) -> Self {
+        Self {
+            description: "omniput tablet button/ring remapper and overlay bridge".to_string(),
+            part_of: vec![SYSTEMD_UNIT_NAME.to_string()],
+            after: vec![SYSTEMD_UNIT_NAME.to_string()],
+            wanted_by: vec![SYSTEMD_UNIT_NAME.to_string()],
+            exec_start: tablet_bin,
+            args,
+            restart_sec: 2,
+            start_limit_interval_sec: 120,
+            start_limit_burst: 25,
+        }
     }
 
     fn for_graphical_module(description: &str, bin: PathBuf, args: Vec<String>) -> Self {
@@ -1720,16 +1745,35 @@ pub(crate) fn install_linux_service(
         None
     };
 
+    let tablet_abs = if opts.tablet {
+        let tablet_path = sibling_binary_path(current_exe, TABLET_BINARY_BASE)?;
+        if !tablet_path.is_file() {
+            return Err(format!(
+                "cannot find `{}` next to running `{}`; keep omniput-tablet next to omniput when installing with --tablet",
+                tablet_path.display(),
+                current_exe.display()
+            ));
+        }
+        Some(
+            fs::canonicalize(&tablet_path)
+                .unwrap_or_else(|_| absolutize_cli_path(&tablet_path, None, false)),
+        )
+    } else {
+        None
+    };
+
     let gui_unit_path = linux_gui_systemd_unit_path(env)?;
     let overlay_unit_path = linux_overlay_systemd_unit_path(env)?;
     let ref_unit_path = linux_ref_systemd_unit_path(env)?;
     let drop_unit_path = linux_drop_systemd_unit_path(env)?;
+    let tablet_unit_path = linux_tablet_systemd_unit_path(env)?;
     let was_installed = unit_path.exists();
     let was_clipboard_installed = clipboard_unit_path.exists();
     let was_gui_installed = gui_unit_path.exists();
     let was_overlay_installed = overlay_unit_path.exists();
     let was_ref_installed = ref_unit_path.exists();
     let was_drop_installed = drop_unit_path.exists();
+    let was_tablet_installed = tablet_unit_path.exists();
     if let Some(parent) = unit_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
@@ -1790,14 +1834,26 @@ pub(crate) fn install_linux_service(
             .map_err(|e| format!("failed to remove `{}`: {e}", ref_unit_path.display()))?;
     }
     if let Some(drop_bin) = &drop_abs {
-        let drop_text =
-            render_systemd_unit(&SystemdUnitSpec::for_drop(drop_bin.clone(), clipboard_args));
+        let drop_text = render_systemd_unit(&SystemdUnitSpec::for_drop(
+            drop_bin.clone(),
+            clipboard_args.clone(),
+        ));
         fs::write(&drop_unit_path, drop_text.as_bytes())
             .map_err(|e| format!("failed to write `{}`: {e}", drop_unit_path.display()))?;
     } else if was_drop_installed {
         let _ = systemctl_user_run(runner, &["disable", "--now", DROP_SYSTEMD_UNIT_NAME]);
         fs::remove_file(&drop_unit_path)
             .map_err(|e| format!("failed to remove `{}`: {e}", drop_unit_path.display()))?;
+    }
+    if let Some(tablet_bin) = &tablet_abs {
+        let tablet_text =
+            render_systemd_unit(&SystemdUnitSpec::for_tablet(tablet_bin.clone(), clipboard_args));
+        fs::write(&tablet_unit_path, tablet_text.as_bytes())
+            .map_err(|e| format!("failed to write `{}`: {e}", tablet_unit_path.display()))?;
+    } else if was_tablet_installed {
+        let _ = systemctl_user_run(runner, &["disable", "--now", TABLET_SYSTEMD_UNIT_NAME]);
+        fs::remove_file(&tablet_unit_path)
+            .map_err(|e| format!("failed to remove `{}`: {e}", tablet_unit_path.display()))?;
     }
 
     let reload_out = systemctl_user_run(runner, &["daemon-reload"])?;
@@ -1849,6 +1905,7 @@ pub(crate) fn install_linux_service(
     for (enabled, unit_name) in [
         (ref_abs.is_some(), REF_SYSTEMD_UNIT_NAME),
         (drop_abs.is_some(), DROP_SYSTEMD_UNIT_NAME),
+        (tablet_abs.is_some(), TABLET_SYSTEMD_UNIT_NAME),
     ] {
         if enabled {
             let res = systemctl_user_run(runner, &["enable", "--now", unit_name])?;
@@ -1960,6 +2017,14 @@ pub(crate) fn install_linux_service(
         );
         let _ = writeln!(out, "Enabled and started `{DROP_SYSTEMD_UNIT_NAME}`.");
     }
+    if tablet_abs.is_some() {
+        let _ = writeln!(
+            out,
+            "Wrote systemd user unit `{}`.",
+            tablet_unit_path.display()
+        );
+        let _ = writeln!(out, "Enabled and started `{TABLET_SYSTEMD_UNIT_NAME}`.");
+    }
     if !daemon_args.is_empty() {
         let _ = writeln!(
             out,
@@ -1981,7 +2046,9 @@ pub(crate) fn uninstall_linux_service(
     let overlay_unit_path = linux_overlay_systemd_unit_path(env)?;
     let ref_unit_path = linux_ref_systemd_unit_path(env)?;
     let drop_unit_path = linux_drop_systemd_unit_path(env)?;
+    let tablet_unit_path = linux_tablet_systemd_unit_path(env)?;
     for (path, unit_name) in [
+        (&tablet_unit_path, TABLET_SYSTEMD_UNIT_NAME),
         (&drop_unit_path, DROP_SYSTEMD_UNIT_NAME),
         (&ref_unit_path, REF_SYSTEMD_UNIT_NAME),
         (&overlay_unit_path, OVERLAY_SYSTEMD_UNIT_NAME),
@@ -2068,6 +2135,9 @@ pub(crate) fn control_linux_service(
     let has_drop = linux_drop_systemd_unit_path(env)
         .map(|p| p.exists())
         .unwrap_or(false);
+    let has_tablet = linux_tablet_systemd_unit_path(env)
+        .map(|p| p.exists())
+        .unwrap_or(false);
     match action {
         ServiceCommand::Start => {
             let res = systemctl_user_run(runner, &["start", SYSTEMD_UNIT_NAME])?;
@@ -2089,6 +2159,7 @@ pub(crate) fn control_linux_service(
                 (has_overlay, OVERLAY_SYSTEMD_UNIT_NAME),
                 (has_ref, REF_SYSTEMD_UNIT_NAME),
                 (has_drop, DROP_SYSTEMD_UNIT_NAME),
+                (has_tablet, TABLET_SYSTEMD_UNIT_NAME),
             ] {
                 if enabled {
                     let res = systemctl_user_run(runner, &["start", unit_name])?;
@@ -2105,6 +2176,7 @@ pub(crate) fn control_linux_service(
         }
         ServiceCommand::Stop => {
             for (enabled, unit_name) in [
+                (has_tablet, TABLET_SYSTEMD_UNIT_NAME),
                 (has_drop, DROP_SYSTEMD_UNIT_NAME),
                 (has_ref, REF_SYSTEMD_UNIT_NAME),
                 (has_overlay, OVERLAY_SYSTEMD_UNIT_NAME),
@@ -2145,6 +2217,7 @@ pub(crate) fn control_linux_service(
                 (has_overlay, OVERLAY_SYSTEMD_UNIT_NAME),
                 (has_ref, REF_SYSTEMD_UNIT_NAME),
                 (has_drop, DROP_SYSTEMD_UNIT_NAME),
+                (has_tablet, TABLET_SYSTEMD_UNIT_NAME),
             ] {
                 if enabled {
                     let res = systemctl_user_run(runner, &["restart", unit_name])?;
@@ -2171,6 +2244,7 @@ pub(crate) fn control_linux_service(
                 (has_overlay, OVERLAY_SYSTEMD_UNIT_NAME),
                 (has_ref, REF_SYSTEMD_UNIT_NAME),
                 (has_drop, DROP_SYSTEMD_UNIT_NAME),
+                (has_tablet, TABLET_SYSTEMD_UNIT_NAME),
             ] {
                 if enabled {
                     let unit_res =

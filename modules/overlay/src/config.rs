@@ -105,6 +105,7 @@ pub fn default_icon_for_action(action: &OverlayAction) -> Option<&'static str> {
         OverlayAction::OnlinePeers => Some("users"),
         OverlayAction::GoToPeer(_) => Some("device-desktop"),
         OverlayAction::ToggleRemapPaused => Some("toggle-left"),
+        OverlayAction::ToggleTabletPointerMode => Some("toggle-left"),
         OverlayAction::ToggleOverlay(_) => Some("layout-grid"),
         OverlayAction::SendKeys(_) => Some("keyboard"),
         OverlayAction::Demo(_) => Some("star"),
@@ -660,6 +661,8 @@ pub enum OverlayAction {
     GoToPeer(String),
     /// Toggle remap paused/active state on `omniput-daemon`.
     ToggleRemapPaused,
+    /// Toggle tablet pointer mode (`tablet` <-> `mouse`) on `omniput-tablet`.
+    ToggleTabletPointerMode,
     /// Toggle visibility of another overlay (typically a pinned HUD) by overlay `id`.
     ToggleOverlay(String),
     /// Inject a key chord on the currently focused PC.
@@ -689,6 +692,9 @@ pub fn parse_overlay_action(spec: &str) -> Result<OverlayAction, String> {
     }
     if trimmed == "toggle_remap" {
         return Ok(OverlayAction::ToggleRemapPaused);
+    }
+    if trimmed == "toggle_pointer_mode" {
+        return Ok(OverlayAction::ToggleTabletPointerMode);
     }
     if let Some(peer) = trimmed.strip_prefix("go:") {
         let peer = peer.trim();
@@ -911,7 +917,9 @@ fn validate_radial_config(
             ),
         ));
     }
-    let min_outer = radial.inner_radius.saturating_add(MIN_RADIAL_RING_THICKNESS);
+    let min_outer = radial
+        .inner_radius
+        .saturating_add(MIN_RADIAL_RING_THICKNESS);
     if radial.outer_radius < min_outer {
         errors.push(ModuleValidationError::new(
             file.to_string(),
@@ -1131,12 +1139,7 @@ pub fn validate_overlay_config(
                 }
             }
 
-            validate_radial_config(
-                &entry.radial,
-                file,
-                &format!("{base}.radial"),
-                &mut errors,
-            );
+            validate_radial_config(&entry.radial, file, &format!("{base}.radial"), &mut errors);
 
             validate_pie_config(&entry.pie, file, &format!("{base}.pie"), &mut errors);
 
@@ -1173,7 +1176,10 @@ pub fn validate_overlay_config(
             ));
         }
 
-        if matches!(parsed.pinned.style, OverlayStyle::Radial | OverlayStyle::Pie) {
+        if matches!(
+            parsed.pinned.style,
+            OverlayStyle::Radial | OverlayStyle::Pie
+        ) {
             errors.push(ModuleValidationError::new(
                 file.to_string(),
                 "overlay.pinned.style",
@@ -1598,7 +1604,11 @@ mod tests {
 
         cfg.enabled = false;
         assert!(cfg.resolved_overlays().is_empty());
-        assert!(validate_overlay_config(&cfg, "config.ctmt").unwrap().is_empty());
+        assert!(
+            validate_overlay_config(&cfg, "config.ctmt")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1820,7 +1830,10 @@ mod tests {
         }"#;
         let parsed: OverlayConfig = serde_json::from_str(bad_multi).unwrap();
         let errs = validate_overlay_config(&parsed, "config.ctmt").unwrap_err();
-        assert!(errs.iter().any(|e| e.key_path == "overlay.overlays[0].style"));
+        assert!(
+            errs.iter()
+                .any(|e| e.key_path == "overlay.overlays[0].style")
+        );
         assert!(
             errs.iter()
                 .any(|e| e.key_path == "overlay.overlays[0].pie.center_radius")
@@ -1872,8 +1885,11 @@ mod tests {
             None
         );
         assert_eq!(
-            resolve_item_icon(Some("copy"), &OverlayAction::SendKeys(vec!["C".to_string()]))
-                .as_deref(),
+            resolve_item_icon(
+                Some("copy"),
+                &OverlayAction::SendKeys(vec!["C".to_string()])
+            )
+            .as_deref(),
             Some("copy")
         );
         assert_eq!(

@@ -229,6 +229,15 @@ pub fn build_overlay_sections(
                         action: OverlayAction::ToggleOverlay(target_id),
                     });
                 }
+                OverlayAction::ToggleTabletPointerMode => {
+                    items.push(OverlayItem {
+                        label: cfg_item.label.clone(),
+                        subtitle: cfg_item.subtitle.clone().unwrap_or_default(),
+                        icon,
+                        active: false,
+                        action: OverlayAction::ToggleTabletPointerMode,
+                    });
+                }
                 OverlayAction::GoToPeer(peer_name) => {
                     if !network_capable {
                         continue;
@@ -369,6 +378,17 @@ fn run_action_blocking(override_ep: Option<&IpcEndpoint>, action: OverlayAction)
                 && let Err(err) = client.inject_key_chord(keys)
             {
                 eprintln!("omniput-overlay: inject_key_chord failed: {err}");
+            }
+        }
+        OverlayAction::ToggleTabletPointerMode => {
+            #[cfg(target_os = "linux")]
+            {
+                let sock = omniput_module_sdk::control::runtime_socket_path("omniput-tablet.sock");
+                let _ = omniput_module_sdk::control::send_unix_command(
+                    &sock,
+                    "toggle_pointer_mode",
+                    std::time::Duration::from_millis(50),
+                );
             }
         }
         OverlayAction::OnlinePeers | OverlayAction::ToggleOverlay(_) => {}
