@@ -309,6 +309,110 @@ impl Default for AudioConfigSummary {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+struct TabletDeviceRaw {
+    #[serde(rename = "match")]
+    match_pattern: String,
+    pointer_mode: String,
+}
+
+impl Default for TabletDeviceRaw {
+    fn default() -> Self {
+        Self {
+            match_pattern: "*".to_string(),
+            pointer_mode: "tablet".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+struct TabletSectionRaw {
+    enabled: bool,
+    devices: Vec<TabletDeviceRaw>,
+}
+
+impl Default for TabletSectionRaw {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            devices: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabletConfigSummary {
+    pub registered: bool,
+    pub enabled: bool,
+    pub pointer_mode: String,
+    pub device_count: usize,
+    pub raw_cotomet: String,
+    pub error_text: String,
+}
+
+impl Default for TabletConfigSummary {
+    fn default() -> Self {
+        Self {
+            registered: false,
+            enabled: true,
+            pointer_mode: "tablet".to_string(),
+            device_count: 0,
+            raw_cotomet: String::new(),
+            error_text: String::new(),
+        }
+    }
+}
+
+impl TabletConfigSummary {
+    /// Renders the `(...)` body of `tablet: (...)` for `SetModuleConfig`,
+    /// updating `enabled` and `pointer_mode` while preserving existing
+    /// button/ring rules when present.
+    pub fn render_body(&self, enabled: bool, pointer_mode: &str) -> String {
+        let mode = match pointer_mode.trim() {
+            "mouse" => "mouse",
+            _ => "tablet",
+        };
+        if self.raw_cotomet.trim().is_empty() || self.device_count == 0 {
+            return format!(
+                "enabled: {enabled}, devices: ((match: \"Wacom*\", pointer_mode: {mode}))"
+            );
+        }
+        // Preserve existing device button/ring definitions by updating top-level
+        // `enabled` and per-device `pointer_mode` fields inside `raw_cotomet`.
+        let inner = self
+            .raw_cotomet
+            .trim()
+            .strip_prefix("tablet:")
+            .map(str::trim)
+            .unwrap_or(self.raw_cotomet.trim());
+        let inner = inner
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(inner)
+            .trim();
+        let mut updated = if inner.contains("enabled:") {
+            inner
+                .replace("enabled: true", &format!("enabled: {enabled}"))
+                .replace("enabled: false", &format!("enabled: {enabled}"))
+        } else {
+            format!("enabled: {enabled}, {inner}")
+        };
+        if updated.contains("pointer_mode:") {
+            updated = updated
+                .replace("pointer_mode: tablet", &format!("pointer_mode: {mode}"))
+                .replace("pointer_mode: mouse", &format!("pointer_mode: {mode}"));
+        } else if let Some(pos) = updated.find("match:") {
+            let line_end = updated[pos..]
+                .find([',', '\n'])
+                .map_or(updated.len(), |i| pos + i + 1);
+            updated.insert_str(line_end, &format!(" pointer_mode: {mode},"));
+        }
+        updated
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DropConfigSummary {
     pub registered: bool,
@@ -480,6 +584,7 @@ pub struct GuiState {
     pub ref_board: RefBoardSummary,
     pub audio_config: AudioConfigSummary,
     pub drop_config: DropConfigSummary,
+    pub tablet_config: TabletConfigSummary,
     pub ref_registered: bool,
     pub remap: RemapState,
     pub pending_pairing: Option<PendingPairing>,
@@ -506,6 +611,7 @@ impl GuiState {
         self.pinned_huds.clear();
         self.audio_config = AudioConfigSummary::default();
         self.drop_config = DropConfigSummary::default();
+        self.tablet_config = TabletConfigSummary::default();
         self.ref_registered = false;
         self.remap = RemapState::default();
         self.pending_pairing = None;
@@ -613,6 +719,7 @@ impl GuiState {
         let mut overlay_summary = OverlayConfigSummary::default();
         let mut audio_summary = AudioConfigSummary::default();
         let mut drop_summary = DropConfigSummary::default();
+        let mut tablet_summary = TabletConfigSummary::default();
         let mut ref_registered = false;
         self.local_modules = status
             .local_modules
@@ -679,6 +786,35 @@ impl GuiState {
                             .collect::<Vec<_>>()
                             .join("; ");
                     }
+                } else if m.name == "tablet" {
+                    tablet_summary.registered = true;
+                    if let Some(sec) = &m.config
+                        && sec.present
+                    {
+                        tablet_summary.raw_cotomet = sec.merged_ctmt.clone();
+                        if let Ok(mut map) = cotomet::from_str::<
+                            std::collections::BTreeMap<String, TabletSectionRaw>,
+                        >(&sec.merged_ctmt)
+                            && let Some(tb) = map.remove("tablet")
+                        {
+                            tablet_summary.enabled = tb.enabled;
+                            tablet_summary.device_count = tb.devices.len();
+                            if let Some(first) = tb.devices.first() {
+                                tablet_summary.pointer_mode = match first.pointer_mode.trim() {
+                                    "mouse" => "mouse".to_string(),
+                                    _ => "tablet".to_string(),
+                                };
+                            }
+                        }
+                    }
+                    if !m.config_errors.is_empty() {
+                        tablet_summary.error_text = m
+                            .config_errors
+                            .iter()
+                            .map(|e| e.message.as_str())
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                    }
                 }
                 for err in &m.config_errors {
                     module_errors.push(ModuleConfigErrorSummary {
@@ -700,6 +836,7 @@ impl GuiState {
         self.refresh_ref_board_from_state();
         self.audio_config = audio_summary;
         self.drop_config = drop_summary;
+        self.tablet_config = tablet_summary;
         self.ref_registered = ref_registered;
         if let Some(cfg) = status.config {
             self.unclaimed_modules = cfg.unclaimed_modules;

@@ -14,7 +14,9 @@ import {
     ToggleSwitch,
 } from "@origiri/widgets.slint";
 import { OverlayCanvasSectionRow } from "../types.slint";
-import { OverlaySectionEditor } from "../components/overlay_section_editor.slint";
+import {
+    OverlaySectionEditor,
+} from "../components/overlay_section_editor.slint";
 
 export component OverlaysPage inherits Rectangle {
     in property <bool> daemon-connected: false;
@@ -705,10 +707,12 @@ export component OverlaysPage inherits Rectangle {
                                         "Toggle Remap",
                                         "Toggle Overlay",
                                         "Send Key Chord",
+                                        "Toggle Tablet Mode",
                                     ] : [
                                         "Toggle Remap",
                                         "Toggle Overlay",
                                         "Send Key Chord",
+                                        "Toggle Tablet Mode",
                                     ];
                                     picked(idx) => { root.set-item-action-kind-index(idx); }
                                 }

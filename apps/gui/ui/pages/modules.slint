@@ -29,9 +29,17 @@ export component ModulesPage inherits ScrollView {
     in-out property <string> drop-edge-trigger-input: "top";
     in property <string> drop-error-text: "";
 
+    in property <bool> tablet-registered: false;
+    in-out property <bool> tablet-enabled-input: true;
+    in-out property <string> tablet-pointer-mode-input: "tablet";
+    in property <string> tablet-summary-text: "No device rules";
+    in property <string> tablet-error-text: "";
+
     callback ref-action(string);
     callback drop-action(string);
     callback save-drop-config(bool, bool, string);
+    callback toggle-tablet-pointer-mode();
+    callback save-tablet-config(bool, string);
     callback toggle-overlay-enabled(bool);
     callback open-overlay-editor();
     callback save-audio-config(bool, bool, bool);
@@ -113,14 +121,17 @@ export component ModulesPage inherits ScrollView {
                     text: "Pin Clipboard";
                     clicked => { root.ref-action("pin-clipboard"); }
                 }
+
                 ActionButton {
                     text: "Pin Files...";
                     clicked => { root.ref-action("pick-files"); }
                 }
+
                 ActionButton {
                     text: "Pin Folder...";
                     clicked => { root.ref-action("pick-folder"); }
                 }
+
                 ActionButton {
                     text: "Show / Hide";
                     emphasis: ButtonEmphasis.primary;
@@ -189,10 +200,12 @@ export component ModulesPage inherits ScrollView {
                     text: "Open Drop Zone";
                     clicked => { root.drop-action("open"); }
                 }
+
                 ActionButton {
                     text: "Send Files...";
                     clicked => { root.drop-action("pick-send"); }
                 }
+
                 ActionButton {
                     text: "Save Drop";
                     emphasis: ButtonEmphasis.primary;
@@ -257,6 +270,82 @@ export component ModulesPage inherits ScrollView {
                             root.audio-enabled-input,
                             root.audio-listen-input,
                             root.audio-send-input,
+                        );
+                    }
+                }
+            }
+        }
+
+        Section {
+            title: "Tablet";
+            badges: [
+                {
+                    text: root.tablet-registered ? "Connected" : "Not Running",
+                    variant: root.tablet-registered ? "success" : "neutral",
+                },
+            ];
+            has-switch: true;
+            switch-checked <=> root.tablet-enabled-input;
+            collapsible: true;
+
+            PropertyRow {
+                label: "Configured Devices";
+                description: "Tablet stylus, pad button, and touch ring rules";
+
+                Text {
+                    text: root.tablet-summary-text;
+                    color: Tokens.on(Ground.surface).text-secondary;
+                    font-size: Tokens.font-size-normal;
+                    vertical-alignment: center;
+                }
+            }
+
+            PropertyRow {
+                label: "Pointer Mode";
+                description: "Use Tablet for pen pressure/tilt or Mouse for universal click and drag";
+
+                HorizontalLayout {
+                    spacing: 4px;
+                    for opt in [
+                        { id: "tablet", label: "Tablet" },
+                        { id: "mouse", label: "Mouse" },
+                    ]: ActionButton {
+                        text: opt.label;
+                        emphasis: root.tablet-pointer-mode-input == opt.id
+                            ? ButtonEmphasis.primary
+                            : ButtonEmphasis.normal;
+                        clicked => {
+                            root.tablet-pointer-mode-input = opt.id;
+                        }
+                    }
+                }
+            }
+
+            if root.tablet-error-text != "": Text {
+                text: "Tablet error: " + root.tablet-error-text;
+                color: Tokens.destructive;
+                font-size: Tokens.font-size-small;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                spacing: Tokens.spacing-small;
+
+                ActionButton {
+                    text: "Toggle Live";
+                    enabled: root.tablet-registered;
+                    clicked => { root.toggle-tablet-pointer-mode(); }
+                }
+
+                ActionButton {
+                    text: "Save Tablet";
+                    emphasis: ButtonEmphasis.primary;
+                    enabled: root.daemon-connected;
+                    clicked => {
+                        root.save-tablet-config(
+                            root.tablet-enabled-input,
+                            root.tablet-pointer-mode-input,
                         );
                     }
                 }

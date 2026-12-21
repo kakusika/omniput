@@ -469,6 +469,15 @@ fn apply_state_to_window(
     window.set_drop_auto_send_input(state.drop_config.auto_send_single_peer);
     window.set_drop_edge_trigger_input(SharedString::from(&state.drop_config.edge_trigger));
     window.set_drop_error_text(SharedString::from(&state.drop_config.error_text));
+    window.set_tablet_registered(state.tablet_config.registered);
+    window.set_tablet_enabled_input(state.tablet_config.enabled);
+    window.set_tablet_pointer_mode_input(SharedString::from(&state.tablet_config.pointer_mode));
+    window.set_tablet_summary_text(SharedString::from(match state.tablet_config.device_count {
+        0 => "No device rules".to_string(),
+        1 => "1 device rule".to_string(),
+        n => format!("{n} device rules"),
+    }));
+    window.set_tablet_error_text(SharedString::from(&state.tablet_config.error_text));
 
     let base_layers: Vec<ConfigLayerRow> = state
         .config
@@ -1601,13 +1610,15 @@ fn wire_overlay_editor_callbacks(
                     2 => ActionKind::GoToPeer,
                     3 => ActionKind::ToggleRemap,
                     4 => ActionKind::ToggleOverlay,
-                    _ => ActionKind::SendKeys,
+                    5 => ActionKind::SendKeys,
+                    _ => ActionKind::TogglePointerMode,
                 }
             } else {
                 match idx {
                     0 => ActionKind::ToggleRemap,
                     1 => ActionKind::ToggleOverlay,
-                    _ => ActionKind::SendKeys,
+                    2 => ActionKind::SendKeys,
+                    _ => ActionKind::TogglePointerMode,
                 }
             };
             let first_peer = peers.lock().ok().and_then(|p| p.first().cloned());
@@ -2078,6 +2089,33 @@ fn run_gui() -> Result<(), slint::PlatformError> {
             let _ = tx.send(GuiCommand::SetModuleConfig {
                 module_name: "drop".to_string(),
                 raw_cotomet: summary.render_body(enabled, auto_send, edge_trigger.as_str()),
+            });
+        });
+    }
+    {
+        window.on_toggle_tablet_pointer_mode(move || {
+            #[cfg(target_os = "linux")]
+            {
+                let sock = omniput_ipc::control::runtime_socket_path("omniput-tablet.sock");
+                let _ = omniput_ipc::control::send_unix_command(
+                    &sock,
+                    "toggle_pointer_mode",
+                    std::time::Duration::from_millis(50),
+                );
+            }
+        });
+    }
+    {
+        let tx = router_tx.clone();
+        let latest = Arc::clone(&keymap_ui);
+        window.on_save_tablet_config(move |enabled, pointer_mode| {
+            let summary = latest
+                .lock()
+                .map(|s| s.last_state.tablet_config.clone())
+                .unwrap_or_default();
+            let _ = tx.send(GuiCommand::SetModuleConfig {
+                module_name: "tablet".to_string(),
+                raw_cotomet: summary.render_body(enabled, pointer_mode.as_str()),
             });
         });
     }

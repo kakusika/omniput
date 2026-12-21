@@ -170,6 +170,7 @@ pub enum ActionKind {
     ToggleRemap,
     ToggleOverlay,
     SendKeys,
+    TogglePointerMode,
 }
 
 impl ActionKind {
@@ -181,6 +182,7 @@ impl ActionKind {
             Self::ToggleRemap => "toggle_remap",
             Self::ToggleOverlay => "toggle_overlay",
             Self::SendKeys => "keys",
+            Self::TogglePointerMode => "toggle_pointer_mode",
         }
     }
 
@@ -192,6 +194,7 @@ impl ActionKind {
             Self::ToggleRemap => "Toggle Remap",
             Self::ToggleOverlay => "Toggle Overlay",
             Self::SendKeys => "Send Key Chord",
+            Self::TogglePointerMode => "Toggle Tablet Mode",
         }
     }
 }
@@ -227,6 +230,14 @@ pub fn parse_item_action(action: &str) -> ParsedItemAction {
     if trimmed == "toggle_remap" {
         return ParsedItemAction {
             kind: ActionKind::ToggleRemap,
+            peer: String::new(),
+            overlay_id: String::new(),
+            keys: Vec::new(),
+        };
+    }
+    if trimmed == "toggle_pointer_mode" {
+        return ParsedItemAction {
+            kind: ActionKind::TogglePointerMode,
             peer: String::new(),
             overlay_id: String::new(),
             keys: Vec::new(),
@@ -281,6 +292,7 @@ pub fn format_item_action(
         ActionKind::ReturnHome => "home".to_string(),
         ActionKind::OnlinePeers => "peers".to_string(),
         ActionKind::ToggleRemap => "toggle_remap".to_string(),
+        ActionKind::TogglePointerMode => "toggle_pointer_mode".to_string(),
         ActionKind::ToggleOverlay => format!("toggle_overlay:{}", overlay_id.trim()),
         ActionKind::GoToPeer => format!("go:{}", peer.trim()),
         ActionKind::SendKeys => format!("keys:{}", keys.join("+")),
@@ -294,6 +306,7 @@ pub fn format_action_badge(action: &str) -> String {
         ActionKind::ReturnHome => "Home".to_string(),
         ActionKind::OnlinePeers => "Dynamic Peers".to_string(),
         ActionKind::ToggleRemap => "Toggle Remap".to_string(),
+        ActionKind::TogglePointerMode => "Toggle Tablet Mode".to_string(),
         ActionKind::ToggleOverlay => {
             if parsed.overlay_id.is_empty() {
                 "Toggle: (unset)".to_string()
@@ -330,6 +343,7 @@ pub fn default_icon_for_action_kind(kind: ActionKind) -> &'static str {
         ActionKind::OnlinePeers => "users",
         ActionKind::GoToPeer => "device-desktop",
         ActionKind::ToggleRemap => "toggle-left",
+        ActionKind::TogglePointerMode => "toggle-left",
         ActionKind::ToggleOverlay => "layout-grid",
         ActionKind::SendKeys => "keyboard",
     }
@@ -1499,6 +1513,7 @@ impl OverlayEditorState {
                 ActionKind::ReturnHome => "home".to_string(),
                 ActionKind::OnlinePeers => "peers".to_string(),
                 ActionKind::ToggleRemap => "toggle_remap".to_string(),
+                ActionKind::TogglePointerMode => "toggle_pointer_mode".to_string(),
                 ActionKind::ToggleOverlay => {
                     let target_id = if !parsed.overlay_id.is_empty() {
                         parsed.overlay_id
@@ -2154,7 +2169,10 @@ fn validate_hotkey_syntax(spec: &str) -> Result<String, String> {
 
 fn validate_item_action(action: &str) -> Result<(), String> {
     let trimmed = action.trim();
-    if matches!(trimmed, "home" | "peers" | "toggle_remap") {
+    if matches!(
+        trimmed,
+        "home" | "peers" | "toggle_remap" | "toggle_pointer_mode"
+    ) {
         return Ok(());
     }
     if let Some(id) = trimmed.strip_prefix("toggle_overlay:") {

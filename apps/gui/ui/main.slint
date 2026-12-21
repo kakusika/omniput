@@ -95,6 +95,11 @@ export component MainWindow inherits Window {
     in-out property <bool> drop-auto-send-input: true;
     in-out property <string> drop-edge-trigger-input: "top";
     in property <string> drop-error-text: "";
+    in property <bool> tablet-registered: false;
+    in-out property <bool> tablet-enabled-input: true;
+    in-out property <string> tablet-pointer-mode-input: "tablet";
+    in property <string> tablet-summary-text: "No device rules";
+    in property <string> tablet-error-text: "";
 
     // Multi-overlay editor state
     in property <bool> ov-ed-dirty: false;
@@ -226,6 +231,8 @@ export component MainWindow inherits Window {
     callback ref-action(string);
     callback drop-action(string);
     callback save-drop-config(bool, bool, string);
+    callback toggle-tablet-pointer-mode();
+    callback save-tablet-config(bool, string);
     // Overlay editor callbacks
     callback ov-ed-save-overlays();
     callback ov-ed-select-overlay(int);
@@ -645,11 +652,22 @@ export component MainWindow inherits Window {
                         drop-auto-send-input <=> root.drop-auto-send-input;
                         drop-edge-trigger-input <=> root.drop-edge-trigger-input;
                         drop-error-text: root.drop-error-text;
+                        tablet-registered: root.tablet-registered;
+                        tablet-enabled-input <=> root.tablet-enabled-input;
+                        tablet-pointer-mode-input <=> root.tablet-pointer-mode-input;
+                        tablet-summary-text: root.tablet-summary-text;
+                        tablet-error-text: root.tablet-error-text;
 
                         ref-action(action) => { root.ref-action(action); }
                         drop-action(action) => { root.drop-action(action); }
                         save-drop-config(enabled, auto-send, edge-trigger) => {
                             root.save-drop-config(enabled, auto-send, edge-trigger);
+                        }
+                        toggle-tablet-pointer-mode => {
+                            root.toggle-tablet-pointer-mode();
+                        }
+                        save-tablet-config(enabled, pointer-mode) => {
+                            root.save-tablet-config(enabled, pointer-mode);
                         }
                         toggle-overlay-enabled(enabled) => {
                             root.toggle-overlay-module-enabled(enabled);
