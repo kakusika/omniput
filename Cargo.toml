@@ -19,6 +19,7 @@ members = [
   "modules/drop",
   "modules/audio-core",
   "modules/audio",
+  "modules/tablet",
   "apps/cli",
   "apps/daemon",
   "apps/gui",
@@ -34,6 +35,7 @@ default-members = [
   "modules/ref",
   "modules/drop",
   "modules/audio",
+  "modules/tablet",
 ]
 
 [workspace.package]

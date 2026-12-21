@@ -4219,6 +4219,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "omniput-tablet"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "evdev",
+ "omniput-ipc",
+ "omniput-module-sdk",
+ "omniput-proto",
+ "rustix 1.1.6",
+ "serde",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

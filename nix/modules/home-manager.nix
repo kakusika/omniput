@@ -251,6 +251,21 @@ in
       };
     };
 
+    tablet = {
+      enable = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Whether to run `omniput-tablet` (tablet button/ring remapper and overlay bridge) alongside `omniput-daemon`.";
+      };
+
+      package = mkOption {
+        type = types.package;
+        default = self.packages.${pkgs.stdenv.hostPlatform.system}.omniput-tablet;
+        defaultText = literalExpression "omniput.packages.\${system}.omniput-tablet";
+        description = "The package providing `omniput-tablet`, run by the tablet user service.";
+      };
+    };
+
     name = mkOption {
       type = types.nullOr types.str;
       default = null;
@@ -476,6 +491,23 @@ in
       Service = {
         Type = "simple";
         ExecStart = "${lib.getExe cfg.inputd.package}";
+        Restart = "on-failure";
+        RestartSec = 2;
+      };
+      Install.WantedBy = [ "omniput.service" ];
+    };
+
+    systemd.user.services.omniput-tablet = mkIf cfg.tablet.enable {
+      Unit = {
+        Description = "omniput tablet button/ring remapper and overlay bridge";
+        PartOf = [ "omniput.service" ];
+        After = [ "omniput.service" ];
+        StartLimitIntervalSec = 120;
+        StartLimitBurst = 25;
+      };
+      Service = {
+        Type = "simple";
+        ExecStart = "${lib.getExe cfg.tablet.package}";
         Restart = "on-failure";
         RestartSec = 2;
       };
