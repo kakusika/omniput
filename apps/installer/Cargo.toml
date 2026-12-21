@@ -13,12 +13,13 @@ unsafe_code            = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 
 [dependencies]
-omniput-surface   = { workspace = true }
-origiri           = { workspace = true }
-origiri-installer = { workspace = true }
-origiri-theme     = { workspace = true }
-origiri-windows   = { workspace = true, features = ["backdrop"] }
-slint             = { workspace = true, features = ["backend-winit", "unstable-winit-030"] }
+omniput-surface       = { workspace = true }
+origiri               = { workspace = true }
+origiri-installer     = { workspace = true }
+origiri-installer-msi = { workspace = true }
+origiri-theme         = { workspace = true }
+origiri-windows       = { workspace = true, features = ["backdrop"] }
+slint                 = { workspace = true, features = ["backend-winit", "unstable-winit-030"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 omniput-ipc = { workspace = true }

@@ -1,16 +1,14 @@
-//! Declarative `InstallerSpec` and feature dependency rules for `omniput-installer`.
+//! Declarative [`InstallerSpec`] and [`MsiConfig`] for `omniput-installer`.
 
 use std::path::PathBuf;
 
 use origiri_installer::{
-    CustomStepSpec, DestinationPolicy, FeatureSelection, FeatureSpec, InstallerSpec, LaunchSpec,
-    LocalizedText, MsiSpec, UserDataSpec,
+    Component, DataLocation, DataRole, Destination, Group, InstallerSpec, KnownFolder, Launch,
+    License, Stage, Text, UserData,
 };
+use origiri_installer_msi::MsiConfig;
 
 pub const BUNDLED_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// Page ID for omniput's custom feature selection intermediate step.
-pub const STEP_FEATURES: &str = "features";
 
 pub fn default_install_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
@@ -28,181 +26,239 @@ pub fn default_install_dir() -> PathBuf {
 }
 
 pub fn omniput_spec() -> InstallerSpec {
-    InstallerSpec {
-        app_name: "omniput".to_string(),
-        version: BUNDLED_VERSION.to_string(),
-        license_short: "GPL-3.0-or-later".to_string(),
-        license_detail: LocalizedText::new(
+    let mut spec = InstallerSpec::new(
+        "omniput",
+        BUNDLED_VERSION,
+        Destination::Fixed(default_install_dir()),
+    );
+    spec.license = License {
+        short: "GPL-3.0-or-later".into(),
+        detail: Text::en_ja(
             "GPL-3.0-or-later (LICENSE is installed in the program folder)",
-            "GPL-3.0-or-later（インストール先フォルダに LICENSE を配置します）",
+            "GPL-3.0-or-later（インストール先フォルダーに LICENSE を配置します）",
         ),
-        tagline: LocalizedText::new(
-            "Extend your OS input and UI — with optional LAN sharing across PCs.",
-            "OS の入力・UI を拡張し、必要に応じて LAN 内の別 PC とも共有します。",
+    };
+    spec.tagline = Text::en_ja(
+        "Extend your OS input and UI - with optional LAN sharing across PCs.",
+        "OS の入力・UI を拡張し、必要に応じて LAN 内の別 PC とも共有します。",
+    );
+    spec.welcome_note = Some(Text::en_ja(
+        "This wizard will install omniput on your PC and register logon autostart tasks for your account. LAN sharing and Windows Firewall rules are optional and off by default.",
+        "このウィザードでは、omniput をインストールし、ログオン時の自動起動タスクを登録します。LAN 共有とファイアウォール規則は任意オプションで、既定ではオフです。",
+    ));
+    spec.install_notes = vec![Text::en_ja(
+        "Selected services start immediately and register for logon autostart.",
+        "選択したサービスはすぐに起動し、次回ログオン時も自動起動します。",
+    )];
+    spec.uninstall_notes = vec![Text::en_ja(
+        "Running logon autostart tasks are stopped and unregistered before files are removed.",
+        "自動起動タスクを停止・解除してからインストール済みファイルを削除します。",
+    )];
+
+    spec.components.components = vec![
+        Component::required(
+            "core",
+            Text::en_ja("Core (Daemon & CLI)", "コア（デーモン & CLI）"),
+        )
+        .described(Text::en_ja(
+            "Local input remapping daemon and CLI (no network sockets or firewall rules).",
+            "ローカル入力リマップデーモンと CLI（ネットワーク接続・ファイアウォール規則なし）。",
+        )),
+        Component::optional(
+            "gui",
+            Text::en_ja("Tray & Settings", "トレイ & 設定画面"),
+            true,
+        )
+        .described(Text::en_ja(
+            "System tray icon, Start Menu shortcut, and settings window.",
+            "タスクトレイアイコン・スタートメニュー項目・設定ウィンドウ。",
+        )),
+        Component::optional(
+            "overlay",
+            Text::en_ja("Radial Menu Overlay", "ラジアルメニュー (Overlay)"),
+            false,
+        )
+        .described(Text::en_ja(
+            "Radial and grid shortcut menus opened with a hotkey.",
+            "ホットキーで開くラジアル／グリッドメニュー。",
+        )),
+        Component::optional(
+            "ref",
+            Text::en_ja(
+                "Reference Image Pinboard",
+                "リファレンス画像ピンボード (Ref)",
+            ),
+            false,
+        )
+        .described(Text::en_ja(
+            "Floating reference images pinned above other windows.",
+            "他ウィンドウの最前面に参考画像をピン留めします。",
+        )),
+        Component::optional(
+            "lan_sharing",
+            Text::en_ja("LAN Sharing", "LAN 共有"),
+            false,
+        )
+        .described(Text::en_ja(
+            "Network-capable daemon for sharing keyboard and mouse across PCs on your LAN.",
+            "LAN 内の別 PC とキーボード・マウスを共有するネットワーク対応デーモン。",
+        ))
+        .in_group("lan")
+        .noting(Text::en_ja(
+            "LAN Sharing is enabled: Windows Firewall rules for private and domain networks (UDP 24950, 5353) will be registered.",
+            "LAN 共有が有効です：プライベート／ドメインネットワーク向けのファイアウォール規則（UDP 24950, 5353）が登録されます。",
+        )),
+        Component::optional(
+            "clipboard",
+            Text::en_ja("Clipboard Sharing", "クリップボード共有"),
+            false,
+        )
+        .described(Text::en_ja(
+            "Sync text, HTML, and images between paired PCs.",
+            "ペアリングした PC 間でテキスト・HTML・画像を同期します。",
+        ))
+        .requiring("lan_sharing")
+        .in_group("lan"),
+        Component::optional(
+            "drop",
+            Text::en_ja("File Drop", "ファイルドロップ (Drop)"),
+            false,
+        )
+        .described(Text::en_ja(
+            "Send files to another PC by dragging to a screen edge.",
+            "画面端へのドラッグ＆ドロップで別 PC にファイルを送ります。",
+        ))
+        .requiring("lan_sharing")
+        .in_group("lan"),
+    ];
+    spec.components.groups = vec![
+        Group::new("lan", Text::en_ja("LAN Sharing", "LAN 共有"))
+            .described(Text::en_ja(
+                "Optional cross-PC sharing modules. Adds private/domain Windows Firewall rules when enabled.",
+                "別 PC との共有モジュール群です。有効時のみプライベート／ドメイン向けのファイアウォール規則を追加します。",
+            ))
+            .badged(Text::en_ja("Network", "ネットワーク")),
+    ];
+
+    // `directories::ProjectDirs::from("", "", "omniput")` stores user config in
+    // `%APPDATA%\omniput` (Roaming) and trust/state/logs in `%LOCALAPPDATA%\omniput` (Local).
+    spec.user_data = Some(UserData::new(vec![
+        DataLocation::new(
+            KnownFolder::Roaming,
+            "omniput",
+            DataRole::Settings,
+            Text::en_ja(
+                "user configuration (config.ctmt)",
+                "ユーザー設定（config.ctmt）",
+            ),
         ),
-        welcome_fresh_body: Some(LocalizedText::new(
-            "This wizard will install omniput on your PC and register logon autostart tasks for your account. LAN sharing and Windows Firewall rules are optional and off by default.",
-            "このウィザードでは、omniput をインストールし、ログオン時の自動起動タスクを登録します。LAN 共有とファイアウォール規則は任意オプションで、既定ではオフです。",
-        )),
-        maintenance_change_title: Some(LocalizedText::new("Change features", "機能の変更")),
-        maintenance_change_desc: Some(LocalizedText::new(
-            "Add or remove optional features such as Tray & Settings, Overlay, Ref, LAN Sharing, Clipboard, or Drop.",
-            "トレイと設定・Overlay・Ref・LAN 共有・クリップボード・Drop などの機能を追加または削除します。",
-        )),
-        maintenance_repair_desc: Some(LocalizedText::new(
-            "Reinstall program files, logon autostart tasks, and firewall rules (if LAN Sharing is installed).",
-            "プログラムファイル・自動起動タスク・ファイアウォール規則（LAN 共有が有効な場合）を再登録します。",
-        )),
-        // Use origiri-installer's default Uninstall description so it reflects
-        // the opt-in user-data removal choice on the Confirm step.
-        maintenance_uninstall_desc: None,
-        confirm_install_note: Some(LocalizedText::new(
-            "Windows will prompt for administrator permission (UAC). Selected services will start immediately and at logon.",
-            "開始時に管理者権限（UAC）の確認が表示されます。選択したサービスはすぐに起動し、次回ログオン時も自動起動します。",
-        )),
-        confirm_uninstall_note: Some(LocalizedText::new(
-            "Windows will prompt for administrator permission (UAC) to stop services and remove installed files.",
-            "サービス停止とファイル削除のため、管理者権限（UAC）の確認が表示されます。",
-        )),
-        destination: DestinationPolicy::Fixed(default_install_dir()),
-        custom_steps: vec![CustomStepSpec::install_and_change(
-            STEP_FEATURES,
-            LocalizedText::new("Features", "機能選択"),
-        )],
-        features: vec![
-            FeatureSpec::required(
-                "core",
-                "Core",
-                LocalizedText::new("Core (Daemon & CLI)", "コア（デーモン & CLI）"),
+        DataLocation::new(
+            KnownFolder::Local,
+            "omniput",
+            DataRole::Settings,
+            Text::en_ja(
+                "paired devices, layout state, and logs",
+                "ペアリング情報・レイアウト状態・ログ",
             ),
-            FeatureSpec::optional(
-                "gui",
-                "Gui",
-                true,
-                LocalizedText::new("Tray & Settings", "トレイ & 設定画面"),
-            )
-            .with_probe_binary("omniput-gui.exe"),
-            FeatureSpec::optional(
-                "overlay",
-                "Overlay",
-                false,
-                LocalizedText::new("Radial Menu Overlay", "ラジアルメニュー (Overlay)"),
-            )
-            .with_probe_binary("omniput-overlay.exe"),
-            FeatureSpec::optional(
-                "ref",
-                "Ref",
-                false,
-                LocalizedText::new("Reference Image Pinboard", "リファレンス画像ピンボード (Ref)"),
-            )
-            .with_probe_binary("omniput-ref.exe"),
-            FeatureSpec::optional(
-                "lan_sharing",
-                "LanSharing",
-                false,
-                LocalizedText::new("LAN Sharing", "LAN 共有"),
-            )
-            .with_probe_binary("omniput-daemon-lan.exe"),
-            FeatureSpec::optional(
-                "clipboard",
-                "Clipboard",
-                false,
-                LocalizedText::new("Clipboard Sharing", "クリップボード共有"),
-            )
-            .with_probe_binary("omniput-clipboard.exe"),
-            FeatureSpec::optional(
-                "drop",
-                "Drop",
-                false,
-                LocalizedText::new("File Drop", "ファイルドロップ (Drop)"),
-            )
-            .with_probe_binary("omniput-drop.exe"),
-        ],
-        user_data: Some(UserDataSpec {
-            display_path: r"%LOCALAPPDATA%\omniput".to_string(),
-            env_var: "LOCALAPPDATA".to_string(),
-            subdir: "omniput".to_string(),
-            contents_summary: LocalizedText::new(
-                "settings, paired devices, and logs",
-                "設定・ペアリング情報・ログ",
-            ),
-        }),
-        launch: Some(LaunchSpec {
-            exe_name: "omniput-gui.exe".to_string(),
-            required_feature_id: Some("gui".to_string()),
-            label: LocalizedText::new("Open omniput when finished", "完了時に omniput を開く"),
-            description: LocalizedText::new(
-                "Launch the omniput settings window after closing this wizard",
-                "このウィザードを閉じたあと、omniput の設定ウィンドウを起動します",
-            ),
-        }),
-        msi: Some(MsiSpec {
-            registry_subkey: r"SOFTWARE\omniput".to_string(),
-            probe_core_binary: "omniput-daemon.exe".to_string(),
-            install_user_property: Some("OMNIPUT_INSTALL_USER".to_string()),
-            pipe_prefix: "omniput-installer".to_string(),
-        }),
-    }
+        ),
+    ]));
+
+    spec.launch = Some(Launch {
+        exe_name: "omniput-gui.exe".into(),
+        requires: Some("gui".into()),
+        label: Text::en_ja("Open omniput when finished", "完了時に omniput を開く"),
+        description: Text::en_ja(
+            "Launch the omniput settings window after closing this wizard",
+            "このウィザードを閉じたあと、omniput の設定ウィンドウを起動します",
+        ),
+    });
+
+    spec.custom_actions = vec![
+        ("StopTasks".into(), Stage::Stop),
+        ("UnregisterTasks".into(), Stage::Remove),
+        ("RegisterTasks".into(), Stage::Register),
+        (
+            "Wix4ExecFirewallExceptionsInstall_X64".into(),
+            Stage::Configure,
+        ),
+        (
+            "Wix4ExecFirewallExceptionsUninstall_X64".into(),
+            Stage::Remove,
+        ),
+    ];
+
+    spec
 }
 
-/// Applies a user toggle on an omniput feature and keeps LAN-sharing
-/// dependencies consistent:
-/// - Enabling `clipboard` or `drop` automatically enables `lan_sharing`.
-/// - Disabling `lan_sharing` automatically disables `clipboard` and `drop`.
-pub fn toggle_feature_with_dependencies(
-    selection: &mut FeatureSelection,
-    id: &str,
-    enabled: bool,
-    features: &[FeatureSpec],
-) {
-    selection.set(id, enabled, features);
-    if enabled && matches!(id, "clipboard" | "drop") {
-        selection.set("lan_sharing", true, features);
-    } else if !enabled && id == "lan_sharing" {
-        selection.set("clipboard", false, features);
-        selection.set("drop", false, features);
-    }
+pub fn omniput_msi_config(
+    msi_bytes: &'static [u8],
+    bundled_product_code: Option<&str>,
+) -> MsiConfig {
+    MsiConfig::new("omniput.msi", r"SOFTWARE\omniput")
+        .embedded(msi_bytes, bundled_product_code)
+        .feature("core", "Core")
+        .feature("gui", "Gui")
+        .feature("overlay", "Overlay")
+        .feature("ref", "Ref")
+        .feature("lan_sharing", "LanSharing")
+        .feature("clipboard", "Clipboard")
+        .feature("drop", "Drop")
+        .install_user_property("OMNIPUT_INSTALL_USER")
+        .pipe_prefix("omniput-installer")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use origiri_installer::Plan;
+    use origiri_installer::{DataPolicy, Selection};
+    use origiri_installer_msi::{MsiOperation, translate_plan};
 
     #[test]
-    fn default_features_select_local_only_core_and_gui() {
+    fn spec_and_msi_config_are_valid_and_bijective() {
         let spec = omniput_spec();
-        let sel = FeatureSelection::from_defaults(&spec.features);
-        assert_eq!(sel.addlocal_csv(&spec.features), "Core,Gui");
-        assert!(!sel.is_selected("lan_sharing"));
-        assert!(!sel.is_selected("clipboard"));
-        assert!(!sel.is_selected("drop"));
+        assert_eq!(spec.validate(), Ok(()));
+
+        let msi = omniput_msi_config(&[], Some("{00000000-0000-0000-0000-000000000001}"));
+        assert_eq!(msi.validate(&spec), Ok(()));
     }
 
     #[test]
-    fn lan_sharing_dependency_rules_stay_consistent() {
+    fn default_selection_is_local_only_and_cascades_lan_dependencies() {
         let spec = omniput_spec();
-        let mut sel = FeatureSelection::from_defaults(&spec.features);
+        let msi = omniput_msi_config(&[], None);
+        let mut sel = Selection::defaults(&spec.components);
 
-        toggle_feature_with_dependencies(&mut sel, "clipboard", true, &spec.features);
-        assert!(sel.is_selected("lan_sharing"));
-        assert!(sel.is_selected("clipboard"));
+        let (op, _) = translate_plan(
+            &msi,
+            &Plan::Install {
+                components: sel.clone(),
+                destination: default_install_dir(),
+            },
+            None,
+        );
+        assert_eq!(
+            op,
+            MsiOperation::Install {
+                addlocal: "Core,Gui".into(),
+            }
+        );
 
-        toggle_feature_with_dependencies(&mut sel, "drop", true, &spec.features);
-        assert!(sel.is_selected("lan_sharing"));
-        assert!(sel.is_selected("drop"));
+        sel.select(&spec.components, "clipboard");
+        assert!(sel.contains("lan_sharing") && sel.contains("clipboard"));
 
-        toggle_feature_with_dependencies(&mut sel, "lan_sharing", false, &spec.features);
-        assert!(!sel.is_selected("lan_sharing"));
-        assert!(!sel.is_selected("clipboard"));
-        assert!(!sel.is_selected("drop"));
+        sel.select(&spec.components, "drop");
+        sel.deselect(&spec.components, "lan_sharing");
+        assert!(
+            !sel.contains("lan_sharing") && !sel.contains("clipboard") && !sel.contains("drop")
+        );
     }
 
     #[test]
-    fn uninstall_description_uses_opt_in_wording_not_stale_kept_text() {
+    fn user_data_covers_both_roaming_and_local_app_data() {
         let spec = omniput_spec();
-        let en = origiri_installer::InstallerStrings::for_spec(&spec, origiri_installer::Language::En);
-        let ja = origiri_installer::InstallerStrings::for_spec(&spec, origiri_installer::Language::Ja);
-        assert!(!en.maint_uninstall_desc.contains("are kept"));
-        assert!(!ja.maint_uninstall_desc.contains("残ります"));
+        let data = spec.user_data.as_ref().expect("user_data configured");
+        assert_eq!(data.removed_by(DataPolicy::Keep).len(), 0);
+        assert_eq!(data.removed_by(DataPolicy::Purge).len(), 2);
     }
 }
