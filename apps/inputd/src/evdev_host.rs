@@ -66,7 +66,10 @@ const MAX_POLL_FDS: usize = 2 + MAX_GRABBED_DEVICES;
 /// keyboards (e.g. Corne, HHKB, laptop keyboards).
 pub(crate) fn is_remappable_keyboard_with(name: &str, has_key: impl Fn(u16) -> bool) -> bool {
     let lower = name.to_ascii_lowercase();
-    if lower.starts_with(VIRTUAL_DEVICE_PREFIX) || lower.contains("omniput virtual") {
+    if lower.starts_with(VIRTUAL_DEVICE_PREFIX)
+        || lower.starts_with("omniput-tablet")
+        || lower.contains("omniput virtual")
+    {
         return false;
     }
 
@@ -542,6 +545,10 @@ mod tests {
         assert!(!is_remappable_keyboard(VIRTUAL_DEVICE_NAME, &keys));
         assert!(!is_remappable_keyboard("omniput-inputd test", &keys));
         assert!(!is_remappable_keyboard("OMNIPUT-INPUTD Virtual", &keys));
+        assert!(!is_remappable_keyboard(
+            "omniput-tablet virtual keyboard",
+            &keys
+        ));
     }
 
     #[test]
