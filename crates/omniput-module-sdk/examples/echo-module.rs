@@ -327,6 +327,9 @@ fn main() {
                 ModuleEvent::OutputsChanged(pc) => {
                     println!("[outputs] {}: {} display(s)", pc.pc_name, pc.outputs.len());
                 }
+                ModuleEvent::LayoutChanged(pcs) => {
+                    println!("[layout] {} PC(s)", pcs.len());
+                }
                 ModuleEvent::MessageReceived {
                     peer_name,
                     peer_fingerprint,

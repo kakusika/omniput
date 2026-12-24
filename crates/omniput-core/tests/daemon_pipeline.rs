@@ -2267,6 +2267,9 @@ fn output_changes_reach_subscribers_on_both_pcs() {
             .iter()
             .any(|pc| pc.pc_name == "pc-a" && pc.outputs.len() == 2)
     );
+    let placed = reg.layout.iter().find(|pc| pc.name == "pc-a").unwrap();
+    assert_eq!(placed.displays.len(), 2);
+    assert!(!placed.is_local);
 
     daemon_a.shutdown();
     daemon_b.shutdown();

@@ -232,6 +232,7 @@ impl ModuleRegistry {
         focus: ipc::FocusState,
         peers: Vec<ModulePeerInfo>,
         outputs: Vec<ipc::PcOutputs>,
+        layout: Vec<ipc::LayoutPc>,
         cfg: &UserConfig,
         provenance: &UserConfigProvenance,
     ) -> Result<RegisterModuleResponse, ModuleOpError> {
@@ -282,6 +283,7 @@ impl ModuleRegistry {
             config_generation: 1,
             config: Some(section),
             outputs,
+            layout,
         })
     }
 

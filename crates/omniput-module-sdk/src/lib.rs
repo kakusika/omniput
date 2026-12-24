@@ -28,7 +28,8 @@
 //!   peer runs, and delivers typed [`ModuleEvent::FocusChanged`] transitions
 //!   (`from`, `to`, `reason`).
 //! - **Displays:** Delivers the displays of every known PC on registration and
-//!   again whenever they change ([`ModuleEvent::OutputsChanged`]).
+//!   again whenever they change ([`ModuleEvent::OutputsChanged`]), and where the
+//!   PCs of the group are placed ([`ModuleEvent::LayoutChanged`]).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -46,7 +47,7 @@ use omniput_proto::ipc_wire::ipc::{
     ModuleConfigError as ProtoConfigError, ModuleConfigSection as ProtoConfigSection,
     ModuleNoticeSeverity as ProtoNoticeSeverity, RegisterModuleResponse, ipc_event,
 };
-pub use omniput_proto::ipc_wire::ipc::{PcOutputs, ScreenOutputInfo};
+pub use omniput_proto::ipc_wire::ipc::{LayoutDisplay, LayoutPc, PcOutputs, ScreenOutputInfo};
 pub use omniput_proto::{
     IPC_BLOB_CHUNK_BYTES, MAX_BLOB_BYTES, MAX_MODULE_MESSAGE_BYTES, ModuleNameError,
     validate_module_name,
@@ -366,6 +367,9 @@ pub enum ModuleEvent {
     /// right after registration, then on each change, always with the complete
     /// list. A PC going offline is reported by [`ModuleEvent::PeerPresence`].
     OutputsChanged(PcOutputs),
+    /// The complete placement of the group's PCs in their shared plane. Sent
+    /// right after registration and on each change.
+    LayoutChanged(Vec<LayoutPc>),
     MessageReceived {
         peer_name: String,
         peer_fingerprint: String,
@@ -435,6 +439,7 @@ impl fmt::Debug for ModuleEvent {
                 .field("detail", detail)
                 .finish(),
             Self::OutputsChanged(pc) => f.debug_tuple("OutputsChanged").field(pc).finish(),
+            Self::LayoutChanged(pcs) => f.debug_tuple("LayoutChanged").field(pcs).finish(),
             Self::MessageReceived {
                 peer_name,
                 peer_fingerprint,
@@ -1109,6 +1114,7 @@ fn emit_initial_registration(
     for pc in &reg.outputs {
         let _ = ev_tx.send(ModuleEvent::OutputsChanged(pc.clone()));
     }
+    let _ = ev_tx.send(ModuleEvent::LayoutChanged(reg.layout.clone()));
 }
 
 fn supervisor_loop(
@@ -1405,6 +1411,9 @@ fn handle_ipc_event(
             if let Some(pc) = ev.pc {
                 let _ = ev_tx.send(ModuleEvent::OutputsChanged(pc));
             }
+        }
+        ipc_event::Kind::LayoutChanged(ev) => {
+            let _ = ev_tx.send(ModuleEvent::LayoutChanged(ev.layout));
         }
         ipc_event::Kind::DaemonStopping(_) => {
             let _ = ev_tx.send(ModuleEvent::DaemonStopping);

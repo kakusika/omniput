@@ -2879,6 +2879,7 @@ impl ControlLoop {
             client_message::Kind::RegisterModule(msg) => {
                 let peers = self.collect_module_peers(&msg.name);
                 let outputs = self.collect_pc_outputs();
+                let layout = self.layout_to_proto();
                 let focus = focus_to_proto(&self.current_focus);
                 let local_fp_hex = self.local_fingerprint.to_hex();
                 match self.module_registry.register(
@@ -2891,6 +2892,7 @@ impl ControlLoop {
                     focus,
                     peers,
                     outputs,
+                    layout,
                     &self.active_user_config,
                     &self.active_provenance,
                 ) {

@@ -620,6 +620,8 @@ message RegisterModuleResponse {
   ModuleConfigSection config = 6;
   // Every PC whose displays are known when the module registers.
   repeated PcOutputs outputs = 7;
+  // Where the PCs of the group are placed; empty without a group.
+  repeated LayoutPc layout = 8;
 }
 
 message CheckModuleConfigsResponse {

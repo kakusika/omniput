@@ -1145,6 +1145,7 @@ impl LocalControlLoop {
                     Self::local_focus_proto(),
                     Vec::new(),
                     vec![self.local_pc_outputs()],
+                    Vec::new(),
                     &self.active_user_config,
                     &self.active_provenance,
                 ) {
