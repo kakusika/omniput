@@ -51,15 +51,16 @@ export component LayoutPage inherits ScrollView {
                     vertical-alignment: center;
                 }
 
-                for node[idx] in root.layout-nodes: Rectangle {
-                    property <length> drag-dx: 0px;
-                    property <length> drag-dy: 0px;
+                for node[idx] in root.layout-nodes: card := Rectangle {
+                    // Where the drag has put the card, in canvas coordinates.
+                    property <length> drag-x;
+                    property <length> drag-y;
                     property <bool> dragging: false;
 
                     width: 152px;
                     height: 96px;
-                    x: clamp(node.x + drag-dx, 4px, canvas.width - self.width - 4px);
-                    y: clamp(node.y + drag-dy, 4px, canvas.height - self.height - 4px);
+                    x: clamp(dragging ? drag-x : node.x, 4px, canvas.width - self.width - 4px);
+                    y: clamp(dragging ? drag-y : node.y, 4px, canvas.height - self.height - 4px);
                     border-radius: Tokens.corner-radius;
                     border-width: dragging ? 2px : Tokens.border-width;
                     border-color: dragging ? Tokens.accent : (node.is-local ? Tokens.accent : Tokens.on(Ground.raised).border);
@@ -119,20 +120,25 @@ export component LayoutPage inherits ScrollView {
                         mouse-cursor: dragging ? grabbing : grab;
                         moved => {
                             if (self.pressed) {
+                                // `mouse-x` is relative to the card, which moves with the
+                                // pointer: add the card's own position to get canvas
+                                // coordinates before subtracting the grab point.
+                                let next-x = card.x + self.mouse-x - self.pressed-x;
+                                let next-y = card.y + self.mouse-y - self.pressed-y;
+                                drag-x = next-x;
+                                drag-y = next-y;
                                 dragging = true;
-                                drag-dx = self.mouse-x - self.pressed-x;
-                                drag-dy = self.mouse-y - self.pressed-y;
-                                root.layout-drag-moved(idx, clamp(node.x + drag-dx, 4px, canvas.width - 156px), clamp(node.y + drag-dy, 4px, canvas.height - 100px));
+                                root.layout-drag-moved(idx, card.x, card.y);
                             }
                         }
                         pointer-event(ev) => {
                             if (ev.kind == PointerEventKind.up && dragging) {
-                                let final_x = clamp(node.x + drag-dx, 4px, canvas.width - 156px);
-                                let final_y = clamp(node.y + drag-dy, 4px, canvas.height - 100px);
+                                let final-x = card.x;
+                                let final-y = card.y;
                                 dragging = false;
-                                drag-dx = 0px;
-                                drag-dy = 0px;
-                                root.layout-drag-dropped(idx, final_x, final_y);
+                                root.layout-drag-dropped(idx, final-x, final-y);
+                            } else if (ev.kind == PointerEventKind.cancel) {
+                                dragging = false;
                             }
                         }
                     }
