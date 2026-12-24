@@ -44,6 +44,7 @@
 //! span-bearing data errors.
 
 pub mod logging;
+pub mod plane;
 pub mod state;
 pub mod trust;
 pub mod user;
