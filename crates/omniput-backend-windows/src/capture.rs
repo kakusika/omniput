@@ -22,15 +22,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use omniput_backend::{
-    CannotInjectReason, CaptureBackend, CaptureSession, ControlledState, Edge, EdgeHit,
+    CannotInjectReason, CaptureBackend, CaptureSession, ControlledState, EdgeGate, EdgeHit,
     EdgeMonitor, GrabGuard, GrabRelease, IdleEvent, PointerMeasureTap, ReleaseCursorHint,
 };
 use omniput_proto::{ButtonCode, Event, KeyCode, KeyState};
 
 use crate::error::WindowsError;
 use crate::geometry::{
-    EdgeTracker, MonitorRect, confinement_origin, inward_nudge_for_edge, inward_nudge_point,
-    monitor_center_for_point,
+    EdgeTracker, MonitorRect, arrival_on_monitors, confinement_origin, monitor_center_for_point,
 };
 use crate::ring::{HookEventRing, RawHookEvent};
 use crate::scancode::ll_hook_to_evdev;
@@ -49,7 +48,6 @@ use crate::sys::{
 /// notification hook degrades.
 pub type CaptureWarnLogger = Arc<dyn Fn(&str) + Send + Sync>;
 
-const DEFAULT_UNLOCK_NUDGE_PX: i32 = 8;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 const COMMAND_TIMEOUT_MS: u64 = 2_000;
 const FG_CHECK_TIMEOUT: Duration = Duration::from_millis(50);
@@ -70,22 +68,11 @@ fn join_thread_bounded(handle: JoinHandle<()>, timeout: Duration) {
 }
 
 /// Configuration for [`WindowsCaptureBackend`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct WindowsCaptureConfig {
-    /// Distance in physical pixels nudged inward on grab release (`SetCursorPos`).
-    pub unlock_nudge_px: i32,
     /// When `true`, observe (never suppress, never log) local key transitions
     /// while ungrabbed so [`EdgeMonitor::dispatch_idle`] can drive global hotkeys.
     pub observe_ungrabbed_keys: bool,
-}
-
-impl Default for WindowsCaptureConfig {
-    fn default() -> Self {
-        Self {
-            unlock_nudge_px: DEFAULT_UNLOCK_NUDGE_PX,
-            observe_ungrabbed_keys: false,
-        }
-    }
 }
 
 struct SharedCaptureState {
@@ -516,7 +503,6 @@ impl CaptureEventSink for SharedCaptureState {
 /// ownership model) while internally owning a dedicated Win32 message-loop
 /// thread so low-level hooks never stall on downstream callbacks.
 pub struct WindowsCaptureBackend {
-    config: WindowsCaptureConfig,
     shared: Arc<SharedCaptureState>,
     window: WindowHandle,
     thread: Option<JoinHandle<()>>,
@@ -752,7 +738,6 @@ impl WindowsCaptureBackend {
         };
 
         Ok(Self {
-            config,
             shared,
             window,
             thread: Some(handle),
@@ -822,20 +807,11 @@ impl WindowsCaptureBackend {
 
         let nudge = match release_hint {
             Some(ReleaseCursorHint::Center) => center_fallback(),
-            Some(ReleaseCursorHint::Edge { edge, position }) => {
-                let preferred = last_hit.map(|h| h.output_id);
-                inward_nudge_for_edge(
-                    &self.monitors,
-                    edge,
-                    position,
-                    preferred,
-                    self.config.unlock_nudge_px,
-                )
-                .map(|(_, pt)| pt)
-                .or_else(center_fallback)
+            Some(ReleaseCursorHint::Edge { edge, x, y }) => {
+                arrival_on_monitors(&self.monitors, edge, x, y).or_else(center_fallback)
             }
             None => last_hit
-                .and_then(|h| inward_nudge_point(&self.monitors, h, self.config.unlock_nudge_px))
+                .and_then(|h| arrival_on_monitors(&self.monitors, h.edge, h.x, h.y))
                 .or_else(center_fallback),
         };
 
@@ -1051,8 +1027,8 @@ impl Drop for WindowsCaptureBackend {
 impl EdgeMonitor for WindowsCaptureBackend {
     type Error = WindowsError;
 
-    fn set_monitored_edges(&mut self, edges: &[Edge]) -> Result<(), Self::Error> {
-        self.edge_tracker.set_monitored_edges(edges);
+    fn set_gates(&mut self, gates: &[EdgeGate]) -> Result<(), Self::Error> {
+        self.edge_tracker.set_gates(gates);
         Ok(())
     }
 

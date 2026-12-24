@@ -13,9 +13,8 @@ import {
     KeymapLayerRow,
     KeymapPresetRow,
     KeymapScopeRow,
-    LayoutAdjacencyRow,
-    LayoutNodeRow,
-    LayoutOutputRect,
+    LayoutBox,
+    LayoutTile,
     ModuleErrorRow,
     ModuleRow,
     OverlayCanvasItemRow,
@@ -43,9 +42,8 @@ export {
     KeymapLayerRow,
     KeymapPresetRow,
     KeymapScopeRow,
-    LayoutAdjacencyRow,
-    LayoutNodeRow,
-    LayoutOutputRect,
+    LayoutBox,
+    LayoutTile,
     ModuleErrorRow,
     ModuleRow,
     OverlayCanvasItemRow,
@@ -158,8 +156,10 @@ export component MainWindow inherits Window {
     in property <[ConfigLayerRow]> config-base-layers: [];
     in property <[EffectiveConfigRow]> config-effective-values: [];
     in property <[ModuleErrorRow]> config-module-errors: [];
-    in property <[LayoutNodeRow]> layout-nodes: [];
-    in property <[LayoutAdjacencyRow]> layout-adjacencies: [];
+    in property <[LayoutTile]> layout-tiles: [];
+    in property <[LayoutBox]> layout-gates: [];
+    in property <[LayoutBox]> layout-preview: [];
+    in property <string> layout-unplaced-text: "";
 
     // Keymap state
     in property <[KeymapPresetRow]> keymap-presets: [];
@@ -213,9 +213,6 @@ export component MainWindow inherits Window {
     // UI local state
     in-out property <int> active-tab: 0;
     in-out property <string> pair-target-input: "";
-    in-out property <string> layout-drag-hint: "Drag any PC near another PC to place it, or enter names below.";
-    in-out property <string> layout-subject-input: "";
-    in-out property <string> layout-anchor-input: "";
 
     // Callbacks
     callback return-home();
@@ -224,9 +221,11 @@ export component MainWindow inherits Window {
     callback start-pairing(string);
     callback respond-pairing(bool);
     callback remove-peer(string);
+    callback layout-canvas-resized(length, length);
     callback layout-drag-moved(int, length, length);
     callback layout-drag-dropped(int, length, length);
-    callback set-layout-relation(string, string, string);
+    callback layout-drag-cancelled();
+    callback layout-nudged(int, int, int);
     callback toggle-overlay-module-enabled(bool);
     callback save-audio-config(bool, bool, bool);
     callback ref-action(string);
@@ -429,15 +428,15 @@ export component MainWindow inherits Window {
                         horizontal-stretch: 1;
                         vertical-stretch: 1;
                         daemon-connected: root.daemon-connected;
-                        layout-drag-hint: root.layout-drag-hint;
-                        layout-subject-input <=> root.layout-subject-input;
-                        layout-anchor-input <=> root.layout-anchor-input;
-                        layout-nodes: root.layout-nodes;
-                        layout-adjacencies: root.layout-adjacencies;
-
-                        layout-drag-moved(idx, x, y) => { root.layout-drag-moved(idx, x, y); }
-                        layout-drag-dropped(idx, x, y) => { root.layout-drag-dropped(idx, x, y); }
-                        set-layout-relation(subject, rel, anchor) => { root.set-layout-relation(subject, rel, anchor); }
+                        tiles: root.layout-tiles;
+                        gates: root.layout-gates;
+                        preview: root.layout-preview;
+                        unplaced-text: root.layout-unplaced-text;
+                        canvas-resized(width, height) => { root.layout-canvas-resized(width, height); }
+                        drag-moved(pc, dx, dy) => { root.layout-drag-moved(pc, dx, dy); }
+                        drag-dropped(pc, dx, dy) => { root.layout-drag-dropped(pc, dx, dy); }
+                        drag-cancelled => { root.layout-drag-cancelled(); }
+                        nudged(pc, dx, dy) => { root.layout-nudged(pc, dx, dy); }
                     }
 
                     // Peers & Pairing (network-capable only)

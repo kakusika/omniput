@@ -6,7 +6,7 @@ use std::os::unix::io::AsFd;
 use std::time::{Duration, Instant};
 
 use memfd::MemfdOptions;
-use omniput_backend::Edge;
+use omniput_backend::EdgeGate;
 use rustix::event::{PollFd, PollFlags, Timespec};
 use wayland_client::protocol::{wl_buffer, wl_output, wl_shm, wl_shm_pool};
 use wayland_client::{Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
@@ -185,7 +185,11 @@ where
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StripKey {
     pub output_id: u32,
-    pub edge: Edge,
+    /// The border pixels the strip covers, in desktop coordinates.
+    pub gate: EdgeGate,
+    /// Distance of the strip from the output's left and top border.
+    pub left: i32,
+    pub top: i32,
 }
 
 /// Shared logical output geometry tracker fed by `wl_output` and

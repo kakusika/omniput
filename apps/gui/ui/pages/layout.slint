@@ -1,235 +1,186 @@
 import { ScrollView } from "std-widgets.slint";
 import { Tokens, Ground } from "@origiri/tokens.slint";
-import {
-    ActionButton,
-    TextField,
-    Badge,
-    Separator,
-    Section,
-} from "@origiri/widgets.slint";
-import { LayoutAdjacencyRow, LayoutNodeRow } from "../types.slint";
+import { Section } from "@origiri/widgets.slint";
+import { LayoutBox, LayoutTile } from "../types.slint";
 
+// Arranges the PCs. Each PC moves as one block, with its displays in the
+// arrangement its OS gives them.
 export component LayoutPage inherits ScrollView {
     in property <bool> daemon-connected: false;
-    in property <string> layout-drag-hint: "Drag any PC near another PC to place it, or enter names below.";
-    in-out property <string> layout-subject-input: "";
-    in-out property <string> layout-anchor-input: "";
-    in property <[LayoutNodeRow]> layout-nodes: [];
-    in property <[LayoutAdjacencyRow]> layout-adjacencies: [];
+    in property <[LayoutTile]> tiles: [];
+    // Borders the pointer can cross, and where a dragged PC would end up.
+    in property <[LayoutBox]> gates: [];
+    in property <[LayoutBox]> preview: [];
+    in property <string> unplaced-text: "";
 
-    callback layout-drag-moved(int, length, length);
-    callback layout-drag-dropped(int, length, length);
-    callback set-layout-relation(string, string, string);
+    callback canvas-resized(length, length);
+    // The PC, and how far it was dragged from where it is drawn.
+    callback drag-moved(int, length, length);
+    callback drag-dropped(int, length, length);
+    callback drag-cancelled();
+    // The PC, and the direction to move it in, in pixels of its displays.
+    callback nudged(int, int, int);
+
+    property <int> selected-pc: -1;
+    property <int> dragged-pc: -1;
+    property <length> drag-dx: 0px;
+    property <length> drag-dy: 0px;
 
     VerticalLayout {
         spacing: Tokens.spacing-medium;
         alignment: start;
 
         Section {
-            title: "Screen Layout Canvas";
+            title: "Screen Layout";
 
             Text {
-                text: root.layout-drag-hint;
+                text: "Drag a PC to where it stands on your desk, or select it and use the arrow keys. The pointer crosses where a line joins two displays.";
                 color: Tokens.on(Ground.surface).text-secondary;
                 font-size: Tokens.font-size-small;
                 wrap: word-wrap;
             }
 
             canvas := Rectangle {
-                height: 300px;
+                height: 360px;
                 background: Tokens.window-background;
                 border-radius: Tokens.corner-radius;
                 border-width: Tokens.border-width;
-                border-color: Tokens.on(Ground.surface).border;
+                border-color: keys.has-focus ? Tokens.accent : Tokens.on(Ground.surface).border;
                 clip: true;
 
-                if root.layout-nodes.length == 0: Text {
-                    text: root.daemon-connected ? "No PCs available." : "Connect to omniput-daemon to view layout.";
+                init => { root.canvas-resized(self.width, self.height); }
+                changed width => { root.canvas-resized(self.width, self.height); }
+
+                keys := FocusScope {
+                    key-pressed(event) => {
+                        if (root.selected-pc < 0) {
+                            return reject;
+                        }
+                        // One pixel with Shift, for lining up exactly.
+                        let step = event.modifiers.shift ? 1 : 20;
+                        if (event.text == Key.LeftArrow) {
+                            root.nudged(root.selected-pc, -step, 0);
+                            return accept;
+                        }
+                        if (event.text == Key.RightArrow) {
+                            root.nudged(root.selected-pc, step, 0);
+                            return accept;
+                        }
+                        if (event.text == Key.UpArrow) {
+                            root.nudged(root.selected-pc, 0, -step);
+                            return accept;
+                        }
+                        if (event.text == Key.DownArrow) {
+                            root.nudged(root.selected-pc, 0, step);
+                            return accept;
+                        }
+                        reject
+                    }
+                }
+
+                if root.tiles.length == 0: Text {
+                    text: root.daemon-connected ? "No PCs to arrange." : "Connect to omniput-daemon to arrange PCs.";
                     color: Tokens.on(Ground.background).text-secondary;
                     font-size: Tokens.font-size-small;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
 
-                for node[idx] in root.layout-nodes: card := Rectangle {
-                    // Where the drag has put the card, in canvas coordinates.
-                    property <length> drag-x;
-                    property <length> drag-y;
-                    property <bool> dragging: false;
+                for box in root.preview: Rectangle {
+                    x: box.x;
+                    y: box.y;
+                    width: box.width;
+                    height: box.height;
+                    border-radius: 3px;
+                    border-width: 2px;
+                    border-color: Tokens.accent;
+                    background: Tokens.on(Ground.surface).selected;
+                }
 
-                    width: 152px;
-                    height: 96px;
-                    x: clamp(dragging ? drag-x : node.x, 4px, canvas.width - self.width - 4px);
-                    y: clamp(dragging ? drag-y : node.y, 4px, canvas.height - self.height - 4px);
-                    border-radius: Tokens.corner-radius;
-                    border-width: dragging ? 2px : Tokens.border-width;
-                    border-color: dragging ? Tokens.accent : (node.is-local ? Tokens.accent : Tokens.on(Ground.raised).border);
-                    background: node.is-local ? Tokens.surface-raised : Tokens.surface;
+                for tile in root.tiles: card := Rectangle {
+                    property <bool> dragged: root.dragged-pc == tile.pc;
+
+                    x: tile.x + (dragged ? root.drag-dx : 0px);
+                    y: tile.y + (dragged ? root.drag-dy : 0px);
+                    width: tile.width;
+                    height: tile.height;
+                    border-radius: 3px;
+                    border-width: root.selected-pc == tile.pc ? 2px : 1px;
+                    border-color: root.selected-pc == tile.pc ? Tokens.accent : Tokens.on(Ground.raised).border;
+                    background: tile.is-local ? Tokens.surface-raised : Tokens.surface;
+                    opacity: dragged ? 0.7 : (tile.connected ? 1.0 : 0.55);
+                    clip: true;
 
                     VerticalLayout {
-                        padding: 8px;
-                        spacing: 4px;
+                        alignment: center;
+                        padding: 4px;
 
-                        HorizontalLayout {
-                            alignment: space-between;
-                            spacing: 4px;
-                            Text {
-                                text: node.name;
-                                color: Tokens.text-primary;
-                                font-size: Tokens.font-size-small;
-                                font-weight: 700;
-                                overflow: elide;
-                                horizontal-stretch: 1;
-                                vertical-alignment: center;
-                            }
-
-                            Badge {
-                                text: node.is-local ? "Local" : (node.connected ? "Online" : "Offline");
-                                variant: node.is-local ? "accent" : (node.connected ? "success" : "neutral");
-                            }
-                        }
-
-                        Rectangle {
-                            height: 38px;
-                            background: Tokens.background;
-                            border-radius: 3px;
-                            border-width: 1px;
-                            border-color: Tokens.on(Ground.background).border;
-
-                            for out in node.outputs: Rectangle {
-                                x: out.x;
-                                y: out.y;
-                                width: out.width;
-                                height: out.height;
-                                border-radius: 2px;
-                                border-width: 1px;
-                                border-color: out.primary ? Tokens.accent : Tokens.on(Ground.surface).border-hover;
-                                background: out.primary ? Tokens.on(Ground.raised).selected : Tokens.surface-raised;
-                            }
+                        Text {
+                            text: tile.pc-name;
+                            color: Tokens.text-primary;
+                            font-size: Tokens.font-size-small;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            overflow: elide;
                         }
 
                         Text {
-                            text: node.resolution-text;
+                            text: tile.connected ? tile.label : "Offline";
                             color: Tokens.on(Ground.surface).text-secondary;
                             font-size: 11px;
                             horizontal-alignment: center;
+                            overflow: elide;
                         }
                     }
 
                     touch := TouchArea {
-                        mouse-cursor: dragging ? grabbing : grab;
+                        // Pointer position on the canvas when the drag began. The
+                        // position within this area is useless for that, since the
+                        // area moves along with the pointer.
+                        property <length> start-x;
+                        property <length> start-y;
+
+                        mouse-cursor: card.dragged ? grabbing : grab;
                         moved => {
                             if (self.pressed) {
-                                // `mouse-x` is relative to the card, which moves with the
-                                // pointer: add the card's own position to get canvas
-                                // coordinates before subtracting the grab point.
-                                let next-x = card.x + self.mouse-x - self.pressed-x;
-                                let next-y = card.y + self.mouse-y - self.pressed-y;
-                                drag-x = next-x;
-                                drag-y = next-y;
-                                dragging = true;
-                                root.layout-drag-moved(idx, card.x, card.y);
+                                root.drag-dx = card.x + self.mouse-x - start-x;
+                                root.drag-dy = card.y + self.mouse-y - start-y;
+                                root.dragged-pc = tile.pc;
+                                root.drag-moved(tile.pc, root.drag-dx, root.drag-dy);
                             }
                         }
-                        pointer-event(ev) => {
-                            if (ev.kind == PointerEventKind.up && dragging) {
-                                let final-x = card.x;
-                                let final-y = card.y;
-                                dragging = false;
-                                root.layout-drag-dropped(idx, final-x, final-y);
-                            } else if (ev.kind == PointerEventKind.cancel) {
-                                dragging = false;
+                        pointer-event(event) => {
+                            if (event.kind == PointerEventKind.down) {
+                                start-x = card.x + self.mouse-x;
+                                start-y = card.y + self.mouse-y;
+                                root.selected-pc = tile.pc;
+                                keys.focus();
+                            } else if (event.kind == PointerEventKind.up && card.dragged) {
+                                root.dragged-pc = -1;
+                                root.drag-dropped(tile.pc, root.drag-dx, root.drag-dy);
+                            } else if (event.kind == PointerEventKind.cancel && card.dragged) {
+                                root.dragged-pc = -1;
+                                root.drag-cancelled();
                             }
                         }
                     }
                 }
-            }
-        }
 
-        Section {
-            title: "Set Relative Position";
-
-            HorizontalLayout {
-                spacing: Tokens.spacing-small;
-                TextField {
-                    horizontal-stretch: 1;
-                    text <=> root.layout-subject-input;
-                    placeholder-text: "Subject PC (e.g. win)";
-                    enabled: root.daemon-connected;
-                }
-
-                TextField {
-                    horizontal-stretch: 1;
-                    text <=> root.layout-anchor-input;
-                    placeholder-text: "Anchor PC (e.g. hypr)";
-                    enabled: root.daemon-connected;
+                for gate in root.gates: Rectangle {
+                    x: gate.x;
+                    y: gate.y;
+                    width: gate.width;
+                    height: gate.height;
+                    border-radius: 2px;
+                    background: Tokens.accent;
                 }
             }
 
-            HorizontalLayout {
-                spacing: Tokens.spacing-small;
-                ActionButton {
-                    text: "Left of";
-                    enabled: root.daemon-connected && root.layout-subject-input != "" && root.layout-anchor-input != "";
-                    clicked => { root.set-layout-relation(root.layout-subject-input, "left-of", root.layout-anchor-input); }
-                }
-
-                ActionButton {
-                    text: "Right of";
-                    enabled: root.daemon-connected && root.layout-subject-input != "" && root.layout-anchor-input != "";
-                    clicked => { root.set-layout-relation(root.layout-subject-input, "right-of", root.layout-anchor-input); }
-                }
-
-                ActionButton {
-                    text: "Above";
-                    enabled: root.daemon-connected && root.layout-subject-input != "" && root.layout-anchor-input != "";
-                    clicked => { root.set-layout-relation(root.layout-subject-input, "above", root.layout-anchor-input); }
-                }
-
-                ActionButton {
-                    text: "Below";
-                    enabled: root.daemon-connected && root.layout-subject-input != "" && root.layout-anchor-input != "";
-                    clicked => { root.set-layout-relation(root.layout-subject-input, "below", root.layout-anchor-input); }
-                }
-            }
-        }
-
-        Section {
-            title: "Active Adjacencies";
-
-            if root.layout-adjacencies.length == 0: Text {
-                text: "No adjacencies configured yet.";
+            if root.unplaced-text != "": Text {
+                text: "Not shown until connected once: " + root.unplaced-text;
                 color: Tokens.on(Ground.surface).text-secondary;
                 font-size: Tokens.font-size-small;
-            }
-
-            for adj in root.layout-adjacencies: VerticalLayout {
-                spacing: Tokens.spacing-small;
-                Separator { }
-
-                HorizontalLayout {
-                    spacing: Tokens.spacing-small;
-                    Text {
-                        text: adj.first;
-                        color: Tokens.text-primary;
-                        font-size: Tokens.font-size-small;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                    }
-
-                    Badge {
-                        text: adj.axis-label;
-                        variant: "neutral";
-                    }
-
-                    Text {
-                        text: adj.second;
-                        color: Tokens.text-primary;
-                        font-size: Tokens.font-size-small;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                    }
-                }
+                wrap: word-wrap;
             }
         }
     }

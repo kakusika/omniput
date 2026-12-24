@@ -8,8 +8,8 @@
 //! the border is a wall, as between the displays of a single PC.
 //!
 //! [`Plane::settle`] is the only way to build a plane, so two properties always
-//! hold: displays of different PCs never overlap, and every PC touches another
-//! one. Every PC computes the same plane from the same input.
+//! hold: displays of different PCs never overlap, and the pointer can get from
+//! every PC to every other one. Every PC computes the same plane from the same input.
 
 use crate::LayoutDirection;
 
@@ -116,10 +116,39 @@ pub struct PlacedPc {
 }
 
 impl PlacedPc {
+    fn shift(&mut self, dx: i32, dy: i32) {
+        for display in &mut self.displays {
+            *display = display.moved(dx, dy);
+        }
+        self.offset = (self.offset.0 + dx, self.offset.1 + dy);
+    }
+
+    /// Whether the pointer can comfortably cross between the two PCs.
+    fn touches(&self, other: &Self) -> bool {
+        self.displays.iter().any(|a| {
+            other.displays.iter().any(|b| {
+                SIDES.into_iter().any(|side| {
+                    let shorter = match side {
+                        LayoutDirection::Left | LayoutDirection::Right => a.height.min(b.height),
+                        LayoutDirection::Up | LayoutDirection::Down => a.width.min(b.width),
+                    };
+                    a.contact(side, b)
+                        .is_some_and(|(start, end)| end - start >= MIN_CONTACT.min(shorter))
+                })
+            })
+        })
+    }
+
+    /// Bounding box of the PC's displays in the plane.
+    #[must_use]
+    pub fn bounds(&self) -> Option<PlaneRect> {
+        bounds(&self.displays)
+    }
+
     /// Top-left corner of the PC's displays in the plane.
     #[must_use]
     pub fn position(&self) -> (i32, i32) {
-        bounds(&self.displays).map_or((0, 0), |b| (b.x, b.y))
+        self.bounds().map_or((0, 0), |b| (b.x, b.y))
     }
 }
 
@@ -157,10 +186,11 @@ pub struct Plane {
 impl Plane {
     /// Places `pcs` as close as possible to their chosen positions.
     ///
-    /// Earlier PCs take precedence: the first stays exactly where it is, and
-    /// each later one moves just far enough not to overlap and to touch what is
-    /// already placed. A PC without a position goes to the right end. PCs
-    /// without known displays are left out.
+    /// Earlier PCs take precedence. First each PC in turn moves just far enough
+    /// not to overlap the ones before it. Then every group that touches nothing
+    /// moves as a whole, just far enough to touch the group of the first PC. A
+    /// PC without a position goes to the right end. PCs without known displays
+    /// are left out.
     #[must_use]
     pub fn settle(pcs: &[PcDisplays]) -> Self {
         let mut plane = Self::default();
@@ -176,14 +206,46 @@ impl Plane {
                 .iter()
                 .map(|d| d.moved(-own.x, -own.y))
                 .collect();
-            let (x, y) = plane.nearest_fit(&group, wanted);
+            let (x, y) = if plane.fits(&group, wanted.0, wanted.1) {
+                wanted
+            } else {
+                plane.nearest_fit(&group, wanted)
+            };
             plane.pcs.push(PlacedPc {
                 pc: pc.pc.clone(),
                 displays: group.iter().map(|d| d.moved(x, y)).collect(),
                 offset: (x - own.x, y - own.y),
             });
         }
+        plane.join_groups();
         plane
+    }
+
+    /// Moves groups of PCs that touch no other PC up to the first group.
+    fn join_groups(&mut self) {
+        let mut rest = std::mem::take(&mut self.pcs);
+        let order: Vec<String> = rest.iter().map(|p| p.pc.clone()).collect();
+        while !rest.is_empty() {
+            let mut group = vec![rest.remove(0)];
+            while let Some(idx) = rest
+                .iter()
+                .position(|p| group.iter().any(|member| member.touches(p)))
+            {
+                group.push(rest.remove(idx));
+            }
+            let rects: Vec<PlaneRect> = group.iter().flat_map(|p| &p.displays).copied().collect();
+            let (dx, dy) = if self.pcs.is_empty() {
+                (0, 0)
+            } else {
+                self.nearest_fit(&rects, (0, 0))
+            };
+            for pc in &mut group {
+                pc.shift(dx, dy);
+            }
+            self.pcs.append(&mut group);
+        }
+        self.pcs
+            .sort_by_key(|p| order.iter().position(|name| *name == p.pc));
     }
 
     #[must_use]
@@ -290,6 +352,36 @@ impl Plane {
             }
         }
         gates
+    }
+
+    /// Every border part of `pc` that leads to another PC, in plane
+    /// coordinates: a rectangle without extent across the border.
+    #[must_use]
+    pub fn borders(&self, pc: &str) -> Vec<(LayoutDirection, PlaneRect)> {
+        let Some(from) = self.pc(pc) else {
+            return Vec::new();
+        };
+        self.gates(pc)
+            .into_iter()
+            .map(|gate| {
+                let d = from.displays[gate.display];
+                let length = gate.end - gate.start;
+                let (dx, dy) = from.offset;
+                let (x, y, width, height) = match gate.side {
+                    LayoutDirection::Left => (d.x, gate.start + dy, 0, length),
+                    LayoutDirection::Right => (d.right(), gate.start + dy, 0, length),
+                    LayoutDirection::Up => (gate.start + dx, d.y, length, 0),
+                    LayoutDirection::Down => (gate.start + dx, d.bottom(), length, 0),
+                };
+                let rect = PlaneRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                };
+                (gate.side, rect)
+            })
+            .collect()
     }
 
     /// Where a pointer leaving `pc` across `side` from its border pixel
@@ -441,6 +533,25 @@ mod tests {
             assert_sound(&plane);
             assert_eq!(plane.pc("win").unwrap().position(), (3840, 50));
         }
+    }
+
+    #[test]
+    fn a_pc_between_two_others_can_be_moved_without_them() {
+        let screen = [rect(0, 0, 1920, 1080)];
+        let row = |middle| {
+            let plane = Plane::settle(&[
+                pc("a", &screen, Some((0, 0))),
+                pc("c", &screen, Some((3840, 0))),
+                pc("b", &screen, Some(middle)),
+            ]);
+            assert_sound(&plane);
+            ["a", "b", "c"].map(|name| plane.pc(name).unwrap().position())
+        };
+        // Down a little, and sideways into a neighbor: the row stays.
+        assert_eq!(row((1920, 200)), [(0, 0), (1920, 200), (3840, 0)]);
+        assert_eq!(row((2000, 0)), [(0, 0), (1920, 0), (3840, 0)]);
+        // Taken out of the row: the rest closes up.
+        assert_eq!(row((0, 1080)), [(0, 0), (0, 1080), (1920, 0)]);
     }
 
     #[test]

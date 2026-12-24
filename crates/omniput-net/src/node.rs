@@ -30,10 +30,11 @@ use omniput_proto::net_wire::net::{
     ControlPacket, Disconnect, DisconnectReason, EdgeReached, EdgeReachedAck, FocusControlAck,
     FocusEnter, FocusLeave, FocusReturn, FocusReturnAck, FocusReturnReason, GroupStateAck,
     GroupStateSync, HandshakePacket, HandshakePattern, HandshakeReject, ModulePresenceAck,
-    ModulePresenceUpdate, NetEdge, NetModuleInfo, NetPointerSettings, PairConflictMember,
-    PairDecision, PairDecisionAck, PairMetadata, PairPrepare, PairPrepareAck, Ping,
-    PointerMeasureResult, PointerMeasureResultAck, PointerMeasureStart, PointerMeasureStartAck,
-    PointerSettingsAck, PointerSettingsUpdate, Pong, RejectReason, control_packet,
+    ModulePresenceUpdate, NetBorderPoint, NetEdge, NetModuleInfo, NetPointerSettings,
+    PairConflictMember, PairDecision, PairDecisionAck, PairMetadata, PairPrepare, PairPrepareAck,
+    Ping, PointerMeasureResult, PointerMeasureResultAck, PointerMeasureStart,
+    PointerMeasureStartAck, PointerSettingsAck, PointerSettingsUpdate, Pong, RejectReason,
+    control_packet,
 };
 use omniput_proto::wire::input::{Ack, HeldStateSnapshot, InputEvent, InputPacket, input_packet};
 use omniput_proto::{
@@ -258,22 +259,17 @@ pub enum NetEvent {
         peer: Fingerprint,
         sync: GroupStateSync,
     },
-    /// Remote controller entered focus on this PC. When `exit_edge` is `Some`,
-    /// the local cursor should be placed on the opposite edge at `position` (`[0.0, 1.0]`).
+    /// Remote controller entered focus on this PC. `entry` is where the cursor
+    /// comes in, if it crossed a border.
     FocusEnterReceived {
         peer: Fingerprint,
         seq: u64,
-        exit_edge: Option<NetEdge>,
-        position: f64,
+        entry: Option<BorderPoint>,
     },
     /// Remote controller released focus on this PC.
     FocusLeaveReceived { peer: Fingerprint, seq: u64 },
-    /// Controlled peer reported reaching one of its outer edges at `position` (`[0.0, 1.0]`).
-    EdgeReachedReceived {
-        peer: Fingerprint,
-        edge: NetEdge,
-        position: f64,
-    },
+    /// Controlled peer reported its cursor on one of its borders.
+    EdgeReachedReceived { peer: Fingerprint, at: BorderPoint },
     /// Controlled peer instructed the controlling PC to release control immediately.
     FocusReturnReceived {
         peer: Fingerprint,
@@ -439,22 +435,45 @@ struct PendingControlSync {
     last_sent: BootTime,
 }
 
+/// A pixel on a display border, in the desktop coordinates of the PC it is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BorderPoint {
+    pub edge: NetEdge,
+    pub x: i32,
+    pub y: i32,
+}
+
+impl BorderPoint {
+    fn to_proto(self) -> NetBorderPoint {
+        NetBorderPoint {
+            edge: self.edge as i32,
+            x: self.x,
+            y: self.y,
+        }
+    }
+
+    fn from_proto(point: &NetBorderPoint) -> Option<Self> {
+        let edge = NetEdge::try_from(point.edge).ok()?;
+        (edge != NetEdge::Unspecified).then_some(Self {
+            edge,
+            x: point.x,
+            y: point.y,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 enum PendingFocusKind {
-    Enter { exit_edge: NetEdge, position: f64 },
+    Enter { entry: Option<BorderPoint> },
     Leave,
 }
 
 impl PendingFocusKind {
     fn to_control_kind(self, seq: u64) -> control_packet::Kind {
         match self {
-            Self::Enter {
-                exit_edge,
-                position,
-            } => control_packet::Kind::FocusEnter(FocusEnter {
+            Self::Enter { entry } => control_packet::Kind::FocusEnter(FocusEnter {
                 seq,
-                exit_edge: exit_edge as i32,
-                position,
+                entry: entry.map(BorderPoint::to_proto),
             }),
             Self::Leave => control_packet::Kind::FocusLeave(FocusLeave { seq }),
         }
@@ -469,8 +488,7 @@ struct PendingFocusControl {
 
 struct PendingEdgeReached {
     seq: u64,
-    edge: NetEdge,
-    position: f64,
+    at: BorderPoint,
     last_sent: BootTime,
 }
 
@@ -1094,23 +1112,14 @@ impl NetNode {
     }
 
     /// Reliably notifies `peer_fp` over the Noise control channel that this PC
-    /// is taking input focus. When `exit_edge` is `Some`, `peer_fp` places its
-    /// cursor on the opposite edge at `position` (`[0.0, 1.0]`).
+    /// is taking input focus. `entry` is where the cursor comes in on `peer_fp`,
+    /// if it crossed a border.
     pub fn send_focus_enter(
         &self,
         peer_fp: &Fingerprint,
-        exit_edge: Option<NetEdge>,
-        position: f64,
+        entry: Option<BorderPoint>,
     ) -> Result<(), NetError> {
-        let edge = exit_edge.unwrap_or(NetEdge::Unspecified);
-        let pos = normalize_edge_ratio(position);
-        self.send_focus_control(
-            peer_fp,
-            PendingFocusKind::Enter {
-                exit_edge: edge,
-                position: pos,
-            },
-        )
+        self.send_focus_control(peer_fp, PendingFocusKind::Enter { entry })
     }
 
     /// Reliably notifies `peer_fp` over the Noise control channel that this PC
@@ -1174,17 +1183,15 @@ impl NetNode {
     }
 
     /// Reliably reports to the controlling peer `controller_fp` that this
-    /// controlled PC's cursor reached `edge` at normalized `position` (`[0.0, 1.0]`).
+    /// controlled PC's cursor reached the border pixel `at`.
     pub fn send_edge_reached(
         &self,
         controller_fp: &Fingerprint,
-        edge: NetEdge,
-        position: f64,
+        at: BorderPoint,
     ) -> Result<(), NetError> {
-        if edge == NetEdge::Unspecified {
+        if at.edge == NetEdge::Unspecified {
             return Err(NetError::InvalidFrame("EdgeReached requires a valid edge"));
         }
-        let pos = normalize_edge_ratio(position);
         let mut plain_buf = Vec::with_capacity(64);
         let mut wire_buf = Vec::with_capacity(112);
         let addr = {
@@ -1205,8 +1212,7 @@ impl NetNode {
             if !encode_control_frame_into(
                 control_packet::Kind::EdgeReached(EdgeReached {
                     seq,
-                    edge: edge as i32,
-                    position: pos,
+                    at: Some(at.to_proto()),
                 }),
                 tx.peer_sid,
                 ctr,
@@ -1220,8 +1226,7 @@ impl NetNode {
             let addr = slot.addr;
             slot.pending_edge_reached = Some(PendingEdgeReached {
                 seq,
-                edge,
-                position: pos,
+                at,
                 last_sent: self.inner.now(),
             });
             addr
@@ -3829,20 +3834,10 @@ fn dispatch_authenticated_session_packet(
                         }
                     }
                     if is_fresh {
-                        let exit_edge = match NetEdge::try_from(enter.exit_edge) {
-                            Ok(
-                                e @ (NetEdge::Left
-                                | NetEdge::Right
-                                | NetEdge::Top
-                                | NetEdge::Bottom),
-                            ) => Some(e),
-                            _ => None,
-                        };
                         out_net_events.push(NetEvent::FocusEnterReceived {
                             peer: peer_fp,
                             seq,
-                            exit_edge,
-                            position: normalize_edge_ratio(enter.position),
+                            entry: enter.entry.as_ref().and_then(BorderPoint::from_proto),
                         });
                     }
                 }
@@ -3902,16 +3897,9 @@ fn dispatch_authenticated_session_packet(
                         }
                     }
                     if is_fresh
-                        && let Ok(
-                            edge
-                            @ (NetEdge::Left | NetEdge::Right | NetEdge::Top | NetEdge::Bottom),
-                        ) = NetEdge::try_from(reached.edge)
+                        && let Some(at) = reached.at.as_ref().and_then(BorderPoint::from_proto)
                     {
-                        out_net_events.push(NetEvent::EdgeReachedReceived {
-                            peer: peer_fp,
-                            edge,
-                            position: normalize_edge_ratio(reached.position),
-                        });
+                        out_net_events.push(NetEvent::EdgeReachedReceived { peer: peer_fp, at });
                     }
                 }
                 Some(control_packet::Kind::EdgeReachedAck(ack))
@@ -5183,8 +5171,7 @@ fn timer_loop(inner: &NodeInner) {
                     } else if encode_control_frame_into(
                         control_packet::Kind::EdgeReached(EdgeReached {
                             seq: pending.seq,
-                            edge: pending.edge as i32,
-                            position: pending.position,
+                            at: Some(pending.at.to_proto()),
                         }),
                         tx.peer_sid,
                         ctr,
@@ -5469,14 +5456,6 @@ fn configure_udp_socket_buffers(socket: &UdpSocket) {
     let sock_ref = socket2::SockRef::from(socket);
     let _ = sock_ref.set_recv_buffer_size(UDP_RECV_BUF_BYTES);
     let _ = sock_ref.set_send_buffer_size(UDP_SEND_BUF_BYTES);
-}
-
-fn normalize_edge_ratio(position: f64) -> f64 {
-    if position.is_finite() {
-        position.clamp(0.0, 1.0)
-    } else {
-        0.5
-    }
 }
 
 fn random_non_zero_u32() -> Result<u32, NetError> {
@@ -6809,7 +6788,7 @@ mod tests {
 
     #[test]
     fn group_state_sync_retransmits_under_packet_loss_and_acks() {
-        use omniput_proto::net_wire::net::{NetGroupInfo, NetSyncStamp};
+        use omniput_proto::net_wire::net::NetGroupInfo;
 
         let dir = TempDir::new("sync-loss");
         let trust_a = TrustStore::load_or_create(dir.0.join("a.ctmt"), "node-a").unwrap();
@@ -6886,16 +6865,6 @@ mod tests {
                     }),
                     lamport: 7,
                     members: Vec::new(),
-                    layout_entries: vec![omniput_proto::net_wire::net::NetLayoutEntry {
-                        first: "node-a".to_string(),
-                        axis: omniput_proto::net_wire::net::NetLayoutAxis::Horizontal as i32,
-                        second: "node-b".to_string(),
-                        active: true,
-                        stamp: Some(NetSyncStamp {
-                            seq: 7,
-                            actor: node_a.local_fingerprint().to_hex(),
-                        }),
-                    }],
                 },
             )
             .unwrap();
@@ -6905,7 +6874,7 @@ mod tests {
         });
         assert!(matches!(
             ev,
-            NetEvent::GroupStateSyncReceived { sync, .. } if sync.lamport == 7 && sync.layout_entries.len() == 1
+            NetEvent::GroupStateSyncReceived { sync, .. } if sync.lamport == 7
         ));
 
         // Give A time to receive StateSyncAck and clear pending_sync.
@@ -6997,9 +6966,12 @@ mod tests {
         let fp_b = node_b.local_fingerprint();
 
         drop_first_ctrl.store(true, Ordering::Release);
-        node_a
-            .send_focus_enter(&fp_b, Some(NetEdge::Right), 0.42)
-            .unwrap();
+        let entry = BorderPoint {
+            edge: NetEdge::Left,
+            x: -1920,
+            y: 420,
+        };
+        node_a.send_focus_enter(&fp_b, Some(entry)).unwrap();
         let ev = wait_for_event(&rx_b, Duration::from_secs(2), |e| {
             matches!(e, NetEvent::FocusEnterReceived { .. })
         });
@@ -7007,25 +6979,18 @@ mod tests {
             ev,
             NetEvent::FocusEnterReceived {
                 peer,
-                exit_edge: Some(NetEdge::Right),
-                position,
+                entry: Some(e),
                 ..
-            } if peer == fp_a && (position - 0.42).abs() < 1e-9
+            } if peer == fp_a && e == entry
         ));
 
-        node_b
-            .send_edge_reached(&fp_a, NetEdge::Left, 0.75)
-            .unwrap();
+        node_b.send_edge_reached(&fp_a, entry).unwrap();
         let ev = wait_for_event(&rx_a, Duration::from_secs(2), |e| {
             matches!(e, NetEvent::EdgeReachedReceived { .. })
         });
         assert!(matches!(
             ev,
-            NetEvent::EdgeReachedReceived {
-                peer,
-                edge: NetEdge::Left,
-                position,
-            } if peer == fp_b && (position - 0.75).abs() < 1e-9
+            NetEvent::EdgeReachedReceived { peer, at } if peer == fp_b && at == entry
         ));
 
         node_a.send_focus_leave(&fp_b).unwrap();
@@ -7253,9 +7218,7 @@ mod tests {
 
         // Blackhole traffic and send a reliable message so node_a starts retransmitting.
         drop_all.store(true, Ordering::Release);
-        node_a
-            .send_focus_enter(&fp_b, Some(NetEdge::Right), 0.5)
-            .unwrap();
+        node_a.send_focus_enter(&fp_b, None).unwrap();
 
         clock_a.advance(Duration::from_millis(60));
         node_a.wake_timer();
@@ -7274,7 +7237,7 @@ mod tests {
 
         assert!(!node_a.is_peer_connected(&fp_b));
         assert_eq!(node_a.peer_addr(&fp_b), Some(proxy_addr));
-        assert!(node_a.send_focus_enter(&fp_b, None, 0.5).is_err());
+        assert!(node_a.send_focus_enter(&fp_b, None).is_err());
 
         // Reliable retransmission must have stopped completely after session teardown.
         std::thread::sleep(Duration::from_millis(30));

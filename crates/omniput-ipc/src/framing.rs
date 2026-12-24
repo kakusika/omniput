@@ -97,8 +97,10 @@ mod tests {
             kind: Some(ipc::client_message::Kind::SetLayout(
                 ipc::SetLayoutRequest {
                     subject: "laptop".into(),
-                    relation: ipc::LayoutRelation::LeftOf as i32,
-                    anchor: "desktop".into(),
+                    place: Some(ipc::set_layout_request::Place::Beside(ipc::LayoutBeside {
+                        relation: ipc::LayoutRelation::LeftOf as i32,
+                        anchor: "desktop".into(),
+                    })),
                 },
             )),
         };

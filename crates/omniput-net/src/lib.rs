@@ -92,7 +92,7 @@ use thiserror::Error;
 pub const DEFAULT_PORT: u16 = 24950;
 
 /// Wire protocol version carried in handshake and outer transport headers.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Noise XX pattern used exclusively for initial pairing.
 pub const NOISE_XX_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
@@ -293,8 +293,8 @@ pub use module::{
     MAX_TOTAL_BLOB_BUFFER_BYTES, ModuleDropReason, NetBlobOutcome,
 };
 pub use node::{
-    DEFAULT_TRUST_PERSIST_INTERVAL, DisconnectKind, MAX_PROBE_CANDIDATES, NetEvent, NetNode,
-    PairingFailure, PairingId, PairingReplacement, SendScratch, UdpErrorClass,
+    BorderPoint, DEFAULT_TRUST_PERSIST_INTERVAL, DisconnectKind, MAX_PROBE_CANDIDATES, NetEvent,
+    NetNode, PairingFailure, PairingId, PairingReplacement, SendScratch, UdpErrorClass,
     classify_udp_recv_error, classify_udp_send_error,
 };
 pub use omniput_config::{GroupInfo, TrustMode, TrustScope};

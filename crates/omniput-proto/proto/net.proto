@@ -156,20 +156,31 @@ message NetGroupMember {
   NetSyncStamp stamp = 6;
   repeated string addr_hints = 7;
   NetSyncStamp addrs_stamp = 8;
+  NetMemberPosition position = 9;
+  NetMemberDisplays displays = 10;
 }
 
-enum NetLayoutAxis {
-  NET_LAYOUT_AXIS_UNSPECIFIED = 0;
-  NET_LAYOUT_AXIS_HORIZONTAL = 1;
-  NET_LAYOUT_AXIS_VERTICAL = 2;
+// Where a member was placed in the plane all PCs share: the top-left corner of
+// its displays.
+message NetMemberPosition {
+  sint32 x = 1;
+  sint32 y = 2;
+  NetSyncStamp stamp = 3;
 }
 
-message NetLayoutEntry {
-  string first = 1;
-  NetLayoutAxis axis = 2;
-  string second = 3;
-  bool active = 4;
-  NetSyncStamp stamp = 5;
+// The displays a member last reported about itself, in its own desktop
+// coordinates.
+message NetMemberDisplays {
+  repeated NetMemberDisplay list = 1;
+  NetSyncStamp stamp = 2;
+}
+
+message NetMemberDisplay {
+  string name = 1;
+  sint32 x = 2;
+  sint32 y = 3;
+  sint32 width = 4;
+  sint32 height = 5;
 }
 
 message GroupStateSync {
@@ -177,7 +188,6 @@ message GroupStateSync {
   NetGroupInfo group = 2;
   uint64 lamport = 3;
   repeated NetGroupMember members = 4;
-  repeated NetLayoutEntry layout_entries = 5;
 }
 
 message GroupStateAck {
@@ -193,13 +203,19 @@ enum NetEdge {
   NET_EDGE_BOTTOM = 4;
 }
 
+// A pixel on a display border, in the desktop coordinates of the PC it is on.
+message NetBorderPoint {
+  NetEdge edge = 1;
+  sint32 x = 2;
+  sint32 y = 3;
+}
+
 // Sent by the controlling PC to place the controlled PC into remote-controlled
-// mode and (when `exit_edge` is specified) position its cursor on the opposite
-// edge at `position` in `[0.0, 1.0]`.
+// mode. `entry` is where the pointer comes in on the controlled PC, absent when
+// it did not cross a border (hotkey, CLI, overlay).
 message FocusEnter {
   uint64 seq = 1;
-  NetEdge exit_edge = 2;
-  double position = 3;
+  NetBorderPoint entry = 2;
 }
 
 // Sent by the controlling PC when releasing control of the remote PC.
@@ -212,12 +228,11 @@ message FocusControlAck {
   uint64 seq = 1;
 }
 
-// Sent by the controlled PC when its cursor reaches one of its own outer edges
-// at `position` in `[0.0, 1.0]` along that edge.
+// Sent by the controlled PC when its cursor reaches a border part that leads to
+// another PC.
 message EdgeReached {
   uint64 seq = 1;
-  NetEdge edge = 2;
-  double position = 3;
+  NetBorderPoint at = 2;
 }
 
 // Acknowledges receipt of an `EdgeReached` message.

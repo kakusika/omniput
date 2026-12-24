@@ -7,20 +7,21 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use omniput_proto::decode_daemon_message;
+use omniput_proto::ipc_wire::ipc::set_layout_request::Place;
 use omniput_proto::ipc_wire::ipc::{
     AcceptPairingRequest, AcceptPairingResponse, CheckModuleConfigsRequest,
     CheckModuleConfigsResponse, ClientMessage, DaemonResponse, ErrorCode, GetRemapRulesRequest,
     GetRemapRulesResponse, GetStatusRequest, GoHomeRequest, GoPeerRequest, InjectKeyChordRequest,
-    IpcEvent, LayoutRelation, ListPeersRequest, ListPeersResponse, MeasurePointerRequest,
-    MeasurePointerResponse, ModuleCancelBlobRequest, ModuleConfigError, ModuleConfigSection,
-    ModuleEmitNoticeRequest, ModuleNoticeSeverity, ModuleSendBlobChunkRequest,
-    ModuleSendMessageRequest, ModuleStartBlobRequest, ModuleStartBlobResponse,
-    RegisterModuleRequest, RegisterModuleResponse, RemapRule, RemovePeerRequest,
-    ReplyModuleConfigValidationRequest, ReportModuleConfigErrorsRequest, RespondPairingRequest,
-    SetLayoutRequest, SetLayoutResponse, SetModuleConfigRequest, SetModuleConfigResponse,
-    SetPointerSpeedRequest, SetPointerSpeedResponse, SetRemapPausedRequest, SetRemapPausedResponse,
-    SetRemapRulesRequest, SetRemapRulesResponse, StartPairingRequest, StartPairingResponse,
-    StatusResponse, client_message, daemon_message, daemon_response,
+    IpcEvent, ListPeersRequest, ListPeersResponse, MeasurePointerRequest, MeasurePointerResponse,
+    ModuleCancelBlobRequest, ModuleConfigError, ModuleConfigSection, ModuleEmitNoticeRequest,
+    ModuleNoticeSeverity, ModuleSendBlobChunkRequest, ModuleSendMessageRequest,
+    ModuleStartBlobRequest, ModuleStartBlobResponse, RegisterModuleRequest, RegisterModuleResponse,
+    RemapRule, RemovePeerRequest, ReplyModuleConfigValidationRequest,
+    ReportModuleConfigErrorsRequest, RespondPairingRequest, SetLayoutRequest, SetLayoutResponse,
+    SetModuleConfigRequest, SetModuleConfigResponse, SetPointerSpeedRequest,
+    SetPointerSpeedResponse, SetRemapPausedRequest, SetRemapPausedResponse, SetRemapRulesRequest,
+    SetRemapRulesResponse, StartPairingRequest, StartPairingResponse, StatusResponse,
+    client_message, daemon_message, daemon_response,
 };
 
 use crate::endpoint::{AmbiguousTargetCandidate, IpcEndpoint, IpcError};
@@ -201,13 +202,11 @@ mod ops {
     pub(super) fn set_layout(
         send: impl FnOnce(client_message::Kind) -> Result<daemon_response::Result, IpcError>,
         subject: impl Into<String>,
-        relation: LayoutRelation,
-        anchor: impl Into<String>,
+        place: Place,
     ) -> Result<SetLayoutResponse, IpcError> {
         match send(client_message::Kind::SetLayout(SetLayoutRequest {
             subject: subject.into(),
-            relation: relation as i32,
-            anchor: anchor.into(),
+            place: Some(place),
         }))? {
             daemon_response::Result::SetLayout(resp) => Ok(resp),
             _ => Err(IpcError::UnexpectedResponse),
@@ -578,14 +577,13 @@ impl IpcClient {
         ops::go_home(|k| self.request(k))
     }
 
-    /// Updates screen adjacency (`subject` `relation` `anchor`).
+    /// Moves `subject` in the plane all PCs share and returns the new layout.
     pub fn set_layout(
         &mut self,
         subject: impl Into<String>,
-        relation: LayoutRelation,
-        anchor: impl Into<String>,
+        place: Place,
     ) -> Result<SetLayoutResponse, IpcError> {
-        ops::set_layout(|k| self.request(k), subject, relation, anchor)
+        ops::set_layout(|k| self.request(k), subject, place)
     }
 
     /// Removes `target` from the trust store and layout.
@@ -819,14 +817,13 @@ impl IpcClientWriter {
         ops::go_home(|k| self.request(k))
     }
 
-    /// Updates screen adjacency (`subject` `relation` `anchor`).
+    /// Moves `subject` in the plane all PCs share and returns the new layout.
     pub fn set_layout(
         &self,
         subject: impl Into<String>,
-        relation: LayoutRelation,
-        anchor: impl Into<String>,
+        place: Place,
     ) -> Result<SetLayoutResponse, IpcError> {
-        ops::set_layout(|k| self.request(k), subject, relation, anchor)
+        ops::set_layout(|k| self.request(k), subject, place)
     }
 
     /// Updates a top-level module section in `config.ctmt` and triggers reload.
@@ -1075,14 +1072,13 @@ impl IpcSubscription {
         self.writer.go_home()
     }
 
-    /// Updates screen adjacency (`subject` `relation` `anchor`).
+    /// Moves `subject` in the plane all PCs share and returns the new layout.
     pub fn set_layout(
         &self,
         subject: impl Into<String>,
-        relation: LayoutRelation,
-        anchor: impl Into<String>,
+        place: Place,
     ) -> Result<SetLayoutResponse, IpcError> {
-        self.writer.set_layout(subject, relation, anchor)
+        self.writer.set_layout(subject, place)
     }
 
     /// Removes `target` from the trust store and layout.

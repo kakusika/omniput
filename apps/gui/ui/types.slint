@@ -41,29 +41,24 @@ export struct ModuleErrorRow {
     message: string,
 }
 
-export struct LayoutOutputRect {
+// One display on the layout canvas. All displays of a PC share its index.
+export struct LayoutTile {
+    pc: int,
+    pc-name: string,
+    is-local: bool,
+    connected: bool,
+    label: string,
     x: length,
     y: length,
     width: length,
     height: length,
-    primary: bool,
 }
 
-export struct LayoutNodeRow {
-    name: string,
-    fingerprint: string,
-    is-local: bool,
-    connected: bool,
+export struct LayoutBox {
     x: length,
     y: length,
-    resolution-text: string,
-    outputs: [LayoutOutputRect],
-}
-
-export struct LayoutAdjacencyRow {
-    first: string,
-    axis-label: string,
-    second: string,
+    width: length,
+    height: length,
 }
 
 export struct KeymapPresetRow {

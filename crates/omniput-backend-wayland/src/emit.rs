@@ -21,8 +21,8 @@ use crate::error::WaylandError;
 use crate::hyprland::{HyprlandIpcClient, HyprlandMeasureThread};
 use crate::keymap::{XkbTracker, create_keymap_memfd, read_keymap_fd};
 use crate::math::{
-    EvdevBitset, OutputGeometry, ScrollEmitAccumulator, virtual_pointer_center_coords,
-    virtual_pointer_edge_coords,
+    EvdevBitset, OutputGeometry, ScrollEmitAccumulator, virtual_pointer_arrival_coords,
+    virtual_pointer_center_coords,
 };
 use crate::wayland_util::{OutputEntry, dispatch_nonblocking};
 
@@ -222,11 +222,11 @@ impl Drop for WaylandEmitBackend {
 impl EmitBackend for WaylandEmitBackend {
     type Error = WaylandError;
 
-    fn place_cursor(&mut self, edge: Edge, position: f64) -> Result<(), Self::Error> {
+    fn place_cursor(&mut self, edge: Edge, x: i32, y: i32) -> Result<(), Self::Error> {
         self.sync_pending_events()?;
         EmitState::wait_for_outputs_ready(&mut self.queue, &mut self.state)?;
         let geometries = self.state.ready_geometries();
-        let (x, y, x_extent, y_extent) = virtual_pointer_edge_coords(&geometries, edge, position);
+        let (x, y, x_extent, y_extent) = virtual_pointer_arrival_coords(&geometries, edge, x, y);
         let time = self.timestamp_ms();
         self.virtual_pointer
             .motion_absolute(time, x, y, x_extent, y_extent);
@@ -671,7 +671,7 @@ mod tests {
         let geoms = state.ready_geometries();
         assert_eq!(geoms.len(), 1, "unready output 2 must be ignored");
         assert_eq!((geoms[0].width, geoms[0].height), (1280, 720));
-        let (_, _, xe, ye) = virtual_pointer_edge_coords(&geoms, Edge::Left, 0.5);
+        let (_, _, xe, ye) = virtual_pointer_center_coords(&geoms);
         assert_eq!((xe, ye), (1280 * 256, 720 * 256));
 
         // Existing output scale/geometry change + done updates geometry cleanly.

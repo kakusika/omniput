@@ -22,7 +22,6 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use omniput_config::MAX_TAP_HOLD_MS;
 use omniput_proto::KeyCode;
-use omniput_proto::ipc_wire::ipc::{LayoutAxis, LayoutRelation};
 use slint::winit_030::WinitWindowAccessor;
 use slint::{CloseRequestResponse, ComponentHandle, Model, SharedString};
 
@@ -36,9 +35,7 @@ use crate::keymap::{
     save_base_key_overrides, scope_layer_actions, set_base_key_override, slint_key_to_keycode_name,
     validate_layer_name,
 };
-use crate::layout::{
-    CANVAS_HEIGHT, CANVAS_WIDTH, PositionedNode, compute_layout_positions, infer_drop_relation,
-};
+use crate::layout::{CanvasRect, LayoutEditor, Move, Preview};
 use crate::model_sync::sync_rows;
 use crate::overlay_editor::{
     ANCHOR_VALUES, ActionKind, BUILTIN_ICONS, GRID_RESIZE_MODE_VALUES, GRID_TILE_DISPLAY_VALUES,
@@ -296,7 +293,7 @@ struct GuiObserver {
     window_weak: slint::Weak<MainWindow>,
     tray: TrayHandle,
     pending_pairing_id: Arc<Mutex<Option<u64>>>,
-    layout_nodes_cache: Arc<Mutex<Vec<PositionedNode>>>,
+    layout_editor: Arc<Mutex<LayoutEditor>>,
     overlay_editor: Arc<Mutex<OverlayEditorState>>,
     pending_open_overlay: Arc<Mutex<Option<String>>>,
     known_peers_cache: Arc<Mutex<Vec<String>>>,
@@ -331,15 +328,10 @@ impl IpcObserver for GuiObserver {
         } else {
             (OverlayEditorState::default(), false)
         };
-        let positioned = compute_layout_positions(
-            &state.layout_node_inputs(),
-            &state.adjacencies,
-            CANVAS_WIDTH,
-            CANVAS_HEIGHT,
-        );
-        if let Ok(mut guard) = self.layout_nodes_cache.lock() {
-            *guard = positioned.clone();
+        if let Ok(mut editor) = self.layout_editor.lock() {
+            editor.update(state.layout_pcs());
         }
+        let layout_editor = Arc::clone(&self.layout_editor);
         let keymap_snapshot = if let Ok(mut guard) = self.keymap_ui.lock() {
             let next_dir = resolve_keyboards_dir(&state.remap.rules_path);
             if next_dir != guard.loaded_keyboards_dir {
@@ -357,7 +349,8 @@ impl IpcObserver for GuiObserver {
         let weak = self.window_weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(window) = weak.upgrade() {
-                apply_state_to_window(&window, &snapshot, &positioned);
+                apply_state_to_window(&window, &snapshot);
+                show_layout(&window, &layout_editor);
                 sync_keymap_to_window(&window, &keymap_snapshot);
                 sync_overlay_editor_to_window(
                     &window,
@@ -378,11 +371,97 @@ fn short_fp(fp: &str) -> String {
     fp.chars().take(8).collect()
 }
 
-fn apply_state_to_window(
+fn layout_boxes(rects: &[CanvasRect]) -> Vec<LayoutBox> {
+    rects
+        .iter()
+        .map(|r| LayoutBox {
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+        })
+        .collect()
+}
+
+fn show_layout(window: &MainWindow, editor: &Mutex<LayoutEditor>) {
+    let Ok(editor) = editor.lock() else {
+        return;
+    };
+    // A drag shows its own borders.
+    if editor.is_dragging() {
+        return;
+    }
+    let tiles = editor
+        .tiles()
+        .into_iter()
+        .map(|t| LayoutTile {
+            pc: t.pc as i32,
+            pc_name: SharedString::from(t.pc_name),
+            is_local: t.is_local,
+            connected: t.connected,
+            label: SharedString::from(t.label),
+            x: t.rect.x,
+            y: t.rect.y,
+            width: t.rect.width,
+            height: t.rect.height,
+        })
+        .collect();
+    window.set_layout_tiles(sync_rows(window.get_layout_tiles(), tiles));
+    let gates = layout_boxes(&editor.gates());
+    window.set_layout_gates(sync_rows(window.get_layout_gates(), gates));
+    window.set_layout_preview(sync_rows(window.get_layout_preview(), Vec::new()));
+}
+
+fn wire_layout_callbacks(
     window: &MainWindow,
-    state: &GuiState,
-    positioned_nodes: &[PositionedNode],
+    editor: &Arc<Mutex<LayoutEditor>>,
+    tx: &mpsc::Sender<GuiCommand>,
 ) {
+    // Applies `change` to the editor, shows the result and sends the move.
+    let wire = |change: fn(&mut LayoutEditor, i32, f32, f32) -> Option<Move>| {
+        let editor = Arc::clone(editor);
+        let tx = tx.clone();
+        let weak = window.as_weak();
+        move |pc: i32, dx: f32, dy: f32| {
+            let request = editor.lock().ok().and_then(|mut e| change(&mut e, pc, dx, dy));
+            if let Some(window) = weak.upgrade() {
+                show_layout(&window, &editor);
+            }
+            if let Some(request) = request {
+                let _ = tx.send(GuiCommand::MovePc(request));
+            }
+        }
+    };
+    window.on_layout_drag_dropped(wire(|e, pc, dx, dy| e.drop(pc as usize, dx, dy)));
+    let nudge = wire(|e, pc, dx, dy| e.nudge(pc as usize, dx as i32, dy as i32));
+    window.on_layout_nudged(move |pc, dx, dy| nudge(pc, dx as f32, dy as f32));
+    let cancel = wire(|e, _, _, _| {
+        e.cancel_drag();
+        None
+    });
+    window.on_layout_drag_cancelled(move || cancel(0, 0.0, 0.0));
+    let resize = wire(|e, _, width, height| {
+        e.resize(width, height);
+        None
+    });
+    window.on_layout_canvas_resized(move |width, height| resize(0, width, height));
+
+    let editor = Arc::clone(editor);
+    let weak = window.as_weak();
+    window.on_layout_drag_moved(move |pc, dx, dy| {
+        let (Ok(mut editor), Some(window)) = (editor.lock(), weak.upgrade()) else {
+            return;
+        };
+        let Preview { displays, gates } = editor.drag(pc as usize, dx, dy);
+        window.set_layout_preview(sync_rows(
+            window.get_layout_preview(),
+            layout_boxes(&displays),
+        ));
+        window.set_layout_gates(sync_rows(window.get_layout_gates(), layout_boxes(&gates)));
+    });
+}
+
+fn apply_state_to_window(window: &MainWindow, state: &GuiState) {
     let prev_net = window.get_network_capable();
     if prev_net != state.network_capable {
         let next_tab =
@@ -519,56 +598,7 @@ fn apply_state_to_window(
         .collect();
     window.set_config_module_errors(sync_rows(window.get_config_module_errors(), module_errors));
 
-    let current_nodes = window.get_layout_nodes();
-    let layout_nodes: Vec<LayoutNodeRow> = positioned_nodes
-        .iter()
-        .enumerate()
-        .map(|(node_idx, n)| {
-            let outputs: Vec<LayoutOutputRect> = n
-                .outputs
-                .iter()
-                .map(|o| LayoutOutputRect {
-                    x: o.x,
-                    y: o.y,
-                    width: o.width,
-                    height: o.height,
-                    primary: o.primary,
-                })
-                .collect();
-            LayoutNodeRow {
-                name: SharedString::from(&n.name),
-                fingerprint: SharedString::from(&n.fingerprint),
-                is_local: n.is_local,
-                connected: n.connected,
-                x: n.x,
-                y: n.y,
-                resolution_text: SharedString::from(&n.resolution_label),
-                outputs: sync_rows(
-                    current_nodes
-                        .row_data(node_idx)
-                        .map(|row| row.outputs)
-                        .unwrap_or_default(),
-                    outputs,
-                ),
-            }
-        })
-        .collect();
-    window.set_layout_nodes(sync_rows(window.get_layout_nodes(), layout_nodes));
-
-    let adjacencies: Vec<LayoutAdjacencyRow> = state
-        .adjacencies
-        .iter()
-        .map(|a| LayoutAdjacencyRow {
-            first: SharedString::from(&a.first),
-            axis_label: SharedString::from(match a.axis {
-                LayoutAxis::Horizontal => "left of",
-                LayoutAxis::Vertical => "above",
-                LayoutAxis::Unspecified => "linked",
-            }),
-            second: SharedString::from(&a.second),
-        })
-        .collect();
-    window.set_layout_adjacencies(sync_rows(window.get_layout_adjacencies(), adjacencies));
+    window.set_layout_unplaced_text(SharedString::from(state.unplaced_pcs().join(", ")));
 
     if let Some(pending) = &state.pending_pairing {
         window.set_has_pending_pairing(true);
@@ -1814,7 +1844,7 @@ fn run_gui() -> Result<(), slint::PlatformError> {
     let (ipc_tx, ipc_rx) = mpsc::channel::<GuiCommand>();
     let (router_tx, router_rx) = mpsc::channel::<GuiCommand>();
     let pending_pairing_id: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
-    let layout_nodes_cache: Arc<Mutex<Vec<PositionedNode>>> = Arc::new(Mutex::new(Vec::new()));
+    let layout_editor = Arc::new(Mutex::new(LayoutEditor::default()));
     let overlay_editor: Arc<Mutex<OverlayEditorState>> =
         Arc::new(Mutex::new(OverlayEditorState::default()));
     let pending_open_overlay: Arc<Mutex<Option<String>>> =
@@ -1992,71 +2022,7 @@ fn run_gui() -> Result<(), slint::PlatformError> {
             let _ = tx.send(GuiCommand::Refresh);
         });
     }
-    {
-        let cache = Arc::clone(&layout_nodes_cache);
-        let weak = window.as_weak();
-        window.on_layout_drag_moved(move |idx, x, y| {
-            let hint = if let Ok(nodes) = cache.lock()
-                && let Some(inferred) = infer_drop_relation(&nodes, idx as usize, x, y)
-            {
-                inferred.description()
-            } else {
-                "Drop closer to another PC to snap its edge.".to_string()
-            };
-            if let Some(w) = weak.upgrade() {
-                w.set_layout_drag_hint(SharedString::from(hint));
-            }
-        });
-    }
-    {
-        let cache = Arc::clone(&layout_nodes_cache);
-        let tx = router_tx.clone();
-        let weak = window.as_weak();
-        window.on_layout_drag_dropped(move |idx, x, y| {
-            let maybe_inferred = cache
-                .lock()
-                .ok()
-                .and_then(|nodes| infer_drop_relation(&nodes, idx as usize, x, y));
-            if let Some(inferred) = maybe_inferred {
-                if let Some(w) = weak.upgrade() {
-                    w.set_layout_drag_hint(SharedString::from(format!(
-                        "Applying: {}",
-                        inferred.description()
-                    )));
-                }
-                let _ = tx.send(GuiCommand::SetLayout {
-                    subject: inferred.subject,
-                    relation: inferred.relation,
-                    anchor: inferred.anchor,
-                });
-            } else if let Some(w) = weak.upgrade() {
-                w.set_layout_drag_hint(SharedString::from(
-                    "Drag any PC near another PC to place it, or enter names below.",
-                ));
-            }
-        });
-    }
-    {
-        let tx = router_tx.clone();
-        window.on_set_layout_relation(move |subject, rel, anchor| {
-            let relation = match rel.as_str() {
-                "left-of" => LayoutRelation::LeftOf,
-                "right-of" => LayoutRelation::RightOf,
-                "above" => LayoutRelation::Above,
-                "below" => LayoutRelation::Below,
-                _ => return,
-            };
-            let s = subject.trim().to_string();
-            let a = anchor.trim().to_string();
-            if !s.is_empty() && !a.is_empty() {
-                let _ = tx.send(GuiCommand::SetLayout {
-                    subject: s,
-                    relation,
-                    anchor: a,
-                });
-            }
-        });
-    }
+    wire_layout_callbacks(&window, &layout_editor, &router_tx);
     wire_overlay_editor_callbacks(
         &window,
         &router_tx,
@@ -2897,7 +2863,7 @@ fn run_gui() -> Result<(), slint::PlatformError> {
         window_weak: window.as_weak(),
         tray: tray.clone(),
         pending_pairing_id,
-        layout_nodes_cache,
+        layout_editor,
         overlay_editor,
         pending_open_overlay,
         known_peers_cache,

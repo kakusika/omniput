@@ -51,10 +51,9 @@ pub mod user;
 
 pub use cotomet;
 pub use state::{
-    GroupMemberState, LayoutAdjacency, LayoutAxis, LayoutDirection, LayoutEntry, LayoutRelation,
-    MANAGED_STATE_HEADER, ManagedState, MergeOutcome, STATE_VERSION, SyncStamp,
-    default_managed_state_path, materialize_adjacencies, parse_managed_state, render_managed_state,
-    validate_managed_state,
+    GroupMemberState, LayoutDirection, LayoutRelation, MANAGED_STATE_HEADER, ManagedState,
+    MemberDisplay, MemberDisplays, MemberPosition, MergeOutcome, STATE_VERSION, SyncStamp,
+    default_managed_state_path, parse_managed_state, render_managed_state, validate_managed_state,
 };
 pub use trust::{
     GroupInfo, LocalIdentityData, TRUST_STORE_VERSION, TrustMode, TrustScope, TrustStoreData,

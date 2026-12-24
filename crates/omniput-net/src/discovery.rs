@@ -21,7 +21,7 @@ use crate::pairing::Fingerprint;
 pub const SERVICE_TYPE: &str = "_omniput._udp.local.";
 
 /// Protocol version string placed in the DNS-SD `ver` TXT property.
-pub const PROTOCOL_VERSION_STR: &str = "1";
+pub const PROTOCOL_VERSION_STR: &str = "2";
 
 const TXT_KEY_VERSION: &str = "ver";
 const TXT_KEY_NAME: &str = "name";
@@ -495,7 +495,7 @@ mod tests {
             24950,
             vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
             [
-                ("ver", Some("1")),
+                ("ver", Some(PROTOCOL_VERSION_STR)),
                 ("name", Some("x")),
                 ("fp", Some("not-hex")),
             ],
@@ -520,7 +520,7 @@ mod tests {
                 "192.168.1.77".parse().unwrap(),
             ],
             [
-                ("ver", Some("1")),
+                ("ver", Some(PROTOCOL_VERSION_STR)),
                 ("name", Some("peer")),
                 ("fp", Some(&fp_hex)),
             ],

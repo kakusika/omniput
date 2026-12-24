@@ -4,12 +4,13 @@
 use std::net::SocketAddr;
 
 use omniput_config::{
-    GroupInfo, GroupMemberState, LayoutAxis, LayoutEntry, ManagedState, STATE_VERSION, SyncStamp,
-    validate_managed_state,
+    GroupInfo, GroupMemberState, ManagedState, MemberDisplay, MemberDisplays, MemberPosition,
+    STATE_VERSION, SyncStamp, validate_managed_state,
 };
 use omniput_net::{Fingerprint, fingerprint_from_pubkey};
 use omniput_proto::net_wire::net::{
-    GroupStateSync, NetGroupInfo, NetGroupMember, NetLayoutAxis, NetLayoutEntry, NetSyncStamp,
+    GroupStateSync, NetGroupInfo, NetGroupMember, NetMemberDisplay, NetMemberDisplays,
+    NetMemberPosition, NetSyncStamp,
 };
 
 /// Encodes a [`ManagedState`] as a [`GroupStateSync`] protobuf message.
@@ -32,22 +33,26 @@ pub fn managed_state_to_proto(state: &ManagedState) -> Option<GroupStateSync> {
                 stamp: Some(stamp_to_proto(&m.stamp)),
                 addr_hints: m.addr_hints.clone(),
                 addrs_stamp: Some(stamp_to_proto(&m.addrs_stamp)),
+                position: m.position.as_ref().map(|p| NetMemberPosition {
+                    x: p.x,
+                    y: p.y,
+                    stamp: Some(stamp_to_proto(&p.stamp)),
+                }),
+                displays: m.displays.as_ref().map(|d| NetMemberDisplays {
+                    list: d
+                        .list
+                        .iter()
+                        .map(|d| NetMemberDisplay {
+                            name: d.name.clone(),
+                            x: d.x,
+                            y: d.y,
+                            width: d.width,
+                            height: d.height,
+                        })
+                        .collect(),
+                    stamp: Some(stamp_to_proto(&d.stamp)),
+                }),
             })
-        })
-        .collect();
-
-    let layout_entries = state
-        .layout_entries
-        .iter()
-        .map(|e| NetLayoutEntry {
-            first: e.first.clone(),
-            axis: match e.axis {
-                LayoutAxis::Horizontal => NetLayoutAxis::Horizontal as i32,
-                LayoutAxis::Vertical => NetLayoutAxis::Vertical as i32,
-            },
-            second: e.second.clone(),
-            active: e.active,
-            stamp: Some(stamp_to_proto(&e.stamp)),
         })
         .collect();
 
@@ -59,7 +64,6 @@ pub fn managed_state_to_proto(state: &ManagedState) -> Option<GroupStateSync> {
         }),
         lamport: state.lamport,
         members,
-        layout_entries,
     })
 }
 
@@ -129,6 +133,39 @@ pub fn proto_to_managed_state(sync: &GroupStateSync) -> Result<ManagedState, Str
         }
         addr_hints.sort();
 
+        let layout_stamp = |stamp: &Option<NetSyncStamp>| {
+            proto_to_stamp(
+                stamp
+                    .as_ref()
+                    .ok_or_else(|| format!("missing layout stamp for `{}`", m.name))?,
+            )
+        };
+        let position = match &m.position {
+            Some(p) => Some(MemberPosition {
+                x: p.x,
+                y: p.y,
+                stamp: layout_stamp(&p.stamp)?,
+            }),
+            None => None,
+        };
+        let displays = match &m.displays {
+            Some(d) => Some(MemberDisplays {
+                list: d
+                    .list
+                    .iter()
+                    .map(|d| MemberDisplay {
+                        name: d.name.clone(),
+                        x: d.x,
+                        y: d.y,
+                        width: d.width,
+                        height: d.height,
+                    })
+                    .collect(),
+                stamp: layout_stamp(&d.stamp)?,
+            }),
+            None => None,
+        };
+
         members.push(GroupMemberState {
             fingerprint: fp.to_hex(),
             name: m.name.clone(),
@@ -138,42 +175,18 @@ pub fn proto_to_managed_state(sync: &GroupStateSync) -> Result<ManagedState, Str
             stamp,
             addr_hints,
             addrs_stamp,
+            position,
+            displays,
         });
     }
     members.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
 
-    let mut layout_entries = Vec::with_capacity(sync.layout_entries.len());
-    for e in &sync.layout_entries {
-        let axis = match NetLayoutAxis::try_from(e.axis) {
-            Ok(NetLayoutAxis::Horizontal) => LayoutAxis::Horizontal,
-            Ok(NetLayoutAxis::Vertical) => LayoutAxis::Vertical,
-            _ => return Err("invalid layout axis in sync packet".to_string()),
-        };
-        let stamp = proto_to_stamp(
-            e.stamp
-                .as_ref()
-                .ok_or_else(|| "missing layout entry stamp".to_string())?,
-        )?;
-        layout_entries.push(LayoutEntry {
-            first: e.first.clone(),
-            axis,
-            second: e.second.clone(),
-            active: e.active,
-            stamp,
-        });
-    }
-    layout_entries
-        .sort_by(|a, b| (&a.first, a.axis, &a.second).cmp(&(&b.first, b.axis, &b.second)));
-
-    let mut state = ManagedState {
+    let state = ManagedState {
         version: STATE_VERSION,
         group: Some(group),
         lamport: sync.lamport,
         members,
-        layout_entries,
-        adjacencies: Vec::new(),
     };
-    state.recompute_adjacencies();
     validate_managed_state(None, &state).map_err(|err| err.to_string())?;
     Ok(state)
 }
@@ -182,7 +195,7 @@ pub fn proto_to_managed_state(sync: &GroupStateSync) -> Result<ManagedState, Str
 /// membership, and layout CRDT state (ignoring local-only Lamport advance).
 #[must_use]
 pub fn states_equivalent(a: &ManagedState, b: &ManagedState) -> bool {
-    a.group == b.group && a.members == b.members && a.layout_entries == b.layout_entries
+    a.group == b.group && a.members == b.members
 }
 
 #[must_use]
@@ -259,14 +272,18 @@ mod tests {
             vec!["127.0.0.1:24950".to_string()],
             &fp_hex,
         );
-        state
-            .set_layout_as(
-                "laptop",
-                omniput_config::LayoutRelation::LeftOf,
-                "desktop",
-                &fp_hex,
-            )
-            .unwrap();
+        state.set_displays(
+            &fp_hex,
+            vec![MemberDisplay {
+                name: "DP-1".to_string(),
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }],
+            &fp_hex,
+        );
+        state.set_position(&fp_hex, (-300, 40), &fp_hex).unwrap();
 
         let mut wire = managed_state_to_proto(&state).unwrap();
         let decoded = proto_to_managed_state(&wire).unwrap();

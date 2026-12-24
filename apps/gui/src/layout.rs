@@ -1,283 +1,329 @@
-//! Pure 2D screen-layout geometry: graph-to-canvas placement, monitor
-//! thumbnail normalization, and drag-and-drop adjacency inference.
+//! Model of the layout page: PCs in the shared plane, drawn to scale and moved
+//! by dragging or with the arrow keys.
+//!
+//! Where a PC ends up is computed by the same [`Plane::settle`] the core uses,
+//! so what a drag shows is what dropping it does.
 
-use std::collections::{HashMap, VecDeque};
+use omniput_config::LayoutDirection;
+use omniput_config::plane::{PcDisplays, Plane, PlaneRect};
 
-use omniput_proto::ipc_wire::ipc::{LayoutAxis, LayoutRelation};
-
-pub const CANVAS_WIDTH: f32 = 640.0;
-pub const CANVAS_HEIGHT: f32 = 300.0;
-pub const NODE_WIDTH: f32 = 152.0;
-pub const NODE_HEIGHT: f32 = 96.0;
-const NODE_GAP_X: f32 = 28.0;
-const NODE_GAP_Y: f32 = 24.0;
-const MAX_SNAP_DISTANCE: f32 = 240.0;
+/// Share of the canvas the PCs may fill, leaving room to drag one around them.
+const FILL: f32 = 0.7;
+/// Largest scale, so that a single PC does not fill the canvas.
+const MAX_SCALE: f32 = 0.12;
+/// Distance in canvas pixels within which borders line up while dragging.
+const SNAP: f32 = 8.0;
+/// Thickness of the line marking a border the pointer can cross.
+const GATE_THICKNESS: f32 = 4.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OutputRect {
+pub struct LayoutDisplay {
     pub name: String,
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
-    pub primary: bool,
+    /// In plane coordinates.
+    pub rect: PlaneRect,
 }
 
+/// A PC as the daemon placed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LayoutEdge {
-    pub first: String,
-    pub axis: LayoutAxis,
-    pub second: String,
+pub struct LayoutPc {
+    pub name: String,
+    pub fingerprint: String,
+    pub is_local: bool,
+    pub connected: bool,
+    pub displays: Vec<LayoutDisplay>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct NormalizedOutputRect {
+/// A rectangle in canvas pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CanvasRect {
     pub x: f32,
     pub y: f32,
     pub width: f32,
     pub height: f32,
-    pub primary: bool,
 }
 
+/// One display to draw.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PositionedNode {
-    pub name: String,
-    pub fingerprint: String,
+pub struct DisplayTile {
+    /// Index of the PC, the same for all its displays.
+    pub pc: usize,
+    pub pc_name: String,
     pub is_local: bool,
     pub connected: bool,
-    pub x: f32,
-    pub y: f32,
-    pub resolution_label: String,
-    pub outputs: Vec<NormalizedOutputRect>,
+    pub label: String,
+    pub rect: CanvasRect,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct NodeInput {
-    pub name: String,
-    pub fingerprint: String,
-    pub is_local: bool,
-    pub connected: bool,
-    pub outputs: Vec<OutputRect>,
-}
-
+/// A request to move a PC to a position in the plane.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InferredRelation {
-    pub subject: String,
-    pub relation: LayoutRelation,
-    pub anchor: String,
+pub struct Move {
+    pub fingerprint: String,
+    pub x: i32,
+    pub y: i32,
 }
 
-impl InferredRelation {
-    pub fn description(&self) -> String {
-        let rel = match self.relation {
-            LayoutRelation::LeftOf => "left of",
-            LayoutRelation::RightOf => "right of",
-            LayoutRelation::Above => "above",
-            LayoutRelation::Below => "below",
-            LayoutRelation::Unspecified => "near",
-        };
-        format!("Place '{}' {} '{}'", self.subject, rel, self.anchor)
+/// Where the dragged PC would go.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Preview {
+    pub displays: Vec<CanvasRect>,
+    pub gates: Vec<CanvasRect>,
+}
+
+/// How plane coordinates map to the canvas.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct View {
+    scale: f32,
+    x: f32,
+    y: f32,
+}
+
+impl View {
+    fn rect(&self, r: PlaneRect) -> CanvasRect {
+        CanvasRect {
+            x: self.x + r.x as f32 * self.scale,
+            y: self.y + r.y as f32 * self.scale,
+            width: r.width as f32 * self.scale,
+            height: r.height as f32 * self.scale,
+        }
     }
 }
 
-pub fn normalize_outputs(
-    outputs: &[OutputRect],
-    box_w: f32,
-    box_h: f32,
-) -> (Vec<NormalizedOutputRect>, String) {
-    if outputs.is_empty() {
-        return (
-            vec![NormalizedOutputRect {
-                x: (box_w - 44.0) / 2.0,
-                y: (box_h - 26.0) / 2.0,
-                width: 44.0,
-                height: 26.0,
-                primary: true,
-            }],
-            "No outputs reported".to_string(),
-        );
-    }
-
-    let min_x = outputs.iter().map(|o| o.x).min().unwrap_or(0);
-    let min_y = outputs.iter().map(|o| o.y).min().unwrap_or(0);
-    let max_x = outputs
-        .iter()
-        .map(|o| o.x.saturating_add(o.width.max(1)))
-        .max()
-        .unwrap_or(1920);
-    let max_y = outputs
-        .iter()
-        .map(|o| o.y.saturating_add(o.height.max(1)))
-        .max()
-        .unwrap_or(1080);
-
-    let span_w = (max_x - min_x).max(1) as f32;
-    let span_h = (max_y - min_y).max(1) as f32;
-    let pad = 4.0;
-    let avail_w = (box_w - pad * 2.0).max(8.0);
-    let avail_h = (box_h - pad * 2.0).max(8.0);
-    let scale = (avail_w / span_w).min(avail_h / span_h);
-
-    let drawn_w = span_w * scale;
-    let drawn_h = span_h * scale;
-    let offset_x = (box_w - drawn_w) / 2.0;
-    let offset_y = (box_h - drawn_h) / 2.0;
-
-    let rects = outputs
-        .iter()
-        .map(|o| NormalizedOutputRect {
-            x: offset_x + (o.x - min_x) as f32 * scale,
-            y: offset_y + (o.y - min_y) as f32 * scale,
-            width: (o.width.max(1) as f32 * scale).max(6.0),
-            height: (o.height.max(1) as f32 * scale).max(4.0),
-            primary: o.primary,
-        })
-        .collect();
-
-    let label = if outputs.len() == 1 {
-        format!("{}×{}", outputs[0].width, outputs[0].height)
-    } else {
-        format!("{} displays", outputs.len())
-    };
-
-    (rects, label)
+#[derive(Debug, Default)]
+pub struct LayoutEditor {
+    pcs: Vec<LayoutPc>,
+    canvas: (f32, f32),
+    dragging: bool,
+    /// What the daemon reported during a drag, shown once it ends.
+    pending: Option<Vec<LayoutPc>>,
 }
 
-pub fn compute_layout_positions(
-    nodes: &[NodeInput],
-    edges: &[LayoutEdge],
-    canvas_w: f32,
-    canvas_h: f32,
-) -> Vec<PositionedNode> {
-    if nodes.is_empty() {
-        return Vec::new();
-    }
-
-    let step_x = NODE_WIDTH + NODE_GAP_X;
-    let step_y = NODE_HEIGHT + NODE_GAP_Y;
-
-    let mut grid_pos: HashMap<String, (i32, i32)> = HashMap::new();
-    let root_name = nodes
-        .iter()
-        .find(|n| n.is_local)
-        .unwrap_or(&nodes[0])
-        .name
-        .clone();
-    grid_pos.insert(root_name.clone(), (0, 0));
-
-    let mut queue = VecDeque::new();
-    queue.push_back(root_name);
-
-    while let Some(cur) = queue.pop_front() {
-        let Some(&(cx, cy)) = grid_pos.get(&cur) else {
-            continue;
-        };
-        for edge in edges {
-            if edge.first == cur && !grid_pos.contains_key(&edge.second) {
-                let next = match edge.axis {
-                    LayoutAxis::Horizontal => (cx + 1, cy),
-                    LayoutAxis::Vertical => (cx, cy + 1),
-                    LayoutAxis::Unspecified => continue,
-                };
-                grid_pos.insert(edge.second.clone(), next);
-                queue.push_back(edge.second.clone());
-            } else if edge.second == cur && !grid_pos.contains_key(&edge.first) {
-                let next = match edge.axis {
-                    LayoutAxis::Horizontal => (cx - 1, cy),
-                    LayoutAxis::Vertical => (cx, cy - 1),
-                    LayoutAxis::Unspecified => continue,
-                };
-                grid_pos.insert(edge.first.clone(), next);
-                queue.push_back(edge.first.clone());
-            }
-        }
-    }
-
-    // Place any unlinked nodes in a bottom/side row so they don't overlap.
-    let mut unlinked_col = 0i32;
-    let max_y = grid_pos.values().map(|&(_, y)| y).max().unwrap_or(0);
-    for node in nodes {
-        if !grid_pos.contains_key(&node.name) {
-            grid_pos.insert(node.name.clone(), (unlinked_col, max_y + 1));
-            unlinked_col += 1;
-        }
-    }
-
-    let min_gx = grid_pos.values().map(|&(x, _)| x).min().unwrap_or(0);
-    let max_gx = grid_pos.values().map(|&(x, _)| x).max().unwrap_or(0);
-    let min_gy = grid_pos.values().map(|&(_, y)| y).min().unwrap_or(0);
-    let max_gy = grid_pos.values().map(|&(_, y)| y).max().unwrap_or(0);
-
-    let total_w = (max_gx - min_gx) as f32 * step_x + NODE_WIDTH;
-    let total_h = (max_gy - min_gy) as f32 * step_y + NODE_HEIGHT;
-    let origin_x = ((canvas_w - total_w) / 2.0).max(16.0);
-    let origin_y = ((canvas_h - total_h) / 2.0).max(16.0);
-
-    nodes
-        .iter()
-        .map(|node| {
-            let (gx, gy) = grid_pos.get(&node.name).copied().unwrap_or((0, 0));
-            let x = origin_x + (gx - min_gx) as f32 * step_x;
-            let y = origin_y + (gy - min_gy) as f32 * step_y;
-            let (outputs, resolution_label) = normalize_outputs(&node.outputs, 128.0, 38.0);
-            PositionedNode {
-                name: node.name.clone(),
-                fingerprint: node.fingerprint.clone(),
-                is_local: node.is_local,
-                connected: node.connected,
-                x,
-                y,
-                resolution_label,
-                outputs,
-            }
-        })
-        .collect()
-}
-
-pub fn infer_drop_relation(
-    nodes: &[PositionedNode],
-    dragged_index: usize,
-    drop_x: f32,
-    drop_y: f32,
-) -> Option<InferredRelation> {
-    let dragged = nodes.get(dragged_index)?;
-    let dragged_cx = drop_x + NODE_WIDTH / 2.0;
-    let dragged_cy = drop_y + NODE_HEIGHT / 2.0;
-
-    let mut best: Option<(f32, &PositionedNode, LayoutRelation)> = None;
-    for (idx, other) in nodes.iter().enumerate() {
-        if idx == dragged_index {
-            continue;
-        }
-        let other_cx = other.x + NODE_WIDTH / 2.0;
-        let other_cy = other.y + NODE_HEIGHT / 2.0;
-        let dx = dragged_cx - other_cx;
-        let dy = dragged_cy - other_cy;
-        let dist = (dx * dx + dy * dy).sqrt();
-        if dist > MAX_SNAP_DISTANCE {
-            continue;
-        }
-        let relation = if dx.abs() >= dy.abs() {
-            if dx >= 0.0 {
-                LayoutRelation::RightOf
-            } else {
-                LayoutRelation::LeftOf
-            }
-        } else if dy >= 0.0 {
-            LayoutRelation::Below
+impl LayoutEditor {
+    /// Takes over the layout reported by the daemon. During a drag the picture
+    /// stays as it is, so nothing moves under the pointer.
+    pub fn update(&mut self, pcs: Vec<LayoutPc>) {
+        if self.dragging {
+            self.pending = Some(pcs);
         } else {
-            LayoutRelation::Above
-        };
-
-        if best.is_none_or(|(best_dist, _, _)| dist < best_dist) {
-            best = Some((dist, other, relation));
+            self.pcs = pcs;
         }
     }
 
-    best.map(|(_, anchor, relation)| InferredRelation {
-        subject: dragged.name.clone(),
-        relation,
-        anchor: anchor.name.clone(),
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+
+    pub fn resize(&mut self, width: f32, height: f32) {
+        self.canvas = (width, height);
+    }
+
+    pub fn tiles(&self) -> Vec<DisplayTile> {
+        let view = self.view();
+        self.pcs
+            .iter()
+            .enumerate()
+            .flat_map(|(pc, p)| {
+                p.displays.iter().map(move |d| DisplayTile {
+                    pc,
+                    pc_name: p.name.clone(),
+                    is_local: p.is_local,
+                    connected: p.connected,
+                    label: format!("{}  {}×{}", d.name, d.rect.width, d.rect.height),
+                    rect: view.rect(d.rect),
+                })
+            })
+            .collect()
+    }
+
+    /// Lines along all borders the pointer can cross.
+    pub fn gates(&self) -> Vec<CanvasRect> {
+        self.gate_lines(&self.settled(None))
+    }
+
+    /// Shows where PC `pc` goes when dropped `(dx, dy)` canvas pixels from
+    /// where it is.
+    pub fn drag(&mut self, pc: usize, dx: f32, dy: f32) -> Preview {
+        let Some(target) = self.drop_target(pc, dx, dy) else {
+            return Preview::default();
+        };
+        self.dragging = true;
+        let view = self.view();
+        let plane = self.settled(Some((pc, target)));
+        Preview {
+            displays: plane
+                .pc(&self.pcs[pc].fingerprint)
+                .map(|p| p.displays.iter().map(|&d| view.rect(d)).collect())
+                .unwrap_or_default(),
+            gates: self.gate_lines(&plane),
+        }
+    }
+
+    /// Ends a drag. The PC stays where it was dropped without waiting for the
+    /// daemon to confirm.
+    pub fn drop(&mut self, pc: usize, dx: f32, dy: f32) -> Option<Move> {
+        let target = self.drop_target(pc, dx, dy);
+        self.cancel_drag();
+        self.apply(pc, target?)
+    }
+
+    pub fn cancel_drag(&mut self) {
+        self.dragging = false;
+        if let Some(pcs) = self.pending.take() {
+            self.pcs = pcs;
+        }
+    }
+
+    /// Moves a PC by `(dx, dy)` pixels of the plane.
+    pub fn nudge(&mut self, pc: usize, dx: i32, dy: i32) -> Option<Move> {
+        let bounds = self.bounds_of(pc)?;
+        self.apply(pc, (bounds.x + dx, bounds.y + dy))
+    }
+
+    fn apply(&mut self, pc: usize, target: (i32, i32)) -> Option<Move> {
+        let plane = self.settled(Some((pc, target)));
+        let before = self.pcs.clone();
+        for p in &mut self.pcs {
+            if let Some(placed) = plane.pc(&p.fingerprint) {
+                for (display, rect) in p.displays.iter_mut().zip(&placed.displays) {
+                    display.rect = *rect;
+                }
+            }
+        }
+        let (x, y) = plane.pc(&self.pcs.get(pc)?.fingerprint)?.position();
+        (self.pcs != before).then(|| Move {
+            fingerprint: self.pcs[pc].fingerprint.clone(),
+            x,
+            y,
+        })
+    }
+
+    /// Plane position for a drop, lined up with nearby borders of other PCs.
+    fn drop_target(&self, pc: usize, dx: f32, dy: f32) -> Option<(i32, i32)> {
+        let own = self.bounds_of(pc)?;
+        let scale = self.view().scale;
+        let x = own.x + (dx / scale).round() as i32;
+        let y = own.y + (dy / scale).round() as i32;
+        let reach = (SNAP / scale) as i32;
+        let others = || {
+            self.pcs
+                .iter()
+                .enumerate()
+                .filter(move |(i, _)| *i != pc)
+                .flat_map(|(_, p)| &p.displays)
+                .map(|d| d.rect)
+        };
+        let snap = |value: i32, lines: Vec<i32>| {
+            lines
+                .into_iter()
+                .filter(|line| (line - value).abs() <= reach)
+                .min_by_key(|line| (line - value).abs())
+                .unwrap_or(value)
+        };
+        let xs = others().flat_map(|o| {
+            [
+                o.x,
+                o.x + o.width,
+                o.x - own.width,
+                o.x + o.width - own.width,
+            ]
+        });
+        let ys = others().flat_map(|o| {
+            [
+                o.y,
+                o.y + o.height,
+                o.y - own.height,
+                o.y + o.height - own.height,
+            ]
+        });
+        Some((snap(x, xs.collect()), snap(y, ys.collect())))
+    }
+
+    /// The plane as the core will compute it, with one PC moved.
+    fn settled(&self, moved: Option<(usize, (i32, i32))>) -> Plane {
+        let entry = |pc: &LayoutPc, position: Option<(i32, i32)>| {
+            let displays: Vec<PlaneRect> = pc.displays.iter().map(|d| d.rect).collect();
+            PcDisplays {
+                position: position.or_else(|| {
+                    Some((
+                        displays.iter().map(|d| d.x).min()?,
+                        displays.iter().map(|d| d.y).min()?,
+                    ))
+                }),
+                pc: pc.fingerprint.clone(),
+                displays,
+            }
+        };
+        let moved_idx = moved.map(|(i, _)| i);
+        let mut pcs: Vec<PcDisplays> = self
+            .pcs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != moved_idx)
+            .map(|(_, pc)| entry(pc, None))
+            .collect();
+        // The PC being moved gives way to the others.
+        if let Some((i, target)) = moved {
+            pcs.push(entry(&self.pcs[i], Some(target)));
+        }
+        Plane::settle(&pcs)
+    }
+
+    fn gate_lines(&self, plane: &Plane) -> Vec<CanvasRect> {
+        let view = self.view();
+        let mut lines = Vec::new();
+        for pc in plane.pcs() {
+            for (side, rect) in plane.borders(&pc.pc) {
+                // Each border belongs to two PCs; draw it once.
+                if matches!(side, LayoutDirection::Right | LayoutDirection::Down) {
+                    let mut line = view.rect(rect);
+                    if side == LayoutDirection::Right {
+                        line.x -= GATE_THICKNESS / 2.0;
+                        line.width = GATE_THICKNESS;
+                    } else {
+                        line.y -= GATE_THICKNESS / 2.0;
+                        line.height = GATE_THICKNESS;
+                    }
+                    lines.push(line);
+                }
+            }
+        }
+        lines
+    }
+
+    fn bounds_of(&self, pc: usize) -> Option<PlaneRect> {
+        bounds(self.pcs.get(pc)?.displays.iter().map(|d| d.rect))
+    }
+
+    /// Fits all PCs into the canvas, centered.
+    fn view(&self) -> View {
+        let (width, height) = self.canvas;
+        let all = bounds(self.pcs.iter().flat_map(|p| &p.displays).map(|d| d.rect));
+        let Some(all) = all.filter(|_| width > 0.0 && height > 0.0) else {
+            return View {
+                scale: MAX_SCALE,
+                x: 0.0,
+                y: 0.0,
+            };
+        };
+        let scale = (width * FILL / all.width as f32)
+            .min(height * FILL / all.height as f32)
+            .min(MAX_SCALE);
+        View {
+            scale,
+            x: width / 2.0 - (all.x as f32 + all.width as f32 / 2.0) * scale,
+            y: height / 2.0 - (all.y as f32 + all.height as f32 / 2.0) * scale,
+        }
+    }
+}
+
+fn bounds(rects: impl Iterator<Item = PlaneRect>) -> Option<PlaneRect> {
+    rects.reduce(|a, b| {
+        let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+        PlaneRect {
+            x,
+            y,
+            width: (a.x + a.width).max(b.x + b.width) - x,
+            height: (a.y + a.height).max(b.y + b.height) - y,
+        }
     })
 }
 
@@ -285,103 +331,87 @@ pub fn infer_drop_relation(
 mod tests {
     use super::*;
 
-    #[test]
-    fn compute_layout_positions_places_horizontal_and_vertical_neighbors() {
-        let nodes = vec![
-            NodeInput {
-                name: "hypr".into(),
-                fingerprint: "aaaa".into(),
-                is_local: true,
-                connected: true,
-                outputs: vec![OutputRect {
+    fn pc(name: &str, displays: &[(i32, i32, i32, i32)]) -> LayoutPc {
+        LayoutPc {
+            name: name.into(),
+            fingerprint: format!("fp-{name}"),
+            is_local: name == "hypr",
+            connected: true,
+            displays: displays
+                .iter()
+                .map(|&(x, y, width, height)| LayoutDisplay {
                     name: "DP-1".into(),
-                    x: 0,
-                    y: 0,
-                    width: 1920,
-                    height: 1080,
-                    primary: true,
-                }],
-            },
-            NodeInput {
-                name: "win".into(),
-                fingerprint: "bbbb".into(),
-                is_local: false,
-                connected: true,
-                outputs: vec![],
-            },
-            NodeInput {
-                name: "laptop".into(),
-                fingerprint: "cccc".into(),
-                is_local: false,
-                connected: false,
-                outputs: vec![],
-            },
-        ];
-        let edges = vec![
-            LayoutEdge {
-                first: "hypr".into(),
-                axis: LayoutAxis::Horizontal,
-                second: "win".into(),
-            },
-            LayoutEdge {
-                first: "hypr".into(),
-                axis: LayoutAxis::Vertical,
-                second: "laptop".into(),
-            },
-        ];
+                    rect: PlaneRect {
+                        x,
+                        y,
+                        width,
+                        height,
+                    },
+                })
+                .collect(),
+        }
+    }
 
-        let pos = compute_layout_positions(&nodes, &edges, CANVAS_WIDTH, CANVAS_HEIGHT);
-        assert_eq!(pos.len(), 3);
-        let hypr = &pos[0];
-        let win = &pos[1];
-        let laptop = &pos[2];
-
-        assert!(win.x > hypr.x);
-        assert!((win.y - hypr.y).abs() < 0.01);
-        assert!((laptop.x - hypr.x).abs() < 0.01);
-        assert!(laptop.y > hypr.y);
-        assert_eq!(hypr.resolution_label, "1920×1080");
+    /// Two displays on the left, one PC on the right.
+    fn editor() -> LayoutEditor {
+        let mut editor = LayoutEditor::default();
+        editor.resize(640.0, 360.0);
+        editor.update(vec![
+            pc("hypr", &[(0, 0, 1920, 1080), (1920, 0, 1920, 1080)]),
+            pc("win", &[(3840, 0, 1920, 1080)]),
+        ]);
+        editor
     }
 
     #[test]
-    fn infer_drop_relation_picks_nearest_node_and_dominant_axis() {
-        let nodes = vec![
-            PositionedNode {
-                name: "hypr".into(),
-                fingerprint: "aaaa".into(),
-                is_local: true,
-                connected: true,
-                x: 200.0,
-                y: 100.0,
-                resolution_label: "1920×1080".into(),
-                outputs: vec![],
-            },
-            PositionedNode {
-                name: "win".into(),
-                fingerprint: "bbbb".into(),
-                is_local: false,
-                connected: true,
-                x: 400.0,
-                y: 100.0,
-                resolution_label: "1920×1080".into(),
-                outputs: vec![],
-            },
-        ];
+    fn displays_are_drawn_to_scale_inside_the_canvas() {
+        let tiles = editor().tiles();
+        assert_eq!(tiles.len(), 3);
+        assert_eq!((tiles[0].pc, tiles[1].pc, tiles[2].pc), (0, 0, 1));
+        for t in &tiles {
+            assert!((t.rect.width / t.rect.height - 16.0 / 9.0).abs() < 0.01);
+            assert!(t.rect.x >= 0.0 && t.rect.x + t.rect.width <= 640.0);
+            assert!(t.rect.y >= 0.0 && t.rect.y + t.rect.height <= 360.0);
+        }
+        // Neighbors touch.
+        let gap = tiles[2].rect.x - (tiles[1].rect.x + tiles[1].rect.width);
+        assert!(gap.abs() < 0.01);
+    }
 
-        let right = infer_drop_relation(&nodes, 1, 370.0, 105.0).unwrap();
-        assert_eq!(right.subject, "win");
-        assert_eq!(right.relation, LayoutRelation::RightOf);
-        assert_eq!(right.anchor, "hypr");
+    #[test]
+    fn dropping_does_what_the_preview_showed() {
+        let mut editor = editor();
+        let scale = editor.view().scale;
+        // Below the first display, a little off its left border.
+        let (dx, dy) = ((-3840.0 + 30.0) * scale, 1000.0 * scale);
+        let preview = editor.drag(1, dx, dy);
+        assert_eq!(preview.gates.len(), 1);
+        let shown = preview.displays[0];
+        let request = editor.drop(1, dx, dy).unwrap();
+        assert_eq!((request.x, request.y), (0, 1080));
+        assert_eq!(request.fingerprint, "fp-win");
+        // The view is fitted again after the drop, so compare sizes to scale.
+        let rescale = editor.view().scale / scale;
+        let tile = editor.tiles()[2].rect;
+        assert!((tile.width - shown.width * rescale).abs() < 0.01);
+    }
 
-        let left = infer_drop_relation(&nodes, 1, 30.0, 100.0).unwrap();
-        assert_eq!(left.relation, LayoutRelation::LeftOf);
-        assert_eq!(left.anchor, "hypr");
+    #[test]
+    fn a_report_during_a_drag_waits_for_its_end() {
+        let mut editor = editor();
+        editor.drag(1, 5.0, 0.0);
+        editor.update(vec![pc("hypr", &[(0, 0, 1920, 1080)])]);
+        assert_eq!(editor.tiles().len(), 3);
+        editor.cancel_drag();
+        assert_eq!(editor.tiles().len(), 1);
+    }
 
-        let above = infer_drop_relation(&nodes, 1, 200.0, 0.0).unwrap();
-        assert_eq!(above.relation, LayoutRelation::Above);
-        assert_eq!(above.anchor, "hypr");
-
-        // Too far away -> None
-        assert!(infer_drop_relation(&nodes, 1, 600.0, 400.0).is_none());
+    #[test]
+    fn nudging_slides_along_the_border() {
+        let mut editor = editor();
+        let request = editor.nudge(1, 0, 10).unwrap();
+        assert_eq!((request.x, request.y), (3840, 10));
+        // Away from the only neighbor there is nowhere to go.
+        assert_eq!(editor.nudge(1, 10, 0), None);
     }
 }

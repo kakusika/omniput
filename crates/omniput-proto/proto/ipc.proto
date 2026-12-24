@@ -22,16 +22,22 @@ enum LayoutRelation {
   LAYOUT_RELATION_BELOW = 4;
 }
 
-enum LayoutAxis {
-  LAYOUT_AXIS_UNSPECIFIED = 0;
-  LAYOUT_AXIS_HORIZONTAL = 1;
-  LAYOUT_AXIS_VERTICAL = 2;
+// One PC in the plane all PCs share. PCs whose displays are not known yet have
+// no place and are left out of layouts.
+message LayoutPc {
+  string name = 1;
+  string fingerprint = 2;
+  bool is_local = 3;
+  repeated LayoutDisplay displays = 4;
 }
 
-message LayoutAdjacency {
-  string first = 1;
-  LayoutAxis axis = 2;
-  string second = 3;
+// A display in plane coordinates.
+message LayoutDisplay {
+  string name = 1;
+  sint32 x = 2;
+  sint32 y = 3;
+  sint32 width = 4;
+  sint32 height = 5;
 }
 
 enum ConfigValueSource {
@@ -196,10 +202,26 @@ message GoPeerRequest {
 
 message GoHomeRequest {}
 
+// Moves one PC. The result is the closest arrangement in which it touches
+// another PC and overlaps none.
 message SetLayoutRequest {
   string subject = 1;
-  LayoutRelation relation = 2;
-  string anchor = 3;
+  oneof place {
+    LayoutBeside beside = 2;
+    LayoutPoint at = 3;
+  }
+}
+
+// Next to another PC, lined up with its top or left border.
+message LayoutBeside {
+  LayoutRelation relation = 1;
+  string anchor = 2;
+}
+
+// Top-left corner of the PC's displays in the plane.
+message LayoutPoint {
+  sint32 x = 1;
+  sint32 y = 2;
 }
 
 message RemovePeerRequest {
@@ -504,7 +526,7 @@ message StatusResponse {
   bool pairing_window_open = 5;
   uint32 pairing_window_remaining_secs = 6;
   repeated PeerStatus peers = 7;
-  repeated LayoutAdjacency adjacencies = 8;
+  repeated LayoutPc layout = 8;
   string group_id = 9;
   string group_name = 10;
   repeated GroupNotice notices = 11;
@@ -572,7 +594,7 @@ message StartPairingResponse {
 }
 
 message SetLayoutResponse {
-  repeated LayoutAdjacency adjacencies = 1;
+  repeated LayoutPc layout = 1;
 }
 
 message SubscribeResponse {}
@@ -704,7 +726,7 @@ message PeerChangedEvent {
 }
 
 message LayoutChangedEvent {
-  repeated LayoutAdjacency adjacencies = 1;
+  repeated LayoutPc layout = 1;
 }
 
 // The displays of one PC became known or changed: plugged in, removed, moved,

@@ -15,7 +15,7 @@
 //!   allocate on the heap, wait on the network, block on locks, or log/persist
 //!   which keys the user presses.
 //! - **Edge monitoring while ungrabbed:** [`EdgeMonitor`] reports pointer
-//!   entries on configured screen edges ([`EdgeHit`]) while input focus is
+//!   entries on the border parts that lead to another PC ([`EdgeGate`], [`EdgeHit`]) while input focus is
 //!   local, without grabbing input or emitting [`Event`] values. It is a
 //!   separate trait from [`CaptureBackend`] because some configurations combine
 //!   both roles on one backend (Wayland layer-shell, Windows hooks), whereas
@@ -63,6 +63,8 @@ use std::time::{Duration, Instant};
 
 use omniput_proto::{Event, KeyCode, KeyState};
 
+pub mod border;
+pub use border::{DesktopRect, EdgeGate, arrival_point};
 pub mod pointer_measure;
 pub use pointer_measure::{
     ACCEL_FLAT_TOLERANCE, AccelVerdict, EmitSample, HyprlandDevicePointer, HyprlandPointerSettings,
@@ -107,18 +109,14 @@ pub enum ControlledState {
     Controlled { entry_edge: Option<Edge> },
 }
 
-/// Pointer entry notification on a monitored screen edge while ungrabbed.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// The pointer reached a monitored [`EdgeGate`] while ungrabbed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EdgeHit {
-    /// Edge that the pointer entered.
+    /// Border that the pointer reached.
     pub edge: Edge,
-    /// Normalized coordinate along the edge in `[0.0, 1.0]`
-    /// (top-to-bottom for [`Edge::Left`]/[`Edge::Right`], left-to-right for
-    /// [`Edge::Top`]/[`Edge::Bottom`]).
-    pub position: f64,
-    /// Backend-assigned output identifier (for example, a Wayland `wl_output`
-    /// global name), or `0` if unknown.
-    pub output_id: u32,
+    /// Border pixel it reached, in this PC's desktop coordinates.
+    pub x: i32,
+    pub y: i32,
 }
 
 /// Reason an actively controlled PC detected that it cannot inject input.
@@ -195,10 +193,10 @@ pub enum IdleEvent {
 pub trait EdgeMonitor {
     type Error: BackendError;
 
-    /// Replaces the set of monitored screen edges.
+    /// Replaces the set of monitored border parts.
     ///
-    /// Passing an empty slice disables edge triggers until new edges are set.
-    fn set_monitored_edges(&mut self, edges: &[Edge]) -> Result<(), Self::Error>;
+    /// Passing an empty slice disables edge triggers until new gates are set.
+    fn set_gates(&mut self, gates: &[EdgeGate]) -> Result<(), Self::Error>;
 
     /// Switches edge monitoring between [`ControlledState::Local`] and
     /// [`ControlledState::Controlled`].
@@ -310,9 +308,9 @@ impl<R: GrabRelease> Drop for GrabGuard<R> {
 /// Cursor placement requested when releasing an active input grab.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ReleaseCursorHint {
-    /// Place near `edge` at normalized `position` (`[0.0, 1.0]`), nudged
-    /// slightly inward (normal screen-edge crossing return).
-    Edge { edge: Edge, position: f64 },
+    /// Place at the [`arrival_point`] for coming in through `edge` at `(x, y)`
+    /// (normal screen-edge crossing return).
+    Edge { edge: Edge, x: i32, y: i32 },
     /// Place at the center of the local monitor/output the cursor is on
     /// (emergency or automatic return).
     Center,
@@ -478,9 +476,9 @@ pub type EmitAlertSink = Arc<dyn Fn(EmitAlert) + Send + Sync>;
 pub trait EmitBackend {
     type Error: BackendError;
 
-    /// Places the local cursor on `edge` at normalized `position` in
-    /// `[0.0, 1.0]` when remote control begins via a screen-edge crossing.
-    fn place_cursor(&mut self, edge: Edge, position: f64) -> Result<(), Self::Error>;
+    /// Places the local cursor at the [`arrival_point`] for coming in through
+    /// `edge` at `(x, y)`, when remote control begins via a screen-edge crossing.
+    fn place_cursor(&mut self, edge: Edge, x: i32, y: i32) -> Result<(), Self::Error>;
 
     /// Places the local cursor at the center of the current or primary monitor
     /// when remote control begins without a screen-edge crossing (for example
@@ -635,8 +633,9 @@ pub enum GrabControl {
     Continue,
     /// Release the grab using the backend's existing unlock hint (if any).
     Release,
-    /// Release the grab and place the local cursor on `edge` at `position` (`[0.0, 1.0]`).
-    ReleaseAt { edge: Edge, position: f64 },
+    /// Release the grab and place the local cursor where it comes in through
+    /// `edge` at `(x, y)`.
+    ReleaseAt { edge: Edge, x: i32, y: i32 },
     /// Release the grab and place the local cursor at the center of the local
     /// monitor/output the cursor is on.
     ReleaseCenter,
@@ -728,8 +727,8 @@ where
                         exit = Some(ExitReason::Stopped);
                         ControlFlow::Break(())
                     }
-                    GrabControl::ReleaseAt { edge, position } => {
-                        release_hint = Some(ReleaseCursorHint::Edge { edge, position });
+                    GrabControl::ReleaseAt { edge, x, y } => {
+                        release_hint = Some(ReleaseCursorHint::Edge { edge, x, y });
                         exit = Some(ExitReason::Stopped);
                         ControlFlow::Break(())
                     }
@@ -766,9 +765,9 @@ where
         match on_tick(tick_now) {
             GrabControl::Continue => {}
             GrabControl::Release => return Ok(ExitReason::Stopped),
-            GrabControl::ReleaseAt { edge, position } => {
+            GrabControl::ReleaseAt { edge, x, y } => {
                 grab.session_mut()
-                    .set_release_cursor_hint(ReleaseCursorHint::Edge { edge, position });
+                    .set_release_cursor_hint(ReleaseCursorHint::Edge { edge, x, y });
                 return Ok(ExitReason::Stopped);
             }
             GrabControl::ReleaseCenter => {
@@ -980,7 +979,7 @@ mod tests {
     #[test]
     fn edge_monitor_triggers_grab_and_releases_before_monitoring_resumes() {
         struct UnifiedMock {
-            edges: Vec<Edge>,
+            gates: Vec<EdgeGate>,
             pending_hits: Vec<EdgeHit>,
             events: Vec<Event>,
             grabbed: Rc<Cell<bool>>,
@@ -991,8 +990,8 @@ mod tests {
         impl EdgeMonitor for UnifiedMock {
             type Error = Infallible;
 
-            fn set_monitored_edges(&mut self, edges: &[Edge]) -> Result<(), Self::Error> {
-                self.edges = edges.to_vec();
+            fn set_gates(&mut self, gates: &[EdgeGate]) -> Result<(), Self::Error> {
+                self.gates = gates.to_vec();
                 Ok(())
             }
 
@@ -1007,7 +1006,8 @@ mod tests {
             ) -> Result<ControlFlow<()>, Self::Error> {
                 assert!(!self.grabbed.get(), "cannot monitor edges while grabbed");
                 while let Some(hit) = self.pending_hits.pop() {
-                    if self.edges.contains(&hit.edge) && on_hit(hit).is_break() {
+                    if self.gates.iter().any(|g| g.contains(hit.x, hit.y)) && on_hit(hit).is_break()
+                    {
                         return Ok(ControlFlow::Break(()));
                     }
                 }
@@ -1038,11 +1038,11 @@ mod tests {
         let release_count = Rc::new(Cell::new(0));
         let release_hint = Rc::new(Cell::new(None));
         let mut backend = UnifiedMock {
-            edges: Vec::new(),
+            gates: Vec::new(),
             pending_hits: vec![EdgeHit {
                 edge: Edge::Right,
-                position: 0.5,
-                output_id: 1,
+                x: 1919,
+                y: 540,
             }],
             events: vec![Event::Key {
                 code: KeyCode::ESC,
@@ -1053,7 +1053,14 @@ mod tests {
             release_hint: Rc::clone(&release_hint),
         };
 
-        backend.set_monitored_edges(&[Edge::Right]).unwrap();
+        backend
+            .set_gates(&[EdgeGate {
+                edge: Edge::Right,
+                x: 1919,
+                y: 0,
+                length: 1080,
+            }])
+            .unwrap();
         let mut hit = None;
         let flow = backend
             .dispatch_edges(Some(Duration::from_millis(10)), &mut |h| {
@@ -1097,7 +1104,8 @@ mod tests {
             |_| None,
             |_| GrabControl::ReleaseAt {
                 edge: Edge::Left,
-                position: 0.25,
+                x: 0,
+                y: 270,
             },
             |_| GrabControl::Continue,
         )
@@ -1154,7 +1162,7 @@ mod tests {
         struct DefaultEmit;
         impl EmitBackend for DefaultEmit {
             type Error = Infallible;
-            fn place_cursor(&mut self, _edge: Edge, _position: f64) -> Result<(), Self::Error> {
+            fn place_cursor(&mut self, _edge: Edge, _x: i32, _y: i32) -> Result<(), Self::Error> {
                 Ok(())
             }
             fn emit(&mut self, _event: Event) -> Result<(), Self::Error> {

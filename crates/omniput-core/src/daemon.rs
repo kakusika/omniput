@@ -12,25 +12,27 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use omniput_backend::{
-    BackendError, CannotInjectReason, CaptureBackend, ControlledState, Edge, EdgeMonitor,
-    EmitAlert, EmitBackend, EnvironmentReaderWaker, ExitReason, GrabControl, GrabFocus, GrabReport,
-    GrabTransition, IdleEvent, KeyRepeat, PointerEnvironment, PointerEnvironmentReader,
-    PointerMeasureReport, PointerMeasureTap, ReleaseCursorHint, run_guarded_with_release_hint,
+    BackendError, CannotInjectReason, CaptureBackend, ControlledState, DesktopRect, Edge, EdgeGate,
+    EdgeHit, EdgeMonitor, EmitAlert, EmitBackend, EnvironmentReaderWaker, ExitReason, GrabControl,
+    GrabFocus, GrabReport, GrabTransition, IdleEvent, KeyRepeat, PointerEnvironment,
+    PointerEnvironmentReader, PointerMeasureReport, PointerMeasureTap, ReleaseCursorHint,
+    run_guarded_with_release_hint,
 };
+use omniput_config::plane::Plane;
 use omniput_config::{
-    ConfigError, ConfigLayerInput, GroupInfo, HotkeyConfig, LayerKind, LayoutAdjacency, LayoutAxis,
-    LayoutDirection, LayoutRelation, ManagedState, MergedUserConfig, PartialUserConfig, TrustMode,
+    ConfigError, ConfigLayerInput, GroupInfo, HotkeyConfig, LayerKind, LayoutDirection,
+    LayoutRelation, ManagedState, MemberDisplay, MergedUserConfig, PartialUserConfig, TrustMode,
     TrustScope, UserConfig, UserConfigProvenance, ValueOrigin, default_managed_state_path,
     default_user_config_path, load_layered_user_config, load_rules_file_optional,
     merge_user_config_layers, validate_pointer_speed_factor, write_rules_file,
 };
 use omniput_net::discovery::DiscoveryEvent;
 use omniput_net::{
-    BootTime, Clock, DisconnectKind, DiscoveredPeer, Fingerprint, MdnsDiscovery, NetConfig,
-    NetEdge, NetEvent, NetFocusReturnReason, NetNode, PAIRING_WINDOW_DURATION, PairingFailure,
-    PairingId, PairingReplacement, ResumeDetector, SendScratch, ServiceAdvertisement, TrustStore,
-    default_trust_store_path, derive_group_id, enumerate_local_addr_hints,
-    enumerate_local_unicast_ips, rank_peer_candidates,
+    BootTime, BorderPoint, Clock, DisconnectKind, DiscoveredPeer, Fingerprint, MdnsDiscovery,
+    NetConfig, NetEdge, NetEvent, NetFocusReturnReason, NetNode, PAIRING_WINDOW_DURATION,
+    PairingFailure, PairingId, PairingReplacement, ResumeDetector, SendScratch,
+    ServiceAdvertisement, TrustStore, default_trust_store_path, derive_group_id,
+    enumerate_local_addr_hints, enumerate_local_unicast_ips, rank_peer_candidates,
 };
 use omniput_proto::ipc_wire::ipc::{
     self, AcceptPairingResponse, ConfigErrorInfo, ConfigLayerInfo, ConfigLoadState,
@@ -39,11 +41,12 @@ use omniput_proto::ipc_wire::ipc::{
     DuplicateNameWarning, EffectiveConfigEntry, ErrorCode, ErrorResponse, FocusChangeReason,
     FocusChangedEvent, FocusEndpoint, FocusKind, FocusReturnReason, FocusReturnedEvent, FocusState,
     GetRemapRulesResponse, GroupMemberJoinedEvent, GroupMemberRemovedEvent, GroupNotice, IpcEvent,
-    LayoutChangedEvent, ListPeersResponse, ModuleInfo, ModulePeerInfo, OutputsChangedEvent,
-    PairingFailedEvent, PairingRequestedEvent, PairingSucceededEvent, PcOutputs, PeerChangedEvent, PeerStatus,
-    RemapRulesChangedEvent, SetLayoutResponse, SetModuleConfigResponse, SetPointerSpeedResponse,
-    SetRemapPausedResponse, SetRemapRulesResponse, StartPairingResponse, StatusResponse,
-    SubscribeResponse, TargetCandidate, client_message, daemon_response, ipc_event,
+    LayoutChangedEvent, LayoutDisplay, LayoutPc, ListPeersResponse, ModuleInfo, ModulePeerInfo,
+    OutputsChangedEvent, PairingFailedEvent, PairingRequestedEvent, PairingSucceededEvent,
+    PcOutputs, PeerChangedEvent, PeerStatus, RemapRulesChangedEvent, SetLayoutResponse,
+    SetModuleConfigResponse, SetPointerSpeedResponse, SetRemapPausedResponse,
+    SetRemapRulesResponse, StartPairingResponse, StatusResponse, SubscribeResponse,
+    TargetCandidate, client_message, daemon_response, ipc_event, set_layout_request,
 };
 use omniput_proto::net_wire::net::{GroupStateSync, NetPointerSettings, PointerMeasureResult};
 use omniput_proto::{EvdevBitset, Event, KeyCode, KeyState};
@@ -320,8 +323,6 @@ impl DaemonConfig {
     }
 }
 
-const ALL_OUTER_EDGES: [Edge; 4] = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom];
-
 #[derive(Debug, Clone)]
 pub(crate) struct FocusReturnInfo {
     pub reason: FocusReturnReason,
@@ -343,10 +344,7 @@ pub(crate) enum CoreMsg {
     CaptureControlledReady {
         seq: u64,
     },
-    ControlledEdgeHit {
-        edge: Edge,
-        position: f64,
-    },
+    ControlledEdgeHit(EdgeHit),
     ControlledCannotInject {
         reason: CannotInjectReason,
         detail: String,
@@ -421,15 +419,34 @@ fn format_grab_report(report: &GrabReport) -> String {
     line
 }
 
+/// A border pixel through which the pointer comes in, in the desktop
+/// coordinates of the PC it arrives on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Entry {
+    edge: Edge,
+    x: i32,
+    y: i32,
+}
+
+impl Entry {
+    fn to_net(self) -> BorderPoint {
+        BorderPoint {
+            edge: edge_to_net(self.edge),
+            x: self.x,
+            y: self.y,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum PendingControlledPlace {
-    Edge { edge: Edge, position: f64 },
+    Edge(Entry),
     Center,
 }
 
 pub(crate) enum EmitCmd {
     SetControlled(bool),
-    PlaceCursor { edge: Edge, position: f64 },
+    PlaceCursor { edge: Edge, x: i32, y: i32 },
     CenterCursor,
     Input(Event),
     LocalInject(Event),
@@ -448,41 +465,94 @@ pub(crate) struct SourceChainUpdate {
     pub local_remap_keys: EvdevBitset,
 }
 
+/// Where the pointer can go from each PC.
 #[derive(Clone)]
 struct CaptureRoutes {
-    local_name: String,
-    layout: ManagedState,
-    connected_by_name: HashMap<String, Fingerprint>,
-    ambiguous_names: HashSet<String>,
-    connected_fps: HashSet<Fingerprint>,
+    local_pc: String,
+    plane: Plane,
+    /// Border parts of this PC that lead to another one.
+    gates: Vec<EdgeGate>,
+    /// Connected peers by the identity they have in `plane`.
+    connected: HashMap<String, (Fingerprint, String)>,
 }
 
 impl CaptureRoutes {
-    fn monitored_edges(&self) -> Vec<Edge> {
-        self.layout
-            .monitored_directions(&self.local_name)
-            .into_iter()
-            .map(dir_to_edge)
-            .collect()
+    fn new(
+        local_pc: String,
+        state: &ManagedState,
+        connected: impl IntoIterator<Item = (Fingerprint, String)>,
+    ) -> Self {
+        let plane = state.plane();
+        Self {
+            gates: edge_gates(state, &plane, &local_pc),
+            local_pc,
+            plane,
+            connected: connected
+                .into_iter()
+                .map(|(fp, name)| (fp.to_hex(), (fp, name)))
+                .collect(),
+        }
     }
 
-    fn connected_neighbor_on(&self, pc: &str, dir: LayoutDirection) -> Option<FocusTarget> {
-        let neighbor = self.layout.neighbor_on(pc, dir)?;
-        if neighbor == self.local_name {
-            if self.ambiguous_names.contains(neighbor) {
-                return None;
-            }
+    fn is_connected(&self, fp: &Fingerprint) -> bool {
+        self.connected.contains_key(&fp.to_hex())
+    }
+
+    /// The PC as a focus target, if it can be reached.
+    fn target(&self, pc: &str) -> Option<FocusTarget> {
+        if pc == self.local_pc {
             return Some(FocusTarget::Local);
         }
-        if self.ambiguous_names.contains(neighbor) {
-            return None;
-        }
-        let &fp = self.connected_by_name.get(neighbor)?;
-        Some(FocusTarget::Remote {
-            peer_fp: fp,
-            peer_name: neighbor.to_string(),
-        })
+        let (peer_fp, peer_name) = self.connected.get(pc)?.clone();
+        Some(FocusTarget::Remote { peer_fp, peer_name })
     }
+
+    /// Where the pointer goes when it leaves `pc` at a border pixel.
+    fn cross(&self, pc: &str, hit: EdgeHit) -> Option<(FocusTarget, Entry)> {
+        let landing = self.plane.cross(pc, edge_to_dir(hit.edge), hit.x, hit.y)?;
+        let entry = Entry {
+            edge: hit.edge.opposite(),
+            x: landing.x,
+            y: landing.y,
+        };
+        Some((self.target(&landing.pc)?, entry))
+    }
+
+    fn neighbor(&self, pc: &str, dir: LayoutDirection) -> Option<FocusTarget> {
+        self.target(self.plane.neighbor(pc, dir)?)
+    }
+}
+
+/// The gates of `pc` in its own desktop coordinates.
+fn edge_gates(state: &ManagedState, plane: &Plane, pc: &str) -> Vec<EdgeGate> {
+    let displays: Vec<DesktopRect> = state
+        .member(pc)
+        .and_then(|m| m.displays.as_ref())
+        .map(|d| {
+            d.list
+                .iter()
+                .map(|d| DesktopRect {
+                    x: d.x,
+                    y: d.y,
+                    width: d.width,
+                    height: d.height,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    plane
+        .gates(pc)
+        .into_iter()
+        .filter_map(|gate| {
+            let display = *displays.get(gate.display)?;
+            Some(EdgeGate::along(
+                display,
+                dir_to_edge(gate.side),
+                gate.start,
+                gate.end,
+            ))
+        })
+        .collect()
 }
 
 struct CaptureSharedState {
@@ -490,7 +560,7 @@ struct CaptureSharedState {
     desired_seq: u64,
     desired_reason: FocusChangeReason,
     desired_detail: String,
-    entry_hint: Option<(Edge, f64)>,
+    entry_hint: Option<Entry>,
     release_hint: Option<ReleaseCursorHint>,
     return_info: Option<(u64, FocusReturnInfo)>,
     controlled_seq: u64,
@@ -861,13 +931,8 @@ impl CoreDaemon {
 
         let measure_tap = Arc::new(PointerMeasureTap::new());
 
-        let initial_routes = CaptureRoutes {
-            local_name: config.device_name.clone(),
-            layout: managed_state.clone(),
-            connected_by_name: HashMap::new(),
-            ambiguous_names: HashSet::new(),
-            connected_fps: HashSet::new(),
-        };
+        let initial_routes =
+            CaptureRoutes::new(local_fingerprint.to_hex(), &managed_state, Vec::new());
         let initial_peer_factors: HashMap<Fingerprint, f64> = net_node
             .trusted_peers()
             .into_iter()
@@ -1648,13 +1713,14 @@ impl ControlLoop {
                 CoreMsg::CaptureControlledReady { seq } => {
                     self.handle_capture_controlled_ready(seq);
                 }
-                CoreMsg::ControlledEdgeHit { edge, position } => {
+                CoreMsg::ControlledEdgeHit(hit) => {
                     if let Some(controller_fp) = self.controlled_by {
-                        let _ = self.net_node.send_edge_reached(
-                            &controller_fp,
-                            edge_to_net(edge),
-                            position,
-                        );
+                        let at = BorderPoint {
+                            edge: edge_to_net(hit.edge),
+                            x: hit.x,
+                            y: hit.y,
+                        };
+                        let _ = self.net_node.send_edge_reached(&controller_fp, at);
                     }
                 }
                 CoreMsg::ControlledCannotInject { reason, detail } => {
@@ -1684,6 +1750,9 @@ impl ControlLoop {
                     self.local_env = env;
                     if outputs_changed {
                         self.broadcast_outputs_changed(self.local_pc_outputs());
+                        if self.record_local_displays() {
+                            self.publish_layout();
+                        }
                     }
                     if changed {
                         let net_settings = pointer_env_to_net(&self.local_env);
@@ -2013,13 +2082,13 @@ impl ControlLoop {
             NetEvent::GroupStateSyncReceived { peer, sync } => {
                 self.handle_group_state_sync(peer, sync);
             }
-            NetEvent::FocusEnterReceived {
-                peer,
-                seq,
-                exit_edge,
-                position,
-            } => {
-                self.enter_controlled_mode(peer, seq, exit_edge.map(net_to_edge), position);
+            NetEvent::FocusEnterReceived { peer, seq, entry } => {
+                let entry = entry.map(|at| Entry {
+                    edge: net_to_edge(at.edge),
+                    x: at.x,
+                    y: at.y,
+                });
+                self.enter_controlled_mode(peer, seq, entry);
             }
             NetEvent::FocusLeaveReceived { peer, seq } => {
                 if seq > 0 {
@@ -2038,13 +2107,7 @@ impl ControlLoop {
                     self.exit_controlled_mode();
                 }
             }
-            NetEvent::EdgeReachedReceived {
-                peer,
-                edge,
-                position,
-            } => {
-                self.handle_edge_reached(peer, net_to_edge(edge), position);
-            }
+            NetEvent::EdgeReachedReceived { peer, at } => self.handle_edge_reached(peer, at),
             NetEvent::FocusReturnReceived { peer, reason } => {
                 if self.active_remote_focus_matches(peer) {
                     let (ipc_reason, detail) = match reason {
@@ -2426,10 +2489,6 @@ impl ControlLoop {
                 );
             }
             client_message::Kind::SetLayout(msg) => {
-                let Some(rel) = proto_to_layout_relation(msg.relation) else {
-                    client.send_response(error_resp(req_id, "invalid layout relation"));
-                    return;
-                };
                 let subject = match self.resolve_member(&msg.subject) {
                     Ok(m) => m,
                     Err(err) => {
@@ -2437,57 +2496,50 @@ impl ControlLoop {
                         return;
                     }
                 };
-                let anchor = match self.resolve_member(&msg.anchor) {
-                    Ok(m) => m,
-                    Err(err) => {
-                        send_resolve_error(&client, req_id, err);
+                let actor_hex = self.local_fingerprint.to_hex();
+                let subject_hex = subject.fingerprint.to_hex();
+                let placed = match msg.place {
+                    Some(set_layout_request::Place::At(at)) => {
+                        self.managed_state
+                            .set_position(&subject_hex, (at.x, at.y), &actor_hex)
+                    }
+                    Some(set_layout_request::Place::Beside(beside)) => {
+                        let Some(relation) = proto_to_layout_relation(beside.relation) else {
+                            client.send_response(error_resp(req_id, "invalid layout relation"));
+                            return;
+                        };
+                        let anchor = match self.resolve_member(&beside.anchor) {
+                            Ok(m) => m.fingerprint.to_hex(),
+                            Err(err) => {
+                                send_resolve_error(&client, req_id, err);
+                                return;
+                            }
+                        };
+                        self.managed_state
+                            .place_beside(&subject_hex, relation, &anchor, &actor_hex)
+                    }
+                    None => {
+                        client.send_response(error_resp(req_id, "missing layout place"));
                         return;
                     }
                 };
-                if subject.fingerprint == anchor.fingerprint {
-                    client.send_response(error_resp(
-                        req_id,
-                        &format!("cannot place `{}` relative to itself", subject.name),
-                    ));
-                    return;
-                }
-                let mut next = self.managed_state.clone();
-                let actor_hex = self.local_fingerprint.to_hex();
-                if let Err(err) = next.set_layout_as(&subject.name, rel, &anchor.name, &actor_hex) {
+                if let Err(err) = placed {
                     client.send_response(error_resp(req_id, &err.to_string()));
                     return;
                 }
-                if let Err(err) = next.save_atomic(&self.state_path) {
-                    client.send_response(error_resp(req_id, &err.to_string()));
-                    return;
-                }
-                self.managed_state = next;
-                self.refresh_capture_routes();
-                self.broadcast_group_sync(None);
-
-                let proto_adj: Vec<_> = self
-                    .managed_state
-                    .adjacencies
-                    .iter()
-                    .map(adj_to_proto)
-                    .collect();
-                self.broadcast_event(&IpcEvent {
-                    kind: Some(ipc_event::Kind::LayoutChanged(LayoutChangedEvent {
-                        adjacencies: proto_adj.clone(),
-                    })),
-                });
+                self.publish_layout();
+                let layout = self.layout_to_proto();
                 client.send_response(DaemonResponse {
                     request_id: req_id,
                     result: Some(daemon_response::Result::SetLayout(SetLayoutResponse {
-                        adjacencies: proto_adj,
+                        layout,
                     })),
                 });
             }
             client_message::Kind::RemovePeer(msg) => {
                 let target = msg.target.trim();
                 let actor_hex = self.local_fingerprint.to_hex();
-                let mut removed_peer_info: Option<(Fingerprint, String)> = None;
-                match self.resolve_member(target) {
+                let (fp, name) = match self.resolve_member(target) {
                     Ok(peer) if peer.is_local => {
                         client.send_response(error_resp(
                             req_id,
@@ -2498,10 +2550,6 @@ impl ControlLoop {
                     Ok(peer) => {
                         let peer_hex = peer.fingerprint.to_hex();
                         let _ = self.managed_state.remove_member(&peer_hex, &actor_hex);
-                        // In pairwise mode (no members list), remove layout entries unless local PC shares the name.
-                        if self.managed_state.members.is_empty() && self.local_name != peer.name {
-                            let _ = self.managed_state.remove_pc_as(&peer.name, &actor_hex);
-                        }
                         if let Err(err) = self.managed_state.save_atomic(&self.state_path) {
                             client.send_response(error_resp(req_id, &err.to_string()));
                             return;
@@ -2525,68 +2573,46 @@ impl ControlLoop {
                             );
                         }
                         self.refresh_capture_routes();
-                        removed_peer_info = Some((peer.fingerprint, peer.name));
-                    }
-                    Err(ResolveError::Unknown { .. })
-                        if self.managed_state.remove_pc_as(target, &actor_hex) =>
-                    {
-                        if let Err(err) = self.managed_state.save_atomic(&self.state_path) {
-                            client.send_response(error_resp(req_id, &err.to_string()));
-                            return;
-                        }
-                        self.refresh_capture_routes();
+                        (peer.fingerprint, peer.name)
                     }
                     Err(err) => {
                         send_resolve_error(&client, req_id, err);
                         return;
                     }
-                }
+                };
 
                 self.broadcast_group_sync(None);
-                if let Some((fp, name)) = removed_peer_info {
-                    let message =
-                        format!("PC `{name}` removed from group by `{}`", self.local_name);
-                    self.logger.log(&format!("omniput-core: {message}"));
-                    self.push_notice(GroupNotice {
-                        kind: "removed".to_string(),
-                        peer_name: name.clone(),
-                        peer_fingerprint: fp.to_hex(),
-                        actor_name: self.local_name.clone(),
-                        actor_fingerprint: self.local_fingerprint.to_hex(),
-                        message: message.clone(),
-                    });
-                    self.broadcast_event(&IpcEvent {
-                        kind: Some(ipc_event::Kind::GroupMemberRemoved(
-                            GroupMemberRemovedEvent {
-                                peer_name: name.clone(),
-                                peer_fingerprint: fp.to_hex(),
-                                removed_by_name: self.local_name.clone(),
-                                removed_by_fingerprint: self.local_fingerprint.to_hex(),
-                                is_self: false,
-                                message,
-                            },
-                        )),
-                    });
-                    self.broadcast_event(&IpcEvent {
-                        kind: Some(ipc_event::Kind::PeerChanged(PeerChangedEvent {
-                            peer_name: name,
-                            peer_fingerprint: fp.to_hex(),
-                            connected: false,
-                            reason: "removed from group".to_string(),
-                        })),
-                    });
-                }
-                let proto_adj: Vec<_> = self
-                    .managed_state
-                    .adjacencies
-                    .iter()
-                    .map(adj_to_proto)
-                    .collect();
+                let message = format!("PC `{name}` removed from group by `{}`", self.local_name);
+                self.logger.log(&format!("omniput-core: {message}"));
+                self.push_notice(GroupNotice {
+                    kind: "removed".to_string(),
+                    peer_name: name.clone(),
+                    peer_fingerprint: fp.to_hex(),
+                    actor_name: self.local_name.clone(),
+                    actor_fingerprint: self.local_fingerprint.to_hex(),
+                    message: message.clone(),
+                });
                 self.broadcast_event(&IpcEvent {
-                    kind: Some(ipc_event::Kind::LayoutChanged(LayoutChangedEvent {
-                        adjacencies: proto_adj,
+                    kind: Some(ipc_event::Kind::GroupMemberRemoved(
+                        GroupMemberRemovedEvent {
+                            peer_name: name.clone(),
+                            peer_fingerprint: fp.to_hex(),
+                            removed_by_name: self.local_name.clone(),
+                            removed_by_fingerprint: self.local_fingerprint.to_hex(),
+                            is_self: false,
+                            message,
+                        },
+                    )),
+                });
+                self.broadcast_event(&IpcEvent {
+                    kind: Some(ipc_event::Kind::PeerChanged(PeerChangedEvent {
+                        peer_name: name,
+                        peer_fingerprint: fp.to_hex(),
+                        connected: false,
+                        reason: "removed from group".to_string(),
                     })),
                 });
+                self.broadcast_layout_changed();
                 client.send_response(ok_resp(req_id));
             }
             client_message::Kind::Subscribe(_) => {
@@ -3337,7 +3363,7 @@ impl ControlLoop {
     fn request_capture_focus_with_hints(
         &mut self,
         target: FocusTarget,
-        entry_hint: Option<(Edge, f64)>,
+        entry_hint: Option<Entry>,
         release_hint: Option<ReleaseCursorHint>,
         return_info: Option<FocusReturnInfo>,
         reason: FocusChangeReason,
@@ -3345,7 +3371,7 @@ impl ControlLoop {
         ack: Option<(u64, ClientHandle)>,
     ) {
         if matches!(target, FocusTarget::Remote { .. }) {
-            // Ensure `routes.connected_fps` matches `NetNode` immediately even
+            // Ensure `routes.connected` matches `NetNode` immediately even
             // when `NetEvent::PeerConnected` is still queued from `net_fwd`.
             self.refresh_capture_routes();
         }
@@ -3471,8 +3497,8 @@ impl ControlLoop {
         {
             self.pending_controlled_place = None;
             let cmd = match placement {
-                PendingControlledPlace::Edge { edge, position } => {
-                    EmitCmd::PlaceCursor { edge, position }
+                PendingControlledPlace::Edge(Entry { edge, x, y }) => {
+                    EmitCmd::PlaceCursor { edge, x, y }
                 }
                 PendingControlledPlace::Center => EmitCmd::CenterCursor,
             };
@@ -3483,13 +3509,7 @@ impl ControlLoop {
         }
     }
 
-    fn enter_controlled_mode(
-        &mut self,
-        peer: Fingerprint,
-        focus_seq: u64,
-        exit_edge: Option<Edge>,
-        position: f64,
-    ) {
+    fn enter_controlled_mode(&mut self, peer: Fingerprint, focus_seq: u64, entry: Option<Entry>) {
         let now = self.clock.now();
         self.prune_expired_pre_enter_inputs(now);
         if self.controlled_by.is_some_and(|p| p != peer)
@@ -3511,7 +3531,6 @@ impl ControlLoop {
             "peer entered control of this PC".to_string(),
         );
 
-        let entry_edge = exit_edge.map(Edge::opposite);
         self.capture_ctrl.controlled.store(true, Ordering::Release);
         {
             let mut guard = self.capture_ctrl.state.lock().unwrap();
@@ -3528,14 +3547,11 @@ impl ControlLoop {
             }
             self.controlled_seq += 1;
             guard.controlled_seq = self.controlled_seq;
-            guard.controlled_entry_edge = entry_edge;
+            guard.controlled_entry_edge = entry.map(|e| e.edge);
         }
         self.capture_ctrl.dirty.store(true, Ordering::Release);
 
-        let placement = match entry_edge {
-            Some(edge) => PendingControlledPlace::Edge { edge, position },
-            None => PendingControlledPlace::Center,
-        };
+        let placement = entry.map_or(PendingControlledPlace::Center, PendingControlledPlace::Edge);
         self.pending_controlled_place = Some((self.controlled_seq, placement));
 
         // Deliver or queue any early UDP input events that arrived immediately
@@ -3628,93 +3644,129 @@ impl ControlLoop {
         )
     }
 
-    fn handle_edge_reached(&mut self, peer: Fingerprint, edge: Edge, position: f64) {
+    fn handle_edge_reached(&mut self, peer: Fingerprint, at: BorderPoint) {
         if !self.active_remote_focus_matches(peer) {
             return;
         }
-        let peer_name = match &self.current_focus {
-            FocusTarget::Remote { peer_fp, peer_name } if *peer_fp == peer => peer_name.clone(),
-            _ => self.peer_name_for_fp(&peer),
+        let hit = EdgeHit {
+            edge: net_to_edge(at.edge),
+            x: at.x,
+            y: at.y,
         };
-        let dir = edge_to_dir(edge);
-        let Some(neighbor_name) = self
-            .managed_state
-            .neighbor_on(&peer_name, dir)
-            .map(str::to_string)
-        else {
-            // Unlinked outer edge: ignore.
-            return;
-        };
-
-        if neighbor_name == self.local_name {
-            let return_edge = edge.opposite();
-            self.request_return_to_local(
+        // `None` is a wall, or a PC that is not connected.
+        match self.current_routes().cross(&peer.to_hex(), hit) {
+            Some((FocusTarget::Local, Entry { edge, x, y })) => self.request_return_to_local(
                 FocusReturnReason::EdgeCrossing,
                 String::new(),
-                Some(ReleaseCursorHint::Edge {
-                    edge: return_edge,
-                    position,
-                }),
+                Some(ReleaseCursorHint::Edge { edge, x, y }),
                 None,
-            );
-            return;
-        }
-
-        let connected_matches: Vec<_> = self
-            .net_node
-            .trusted_peers()
-            .into_iter()
-            .filter(|p| p.name == neighbor_name && self.net_node.is_peer_connected(&p.fingerprint))
-            .collect();
-        if connected_matches.len() != 1 {
-            return;
-        }
-        let next_peer = connected_matches.into_iter().next().unwrap();
-        if next_peer.fingerprint != peer {
-            self.request_capture_focus_with_hints(
-                FocusTarget::Remote {
-                    peer_fp: next_peer.fingerprint,
-                    peer_name: next_peer.name,
-                },
-                Some((edge, position)),
+            ),
+            Some((target, entry)) => self.request_capture_focus_with_hints(
+                target,
+                Some(entry),
                 None,
                 None,
                 FocusChangeReason::EdgeCrossing,
                 "crossed screen edge".to_string(),
                 None,
-            );
+            ),
+            None => {}
         }
     }
 
+    fn current_routes(&self) -> CaptureRoutes {
+        let connected = self
+            .net_node
+            .trusted_peers()
+            .into_iter()
+            .filter(|p| self.net_node.is_peer_connected(&p.fingerprint))
+            .map(|p| (p.fingerprint, p.name));
+        CaptureRoutes::new(
+            self.local_fingerprint.to_hex(),
+            &self.managed_state,
+            connected,
+        )
+    }
+
     fn refresh_capture_routes(&self) {
-        let mut connected_by_name: HashMap<String, Fingerprint> = HashMap::new();
-        let mut ambiguous_names: HashSet<String> = HashSet::new();
-        let mut connected_fps = HashSet::new();
-        for peer in self.net_node.trusted_peers() {
-            if self.net_node.is_peer_connected(&peer.fingerprint) {
-                connected_fps.insert(peer.fingerprint);
-                if peer.name == self.local_name || connected_by_name.contains_key(&peer.name) {
-                    ambiguous_names.insert(peer.name.clone());
-                } else {
-                    connected_by_name.insert(peer.name.clone(), peer.fingerprint);
-                }
-            }
-        }
-        for name in &ambiguous_names {
-            connected_by_name.remove(name);
-        }
+        let routes = self.current_routes();
         let mut guard = self.capture_ctrl.state.lock().unwrap();
-        guard.routes = CaptureRoutes {
-            local_name: self.local_name.clone(),
-            layout: self.managed_state.clone(),
-            connected_by_name,
-            ambiguous_names,
-            connected_fps,
-        };
+        guard.routes = routes;
         guard.peer_factors = self.compute_peer_factors();
         guard.sync_active_factor(&self.capture_ctrl.active_factor);
         drop(guard);
         self.capture_ctrl.dirty.store(true, Ordering::Release);
+    }
+
+    /// Writes the current displays of this PC into the group state. Returns
+    /// `true` if that changed it.
+    fn record_local_displays(&mut self) -> bool {
+        if self.local_env.outputs.is_empty() {
+            return false;
+        }
+        let displays = self
+            .local_env
+            .outputs
+            .iter()
+            .map(|o| MemberDisplay {
+                name: o.name.clone(),
+                x: o.x,
+                y: o.y,
+                width: o.width,
+                height: o.height,
+            })
+            .collect();
+        let local_hex = self.local_fingerprint.to_hex();
+        self.managed_state
+            .set_displays(&local_hex, displays, &local_hex)
+    }
+
+    /// Saves, applies and announces a layout that changed on this PC.
+    fn publish_layout(&mut self) {
+        if let Err(err) = self.managed_state.save_atomic(&self.state_path) {
+            self.logger
+                .log(&format!("omniput-core: cannot save the layout: {err}"));
+        }
+        self.refresh_capture_routes();
+        self.broadcast_group_sync(None);
+        self.broadcast_layout_changed();
+    }
+
+    fn broadcast_layout_changed(&mut self) {
+        let layout = self.layout_to_proto();
+        self.broadcast_event(&IpcEvent {
+            kind: Some(ipc_event::Kind::LayoutChanged(LayoutChangedEvent {
+                layout,
+            })),
+        });
+    }
+
+    fn layout_to_proto(&self) -> Vec<LayoutPc> {
+        let local_hex = self.local_fingerprint.to_hex();
+        self.managed_state
+            .plane()
+            .pcs()
+            .iter()
+            .filter_map(|pc| {
+                let member = self.managed_state.member(&pc.pc)?;
+                let names = member.displays.iter().flat_map(|d| &d.list);
+                Some(LayoutPc {
+                    name: member.name.clone(),
+                    fingerprint: pc.pc.clone(),
+                    is_local: pc.pc == local_hex,
+                    displays: names
+                        .zip(&pc.displays)
+                        .map(|(display, rect)| LayoutDisplay {
+                            name: display.name.clone(),
+                            x: rect.x,
+                            y: rect.y,
+                            width: rect.width,
+                            height: rect.height,
+                        })
+                        .collect(),
+                })
+            })
+            .collect()
     }
 
     fn origin_to_proto(&self, origin: &ValueOrigin) -> (ConfigValueSource, String) {
@@ -4284,12 +4336,7 @@ impl ControlLoop {
             pairing_window_open: window_open,
             pairing_window_remaining_secs: remaining_secs,
             peers: self.collect_peer_statuses(),
-            adjacencies: self
-                .managed_state
-                .adjacencies
-                .iter()
-                .map(adj_to_proto)
-                .collect(),
+            layout: self.layout_to_proto(),
             group_id,
             group_name,
             notices: self.notices.clone(),
@@ -4829,11 +4876,12 @@ impl ControlLoop {
                 .active_members()
                 .any(|m| m.fingerprint != local_hex);
 
+        let joined_hex = peer_hex.clone();
+        let mut replaced = Vec::new();
         for old in replaced_peers {
             let old_hex = old.fingerprint.to_hex();
-            let _ = self
-                .managed_state
-                .remove_member_preserving_layout(&old_hex, &local_hex);
+            let _ = self.managed_state.remove_member(&old_hex, &local_hex);
+            replaced.push(old_hex.clone());
             self.pending_reconnects.remove(&old.fingerprint);
             self.peer_pointer_settings.remove(&old.fingerprint);
             self.runtime_speed_overrides.remove(&old.fingerprint);
@@ -5006,6 +5054,14 @@ impl ControlLoop {
                 self.broadcast_group_sync(None);
             }
         }
+
+        // A PC that joins again under a new identity goes where it used to be.
+        for old_hex in &replaced {
+            self.managed_state.inherit_position(old_hex, &joined_hex);
+        }
+        if self.record_local_displays() || !replaced.is_empty() {
+            self.publish_layout();
+        }
     }
 
     fn handle_group_state_sync(&mut self, sender: Fingerprint, sync: GroupStateSync) {
@@ -5136,17 +5192,7 @@ impl ControlLoop {
             self.refresh_capture_routes();
         }
         if outcome.layout_changed {
-            let proto_adj: Vec<_> = self
-                .managed_state
-                .adjacencies
-                .iter()
-                .map(adj_to_proto)
-                .collect();
-            self.broadcast_event(&IpcEvent {
-                kind: Some(ipc_event::Kind::LayoutChanged(LayoutChangedEvent {
-                    adjacencies: proto_adj,
-                })),
-            });
+            self.broadcast_layout_changed();
         }
 
         if outcome.changed {
@@ -5154,6 +5200,10 @@ impl ControlLoop {
         }
         if !states_equivalent(&self.managed_state, &remote_state) {
             self.send_group_sync_to(sender);
+        }
+        // Being accepted into a group makes this PC's displays part of it.
+        if self.record_local_displays() {
+            self.publish_layout();
         }
     }
 
@@ -5318,7 +5368,7 @@ impl ControlLoop {
         });
         self.broadcast_event(&IpcEvent {
             kind: Some(ipc_event::Kind::LayoutChanged(LayoutChangedEvent {
-                adjacencies: Vec::new(),
+                layout: Vec::new(),
             })),
         });
     }
@@ -5693,7 +5743,7 @@ fn run_capture_thread<C, CF>(
     let mut desired_focus;
     let mut desired_reason;
     let mut desired_detail;
-    let mut initial_entry_hint: Option<(Edge, f64)> = None;
+    let mut initial_entry_hint: Option<Entry> = None;
     let mut pending_return_info: Option<FocusReturnInfo> = None;
     let mut last_controlled = false;
     let mut last_controlled_seq;
@@ -5708,8 +5758,8 @@ fn run_capture_thread<C, CF>(
         last_controlled_seq = g.controlled_seq;
         last_config_gen = g.config_gen;
     }
-    let mut last_monitored = routes.monitored_edges();
-    if let Err(err) = backend.set_monitored_edges(&last_monitored)
+    let mut last_gates = routes.gates.clone();
+    if let Err(err) = backend.set_gates(&last_gates)
         && err.is_fatal()
     {
         worker_guard.disarm();
@@ -5807,17 +5857,18 @@ fn run_capture_thread<C, CF>(
             }
             drop(g);
 
-            if next_controlled {
-                if last_monitored != ALL_OUTER_EDGES {
-                    last_monitored = ALL_OUTER_EDGES.to_vec();
-                    if let Err(err) = backend.set_monitored_edges(&last_monitored)
-                        && err.is_fatal()
-                    {
-                        worker_guard.disarm();
-                        fatal.trigger("omniput-core-capture", &err.to_string());
-                        break;
-                    }
+            // The same borders lead elsewhere whoever moves the pointer.
+            if routes.gates != last_gates {
+                last_gates.clone_from(&routes.gates);
+                if let Err(err) = backend.set_gates(&last_gates)
+                    && err.is_fatal()
+                {
+                    worker_guard.disarm();
+                    fatal.trigger("omniput-core-capture", &err.to_string());
+                    break;
                 }
+            }
+            if next_controlled {
                 if !last_controlled || ack_controlled_seq.is_some() {
                     if !last_controlled {
                         flush_local_chain(&mut local_chain, &mut stage_cx, &emit_tx);
@@ -5888,17 +5939,6 @@ fn run_capture_thread<C, CF>(
                         break;
                     }
                 }
-                let next_edges = routes.monitored_edges();
-                if next_edges != last_monitored {
-                    last_monitored = next_edges;
-                    if let Err(err) = backend.set_monitored_edges(&last_monitored)
-                        && err.is_fatal()
-                    {
-                        worker_guard.disarm();
-                        fatal.trigger("omniput-core-capture", &err.to_string());
-                        break;
-                    }
-                }
             }
         }
 
@@ -5917,7 +5957,7 @@ fn run_capture_thread<C, CF>(
         };
 
         if target_to_grab.is_none() {
-            let mut hit_to_report: Option<(Edge, f64)> = None;
+            let mut hit_to_report: Option<EdgeHit> = None;
             let mut cannot_inject: Option<CannotInjectReason> = None;
             let mut power_suspend = false;
             let mut power_resume = false;
@@ -5971,16 +6011,16 @@ fn run_capture_thread<C, CF>(
                 match ev {
                     IdleEvent::EdgeHit(hit) => {
                         if last_controlled {
-                            hit_to_report = Some((hit.edge, hit.position));
+                            hit_to_report = Some(hit);
                             return ControlFlow::Break(());
                         }
-                        if let Some(FocusTarget::Remote { peer_fp, peer_name }) =
-                            routes.connected_neighbor_on(&routes.local_name, edge_to_dir(hit.edge))
+                        if let Some((FocusTarget::Remote { peer_fp, peer_name }, entry)) =
+                            routes.cross(&routes.local_pc, hit)
                         {
                             target_to_grab = Some((peer_fp, peer_name));
                             grab_reason = FocusChangeReason::EdgeCrossing;
                             grab_detail = "crossed screen edge".to_string();
-                            initial_entry_hint = Some((hit.edge, hit.position));
+                            initial_entry_hint = Some(entry);
                             return ControlFlow::Break(());
                         }
                     }
@@ -5989,7 +6029,7 @@ fn run_capture_thread<C, CF>(
                             && let HotkeyOutcome::Consumed(Some(HotkeyAction::Switch(dir))) =
                                 hotkey.on_event(key_ev)
                             && let Some(FocusTarget::Remote { peer_fp, peer_name }) =
-                                routes.connected_neighbor_on(&routes.local_name, dir)
+                                routes.neighbor(&routes.local_pc, dir)
                         {
                             target_to_grab = Some((peer_fp, peer_name));
                             grab_reason = FocusChangeReason::Hotkey;
@@ -6095,8 +6135,8 @@ fn run_capture_thread<C, CF>(
                     reason,
                     detail: detail.to_string(),
                 });
-            } else if let Some((edge, position)) = hit_to_report {
-                let _ = core_tx.send(CoreMsg::ControlledEdgeHit { edge, position });
+            } else if let Some(hit) = hit_to_report {
+                let _ = core_tx.send(CoreMsg::ControlledEdgeHit(hit));
             }
         }
 
@@ -6110,7 +6150,7 @@ fn run_capture_thread<C, CF>(
         pending_return_info = None;
 
         // Ensure target peer is still connected before acquiring exclusive grab.
-        if !routes.connected_fps.contains(&initial_fp) {
+        if !routes.is_connected(&initial_fp) {
             backend.clear_pending_edge_hit();
             let mut g = ctrl.state.lock().unwrap();
             if g.desired_seq == last_seq {
@@ -6147,7 +6187,6 @@ fn run_capture_thread<C, CF>(
             last_config_gen: &'a mut u64,
             desired_focus: &'a mut FocusTarget,
             routes: &'a mut CaptureRoutes,
-            last_monitored: &'a mut Vec<Edge>,
             source_pipeline: &'a mut SourcePipeline,
             local_chain: &'a mut StageChain,
             local_remap_keys: &'a mut EvdevBitset,
@@ -6210,7 +6249,7 @@ fn run_capture_thread<C, CF>(
                 core_tx: &mpsc::Sender<CoreMsg>,
                 new_fp: Fingerprint,
                 new_name: String,
-                entry_hint: Option<(Edge, f64)>,
+                entry_hint: Option<Entry>,
                 reason: FocusChangeReason,
                 detail: String,
             ) {
@@ -6238,11 +6277,7 @@ fn run_capture_thread<C, CF>(
                     self.stage_cx,
                 );
                 let _ = self.forward_stage_output(net_node);
-                let _ = net_node.send_focus_enter(
-                    &self.active_fp,
-                    entry_hint.map(|(e, _)| edge_to_net(e)),
-                    entry_hint.map_or(0.5, |(_, p)| p),
-                );
+                let _ = net_node.send_focus_enter(&self.active_fp, entry_hint.map(Entry::to_net));
                 *self.focus_gen += 1;
                 let _ = core_tx.send(CoreMsg::CaptureFocusChanged {
                     focus: FocusTarget::Remote {
@@ -6275,11 +6310,7 @@ fn run_capture_thread<C, CF>(
             g.sync_active_factor(&ctrl.active_factor);
         }
 
-        let _ = net_node.send_focus_enter(
-            &initial_fp,
-            entry_hint.map(|(e, _)| edge_to_net(e)),
-            entry_hint.map_or(0.5, |(_, p)| p),
-        );
+        let _ = net_node.send_focus_enter(&initial_fp, entry_hint.map(Entry::to_net));
 
         let mut loop_state = GrabLoopState {
             active_fp: initial_fp,
@@ -6295,7 +6326,6 @@ fn run_capture_thread<C, CF>(
             last_config_gen: &mut last_config_gen,
             desired_focus: &mut desired_focus,
             routes: &mut routes,
-            last_monitored: &mut last_monitored,
             source_pipeline: &mut source_pipeline,
             local_chain: &mut local_chain,
             local_remap_keys: &mut local_remap_keys,
@@ -6416,21 +6446,14 @@ fn run_capture_thread<C, CF>(
                             ctrl.dirty.store(true, Ordering::Release);
                         }
 
-                        if !ctrl.controlled.load(Ordering::Acquire) {
-                            let next_edges = st.routes.monitored_edges();
-                            if next_edges != *st.last_monitored {
-                                *st.last_monitored = next_edges;
-                            }
-                        }
-
                         if seq_changed {
                             let desired = st.desired_focus.clone();
                             match desired {
                                 FocusTarget::Local => {
                                     st.local_return = ret_info;
                                     return match release_hint {
-                                        Some(ReleaseCursorHint::Edge { edge, position }) => {
-                                            GrabControl::ReleaseAt { edge, position }
+                                        Some(ReleaseCursorHint::Edge { edge, x, y }) => {
+                                            GrabControl::ReleaseAt { edge, x, y }
                                         }
                                         Some(ReleaseCursorHint::Center) => {
                                             GrabControl::ReleaseCenter
@@ -6456,7 +6479,7 @@ fn run_capture_thread<C, CF>(
                         }
                     }
 
-                    if !st.routes.connected_fps.contains(&st.active_fp) {
+                    if !st.routes.is_connected(&st.active_fp) {
                         st.local_return = Some(FocusReturnInfo {
                             reason: FocusReturnReason::TargetDisconnected,
                             detail: "peer disconnected".to_string(),
@@ -6546,7 +6569,7 @@ fn run_capture_thread<C, CF>(
                                 return GrabControl::Release;
                             }
                             HotkeyOutcome::Consumed(Some(HotkeyAction::Switch(dir))) => {
-                                match st.routes.connected_neighbor_on(&st.active_name, dir) {
+                                match st.routes.neighbor(&st.active_fp.to_hex(), dir) {
                                     Some(FocusTarget::Local) => {
                                         st.local_return = Some(FocusReturnInfo {
                                             reason: FocusReturnReason::Hotkey,
@@ -6648,7 +6671,7 @@ fn run_capture_thread<C, CF>(
                     | FocusReturnReason::PeerTimeout
             )
         );
-        if !send_failed && !target_already_lost && routes.connected_fps.contains(&active_fp) {
+        if !send_failed && !target_already_lost && routes.is_connected(&active_fp) {
             release_held_to_target(
                 &net_node,
                 active_fp,
@@ -6725,8 +6748,9 @@ fn run_capture_thread<C, CF>(
             fatal.trigger("omniput-core-capture", &err.to_string());
             break;
         }
-        if !ctrl.controlled.load(Ordering::Acquire)
-            && let Err(err) = backend.set_monitored_edges(&last_monitored)
+        // The layout may have changed during the grab.
+        last_gates.clone_from(&routes.gates);
+        if let Err(err) = backend.set_gates(&last_gates)
             && err.is_fatal()
         {
             worker_guard.disarm();
@@ -7174,9 +7198,9 @@ fn run_emit_thread<E, EF>(
                 key_repeat.stop();
                 emit.set_controlled_mode(controlled);
             }
-            EmitCmd::PlaceCursor { edge, position } => {
+            EmitCmd::PlaceCursor { edge, x, y } => {
                 measure_tap.push_emit_reset();
-                if let Err(err) = emit.place_cursor(edge, position) {
+                if let Err(err) = emit.place_cursor(edge, x, y) {
                     let _ = emit.release_all();
                     key_repeat.stop();
                     if err.is_fatal() {
@@ -7405,17 +7429,6 @@ fn focus_to_proto(focus: &FocusTarget) -> FocusState {
             peer_name: peer_name.clone(),
             peer_fingerprint: peer_fp.to_hex(),
         },
-    }
-}
-
-fn adj_to_proto(adj: &LayoutAdjacency) -> ipc::LayoutAdjacency {
-    ipc::LayoutAdjacency {
-        first: adj.first.clone(),
-        axis: match adj.axis {
-            LayoutAxis::Horizontal => ipc::LayoutAxis::Horizontal as i32,
-            LayoutAxis::Vertical => ipc::LayoutAxis::Vertical as i32,
-        },
-        second: adj.second.clone(),
     }
 }
 
@@ -7875,13 +7888,7 @@ mod tests {
                 return_info: None,
                 controlled_seq: 0,
                 controlled_entry_edge: None,
-                routes: CaptureRoutes {
-                    local_name: "local".to_string(),
-                    layout: ManagedState::default(),
-                    connected_by_name: HashMap::new(),
-                    ambiguous_names: HashSet::new(),
-                    connected_fps: HashSet::new(),
-                },
+                routes: CaptureRoutes::new(String::new(), &ManagedState::default(), Vec::new()),
                 pending_client_ack: None,
                 active_grab_fp: None,
                 peer_factors: HashMap::new(),
@@ -7982,8 +7989,7 @@ mod tests {
         ctl.handle_net_event(NetEvent::FocusEnterReceived {
             peer: peer_a,
             seq: 1,
-            exit_edge: None,
-            position: 0.5,
+            entry: None,
         });
         ctl.handle_capture_controlled_ready(ctl.controlled_seq);
         let cmds: Vec<EmitCmd> = std::iter::from_fn(|| emit_rx.try_recv().ok()).collect();
@@ -8050,8 +8056,7 @@ mod tests {
         ctl.handle_net_event(NetEvent::FocusEnterReceived {
             peer: peer_a,
             seq: 3,
-            exit_edge: None,
-            position: 0.5,
+            entry: None,
         });
         let cmds_expired: Vec<EmitCmd> = std::iter::from_fn(|| emit_rx.try_recv().ok()).collect();
         assert!(
@@ -8065,8 +8070,7 @@ mod tests {
         ctl.handle_net_event(NetEvent::FocusEnterReceived {
             peer: peer_a,
             seq: 1,
-            exit_edge: None,
-            position: 0.5,
+            entry: None,
         });
         ctl.handle_capture_controlled_ready(ctl.controlled_seq);
         ctl.handle_net_event(NetEvent::InputReceived {
@@ -8392,7 +8396,7 @@ mod tests {
     impl EmitBackend for FakeRepeatEmit {
         type Error = RepeatFakeError;
 
-        fn place_cursor(&mut self, _edge: Edge, _position: f64) -> Result<(), Self::Error> {
+        fn place_cursor(&mut self, _edge: Edge, _x: i32, _y: i32) -> Result<(), Self::Error> {
             Ok(())
         }
 
@@ -8480,13 +8484,7 @@ mod tests {
                 return_info: None,
                 controlled_seq: 0,
                 controlled_entry_edge: None,
-                routes: CaptureRoutes {
-                    local_name: "local".to_string(),
-                    layout: ManagedState::default(),
-                    connected_by_name: HashMap::new(),
-                    ambiguous_names: HashSet::new(),
-                    connected_fps: HashSet::new(),
-                },
+                routes: CaptureRoutes::new(String::new(), &ManagedState::default(), Vec::new()),
                 pending_client_ack: None,
                 active_grab_fp: None,
                 peer_factors: HashMap::new(),

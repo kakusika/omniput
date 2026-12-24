@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::net::{SocketAddr, UdpSocket};
 use std::ops::ControlFlow;
@@ -10,19 +10,23 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use omniput_backend::{
-    CaptureBackend, CaptureSession, Edge, EdgeHit, EdgeMonitor, EmitBackend, GrabGuard,
-    GrabRelease, IdleEvent, ReleaseCursorHint,
+    CaptureBackend, CaptureSession, Edge, EdgeGate, EdgeHit, EdgeMonitor, EmitBackend, GrabGuard,
+    GrabRelease, IdleEvent, PointerEnvironment, ReleaseCursorHint, ScreenOutput,
 };
 use omniput_config::{
     GroupInfo, LayoutRelation as CfgLayoutRelation, MANAGED_STATE_HEADER, ManagedState,
-    parse_managed_state, parse_user_config,
+    MemberDisplay, parse_managed_state, parse_user_config,
 };
 use omniput_core::{CoreDaemon, DaemonConfig};
 use omniput_ipc::{IpcClient, IpcEndpoint, IpcError, IpcSubscription};
-use omniput_net::{DisconnectKind, NetConfig, NetEvent, NetNode, TimingConfig, TrustStore};
+use omniput_net::{
+    DisconnectKind, Fingerprint, NetConfig, NetEvent, NetNode, TimingConfig, TrustStore,
+};
+use omniput_proto::ipc_wire::ipc::set_layout_request::Place;
 use omniput_proto::ipc_wire::ipc::{
-    AcceptPairingRequest, GoPeerRequest, LayoutRelation, RemovePeerRequest, RespondPairingRequest,
-    StartPairingRequest, StatusResponse, client_message, daemon_response, ipc_event,
+    AcceptPairingRequest, GoPeerRequest, LayoutBeside, LayoutRelation, RemovePeerRequest,
+    RespondPairingRequest, StartPairingRequest, StatusResponse, client_message, daemon_response,
+    ipc_event,
 };
 use omniput_proto::{Event, KeyCode, KeyState};
 use thiserror::Error;
@@ -162,7 +166,7 @@ impl CaptureBackend for FakeCaptureBackend {
 impl EdgeMonitor for FakeCaptureBackend {
     type Error = FakeError;
 
-    fn set_monitored_edges(&mut self, _edges: &[Edge]) -> Result<(), Self::Error> {
+    fn set_gates(&mut self, _gates: &[EdgeGate]) -> Result<(), Self::Error> {
         Ok(())
     }
 
@@ -255,7 +259,7 @@ struct FakeEmitBackend {
 impl EmitBackend for FakeEmitBackend {
     type Error = FakeError;
 
-    fn place_cursor(&mut self, _edge: Edge, _position: f64) -> Result<(), Self::Error> {
+    fn place_cursor(&mut self, _edge: Edge, _x: i32, _y: i32) -> Result<(), Self::Error> {
         Ok(())
     }
 
@@ -351,10 +355,75 @@ fn spawn_test_daemon(cfg: DaemonConfig) -> (CoreDaemon, Arc<FakeCaptureState>, A
                 _not_send: std::marker::PhantomData,
             })
         },
-        || Ok(omniput_backend::StaticPointerEnvironmentReader::default()),
+        || {
+            Ok(omniput_backend::StaticPointerEnvironmentReader::new(
+                full_hd(),
+            ))
+        },
     )
     .unwrap();
     (daemon, cap, emit)
+}
+
+fn full_hd() -> PointerEnvironment {
+    PointerEnvironment {
+        outputs: vec![ScreenOutput {
+            name: "DP-1".to_string(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+            dpi: 96,
+            primary: true,
+        }],
+        ..Default::default()
+    }
+}
+
+/// Top-left corner of every placed PC, by fingerprint.
+type Positions = BTreeMap<String, (i32, i32)>;
+
+fn positions(ep: &IpcEndpoint) -> Positions {
+    get_status(ep)
+        .layout
+        .into_iter()
+        .map(|pc| (pc.fingerprint, (pc.displays[0].x, pc.displays[0].y)))
+        .collect()
+}
+
+fn saved_positions(path: PathBuf) -> Positions {
+    let state = parse_managed_state(None, &fs::read_to_string(path).unwrap()).unwrap();
+    let plane = state.plane();
+    plane
+        .pcs()
+        .iter()
+        .map(|pc| (pc.pc.clone(), pc.position()))
+        .collect()
+}
+
+/// How far `b` is from `a`.
+fn offset(positions: &Positions, a: Fingerprint, b: Fingerprint) -> Option<(i32, i32)> {
+    let (a, b) = (positions.get(&a.to_hex())?, positions.get(&b.to_hex())?);
+    Some((b.0 - a.0, b.1 - a.1))
+}
+
+fn beside(relation: LayoutRelation, anchor: &str) -> Place {
+    Place::Beside(LayoutBeside {
+        relation: relation as i32,
+        anchor: anchor.into(),
+    })
+}
+
+/// Places `subject` next to `anchor` as soon as the displays of both have
+/// reached the daemon behind `client`.
+#[track_caller]
+fn place_beside(client: &mut IpcClient, subject: &str, relation: LayoutRelation, anchor: &str) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while let Err(err) = client.set_layout(subject, beside(relation, anchor)) {
+        assert!(Instant::now() < deadline, "cannot place {subject}: {err}");
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn wait_ipc_event(
@@ -569,32 +638,30 @@ fn three_daemon_group_trust_sync_catchup_concurrency_removal_and_security() {
     cap_a.wait_grabbed(false, Duration::from_secs(2));
 
     // 3. Layout change on C reaches A and B and is persisted in state.ctmt.
+    let fp_laptop = daemon_a.local_fingerprint();
+    let fp_desktop = daemon_b.local_fingerprint();
+    let fp_server = daemon_c.local_fingerprint();
     let mut client_c = IpcClient::connect(&ep_c).unwrap();
-    client_c
-        .set_layout("laptop", LayoutRelation::LeftOf, "desktop")
-        .unwrap();
-    client_c
-        .set_layout("server", LayoutRelation::RightOf, "desktop")
-        .unwrap();
+    place_beside(&mut client_c, "laptop", LayoutRelation::LeftOf, "desktop");
+    place_beside(&mut client_c, "server", LayoutRelation::RightOf, "desktop");
 
     wait_until(
         Duration::from_secs(3),
         || {
-            let sa = get_status(&ep_a);
-            let sb = get_status(&ep_b);
-            let sc = get_status(&ep_c);
-            sa.adjacencies.len() == 2
-                && sa.adjacencies == sb.adjacencies
-                && sb.adjacencies == sc.adjacencies
+            let a = positions(&ep_a);
+            offset(&a, fp_laptop, fp_desktop) == Some((1920, 0))
+                && offset(&a, fp_desktop, fp_server) == Some((1920, 0))
+                && a == positions(&ep_b)
+                && a == positions(&ep_c)
         },
         "layout change on C should reach A and B",
     );
 
     for name in ["laptop", "desktop", "server"] {
-        let src = fs::read_to_string(dir.0.join(format!("{name}.state.ctmt"))).unwrap();
+        let path = dir.0.join(format!("{name}.state.ctmt"));
+        let src = fs::read_to_string(&path).unwrap();
         assert!(src.starts_with(MANAGED_STATE_HEADER));
-        let st = parse_managed_state(None, &src).unwrap();
-        assert_eq!(st.adjacencies.len(), 2);
+        assert_eq!(saved_positions(path), positions(&ep_a));
     }
 
     // 4. C goes offline, A changes layout, C reconnects and catches up.
@@ -611,9 +678,7 @@ fn three_daemon_group_trust_sync_catchup_concurrency_removal_and_security() {
         "A should observe C offline",
     );
 
-    client_a
-        .set_layout("server", LayoutRelation::Above, "desktop")
-        .unwrap();
+    place_beside(&mut client_a, "server", LayoutRelation::Above, "desktop");
 
     // Restart C from its persisted state.ctmt and trust.ctmt.
     let (mut daemon_c2, _cap_c2, _emit_c2) = spawn_test_daemon(cfg_c);
@@ -621,29 +686,14 @@ fn three_daemon_group_trust_sync_catchup_concurrency_removal_and_security() {
     wait_until(
         Duration::from_secs(4),
         || {
-            let sc = get_status(&ep_c2);
-            let sa = get_status(&ep_a);
-            sc.adjacencies == sa.adjacencies
-                && sc
-                    .adjacencies
-                    .iter()
-                    .any(|a| a.first == "server" && a.second == "desktop")
+            let c = positions(&ep_c2);
+            offset(&c, fp_desktop, fp_server) == Some((0, -1080)) && c == positions(&ep_a)
         },
         "C should reconnect via KK and catch up on A's layout change",
     );
-    let c_state_after_catchup = parse_managed_state(
-        None,
-        &fs::read_to_string(dir.0.join("server.state.ctmt")).unwrap(),
-    )
-    .unwrap();
     assert_eq!(
-        c_state_after_catchup.adjacencies,
-        parse_managed_state(
-            None,
-            &fs::read_to_string(dir.0.join("laptop.state.ctmt")).unwrap()
-        )
-        .unwrap()
-        .adjacencies
+        saved_positions(dir.0.join("server.state.ctmt")),
+        saved_positions(dir.0.join("laptop.state.ctmt"))
     );
 
     // 5. Concurrent edits on A and B to the same layout entry -> A, B, C converge to identical result.
@@ -656,14 +706,12 @@ fn three_daemon_group_trust_sync_catchup_concurrency_removal_and_security() {
     let th_a = thread::spawn(move || {
         let mut cli = IpcClient::connect(&ep_a_t).unwrap();
         bar_a.wait();
-        cli.set_layout("desktop", LayoutRelation::LeftOf, "laptop")
-            .unwrap();
+        place_beside(&mut cli, "desktop", LayoutRelation::LeftOf, "laptop");
     });
     let th_b = thread::spawn(move || {
         let mut cli = IpcClient::connect(&ep_b_t).unwrap();
         bar_b.wait();
-        cli.set_layout("desktop", LayoutRelation::Above, "laptop")
-            .unwrap();
+        place_beside(&mut cli, "desktop", LayoutRelation::Above, "laptop");
     });
     th_a.join().unwrap();
     th_b.join().unwrap();
@@ -671,34 +719,23 @@ fn three_daemon_group_trust_sync_catchup_concurrency_removal_and_security() {
     wait_until(
         Duration::from_secs(4),
         || {
-            let sa = get_status(&ep_a).adjacencies;
-            let sb = get_status(&ep_b).adjacencies;
-            let sc = get_status(&ep_c2).adjacencies;
-            sa == sb && sb == sc && !sa.is_empty()
+            let a = positions(&ep_a);
+            // Whichever edit wins, the desktop is no longer right of the laptop.
+            matches!(
+                offset(&a, fp_laptop, fp_desktop),
+                Some((-1920, 0) | (0, -1080))
+            ) && a == positions(&ep_b)
+                && a == positions(&ep_c2)
         },
         "A, B, and C should converge after concurrent layout edits",
     );
 
-    let state_a_conv = parse_managed_state(
-        None,
-        &fs::read_to_string(dir.0.join("laptop.state.ctmt")).unwrap(),
-    )
-    .unwrap();
-    let state_b_conv = parse_managed_state(
-        None,
-        &fs::read_to_string(dir.0.join("desktop.state.ctmt")).unwrap(),
-    )
-    .unwrap();
-    let state_c_conv = parse_managed_state(
-        None,
-        &fs::read_to_string(dir.0.join("server.state.ctmt")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(state_a_conv.adjacencies, state_b_conv.adjacencies);
-    assert_eq!(state_b_conv.adjacencies, state_c_conv.adjacencies);
+    let saved = |name: &str| saved_positions(dir.0.join(format!("{name}.state.ctmt")));
+    assert_eq!(saved("laptop"), saved("desktop"));
+    assert_eq!(saved("desktop"), saved("server"));
 
     // 6. Non-member D cannot connect via KK or inject state into A or B.
-    let before_rogue_adj = get_status(&ep_a).adjacencies;
+    let before_rogue = positions(&ep_a);
     let d_trust = TrustStore::load_or_create(dir.0.join("rogue.trust.ctmt"), "rogue").unwrap();
     let (mut rogue_d, rx_d) = NetNode::bind(NetConfig::loopback("rogue"), d_trust).unwrap();
     let fp_a = daemon_a.local_fingerprint();
@@ -740,7 +777,7 @@ fn three_daemon_group_trust_sync_catchup_concurrency_removal_and_security() {
         daemon_a.local_addr(),
     );
     thread::sleep(Duration::from_millis(50));
-    assert_eq!(get_status(&ep_a).adjacencies, before_rogue_adj);
+    assert_eq!(positions(&ep_a), before_rogue);
     rogue_d.shutdown();
 
     // Save C's trust store before removal so we can prove C's old keys are refused afterwards.
@@ -912,6 +949,15 @@ fn partitioned_concurrent_edits_converge_across_three_daemons() {
         "A and C should connect",
     );
 
+    let fp_laptop = daemon_a.local_fingerprint();
+    let fp_desktop = daemon_b.local_fingerprint();
+    // Both sides must know all displays before they are cut off.
+    wait_until(
+        Duration::from_secs(3),
+        || positions(&ep_a).len() == 3 && positions(&ep_b).len() == 3,
+        "A and B should know every PC's displays",
+    );
+
     // Take C offline and partition A<->B so A and B edit independently with zero communication.
     daemon_c.shutdown();
     partition_ab.store(true, Ordering::Release);
@@ -919,12 +965,8 @@ fn partitioned_concurrent_edits_converge_across_three_daemons() {
 
     let mut cli_a = IpcClient::connect(&ep_a).unwrap();
     let mut cli_b = IpcClient::connect(&ep_b).unwrap();
-    cli_a
-        .set_layout("laptop", LayoutRelation::LeftOf, "desktop")
-        .unwrap();
-    cli_b
-        .set_layout("laptop", LayoutRelation::Above, "desktop")
-        .unwrap();
+    place_beside(&mut cli_a, "laptop", LayoutRelation::LeftOf, "desktop");
+    place_beside(&mut cli_b, "laptop", LayoutRelation::Above, "desktop");
 
     // Heal partition and bring C back online -> all three converge deterministically.
     partition_ab.store(false, Ordering::Release);
@@ -934,10 +976,12 @@ fn partitioned_concurrent_edits_converge_across_three_daemons() {
     wait_until(
         Duration::from_secs(5),
         || {
-            let sa = get_status(&ep_a).adjacencies;
-            let sb = get_status(&ep_b).adjacencies;
-            let sc = get_status(&ep_c2).adjacencies;
-            sa.len() == 1 && sa == sb && sb == sc
+            let a = positions(&ep_a);
+            matches!(
+                offset(&a, fp_laptop, fp_desktop),
+                Some((1920, 0) | (0, 1080))
+            ) && a == positions(&ep_b)
+                && a == positions(&ep_c2)
         },
         "A, B, and C must converge to the exact same layout after healing partition",
     );
@@ -1016,11 +1060,24 @@ fn p7_duplicate_state_load_warnings_resolution_and_fingerprint_removal() {
         Vec::new(),
         &fp_hypr.to_hex(),
     );
+    for fp in [fp_hypr, fp_live, fp_stale] {
+        st_disk.set_displays(
+            &fp.to_hex(),
+            vec![MemberDisplay {
+                name: "DP-1".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }],
+            &fp.to_hex(),
+        );
+    }
     st_disk
-        .set_layout_as(
-            "hyprland",
+        .place_beside(
+            &fp_hypr.to_hex(),
             CfgLayoutRelation::LeftOf,
-            "windows",
+            &fp_live.to_hex(),
             &fp_hypr.to_hex(),
         )
         .unwrap();
@@ -1061,7 +1118,7 @@ fn p7_duplicate_state_load_warnings_resolution_and_fingerprint_removal() {
     assert_eq!(st.duplicate_warnings[0].members.len(), 2);
     assert!(st.duplicate_warnings[0].members[0].online);
     assert!(!st.duplicate_warnings[0].members[1].online);
-    assert_eq!(st.adjacencies.len(), 1);
+    assert_eq!(st.layout.len(), 3);
 
     let peers_resp = cli_hypr.list_peers().unwrap();
     assert_eq!(peers_resp.duplicate_warnings, st.duplicate_warnings);
@@ -1070,7 +1127,7 @@ fn p7_duplicate_state_load_warnings_resolution_and_fingerprint_removal() {
     for err in [
         cli_hypr.go_peer("windows").unwrap_err(),
         cli_hypr
-            .set_layout("hyprland", LayoutRelation::LeftOf, "windows")
+            .set_layout("hyprland", beside(LayoutRelation::LeftOf, "windows"))
             .unwrap_err(),
         cli_hypr.remove_peer("windows").unwrap_err(),
         cli_hypr.measure_pointer("windows", 1).unwrap_err(),
@@ -1102,9 +1159,12 @@ fn p7_duplicate_state_load_warnings_resolution_and_fingerprint_removal() {
 
     // Unique >= 8-char prefix and full fingerprint resolve cleanly across commands.
     let live_prefix = &fp_live.to_hex()[..8];
-    cli_hypr
-        .set_layout("hyprland", LayoutRelation::Above, live_prefix)
-        .unwrap();
+    place_beside(
+        &mut cli_hypr,
+        "hyprland",
+        LayoutRelation::Above,
+        live_prefix,
+    );
     cli_hypr.go_peer(fp_live.to_hex()).unwrap();
     cap_hypr.wait_grabbed(true, Duration::from_secs(2));
     cli_hypr.go_home().unwrap();
@@ -1123,8 +1183,8 @@ fn p7_duplicate_state_load_warnings_resolution_and_fingerprint_removal() {
                 && sw.duplicate_warnings.is_empty()
                 && sh.peers.len() == 1
                 && sw.peers.len() == 1
-                && sh.adjacencies.len() == 1
-                && sh.adjacencies == sw.adjacencies
+                && offset(&positions(&ep_hypr), fp_hypr, fp_live) == Some((0, 1080))
+                && positions(&ep_hypr) == positions(&ep_win)
         },
         "stale duplicate should be removed group-wide while keeping layout intact",
     );
@@ -1163,6 +1223,7 @@ fn p7_pairing_replaces_offline_same_name_member_and_refuses_online() {
     let ep_win_old = daemon_win_old.ipc_endpoint().clone();
     let ep_win_new = daemon_win_new.ipc_endpoint().clone();
 
+    let fp_hypr = daemon_hypr.local_fingerprint();
     let fp_win_old = daemon_win_old.local_fingerprint();
     let fp_win_new = daemon_win_new.local_fingerprint();
 
@@ -1182,12 +1243,10 @@ fn p7_pairing_replaces_offline_same_name_member_and_refuses_online() {
     );
 
     let mut cli_hypr = IpcClient::connect(&ep_hypr).unwrap();
-    cli_hypr
-        .set_layout("hyprland", LayoutRelation::LeftOf, "windows")
-        .unwrap();
+    place_beside(&mut cli_hypr, "hyprland", LayoutRelation::LeftOf, "windows");
     wait_until(
         Duration::from_secs(3),
-        || get_status(&ep_laptop).adjacencies.len() == 1,
+        || offset(&positions(&ep_laptop), fp_hypr, fp_win_old) == Some((1920, 0)),
         "laptop should receive layout",
     );
 
@@ -1320,11 +1379,9 @@ fn p7_pairing_replaces_offline_same_name_member_and_refuses_online() {
                     .peers
                     .iter()
                     .any(|p| p.fingerprint == fp_win_new.to_hex() && p.connected)
-                && sh.adjacencies.len() == 1
-                && sh.adjacencies[0].first == "hyprland"
-                && sh.adjacencies[0].second == "windows"
-                && sl.adjacencies == sh.adjacencies
-                && sn.adjacencies == sh.adjacencies
+                && offset(&positions(&ep_hypr), fp_hypr, fp_win_new) == Some((1920, 0))
+                && positions(&ep_laptop) == positions(&ep_hypr)
+                && positions(&ep_win_new) == positions(&ep_hypr)
         },
         "group should converge with replaced member and preserved layout",
     );
@@ -1446,10 +1503,12 @@ fn p7_group_sync_collision_keeps_both_and_surfaces_warning() {
     // Shut down w1 & w2 or keep them up, then heal partition so A and B sync.
     // Even with both colliding records, sync must keep BOTH and surface the warning.
     partition_ab.store(false, Ordering::Release);
-    IpcClient::connect(&ep_a)
-        .unwrap()
-        .set_layout("laptop", LayoutRelation::LeftOf, "desktop")
-        .unwrap();
+    place_beside(
+        &mut IpcClient::connect(&ep_a).unwrap(),
+        "laptop",
+        LayoutRelation::LeftOf,
+        "desktop",
+    );
 
     wait_until(
         Duration::from_secs(5),

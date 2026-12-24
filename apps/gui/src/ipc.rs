@@ -5,8 +5,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use omniput_ipc::{IpcClient, IpcClientWriter, IpcError, default_ipc_endpoint};
-use omniput_proto::ipc_wire::ipc::IpcEvent;
+use omniput_proto::ipc_wire::ipc::set_layout_request::Place;
+use omniput_proto::ipc_wire::ipc::{IpcEvent, LayoutPoint};
 
+use crate::layout::Move;
 use crate::state::{GuiCommand, GuiNotification, GuiState};
 use crate::{gui_info, gui_warn};
 
@@ -223,11 +225,18 @@ fn handle_command<O: IpcObserver>(
             writer.respond_pairing(pairing_id, accept)
         }
         GuiCommand::RemovePeer(target) => writer.remove_peer(target),
-        GuiCommand::SetLayout {
-            subject,
-            relation,
-            anchor,
-        } => writer.set_layout(subject, relation, anchor).map(|_| ()),
+        GuiCommand::MovePc(Move { fingerprint, x, y }) => {
+            match writer.set_layout(fingerprint, Place::At(LayoutPoint { x, y })) {
+                Ok(resp) => state.layout = resp.layout,
+                Err(err) => {
+                    gui_warn!("set_layout failed: {err}");
+                    state.push_notice(format!("Cannot move the PC: {err}"));
+                }
+            }
+            // Also on failure: puts the PC back where the daemon has it.
+            observer.on_state_changed(state);
+            return;
+        }
         GuiCommand::SetModuleConfig {
             module_name,
             raw_cotomet,

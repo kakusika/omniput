@@ -4,7 +4,7 @@
 //! Initializes [`WindowsCaptureBackend`] (`WH_MOUSE_LL`, `WH_KEYBOARD_LL`, and
 //! Raw Input on its dedicated Win32 message-loop thread), prints detected
 //! physical monitor rectangles, and prints each [`EdgeHit`] (`edge`,
-//! normalized `position`, `output_id`) when the cursor enters a monitored outer
+//! desktop position) when the cursor enters a monitored outer
 //! desktop perimeter edge. This example **never** calls `CaptureBackend::grab`
 //! and never grabs or suppresses keyboard or pointer input.
 //!
@@ -22,7 +22,7 @@ mod windows {
     use std::process::ExitCode;
     use std::time::{Duration, Instant};
 
-    use omniput_backend::{Edge, EdgeMonitor};
+    use omniput_backend::{Edge, EdgeGate, EdgeMonitor};
     use omniput_backend_windows::{WindowsCaptureBackend, WindowsCaptureConfig};
 
     fn parse_args() -> Result<(Vec<Edge>, u64), String> {
@@ -98,7 +98,16 @@ mod windows {
             );
         }
 
-        if let Err(err) = backend.set_monitored_edges(&edges) {
+        let gates: Vec<EdgeGate> = backend
+            .monitors()
+            .iter()
+            .flat_map(|display| {
+                edges
+                    .iter()
+                    .map(|&edge| EdgeGate::whole(display.rect(), edge))
+            })
+            .collect();
+        if let Err(err) = backend.set_gates(&gates) {
             eprintln!("failed to set monitored edges: {err}");
             return ExitCode::FAILURE;
         }
@@ -112,10 +121,7 @@ mod windows {
         while Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if let Err(err) = backend.dispatch_edges(Some(remaining), &mut |hit| {
-                println!(
-                    "EDGE ENTER: edge={:?} position={:.3} output_id={}",
-                    hit.edge, hit.position, hit.output_id
-                );
+                println!("EDGE ENTER: edge={:?} at ({}, {})", hit.edge, hit.x, hit.y);
                 ControlFlow::Continue(())
             }) {
                 eprintln!("edge monitoring error: {err}");

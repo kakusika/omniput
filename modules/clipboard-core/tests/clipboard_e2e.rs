@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use image::{DynamicImage, ImageBuffer, ImageFormat, ImageReader, Rgba};
 use omniput_backend::{
-    BackendError, CaptureBackend, CaptureSession, ControlledState, Edge, EdgeHit, EdgeMonitor,
-    EmitBackend, ErrorClass, GrabGuard, GrabRelease, IdleEvent, ReleaseCursorHint,
+    BackendError, CaptureBackend, CaptureSession, ControlledState, Edge, EdgeGate, EdgeHit,
+    EdgeMonitor, EmitBackend, ErrorClass, GrabGuard, GrabRelease, IdleEvent, ReleaseCursorHint,
     StaticPointerEnvironmentReader,
 };
 use omniput_clipboard_core::{
@@ -107,7 +107,7 @@ impl CaptureBackend for DummyCapture {
 impl EdgeMonitor for DummyCapture {
     type Error = DummyError;
 
-    fn set_monitored_edges(&mut self, _edges: &[Edge]) -> Result<(), Self::Error> {
+    fn set_gates(&mut self, _gates: &[EdgeGate]) -> Result<(), Self::Error> {
         Ok(())
     }
 
@@ -149,7 +149,7 @@ struct DummyEmit {
 impl EmitBackend for DummyEmit {
     type Error = DummyError;
 
-    fn place_cursor(&mut self, _edge: Edge, _position: f64) -> Result<(), Self::Error> {
+    fn place_cursor(&mut self, _edge: Edge, _x: i32, _y: i32) -> Result<(), Self::Error> {
         Ok(())
     }
 

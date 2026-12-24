@@ -6,8 +6,9 @@ use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use omniput_backend::{
-    CaptureBackend, CaptureSession, ControlledState, Edge, EdgeHit, EdgeMonitor, GrabFocus,
-    GrabGuard, GrabRelease, GrabReport, GrabReportSink, GrabTransition, ReleaseCursorHint,
+    CaptureBackend, CaptureSession, ControlledState, DesktopRect, EdgeGate, EdgeHit, EdgeMonitor,
+    GrabFocus, GrabGuard, GrabRelease, GrabReport, GrabReportSink, GrabTransition,
+    ReleaseCursorHint, arrival_point,
 };
 use omniput_proto::{ButtonCode, Event, KeyCode, KeyState};
 use wayland_client::protocol::{
@@ -29,15 +30,11 @@ use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zx
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 use crate::error::WaylandError;
-use crate::math::{
-    MotionAccumulator, OutputGeometry, ScrollCaptureAccumulator, center_cursor_hint,
-    edge_position_ratio, inward_cursor_hint, is_outer_edge,
-};
+use crate::math::{MotionAccumulator, ScrollCaptureAccumulator, center_cursor_hint};
 use crate::wayland_util::{
     OutputEntry, PostReleaseBarrier, StripKey, create_solid_shm_buffer, dispatch_until,
 };
 
-const DEFAULT_UNLOCK_NUDGE_PX: f64 = 8.0;
 const GRAB_CONFIGURE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Visual appearance of the 1-pixel edge-detection strips.
@@ -66,20 +63,21 @@ impl StripAppearance {
 }
 
 /// Configuration for [`WaylandCaptureBackend`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct WaylandCaptureConfig {
     /// Appearance of the 1-pixel edge strips (`Transparent` by default).
     pub strip_appearance: StripAppearance,
-    /// Distance in logical pixels nudged inward via
-    /// `zwp_locked_pointer_v1::set_cursor_position_hint` on release.
-    pub unlock_nudge_px: f64,
 }
 
-impl Default for WaylandCaptureConfig {
-    fn default() -> Self {
-        Self {
-            strip_appearance: StripAppearance::Transparent,
-            unlock_nudge_px: DEFAULT_UNLOCK_NUDGE_PX,
+impl OutputInfo {
+    /// The output as a display rectangle.
+    #[must_use]
+    pub const fn rect(&self) -> DesktopRect {
+        DesktopRect {
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
         }
     }
 }
@@ -149,7 +147,8 @@ struct ActiveGrab {
     inhibitor: Option<zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1>,
     locked_pointer: Option<zwp_locked_pointer_v1::ZwpLockedPointerV1>,
     relative_pointer: Option<zwp_relative_pointer_v1::ZwpRelativePointerV1>,
-    target_output_id: Option<u32>,
+    /// Output the grab surface is on, once the compositor has said so.
+    output_id: Option<u32>,
     configured_size: Option<(u32, u32)>,
     closed: bool,
     last_pointer_enter_serial: Option<u32>,
@@ -181,7 +180,7 @@ struct CaptureState {
     grab_unit_buffer: Option<wl_buffer::WlBuffer>,
 
     outputs: Vec<OutputEntry>,
-    monitored_edges: Vec<Edge>,
+    gates: Vec<EdgeGate>,
     strips: Vec<EdgeStrip>,
     strips_dirty: bool,
     strips_suppressed: bool,
@@ -219,7 +218,7 @@ impl CaptureState {
             strip_unit_buffer: None,
             grab_unit_buffer: None,
             outputs: Vec::new(),
-            monitored_edges: Vec::new(),
+            gates: Vec::new(),
             strips: Vec::new(),
             strips_dirty: false,
             strips_suppressed: false,
@@ -270,74 +269,60 @@ impl CaptureState {
         }
     }
 
-    fn handle_strip_enter(
-        &mut self,
-        strip_key: StripKey,
-        surface_x: f64,
-        surface_y: f64,
-        width: u32,
-        height: u32,
-    ) {
+    fn handle_strip_enter(&mut self, strip_key: StripKey, surface_x: f64, surface_y: f64) {
         if self.post_release_barrier.is_active() {
             return;
         }
-        let position = edge_position_ratio(strip_key.edge, surface_x, surface_y, width, height);
-        let hit = EdgeHit {
-            edge: strip_key.edge,
-            position,
-            output_id: strip_key.output_id,
-        };
-        self.pending_hits.push(hit);
+        let gate = strip_key.gate;
+        let (width, height) = gate.size();
+        let along = |v: f64, length: i32| (v.floor() as i32).clamp(0, length - 1);
+        self.pending_hits.push(EdgeHit {
+            edge: gate.edge,
+            x: gate.x + along(surface_x, width),
+            y: gate.y + along(surface_y, height),
+        });
     }
 
     fn handle_post_release_sync(&mut self, seq: u64) {
         self.post_release_barrier.on_sync_done(seq);
     }
 
+    /// Cursor position to restore, relative to the grab surface. It may lie on
+    /// another output than the grab surface.
     fn resolve_release_hint_coords(
         &self,
         configured_size: Option<(u32, u32)>,
-        target_output_id: Option<u32>,
+        grab_output_id: Option<u32>,
         hint: Option<ReleaseCursorHint>,
         last_hit: Option<EdgeHit>,
     ) -> (f64, f64) {
-        if let Some((w, h)) = configured_size
-            && w > 2
-            && h > 2
+        let grab_output = grab_output_id
+            .and_then(|id| self.outputs.iter().find(|o| o.id == id))
+            .map(|o| o.geometry)
+            .filter(|g| g.width > 0 && g.height > 0);
+        let through = match hint {
+            Some(ReleaseCursorHint::Center) => None,
+            Some(ReleaseCursorHint::Edge { edge, x, y }) => Some((edge, x, y)),
+            None => last_hit.map(|hit| (hit.edge, hit.x, hit.y)),
+        };
+        if let Some((edge, x, y)) = through
+            && let Some(origin) = grab_output
+            && let Some((px, py)) =
+                arrival_point(self.outputs.iter().map(|o| o.geometry.rect()), edge, x, y)
         {
-            return match hint {
-                Some(ReleaseCursorHint::Center) => center_cursor_hint(w, h),
-                Some(ReleaseCursorHint::Edge { edge, position }) => {
-                    inward_cursor_hint(edge, position, w, h, self.config.unlock_nudge_px)
-                }
-                None => match last_hit {
-                    Some(hit) => inward_cursor_hint(
-                        hit.edge,
-                        hit.position,
-                        w,
-                        h,
-                        self.config.unlock_nudge_px,
-                    ),
-                    None => center_cursor_hint(w, h),
-                },
-            };
+            return (
+                f64::from(px - origin.x) + 0.5,
+                f64::from(py - origin.y) + 0.5,
+            );
         }
 
-        // Grab surface size is unknown (or degenerate): fall back to the center
-        // of the target output (or first valid output) so placement is guaranteed
-        // off every 1px outer strip rather than leaving the cursor on a strip.
-        let fallback_dims = target_output_id
-            .and_then(|id| self.outputs.iter().find(|o| o.id == id))
-            .filter(|o| o.geometry.width > 2 && o.geometry.height > 2)
-            .or_else(|| {
-                self.outputs
-                    .iter()
-                    .find(|o| o.geometry.width > 2 && o.geometry.height > 2)
-            })
-            .map(|o| (o.geometry.width as u32, o.geometry.height as u32));
-
-        let (fw, fh) = fallback_dims.unwrap_or((640, 480));
-        center_cursor_hint(fw, fh)
+        // No crossing, or the grab surface was never shown: the center is off
+        // every strip on any output.
+        let (width, height) = configured_size
+            .filter(|&(w, h)| w > 2 && h > 2)
+            .or_else(|| grab_output.map(|g| (g.width as u32, g.height as u32)))
+            .unwrap_or((640, 480));
+        center_cursor_hint(width, height)
     }
 
     fn sync_strips(&mut self, qh: &QueueHandle<Self>) -> Result<(), WaylandError> {
@@ -350,22 +335,23 @@ impl CaptureState {
             return Ok(());
         };
 
-        // Determine desired outer-edge strips across all ready outputs.
-        let geometries: Vec<OutputGeometry> = self.outputs.iter().map(|o| o.geometry).collect();
-        let mut desired: Vec<StripKey> = Vec::new();
-        for (idx, output) in self.outputs.iter().enumerate() {
-            if !output.is_ready() {
-                continue;
-            }
-            for &edge in &self.monitored_edges {
-                if is_outer_edge(&geometries, idx, edge) {
-                    desired.push(StripKey {
-                        output_id: output.id,
-                        edge,
-                    });
-                }
-            }
-        }
+        // A gate whose display is not (yet) there gets no strip.
+        let desired: Vec<StripKey> = self
+            .gates
+            .iter()
+            .filter_map(|&gate| {
+                let output = self
+                    .outputs
+                    .iter()
+                    .find(|o| o.is_ready() && o.geometry.contains(gate.x, gate.y))?;
+                Some(StripKey {
+                    output_id: output.id,
+                    gate,
+                    left: gate.x - output.geometry.x,
+                    top: gate.y - output.geometry.y,
+                })
+            })
+            .collect();
 
         // Remove strips no longer desired or closed by the compositor.
         let mut i = 0;
@@ -407,8 +393,11 @@ impl CaptureState {
                 .set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
             layer_surface.set_exclusive_zone(-1);
 
-            let (anchor, w, h) = strip_anchor_and_size(key.edge);
-            layer_surface.set_anchor(anchor);
+            use zwlr_layer_surface_v1::Anchor;
+            let (w, h) = key.gate.size();
+            let (w, h) = (w.max(1) as u32, h.max(1) as u32);
+            layer_surface.set_anchor(Anchor::Top | Anchor::Left);
+            layer_surface.set_margin(key.top, 0, 0, key.left);
             layer_surface.set_size(w, h);
             surface.commit();
 
@@ -515,16 +504,6 @@ impl CaptureState {
         }
         surface.commit();
         Ok(())
-    }
-}
-
-fn strip_anchor_and_size(edge: Edge) -> (zwlr_layer_surface_v1::Anchor, u32, u32) {
-    use zwlr_layer_surface_v1::Anchor;
-    match edge {
-        Edge::Left => (Anchor::Left | Anchor::Top | Anchor::Bottom, 1, 0),
-        Edge::Right => (Anchor::Right | Anchor::Top | Anchor::Bottom, 1, 0),
-        Edge::Top => (Anchor::Top | Anchor::Left | Anchor::Right, 0, 1),
-        Edge::Bottom => (Anchor::Bottom | Anchor::Left | Anchor::Right, 0, 1),
     }
 }
 
@@ -638,7 +617,7 @@ impl WaylandCaptureBackend {
 
         let (hx, hy) = self.state.resolve_release_hint_coords(
             grab.configured_size,
-            grab.target_output_id,
+            grab.output_id,
             hint,
             last_hit,
         );
@@ -709,13 +688,8 @@ impl Drop for WaylandCaptureBackend {
 impl EdgeMonitor for WaylandCaptureBackend {
     type Error = WaylandError;
 
-    fn set_monitored_edges(&mut self, edges: &[Edge]) -> Result<(), Self::Error> {
-        self.state.monitored_edges.clear();
-        for &edge in edges {
-            if !self.state.monitored_edges.contains(&edge) {
-                self.state.monitored_edges.push(edge);
-            }
-        }
+    fn set_gates(&mut self, gates: &[EdgeGate]) -> Result<(), Self::Error> {
+        self.state.gates = gates.to_vec();
         self.state.sync_strips(&self.qh)?;
         self.queue.flush()?;
         Ok(())
@@ -840,13 +814,12 @@ impl CaptureBackend for WaylandCaptureBackend {
                     "zwp_relative_pointer_manager_v1",
                 ))?;
 
-        let target_output_id = self.state.last_hit.map(|hit| hit.output_id);
-        let target_output = target_output_id.and_then(|id| {
+        let target_output = self.state.last_hit.and_then(|hit| {
             self.state
                 .outputs
                 .iter()
-                .find(|o| o.id == id)
-                .map(|o| o.wl_output.clone())
+                .find(|o| o.geometry.contains(hit.x, hit.y))
+                .map(|o| (o.id, o.wl_output.clone()))
         });
 
         self.state.post_release_barrier.clear();
@@ -856,7 +829,7 @@ impl CaptureBackend for WaylandCaptureBackend {
         let surface = compositor.create_surface(&self.qh, ());
         let layer_surface = layer_shell.get_layer_surface(
             &surface,
-            target_output.as_ref(),
+            target_output.as_ref().map(|(_, output)| output),
             zwlr_layer_shell_v1::Layer::Overlay,
             "omniput-grab".to_owned(),
             &self.qh,
@@ -881,7 +854,7 @@ impl CaptureBackend for WaylandCaptureBackend {
             inhibitor: None,
             locked_pointer: None,
             relative_pointer: None,
-            target_output_id,
+            output_id: target_output.map(|(id, _)| id),
             configured_size: None,
             closed: false,
             last_pointer_enter_serial: None,
@@ -1315,15 +1288,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for CaptureState {
                     return;
                 }
 
-                let Some((strip_key, strip_w, strip_h)) = state
+                let Some(strip_key) = state
                     .strips
                     .iter()
                     .find(|s| s.surface.id() == surface.id())
-                    .map(|s| (s.key, s.width, s.height))
+                    .map(|s| s.key)
                 else {
                     return;
                 };
-                state.handle_strip_enter(strip_key, surface_x, surface_y, strip_w, strip_h);
+                state.handle_strip_enter(strip_key, surface_x, surface_y);
             }
             wl_pointer::Event::Leave { .. } => {
                 state.set_pointer_focus(GrabFocus::Elsewhere);
@@ -1503,8 +1476,28 @@ impl Dispatch<wl_callback::WlCallback, SyncKind> for CaptureState {
     }
 }
 
+impl Dispatch<wl_surface::WlSurface, ()> for CaptureState {
+    fn event(
+        state: &mut Self,
+        surface: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // A grab that did not start at an edge leaves the output to the
+        // compositor; this says which one it chose.
+        if let wl_surface::Event::Enter { output } = event
+            && let Some(grab) = &mut state.grab
+            && grab.surface == *surface
+            && let Some(entry) = state.outputs.iter().find(|o| o.wl_output == output)
+        {
+            grab.output_id = Some(entry.id);
+        }
+    }
+}
+
 delegate_noop!(CaptureState: ignore wl_compositor::WlCompositor);
-delegate_noop!(CaptureState: ignore wl_surface::WlSurface);
 delegate_noop!(CaptureState: ignore wl_region::WlRegion);
 delegate_noop!(CaptureState: ignore wl_shm::WlShm);
 delegate_noop!(CaptureState: ignore wl_shm_pool::WlShmPool);
@@ -1523,12 +1516,21 @@ mod tests {
     use std::io::Write;
     use std::os::unix::net::UnixStream;
 
+    use omniput_backend::Edge;
+
     use super::*;
 
     fn test_strip() -> StripKey {
         StripKey {
             output_id: 7,
-            edge: Edge::Right,
+            gate: EdgeGate {
+                edge: Edge::Right,
+                x: 3839,
+                y: 100,
+                length: 1080,
+            },
+            left: 1919,
+            top: 100,
         }
     }
 
@@ -1541,31 +1543,24 @@ mod tests {
         state.post_release_barrier.arm(1);
 
         // Pre-barrier enter on the same strip (or any strip) must be ignored.
-        state.handle_strip_enter(strip, 0.0, 540.0, 1, 1080);
-        state.handle_strip_enter(
-            StripKey {
-                output_id: 7,
-                edge: Edge::Top,
-            },
-            960.0,
-            0.0,
-            1920,
-            1,
-        );
+        state.handle_strip_enter(strip, 0.0, 540.0);
         assert!(state.pending_hits.is_empty());
 
         // Stale sync callback does not lift the barrier.
         state.handle_post_release_sync(0);
-        state.handle_strip_enter(strip, 0.0, 540.0, 1, 1080);
+        state.handle_strip_enter(strip, 0.0, 540.0);
         assert!(state.pending_hits.is_empty());
 
         // Matching sync callback lifts the barrier; immediate re-entry triggers
         // right away with no sleep/cooldown and no leave required.
         state.handle_post_release_sync(1);
-        state.handle_strip_enter(strip, 0.0, 540.0, 1, 1080);
+        state.handle_strip_enter(strip, 0.0, 540.0);
         assert_eq!(state.pending_hits.len(), 1);
         assert_eq!(state.pending_hits[0].edge, Edge::Right);
-        assert!((state.pending_hits[0].position - 0.5).abs() < 1e-9);
+        assert_eq!(
+            (state.pending_hits[0].x, state.pending_hits[0].y),
+            (3839, 640)
+        );
     }
 
     #[test]
@@ -1583,7 +1578,7 @@ mod tests {
         queue.flush().unwrap();
 
         // Enter before sync callback arrives -> ignored.
-        state.handle_strip_enter(strip, 0.0, 270.0, 1, 1080);
+        state.handle_strip_enter(strip, 0.0, 270.9);
         assert!(state.pending_hits.is_empty());
 
         // Write real Wayland wl_callback::done (opcode 0, 12-byte message) from server side.
@@ -1605,10 +1600,13 @@ mod tests {
         assert!(!state.post_release_barrier.is_active());
 
         // Enter immediately after sync callback -> exactly one hit, not lost or duplicated.
-        state.handle_strip_enter(strip, 0.0, 270.0, 1, 1080);
+        state.handle_strip_enter(strip, 0.0, 270.9);
         assert_eq!(state.pending_hits.len(), 1);
         assert_eq!(state.pending_hits[0].edge, Edge::Right);
-        assert!((state.pending_hits[0].position - 0.25).abs() < 1e-9);
+        assert_eq!(
+            (state.pending_hits[0].x, state.pending_hits[0].y),
+            (3839, 370)
+        );
     }
 
     #[test]
@@ -1621,19 +1619,21 @@ mod tests {
             None,
             Some(ReleaseCursorHint::Edge {
                 edge: Edge::Right,
-                position: 0.0,
+                x: 1919,
+                y: 0,
             }),
             None,
         );
         assert!(hx >= 2.0 && hy >= 2.0);
 
-        // Known configured_size with Edge hint at corner 0.0 stays off Top and Right strips.
+        // Known configured_size but no known output position still stays off every strip.
         let (ex, ey) = state.resolve_release_hint_coords(
             Some((1920, 1080)),
             Some(1),
             Some(ReleaseCursorHint::Edge {
                 edge: Edge::Right,
-                position: 0.0,
+                x: 1919,
+                y: 0,
             }),
             None,
         );
@@ -1652,7 +1652,7 @@ mod tests {
         let strip = test_strip();
 
         // A raw strip enter queues a hit without setting `last_hit` until a grab accepts it.
-        state.handle_strip_enter(strip, 0.0, 540.0, 1, 1080);
+        state.handle_strip_enter(strip, 0.0, 540.0);
         assert!(state.last_hit.is_none());
         assert_eq!(state.pending_hits.len(), 1);
 
@@ -1667,7 +1667,7 @@ mod tests {
 
         // When a hit triggers a break, `last_hit` is recorded; `take()` on release
         // consumes it so a subsequent non-edge grab does not teleport back to that edge.
-        state.handle_strip_enter(strip, 0.0, 270.0, 1, 1080);
+        state.handle_strip_enter(strip, 0.0, 270.9);
         if let Some(hit) = state.pending_hits.drain(..).next() {
             state.last_hit = Some(hit);
         }

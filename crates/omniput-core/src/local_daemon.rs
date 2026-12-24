@@ -31,9 +31,9 @@ use omniput_proto::ipc_wire::ipc::{
     self, ConfigErrorInfo, ConfigLayerInfo, ConfigLoadState, ConfigReloadFailedEvent,
     ConfigReloadedEvent, ConfigStatusInfo, ConfigValueSource, DaemonResponse, DaemonStoppingEvent,
     EffectiveConfigEntry, ErrorCode, ErrorResponse, FocusKind, FocusState, GetRemapRulesResponse,
-    IpcEvent, OutputsChangedEvent, PcOutputs, RemapRulesChangedEvent, SetModuleConfigResponse, SetRemapPausedResponse,
-    SetRemapRulesResponse, StatusResponse, SubscribeResponse, client_message, daemon_response,
-    ipc_event,
+    IpcEvent, OutputsChangedEvent, PcOutputs, RemapRulesChangedEvent, SetModuleConfigResponse,
+    SetRemapPausedResponse, SetRemapRulesResponse, StatusResponse, SubscribeResponse,
+    client_message, daemon_response, ipc_event,
 };
 use omniput_proto::{EvdevBitset, Event, KeyCode, KeyState};
 use omniput_remap_engine::{FocusChange, Stage, StageChain, StageCx};
@@ -46,13 +46,10 @@ use crate::common::{
 };
 use crate::config_watch::{ConfigWatchEvent, ConfigWatchSink, ConfigWatcherHandle};
 use crate::module::{ModuleRegistry, module_err_resp, unclaimed_module_names};
-use crate::pipeline::{
-    load_all_stage_chains_with_logger, proto_to_ruleset, ruleset_to_proto,
-};
+use crate::pipeline::{load_all_stage_chains_with_logger, proto_to_ruleset, ruleset_to_proto};
 use crate::pointer::{pointer_env_to_ipc, screen_outputs_to_ipc};
 
-const LAN_SHARING_NOT_INSTALLED_MSG: &str =
-    "LAN sharing is not installed in this build of omniput";
+const LAN_SHARING_NOT_INSTALLED_MSG: &str = "LAN sharing is not installed in this build of omniput";
 
 /// Active focus destination in local-only mode (always [`FocusTarget::Local`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -317,7 +314,8 @@ impl CoreDaemon {
             .collect();
         let normalized_config_path = config.config_path.map(normalize_config_path);
         let config_file_exists = normalized_config_path.as_ref().is_some_and(|p| p.exists());
-        let base_files_exist: Vec<bool> = normalized_base_paths.iter().map(|p| p.exists()).collect();
+        let base_files_exist: Vec<bool> =
+            normalized_base_paths.iter().map(|p| p.exists()).collect();
 
         let (core_tx, core_rx) = mpsc::channel::<LocalCoreMsg>();
         let (emit_tx, emit_rx) = mpsc::channel::<LocalEmitCmd>();
@@ -851,7 +849,10 @@ impl LocalControlLoop {
         let (dev_src, dev_file) = if self.name_overridden {
             (ConfigValueSource::Runtime, String::new())
         } else {
-            origin_to_proto(&self.active_provenance.device_name, self.config_path.as_ref())
+            origin_to_proto(
+                &self.active_provenance.device_name,
+                self.config_path.as_ref(),
+            )
         };
         entries.push(EffectiveConfigEntry {
             key: "device_name".to_string(),
@@ -948,7 +949,7 @@ impl LocalControlLoop {
             pairing_window_open: false,
             pairing_window_remaining_secs: 0,
             peers: Vec::new(),
-            adjacencies: Vec::new(),
+            layout: Vec::new(),
             group_id: String::new(),
             group_name: String::new(),
             notices: Vec::new(),
@@ -1006,7 +1007,9 @@ impl LocalControlLoop {
             local_chain: built.local_chain,
             local_remap_keys: built.local_remap_keys,
         });
-        self.capture_ctrl.chains_dirty.store(true, Ordering::Release);
+        self.capture_ctrl
+            .chains_dirty
+            .store(true, Ordering::Release);
     }
 
     fn refresh_rules_watcher(&mut self) {
@@ -1087,10 +1090,8 @@ impl LocalControlLoop {
                 });
             }
             Err(err) => {
-                let err_info = config_error_to_ipc(
-                    &err,
-                    changed_path.as_ref().or(self.config_path.as_ref()),
-                );
+                let err_info =
+                    config_error_to_ipc(&err, changed_path.as_ref().or(self.config_path.as_ref()));
                 self.config_error = Some(err_info.clone());
                 self.broadcast_event(&IpcEvent {
                     kind: Some(ipc_event::Kind::ConfigReloadFailed(
@@ -1786,8 +1787,8 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use omniput_backend::{
-        CaptureSession, ControlledState, Edge, EdgeHit, ErrorClass, GrabGuard, GrabRelease,
-        ReleaseCursorHint, StaticPointerEnvironmentReader,
+        CaptureSession, ControlledState, Edge, EdgeGate, EdgeHit, ErrorClass, GrabGuard,
+        GrabRelease, ReleaseCursorHint, StaticPointerEnvironmentReader,
     };
     use omniput_ipc::IpcClient;
     use omniput_proto::ipc_wire::ipc::{RemapAction, RemapActionRemap, RemapRule, remap_action};
@@ -1839,7 +1840,7 @@ mod tests {
     impl EdgeMonitor for FakeCapture {
         type Error = DummyErr;
 
-        fn set_monitored_edges(&mut self, _edges: &[Edge]) -> Result<(), Self::Error> {
+        fn set_gates(&mut self, _gates: &[EdgeGate]) -> Result<(), Self::Error> {
             Ok(())
         }
 
@@ -1878,7 +1879,7 @@ mod tests {
             Ok(())
         }
 
-        fn place_cursor(&mut self, _edge: Edge, _position: f64) -> Result<(), Self::Error> {
+        fn place_cursor(&mut self, _edge: Edge, _x: i32, _y: i32) -> Result<(), Self::Error> {
             Ok(())
         }
 

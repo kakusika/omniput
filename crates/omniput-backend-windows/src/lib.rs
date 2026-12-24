@@ -54,7 +54,7 @@
 //!   The capture thread sets `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` so
 //!   `EnumDisplayMonitors`, `SetWindowPos`, and `SetCursorPos`
 //!   match `MSLLHOOKSTRUCT::pt` in physical coordinates, follows
-//!   `WM_DISPLAYCHANGE`, and triggers only on outer desktop perimeter edges.
+//!   `WM_DISPLAYCHANGE`, and triggers only on the gates set by the core.
 //!   While remotely controlled (`EdgeMonitor::set_controlled_mode` = `Controlled`)
 //!   and ungrabbed, `WH_MOUSE_LL` forwards injected `WM_MOUSEMOVE` hook
 //!   coordinates (`LLMHF_INJECTED`) to [`geometry::EdgeTracker`] without

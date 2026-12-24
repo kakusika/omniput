@@ -23,7 +23,7 @@
 //!     [`omniput_net::SendScratch`] buffers without per-event heap allocation
 //!     or network blocking.
 //!   - *Emit thread* (`omniput-core-emit`): constructs and owns the `!Send`
-//!     `EmitBackend`, places the local cursor on the opposite entry edge via
+//!     `EmitBackend`, places the local cursor where it comes in via
 //!     [`omniput_backend::EmitBackend::place_cursor`] upon `FocusEnter`, applies
 //!     `target_chain`, and calls `release_all()` on peer liveness loss, peer
 //!     disconnect, focus transitions, and any emit error (the MVP policy for
@@ -56,7 +56,7 @@
 //!     only the top `config.ctmt` atomically without touching base layers.
 //!   - Core-managed `state.ctmt` stores group identity, group membership
 //!     (with `introduced_by`, `addr_hints`, and `removed` tombstones), and N-PC
-//!     screen adjacency using map-only cotomet syntax, prepended with a
+//!     the place and displays of each PC using map-only cotomet syntax, prepended with a
 //!     managed-by-omniput header and written atomically (`tmp` + `fsync` + `rename`).
 //! - **Group trust & state sync:** Only `state.ctmt` (membership + layout) is
 //!   synced across the group over authenticated Noise control channels using a
@@ -134,7 +134,6 @@ pub fn start_platform_daemon(config: DaemonConfig) -> Result<CoreDaemon, CoreErr
                 WindowsCaptureBackend::connect_with_logger(
                     WindowsCaptureConfig {
                         observe_ungrabbed_keys: true,
-                        ..WindowsCaptureConfig::default()
                     },
                     Some(std::sync::Arc::new(move |msg: &str| logger.log(msg))),
                 )

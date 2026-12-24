@@ -3,7 +3,7 @@
 //! # What it does
 //! Connects to the active Wayland compositor, places visible 1-pixel amber
 //! `zwlr_layer_surface_v1` strips along the outer edges of connected outputs,
-//! and prints each `EdgeHit` (`edge`, normalized `position`, `output_id`) when
+//! and prints each `EdgeHit` (`edge`, desktop position) when
 //! the pointer enters a strip. This example **never** calls
 //! `CaptureBackend::grab` and never grabs keyboard or pointer input.
 //!
@@ -21,7 +21,7 @@ mod linux {
     use std::process::ExitCode;
     use std::time::{Duration, Instant};
 
-    use omniput_backend::{Edge, EdgeMonitor};
+    use omniput_backend::{Edge, EdgeGate, EdgeMonitor};
     use omniput_backend_wayland::{StripAppearance, WaylandCaptureBackend, WaylandCaptureConfig};
 
     fn parse_args() -> Result<(Vec<Edge>, u64), String> {
@@ -78,7 +78,6 @@ mod linux {
 
         let config = WaylandCaptureConfig {
             strip_appearance: StripAppearance::VISIBLE_AMBER,
-            ..WaylandCaptureConfig::default()
         };
 
         let mut backend = match WaylandCaptureBackend::connect(config) {
@@ -97,7 +96,16 @@ mod linux {
             );
         }
 
-        if let Err(err) = backend.set_monitored_edges(&edges) {
+        let gates: Vec<EdgeGate> = backend
+            .outputs()
+            .iter()
+            .flat_map(|display| {
+                edges
+                    .iter()
+                    .map(|&edge| EdgeGate::whole(display.rect(), edge))
+            })
+            .collect();
+        if let Err(err) = backend.set_gates(&gates) {
             eprintln!("failed to configure edge strips: {err}");
             return ExitCode::FAILURE;
         }
@@ -111,10 +119,7 @@ mod linux {
         while Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if let Err(err) = backend.dispatch_edges(Some(remaining), &mut |hit| {
-                println!(
-                    "EDGE ENTER: edge={:?} position={:.3} output_id={}",
-                    hit.edge, hit.position, hit.output_id
-                );
+                println!("EDGE ENTER: edge={:?} at ({}, {})", hit.edge, hit.x, hit.y);
                 ControlFlow::Continue(())
             }) {
                 eprintln!("edge monitoring error: {err}");

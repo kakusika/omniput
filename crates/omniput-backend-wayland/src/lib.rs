@@ -30,11 +30,10 @@
 //!
 //! - **Capture (`WaylandCaptureBackend`):**
 //!   - *Edge strips:* 1-pixel `zwlr_layer_surface_v1` strips on `Layer::Overlay`
-//!     with `exclusive_zone(-1)` and `KeyboardInteractivity::None`. Multi-monitor
-//!     geometry from `zxdg_output_v1` (with `wl_output` fallback) filters out
-//!     interior edges shared between abutting outputs so triggers appear only on
-//!     the outer desktop perimeter, and `wl_registry` hotplug events rebuild
-//!     strips dynamically.
+//!     with `exclusive_zone(-1)` and `KeyboardInteractivity::None`, one per
+//!     [`omniput_backend::EdgeGate`]: only border parts that lead to another PC
+//!     react. Output geometry from `zxdg_output_v1` (with `wl_output` fallback)
+//!     locates them, and `wl_registry` hotplug events rebuild strips dynamically.
 //!   - *Exclusive grab:* creates a fullscreen `Layer::Overlay` surface with
 //!     `KeyboardInteractivity::Exclusive`, attaches
 //!     `zwp_keyboard_shortcuts_inhibit_manager_v1::inhibit_shortcuts`, locks the
@@ -76,7 +75,7 @@
 //!     all layer surfaces, pointer locks, and shortcut inhibitors.
 //!   - *Controlled mode edge watching:* When
 //!     [`omniput_backend::EdgeMonitor::set_controlled_mode`] enters
-//!     `Controlled { entry_edge }`, all outer-edge 1px strips stay active (not
+//!     `Controlled { entry_edge }`, the 1px strips stay active (not
 //!     suppressed) so `wl_pointer::enter` detects when the virtual-pointer-driven
 //!     cursor reaches an outer return/hand-off edge, with no cooldown or
 //!     latch-until-leave.
@@ -91,12 +90,9 @@
 //!     Because an unbound `zwlr_virtual_pointer_v1` on Hyprland normalizes
 //!     `motion_absolute(time, x, y, x_extent, y_extent)` as `(x / x_extent, y / y_extent)`
 //!     across the **combined global bounding box** `[min_x, max_x) × [min_y, max_y)`
-//!     of all active outputs, [`math::virtual_pointer_edge_coords`] resolves the
-//!     target pixel inward (`8 px`) off the outer edge segment of the
-//!     multi-output desktop (clamped away from perpendicular 1px strips) and maps
-//!     it into global bounding-box coordinates scaled by `256` so placement stays
-//!     inside the target output and never lands on a strip or dead bounding-box
-//!     gap.
+//!     of all active outputs, [`math::virtual_pointer_arrival_coords`] maps the
+//!     [`omniput_backend::arrival_point`] into that box, scaled by `256` so
+//!     rounding cannot move it to another pixel.
 //!   - Mirrors the seat's `wl_keyboard::keymap` (with an `"us"` fallback if the
 //!     seat has no physical keyboard yet) and ignores identical keymap updates to
 //!     prevent compositor broadcast loops. Uses `xkbcommon` (`XkbTracker`) with

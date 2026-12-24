@@ -3,14 +3,15 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use omniput_config::plane::PlaneRect;
 use omniput_proto::ipc_wire::ipc::{
     ConfigLoadState, ConfigValueSource, FocusChangeReason, FocusKind, FocusReturnReason,
-    FocusState, GetRemapRulesResponse, IpcEvent, LayoutAdjacency, LayoutAxis, LayoutRelation,
-    ListPeersResponse, ModuleNoticeSeverity, RemapRule, ScreenOutputInfo, SetRemapPausedResponse,
-    SetRemapRulesResponse, StatusResponse, ipc_event,
+    FocusState, GetRemapRulesResponse, IpcEvent, LayoutPc as PlacedPc, ListPeersResponse,
+    ModuleNoticeSeverity, RemapRule, SetRemapPausedResponse, SetRemapRulesResponse, StatusResponse,
+    ipc_event,
 };
 
-use crate::layout::{LayoutEdge, NodeInput, OutputRect};
+use crate::layout::{LayoutDisplay, LayoutPc, Move};
 
 const MAX_NOTICES: usize = 20;
 
@@ -32,7 +33,6 @@ pub struct PeerSummary {
     pub trusted: bool,
     pub rtt_ms: Option<u32>,
     pub modules: Vec<String>,
-    pub outputs: Vec<OutputRect>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -532,11 +532,7 @@ pub enum GuiCommand {
         accept: bool,
     },
     RemovePeer(String),
-    SetLayout {
-        subject: String,
-        relation: LayoutRelation,
-        anchor: String,
-    },
+    MovePc(Move),
     SetModuleConfig {
         module_name: String,
         raw_cotomet: String,
@@ -569,12 +565,11 @@ pub struct GuiState {
     pub local_name: String,
     pub local_fingerprint: String,
     pub listen_addr: String,
-    pub local_outputs: Vec<OutputRect>,
     pub focus: FocusTarget,
     pub pairing_window_open: bool,
     pub pairing_window_remaining_secs: u32,
     pub peers: Vec<PeerSummary>,
-    pub adjacencies: Vec<LayoutEdge>,
+    pub layout: Vec<PlacedPc>,
     pub discovered_peers: Vec<DiscoveredPeerSummary>,
     pub local_modules: Vec<LocalModuleSummary>,
     pub unclaimed_modules: Vec<String>,
@@ -597,12 +592,11 @@ impl GuiState {
     pub fn mark_disconnected(&mut self) {
         self.connected = false;
         self.network_capable = false;
-        self.local_outputs.clear();
         self.focus = FocusTarget::Local;
         self.pairing_window_open = false;
         self.pairing_window_remaining_secs = 0;
         self.peers.clear();
-        self.adjacencies.clear();
+        self.layout.clear();
         self.discovered_peers.clear();
         self.local_modules.clear();
         self.unclaimed_modules.clear();
@@ -685,10 +679,6 @@ impl GuiState {
         self.local_name = status.local_name;
         self.local_fingerprint = status.local_fingerprint;
         self.listen_addr = status.listen_addr;
-        self.local_outputs = status
-            .local_pointer_settings
-            .map(|ps| outputs_from_proto(ps.outputs))
-            .unwrap_or_default();
         self.pairing_window_open = status.pairing_window_open;
         self.pairing_window_remaining_secs = status.pairing_window_remaining_secs;
         self.remap.paused = status.remap_paused;
@@ -703,10 +693,6 @@ impl GuiState {
                 trusted: p.trusted,
                 rtt_ms: p.has_rtt.then_some(p.rtt_ms),
                 modules: p.modules.into_iter().map(|m| m.name).collect(),
-                outputs: p
-                    .pointer_settings
-                    .map(|ps| outputs_from_proto(ps.outputs))
-                    .unwrap_or_default(),
             })
             .collect();
         for peer in &self.peers {
@@ -714,7 +700,7 @@ impl GuiState {
                 self.pending_disconnects.remove(&peer.fingerprint);
             }
         }
-        self.adjacencies = edges_from_proto(status.adjacencies);
+        self.layout = status.layout;
         let mut module_errors = Vec::new();
         let mut overlay_summary = OverlayConfigSummary::default();
         let mut audio_summary = AudioConfigSummary::default();
@@ -1037,22 +1023,7 @@ impl GuiState {
                 }
             }
             ipc_event::Kind::LayoutChanged(ev) => {
-                self.adjacencies = edges_from_proto(ev.adjacencies.clone());
-                None
-            }
-            ipc_event::Kind::OutputsChanged(ev) => {
-                if let Some(pc) = ev.pc.clone() {
-                    let outputs = outputs_from_proto(pc.outputs);
-                    if pc.is_local {
-                        self.local_outputs = outputs;
-                    } else if let Some(peer) = self
-                        .peers
-                        .iter_mut()
-                        .find(|p| p.fingerprint == pc.pc_fingerprint)
-                    {
-                        peer.outputs = outputs;
-                    }
-                }
+                self.layout.clone_from(&ev.layout);
                 None
             }
             ipc_event::Kind::PairingRequested(ev) => {
@@ -1224,30 +1195,44 @@ impl GuiState {
         notes
     }
 
-    pub fn layout_node_inputs(&self) -> Vec<NodeInput> {
-        if !self.connected {
-            return Vec::new();
-        }
-        let mut out = Vec::with_capacity(1 + self.peers.len());
-        out.push(NodeInput {
-            name: self.local_name.clone(),
-            fingerprint: self.local_fingerprint.clone(),
-            is_local: true,
-            connected: true,
-            outputs: self.local_outputs.clone(),
-        });
-        for p in &self.peers {
-            if p.trusted {
-                out.push(NodeInput {
-                    name: p.name.clone(),
-                    fingerprint: p.fingerprint.clone(),
-                    is_local: false,
-                    connected: p.connected,
-                    outputs: p.outputs.clone(),
-                });
-            }
-        }
-        out
+    /// The placed PCs for the layout page.
+    pub fn layout_pcs(&self) -> Vec<LayoutPc> {
+        self.layout
+            .iter()
+            .map(|pc| LayoutPc {
+                name: pc.name.clone(),
+                fingerprint: pc.fingerprint.clone(),
+                is_local: pc.is_local,
+                connected: pc.is_local
+                    || self
+                        .peers
+                        .iter()
+                        .any(|p| p.fingerprint == pc.fingerprint && p.connected),
+                displays: pc
+                    .displays
+                    .iter()
+                    .map(|d| LayoutDisplay {
+                        name: d.name.clone(),
+                        rect: PlaneRect {
+                            x: d.x,
+                            y: d.y,
+                            width: d.width,
+                            height: d.height,
+                        },
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Names of group members that cannot be arranged yet, because they have
+    /// not reported their displays.
+    pub fn unplaced_pcs(&self) -> Vec<&str> {
+        self.peers
+            .iter()
+            .filter(|p| p.trusted && self.layout.iter().all(|pc| pc.fingerprint != p.fingerprint))
+            .map(|p| p.name.as_str())
+            .collect()
     }
 
     pub fn summary_text(&self) -> String {
@@ -1295,31 +1280,6 @@ fn focus_from_proto(focus: Option<FocusState>) -> FocusTarget {
     }
 }
 
-fn outputs_from_proto(outputs: Vec<ScreenOutputInfo>) -> Vec<OutputRect> {
-    outputs
-        .into_iter()
-        .map(|o| OutputRect {
-            name: o.name,
-            x: o.x,
-            y: o.y,
-            width: o.width,
-            height: o.height,
-            primary: o.primary,
-        })
-        .collect()
-}
-
-fn edges_from_proto(adjacencies: Vec<LayoutAdjacency>) -> Vec<LayoutEdge> {
-    adjacencies
-        .into_iter()
-        .map(|a| LayoutEdge {
-            first: a.first,
-            axis: LayoutAxis::try_from(a.axis).unwrap_or(LayoutAxis::Unspecified),
-            second: a.second,
-        })
-        .collect()
-}
-
 fn config_source_label(source: i32) -> &'static str {
     match ConfigValueSource::try_from(source) {
         Ok(ConfigValueSource::Default) => "default",
@@ -1355,46 +1315,8 @@ mod tests {
     use super::*;
     use omniput_proto::ipc_wire::ipc::{
         ConfigReloadFailedEvent, FocusReturnedEvent, FocusState, GroupMemberJoinedEvent,
-        ModuleNoticeEvent, OutputsChangedEvent, PairingRequestedEvent, PairingSucceededEvent,
-        PcOutputs, PeerStatus,
+        ModuleNoticeEvent, PairingRequestedEvent, PairingSucceededEvent, PeerStatus,
     };
-
-    #[test]
-    fn outputs_changed_updates_only_the_reporting_pc() {
-        let mut state = GuiState::default();
-        state.apply_status(StatusResponse {
-            local_fingerprint: "aaaa".into(),
-            peers: vec![PeerStatus {
-                fingerprint: "bbbb".into(),
-                trusted: true,
-                connected: true,
-                ..Default::default()
-            }],
-            ..Default::default()
-        });
-        let event = |fingerprint: &str, is_local, width| IpcEvent {
-            kind: Some(ipc_event::Kind::OutputsChanged(OutputsChangedEvent {
-                pc: Some(PcOutputs {
-                    pc_fingerprint: fingerprint.into(),
-                    is_local,
-                    outputs: vec![ScreenOutputInfo {
-                        width,
-                        height: 1080,
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                }),
-            })),
-        };
-
-        state.apply_event(&event("bbbb", false, 2560));
-        assert!(state.local_outputs.is_empty());
-        assert_eq!(state.peers[0].outputs[0].width, 2560);
-
-        state.apply_event(&event("aaaa", true, 1920));
-        assert_eq!(state.local_outputs[0].width, 1920);
-        assert_eq!(state.peers[0].outputs[0].width, 2560);
-    }
 
     #[test]
     fn apply_status_populates_local_focus_and_peers() {

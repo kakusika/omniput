@@ -20,9 +20,9 @@ use omniput_config::{
 };
 use omniput_ipc::{IpcClient, IpcEndpoint, IpcError, default_ipc_endpoint};
 use omniput_proto::ipc_wire::ipc::{
-    AccelVerdict, ConfigLoadState, ConfigValueSource, DuplicateNameWarning, FocusKind, LayoutAxis,
-    LayoutRelation, ModuleConfigLayer, ModuleConfigSection, PointerSettingsInfo, ScreenOutputInfo,
-    ipc_event,
+    AccelVerdict, ConfigLoadState, ConfigValueSource, DuplicateNameWarning, FocusKind,
+    LayoutBeside, LayoutPc, LayoutRelation, ModuleConfigLayer, ModuleConfigSection,
+    PointerSettingsInfo, ScreenOutputInfo, ipc_event, set_layout_request,
 };
 
 mod service;
@@ -525,15 +525,7 @@ fn run_status(endpoint: &IpcEndpoint, out: &mut dyn Write) -> Result<(), String>
         }
     }
 
-    let _ = writeln!(out, "Layout ({}):", st.adjacencies.len());
-    for adj in &st.adjacencies {
-        let rel = if adj.axis == LayoutAxis::Vertical as i32 {
-            "above"
-        } else {
-            "left-of"
-        };
-        let _ = writeln!(out, "  - {} {rel} {}", adj.first, adj.second);
-    }
+    write_layout(&st.layout, out);
     if !st.notices.is_empty() {
         let _ = writeln!(out, "Notices ({}):", st.notices.len());
         for n in &st.notices {
@@ -746,20 +738,27 @@ fn run_layout(
     out: &mut dyn Write,
 ) -> Result<(), String> {
     let mut client = IpcClient::connect(endpoint).map_err(|e| e.to_string())?;
-    let rel: LayoutRelation = relation.into();
-    let resp = client
-        .set_layout(pc, rel, anchor)
-        .map_err(|e| e.to_string())?;
-    let _ = writeln!(out, "Layout updated ({} link(s)):", resp.adjacencies.len());
-    for adj in &resp.adjacencies {
-        let rel_s = if adj.axis == LayoutAxis::Vertical as i32 {
-            "above"
-        } else {
-            "left-of"
-        };
-        let _ = writeln!(out, "  - {} {rel_s} {}", adj.first, adj.second);
-    }
+    let relation: LayoutRelation = relation.into();
+    let place = set_layout_request::Place::Beside(LayoutBeside {
+        relation: relation as i32,
+        anchor,
+    });
+    let resp = client.set_layout(pc, place).map_err(|e| e.to_string())?;
+    write_layout(&resp.layout, out);
     Ok(())
+}
+
+/// Lists every placed PC with the displays it has in the shared plane.
+fn write_layout(layout: &[LayoutPc], out: &mut dyn Write) {
+    let _ = writeln!(out, "Layout ({}):", layout.len());
+    for pc in layout {
+        let displays: Vec<String> = pc
+            .displays
+            .iter()
+            .map(|d| format!("{} {}x{} at ({}, {})", d.name, d.width, d.height, d.x, d.y))
+            .collect();
+        let _ = writeln!(out, "  - {}: {}", pc.name, displays.join(", "));
+    }
 }
 
 fn run_remove(endpoint: &IpcEndpoint, pc: String, out: &mut dyn Write) -> Result<(), String> {
@@ -1575,8 +1574,8 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use omniput_backend::{
-        CaptureBackend, CaptureSession, Edge, EdgeHit, EdgeMonitor, EmitBackend, GrabGuard,
-        GrabRelease,
+        CaptureBackend, CaptureSession, Edge, EdgeGate, EdgeHit, EdgeMonitor, EmitBackend,
+        GrabGuard, GrabRelease,
     };
     use omniput_core::{CoreDaemon, DaemonConfig};
     use omniput_net::{NetConfig, TimingConfig};
@@ -1956,7 +1955,7 @@ mod tests {
     }
     impl EdgeMonitor for IdleCap {
         type Error = DummyErr;
-        fn set_monitored_edges(&mut self, _edges: &[Edge]) -> Result<(), Self::Error> {
+        fn set_gates(&mut self, _gates: &[EdgeGate]) -> Result<(), Self::Error> {
             Ok(())
         }
         fn set_controlled_mode(
@@ -1980,7 +1979,7 @@ mod tests {
     struct IdleEmit(std::marker::PhantomData<Cell<()>>);
     impl EmitBackend for IdleEmit {
         type Error = DummyErr;
-        fn place_cursor(&mut self, _edge: Edge, _position: f64) -> Result<(), Self::Error> {
+        fn place_cursor(&mut self, _edge: Edge, _x: i32, _y: i32) -> Result<(), Self::Error> {
             Ok(())
         }
         fn emit(&mut self, _event: Event) -> Result<(), Self::Error> {

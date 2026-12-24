@@ -130,15 +130,20 @@ mod tests {
                         seq: 2,
                         actor: "aa".repeat(16),
                     }),
-                }],
-                layout_entries: vec![net::NetLayoutEntry {
-                    first: "laptop".to_string(),
-                    axis: net::NetLayoutAxis::Horizontal as i32,
-                    second: "workstation".to_string(),
-                    active: true,
-                    stamp: Some(net::NetSyncStamp {
-                        seq: 5,
-                        actor: "aa".repeat(16),
+                    position: Some(net::NetMemberPosition {
+                        x: -1920,
+                        y: 40,
+                        stamp: None,
+                    }),
+                    displays: Some(net::NetMemberDisplays {
+                        list: vec![net::NetMemberDisplay {
+                            name: "DP-1".to_string(),
+                            x: -1920,
+                            y: 0,
+                            width: 1920,
+                            height: 1080,
+                        }],
+                        stamp: None,
                     }),
                 }],
             })),
@@ -162,8 +167,11 @@ mod tests {
         let enter = net::ControlPacket {
             kind: Some(net::control_packet::Kind::FocusEnter(net::FocusEnter {
                 seq: 11,
-                exit_edge: net::NetEdge::Right as i32,
-                position: 0.375,
+                entry: Some(net::NetBorderPoint {
+                    edge: net::NetEdge::Left as i32,
+                    x: -1920,
+                    y: 375,
+                }),
             })),
         };
         encode_control_into(&enter, &mut buf).unwrap();
@@ -173,8 +181,11 @@ mod tests {
         let reached = net::ControlPacket {
             kind: Some(net::control_packet::Kind::EdgeReached(net::EdgeReached {
                 seq: 4,
-                edge: net::NetEdge::Left as i32,
-                position: 0.625,
+                at: Some(net::NetBorderPoint {
+                    edge: net::NetEdge::Left as i32,
+                    x: 0,
+                    y: 625,
+                }),
             })),
         };
         encode_control_into(&reached, &mut buf).unwrap();

@@ -8,7 +8,7 @@ use omniput_backend::{Edge, EmitBackend, KeyRepeat, PointerMeasureTap};
 use omniput_proto::{ButtonCode, Event, KeyCode, KeyState};
 
 use crate::error::WindowsError;
-use crate::geometry::{MonitorRect, center_placement_point, edge_placement_point};
+use crate::geometry::{MonitorRect, arrival_on_monitors, center_placement_point};
 use crate::scancode::{EmitKey, evdev_to_emit_key, evdev_to_win_button};
 use crate::state::{DEFAULT_WINDOWS_KEY_REPEAT, EvdevBitset};
 use crate::sys::{self, InputCmd, MAX_SEND_INPUT_BATCH};
@@ -59,9 +59,9 @@ impl Drop for WindowsEmitBackend {
 impl EmitBackend for WindowsEmitBackend {
     type Error = WindowsError;
 
-    fn place_cursor(&mut self, edge: Edge, position: f64) -> Result<(), Self::Error> {
+    fn place_cursor(&mut self, edge: Edge, x: i32, y: i32) -> Result<(), Self::Error> {
         sys::enumerate_monitors(&mut self.monitors)?;
-        if let Some((_, (x, y))) = edge_placement_point(&self.monitors, edge, position) {
+        if let Some((x, y)) = arrival_on_monitors(&self.monitors, edge, x, y) {
             sys::set_cursor_pos(x, y)?;
             if let Some(tap) = &self.measure_tap
                 && tap.is_active()

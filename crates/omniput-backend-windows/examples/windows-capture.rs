@@ -33,7 +33,9 @@ mod windows {
     use std::process::ExitCode;
     use std::time::{Duration, Instant};
 
-    use omniput_backend::{Edge, EdgeMonitor, ExitReason, GuardVerdict, RawGuard, run_guarded};
+    use omniput_backend::{
+        Edge, EdgeGate, EdgeMonitor, ExitReason, GuardVerdict, RawGuard, run_guarded,
+    };
     use omniput_backend_windows::{WindowsCaptureBackend, WindowsCaptureConfig};
     use omniput_proto::{Event, KeyCode, KeyState};
 
@@ -113,7 +115,16 @@ mod windows {
             }
         };
 
-        if let Err(err) = backend.set_monitored_edges(&edges) {
+        let gates: Vec<EdgeGate> = backend
+            .monitors()
+            .iter()
+            .flat_map(|display| {
+                edges
+                    .iter()
+                    .map(|&edge| EdgeGate::whole(display.rect(), edge))
+            })
+            .collect();
+        if let Err(err) = backend.set_gates(&gates) {
             eprintln!("failed to configure monitored edges: {err}");
             return ExitCode::FAILURE;
         }
@@ -149,8 +160,8 @@ mod windows {
         println!(
             "Edge {:?} hit (pos={:.3}, output={}); grabbing for at most {}s (or press Esc)...",
             hit.edge,
-            hit.position,
-            hit.output_id,
+            hit.x,
+            hit.y,
             HARD_GRAB_TIMEOUT.as_secs()
         );
 
