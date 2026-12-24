@@ -1,5 +1,7 @@
 //! `omniput-tablet` binary entry point.
 
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 mod config;
 #[cfg(any(target_os = "linux", test))]
 mod engine;
