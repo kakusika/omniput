@@ -8,13 +8,13 @@ use std::sync::mpsc::Receiver;
 
 use omniput_ipc::IpcEndpoint;
 
-use crate::config::ResolvedTabletConfig;
+use crate::ipc::TabletInput;
 
 pub fn create_wakeup_notifier() -> Box<dyn Fn() + Send + Sync> {
     Box::new(|| {})
 }
 
-pub fn run(rx: Receiver<ResolvedTabletConfig>, _ipc_override: Option<IpcEndpoint>) {
+pub fn run(rx: Receiver<TabletInput>, _ipc_override: Option<IpcEndpoint>) {
     eprintln!(
         "omniput-tablet: running on Windows (tablet drawing/buttons are delegated to OS/Wacom Driver; keeping module registered)"
     );

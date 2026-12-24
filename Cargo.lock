@@ -4227,8 +4227,13 @@ dependencies = [
  "omniput-ipc",
  "omniput-module-sdk",
  "omniput-proto",
+ "origiri-theme",
  "rustix 1.1.6",
  "serde",
+ "serde_json",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
 ]
 
 [[package]]

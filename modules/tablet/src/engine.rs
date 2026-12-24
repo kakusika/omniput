@@ -5,8 +5,10 @@ use std::collections::BTreeMap;
 use omniput_proto::KeyCode;
 
 use crate::config::{
-    OverlayTriggerMode, PointerMode, ResolvedTabletConfig, TabletAction, glob_matches,
+    DisplayCommand, DisplayRef, Fit, MapTarget, OverlayTriggerMode, PointerMode,
+    ResolvedTabletConfig, TabletAction, TabletCommand, glob_matches,
 };
+use crate::mapping::{Axis, Desktop, Display, PenMap};
 
 /// High-level output action emitted by [`TabletEngine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +20,10 @@ pub enum TabletOutputEvent {
     OverlayRelease(String),
     OverlayToggle(String),
     PointerModeChanged(usize, PointerMode),
+    /// The tablet now covers these displays: point them out to the user.
+    OutlineDisplays(Vec<String>),
+    /// Something the user asked for cannot be done.
+    Notice(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +88,28 @@ pub struct TabletEngine {
     active_buttons: BTreeMap<(usize, bool, u16), ActiveButtonKind>,
     rings: BTreeMap<usize, RingAccumulator>,
     pointer_modes: BTreeMap<usize, PointerMode>,
+    desktop: Desktop,
+    targets: Vec<TargetState>,
+    map_revision: u64,
+}
+
+/// What one device rule currently covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TargetState {
+    current: MapTarget,
+    /// Target to return to from the whole desktop.
+    before_all: Option<MapTarget>,
+}
+
+fn initial_targets(config: &ResolvedTabletConfig) -> Vec<TargetState> {
+    config
+        .devices
+        .iter()
+        .map(|rule| TargetState {
+            current: rule.target.clone(),
+            before_all: None,
+        })
+        .collect()
 }
 
 impl TabletEngine {
@@ -94,25 +122,184 @@ impl TabletEngine {
             .map(|(i, r)| (i, r.pointer_mode))
             .collect();
         Self {
+            targets: initial_targets(&config),
             config,
-            active_buttons: BTreeMap::new(),
-            rings: BTreeMap::new(),
             pointer_modes,
+            ..Self::default()
         }
     }
 
     /// Replaces the active configuration, releasing any currently held outputs first.
     pub fn update_config(&mut self, config: ResolvedTabletConfig) -> Vec<TabletOutputEvent> {
-        let released = self.release_all();
+        let mut out = self.release_all();
         self.pointer_modes = config
             .devices
             .iter()
             .enumerate()
             .map(|(i, r)| (i, r.pointer_mode))
             .collect();
+        self.targets = initial_targets(&config);
         self.config = config;
         self.rings.clear();
-        released
+        self.map_revision += 1;
+        out.extend(self.missing_target_notices());
+        out
+    }
+
+    /// Replaces the displays of this PC.
+    pub fn update_displays(
+        &mut self,
+        pc_name: String,
+        displays: Vec<Display>,
+    ) -> Vec<TabletOutputEvent> {
+        self.desktop.pc_name = pc_name;
+        self.desktop.set_displays(displays);
+        self.map_revision += 1;
+        self.missing_target_notices()
+    }
+
+    /// Records which display has focus.
+    pub fn update_focused_display(&mut self, name: String) {
+        if self.desktop.focused.as_deref() != Some(name.as_str()) {
+            self.desktop.focused = Some(name);
+            self.map_revision += 1;
+        }
+    }
+
+    /// Changes whenever a map from [`Self::pen_map`] may be outdated.
+    pub fn map_revision(&self) -> u64 {
+        self.map_revision
+    }
+
+    /// Transform for a pen of rule `rule_idx`, or `None` while the displays
+    /// are unknown.
+    pub fn pen_map(&self, rule_idx: usize, x: Axis, y: Axis) -> Option<PenMap> {
+        let target = &self.targets.get(rule_idx)?.current;
+        let fit = self
+            .config
+            .devices
+            .get(rule_idx)
+            .map_or(Fit::default(), |r| r.fit);
+        PenMap::new(x, y, &self.desktop, target, fit)
+    }
+
+    /// Says why `display` cannot be a target, or `None` if it can.
+    fn unavailable(&self, display: &DisplayRef) -> Option<String> {
+        if let Some(pc) = &display.pc
+            && !self.desktop.is_local(display)
+        {
+            return Some(format!(
+                "The tablet cannot be mapped to a display of another PC yet ({pc}/{})",
+                display.name
+            ));
+        }
+        self.desktop
+            .displays()
+            .iter()
+            .all(|d| d.name != display.name)
+            .then(|| format!("Display {} is not connected", display.name))
+    }
+
+    /// Reports configured or chosen targets that fell back to the whole desktop.
+    fn missing_target_notices(&self) -> Vec<TabletOutputEvent> {
+        if self.desktop.displays().is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for state in &self.targets {
+            if let MapTarget::Display(display) = &state.current
+                && let Some(reason) = self.unavailable(display)
+            {
+                push_unique(&mut out, TabletOutputEvent::Notice(reason));
+            }
+        }
+        out
+    }
+
+    /// Runs `command` for one device rule, or for all of them.
+    pub fn run_command(
+        &mut self,
+        rule_idx: Option<usize>,
+        command: &TabletCommand,
+    ) -> Vec<TabletOutputEvent> {
+        if !self.config.enabled {
+            return Vec::new();
+        }
+        let rules = match rule_idx {
+            Some(idx) => idx..idx + 1,
+            None => 0..self.config.devices.len(),
+        };
+        let mut out = Vec::new();
+        for idx in rules {
+            match command {
+                TabletCommand::TogglePointerMode => {
+                    let next = match self.pointer_mode(idx) {
+                        PointerMode::Tablet => PointerMode::Mouse,
+                        PointerMode::Mouse => PointerMode::Tablet,
+                    };
+                    self.pointer_modes.insert(idx, next);
+                    out.push(TabletOutputEvent::PointerModeChanged(idx, next));
+                }
+                TabletCommand::Display(command) => {
+                    if let Some(ev) = self.switch_display(idx, command) {
+                        push_unique(&mut out, ev);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn switch_display(
+        &mut self,
+        rule_idx: usize,
+        command: &DisplayCommand,
+    ) -> Option<TabletOutputEvent> {
+        let state = self.targets.get(rule_idx)?.clone();
+        let displays = self.desktop.displays();
+        let named = |idx: usize| {
+            displays.get(idx).map(|d| {
+                MapTarget::Display(DisplayRef {
+                    pc: None,
+                    name: d.name.clone(),
+                })
+            })
+        };
+        let position = self
+            .desktop
+            .display_for(&state.current)
+            .and_then(|cur| displays.iter().position(|d| d.name == cur.name));
+        let count = displays.len();
+        let next = match command {
+            DisplayCommand::Next => named(position.map_or(0, |i| (i + 1) % count))?,
+            DisplayCommand::Previous => named(match position {
+                Some(i) => (i + count - 1) % count,
+                None => count.checked_sub(1)?,
+            })?,
+            DisplayCommand::ToggleAll if state.current != MapTarget::All => MapTarget::All,
+            DisplayCommand::ToggleAll => match state.before_all.clone() {
+                Some(target) => target,
+                None => named(0)?,
+            },
+            DisplayCommand::Set(target) => target.clone(),
+        };
+        if let MapTarget::Display(display) = &next
+            && let Some(reason) = self.unavailable(display)
+        {
+            return Some(TabletOutputEvent::Notice(reason));
+        }
+
+        let outline = match (&next, self.desktop.display_for(&next)) {
+            (_, Some(display)) => vec![display.name.clone()],
+            _ => displays.iter().map(|d| d.name.clone()).collect(),
+        };
+        let slot = &mut self.targets[rule_idx];
+        if next == MapTarget::All && state.current != MapTarget::All {
+            slot.before_all = Some(state.current);
+        }
+        slot.current = next;
+        self.map_revision += 1;
+        Some(TabletOutputEvent::OutlineDisplays(outline))
     }
 
     /// Returns the active [`PointerMode`] for `rule_idx`.
@@ -207,14 +394,7 @@ impl TabletEngine {
                 id,
                 mode: OverlayTriggerMode::Toggle,
             } => vec![TabletOutputEvent::OverlayToggle(id)],
-            TabletAction::TogglePointerMode => {
-                let next = match self.pointer_mode(rule_idx) {
-                    PointerMode::Tablet => PointerMode::Mouse,
-                    PointerMode::Mouse => PointerMode::Tablet,
-                };
-                self.pointer_modes.insert(rule_idx, next);
-                vec![TabletOutputEvent::PointerModeChanged(rule_idx, next)]
-            }
+            TabletAction::Command(command) => self.run_command(Some(rule_idx), &command),
         }
     }
 
@@ -245,33 +425,25 @@ impl TabletEngine {
         }
 
         let (cw, ccw) = acc.on_sample(raw, ring_cfg.step, max_value);
-        let mut out = Vec::with_capacity(cw + ccw);
-        for _ in 0..cw {
-            if let Some(action) = &ring_cfg.cw {
-                emit_ring_action(action, &mut out);
-            }
-        }
-        for _ in 0..ccw {
-            if let Some(action) = &ring_cfg.ccw {
-                emit_ring_action(action, &mut out);
-            }
-        }
-        out
-    }
-
-    /// Toggles [`PointerMode`] for every configured device rule.
-    pub fn toggle_all_pointer_modes(&mut self) -> Vec<TabletOutputEvent> {
-        if !self.config.enabled {
+        let (steps, action) = if cw > 0 {
+            (cw, ring_cfg.cw.clone())
+        } else {
+            (ccw, ring_cfg.ccw.clone())
+        };
+        let Some(action) = action else {
             return Vec::new();
-        }
-        let mut out = Vec::with_capacity(self.config.devices.len());
-        for idx in 0..self.config.devices.len() {
-            let next = match self.pointer_mode(idx) {
-                PointerMode::Tablet => PointerMode::Mouse,
-                PointerMode::Mouse => PointerMode::Tablet,
-            };
-            self.pointer_modes.insert(idx, next);
-            out.push(TabletOutputEvent::PointerModeChanged(idx, next));
+        };
+        let mut out = Vec::with_capacity(steps);
+        for _ in 0..steps {
+            match &action {
+                TabletAction::Keys(keys) => out.push(TabletOutputEvent::KeyChordTap(keys.clone())),
+                TabletAction::Overlay { id, .. } => {
+                    out.push(TabletOutputEvent::OverlayToggle(id.clone()));
+                }
+                TabletAction::Command(command) => {
+                    out.extend(self.run_command(Some(rule_idx), command));
+                }
+            }
         }
         out
     }
@@ -292,11 +464,9 @@ impl TabletEngine {
     }
 }
 
-fn emit_ring_action(action: &TabletAction, out: &mut Vec<TabletOutputEvent>) {
-    match action {
-        TabletAction::Keys(keys) => out.push(TabletOutputEvent::KeyChordTap(keys.clone())),
-        TabletAction::Overlay { id, .. } => out.push(TabletOutputEvent::OverlayToggle(id.clone())),
-        TabletAction::TogglePointerMode => {}
+fn push_unique(out: &mut Vec<TabletOutputEvent>, ev: TabletOutputEvent) {
+    if !out.contains(&ev) {
+        out.push(ev);
     }
 }
 
@@ -304,6 +474,7 @@ fn emit_ring_action(action: &TabletAction, out: &mut Vec<TabletOutputEvent>) {
 mod tests {
     use super::*;
     use crate::config::{ResolvedDeviceRules, ResolvedRing};
+    use crate::mapping::Rect;
 
     fn sample_config() -> ResolvedTabletConfig {
         ResolvedTabletConfig {
@@ -311,6 +482,8 @@ mod tests {
             devices: vec![ResolvedDeviceRules {
                 match_pattern: "Wacom*".into(),
                 pointer_mode: PointerMode::Tablet,
+                target: MapTarget::All,
+                fit: Fit::Contain,
                 stylus_buttons: BTreeMap::from([(
                     0x14b,
                     TabletAction::Overlay {
@@ -323,7 +496,10 @@ mod tests {
                         0x100,
                         TabletAction::Keys(vec![KeyCode::LEFT_CTRL, KeyCode::Z]),
                     ),
-                    (0x101, TabletAction::TogglePointerMode),
+                    (
+                        0x101,
+                        TabletAction::Command(TabletCommand::TogglePointerMode),
+                    ),
                 ]),
                 ring: Some(ResolvedRing {
                     cw: Some(TabletAction::Keys(vec![KeyCode::RIGHT_BRACE])),
@@ -401,5 +577,101 @@ mod tests {
             )]
         );
         assert_eq!(engine.pointer_mode(0), PointerMode::Tablet);
+    }
+
+    fn display(name: &str, x: f64) -> Display {
+        Display {
+            name: name.into(),
+            rect: Rect {
+                x,
+                y: 0.0,
+                w: 1920.0,
+                h: 1080.0,
+            },
+        }
+    }
+
+    fn outline(names: &[&str]) -> Vec<TabletOutputEvent> {
+        vec![TabletOutputEvent::OutlineDisplays(
+            names.iter().map(|n| n.to_string()).collect(),
+        )]
+    }
+
+    fn run(engine: &mut TabletEngine, action: &str) -> Vec<TabletOutputEvent> {
+        engine.run_command(None, &TabletCommand::parse(action).unwrap())
+    }
+
+    #[test]
+    fn display_commands_walk_the_displays_from_left_to_right() {
+        let mut engine = TabletEngine::new(sample_config());
+        // Nothing to switch to before the displays are known.
+        assert!(run(&mut engine, "next_display").is_empty());
+        assert!(run(&mut engine, "prev_display").is_empty());
+
+        engine.update_displays("pc".into(), vec![display("B", 1920.0), display("A", 0.0)]);
+        assert_eq!(run(&mut engine, "next_display"), outline(&["A"]));
+        assert_eq!(run(&mut engine, "next_display"), outline(&["B"]));
+        assert_eq!(run(&mut engine, "next_display"), outline(&["A"]));
+        assert_eq!(run(&mut engine, "prev_display"), outline(&["B"]));
+        assert_eq!(
+            run(&mut engine, "toggle_all_displays"),
+            outline(&["A", "B"])
+        );
+        assert_eq!(run(&mut engine, "toggle_all_displays"), outline(&["B"]));
+        assert_eq!(run(&mut engine, "display:pc/A"), outline(&["A"]));
+    }
+
+    #[test]
+    fn unavailable_targets_are_refused_and_reported() {
+        let mut engine = TabletEngine::new(sample_config());
+        engine.update_displays("pc".into(), vec![display("A", 0.0), display("B", 1920.0)]);
+        run(&mut engine, "display:B");
+        for action in ["display:C", "display:win/A"] {
+            let revision = engine.map_revision();
+            assert!(matches!(
+                run(&mut engine, action)[..],
+                [TabletOutputEvent::Notice(_)]
+            ));
+            assert_eq!(engine.map_revision(), revision);
+        }
+
+        // Unplugging the target is reported; plugging it back restores it.
+        assert!(matches!(
+            engine.update_displays("pc".into(), vec![display("A", 0.0)])[..],
+            [TabletOutputEvent::Notice(_)]
+        ));
+        assert!(
+            engine
+                .update_displays("pc".into(), vec![display("A", 0.0), display("B", 1920.0)])
+                .is_empty()
+        );
+        assert_eq!(run(&mut engine, "next_display"), outline(&["A"]));
+    }
+
+    #[test]
+    fn the_map_follows_focus_and_configuration() {
+        let axis = Axis {
+            min: 0,
+            max: 1000,
+            resolution: 0,
+        };
+        let mut engine = TabletEngine::new(sample_config());
+        assert!(engine.pen_map(0, axis, axis).is_none());
+        engine.update_displays("pc".into(), vec![display("A", 0.0), display("B", 1920.0)]);
+
+        run(&mut engine, "display:focused");
+        let whole_desktop = engine.pen_map(0, axis, axis);
+        engine.update_focused_display("B".into());
+        let on_b = engine.pen_map(0, axis, axis).unwrap();
+        assert_ne!(whole_desktop.as_ref(), Some(&on_b));
+        assert!(on_b.map(0, 0).0 >= 500);
+        let revision = engine.map_revision();
+        engine.update_focused_display("B".into());
+        assert_eq!(engine.map_revision(), revision);
+
+        let mut config = sample_config();
+        config.devices[0].fit = Fit::Stretch;
+        assert!(engine.update_config(config).is_empty());
+        assert_ne!(engine.map_revision(), revision);
     }
 }

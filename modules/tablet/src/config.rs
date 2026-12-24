@@ -33,6 +33,81 @@ pub enum PointerMode {
     Mouse,
 }
 
+/// A display, optionally qualified with the PC it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayRef {
+    /// `None` for this PC.
+    pub pc: Option<String>,
+    pub name: String,
+}
+
+/// What the tablet surface covers.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum MapTarget {
+    /// Every display of this PC.
+    #[default]
+    All,
+    /// The display that has keyboard focus.
+    Focused,
+    Display(DisplayRef),
+}
+
+impl MapTarget {
+    /// Parses `all`, `focused`, `<display>` or `<pc>/<display>`.
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let spec = spec.trim();
+        match spec {
+            "" => Err("display target cannot be empty".to_string()),
+            "all" => Ok(Self::All),
+            "focused" => Ok(Self::Focused),
+            _ => {
+                let (pc, name) = match spec.split_once('/') {
+                    Some((pc, name)) => (Some(pc.trim()), name.trim()),
+                    None => (None, spec),
+                };
+                if name.is_empty() || pc == Some("") {
+                    return Err(format!(
+                        "invalid display target '{spec}' (expected '<display>' or '<pc>/<display>')"
+                    ));
+                }
+                Ok(Self::Display(DisplayRef {
+                    pc: pc.map(str::to_string),
+                    name: name.to_string(),
+                }))
+            }
+        }
+    }
+}
+
+/// How the tablet surface is fitted to its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fit {
+    /// Keep the proportions of the drawing: use the largest centered part of
+    /// the surface that has the shape of the target.
+    #[default]
+    Contain,
+    /// Use the whole surface, distorting the drawing if the shapes differ.
+    Stretch,
+}
+
+/// Raw `mapping: (...)` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MappingConfig {
+    pub target: String,
+    pub fit: Fit,
+}
+
+impl Default for MappingConfig {
+    fn default() -> Self {
+        Self {
+            target: "all".to_string(),
+            fit: Fit::default(),
+        }
+    }
+}
+
 /// Overlay trigger mode for tablet buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -81,6 +156,7 @@ pub struct TabletDeviceConfig {
     #[serde(rename = "match", default = "default_match_pattern")]
     pub match_pattern: String,
     pub pointer_mode: PointerMode,
+    pub mapping: MappingConfig,
     pub stylus_buttons: BTreeMap<String, ActionEntryConfig>,
     pub pad_buttons: BTreeMap<String, ActionEntryConfig>,
     pub ring: Option<RingConfig>,
@@ -91,6 +167,7 @@ impl Default for TabletDeviceConfig {
         Self {
             match_pattern: default_match_pattern(),
             pointer_mode: PointerMode::Tablet,
+            mapping: MappingConfig::default(),
             stylus_buttons: BTreeMap::new(),
             pad_buttons: BTreeMap::new(),
             ring: None,
@@ -116,6 +193,40 @@ impl Default for TabletConfig {
     }
 }
 
+/// Changes what the tablet surface covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisplayCommand {
+    Next,
+    Previous,
+    /// Switches between the whole desktop and the display used before it.
+    ToggleAll,
+    Set(MapTarget),
+}
+
+/// Command understood by the running module, whichever way it arrives: a
+/// button, the ring, the control socket or `omniput-tablet --action`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TabletCommand {
+    TogglePointerMode,
+    Display(DisplayCommand),
+}
+
+impl TabletCommand {
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let spec = spec.trim();
+        Ok(match spec {
+            "toggle_pointer_mode" => Self::TogglePointerMode,
+            "next_display" => Self::Display(DisplayCommand::Next),
+            "prev_display" => Self::Display(DisplayCommand::Previous),
+            "toggle_all_displays" => Self::Display(DisplayCommand::ToggleAll),
+            _ => match spec.strip_prefix("display:") {
+                Some(target) => Self::Display(DisplayCommand::Set(MapTarget::parse(target)?)),
+                None => return Err(format!("unknown tablet action '{spec}'")),
+            },
+        })
+    }
+}
+
 /// Validated action bound to a tablet button or ring step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TabletAction {
@@ -124,7 +235,7 @@ pub enum TabletAction {
         id: String,
         mode: OverlayTriggerMode,
     },
-    TogglePointerMode,
+    Command(TabletCommand),
 }
 
 /// Validated ring configuration.
@@ -140,6 +251,8 @@ pub struct ResolvedRing {
 pub struct ResolvedDeviceRules {
     pub match_pattern: String,
     pub pointer_mode: PointerMode,
+    pub target: MapTarget,
+    pub fit: Fit,
     pub stylus_buttons: BTreeMap<u16, TabletAction>,
     pub pad_buttons: BTreeMap<u16, TabletAction>,
     pub ring: Option<ResolvedRing>,
@@ -278,15 +391,10 @@ fn validate_action(
             mode: entry.mode,
         });
     }
-    match entry.action.as_deref().map(str::trim) {
-        Some("toggle_pointer_mode") => Ok(TabletAction::TogglePointerMode),
-        Some(other) => Err(ModuleValidationError::new(
-            file,
-            path,
-            format!("unknown tablet action '{other}'"),
-        )),
-        None => unreachable!(),
-    }
+    let action = entry.action.as_deref().unwrap_or_default();
+    TabletCommand::parse(action)
+        .map(TabletAction::Command)
+        .map_err(|msg| ModuleValidationError::new(file, path, msg))
 }
 
 /// Validates a parsed [`TabletConfig`] into [`ResolvedTabletConfig`].
@@ -306,6 +414,15 @@ pub fn validate_tablet_config(
                 "device match pattern cannot be empty",
             ));
         }
+
+        let target = MapTarget::parse(&dev.mapping.target).unwrap_or_else(|msg| {
+            errors.push(ModuleValidationError::new(
+                file,
+                format!("{base}.mapping.target"),
+                msg,
+            ));
+            MapTarget::default()
+        });
 
         let mut stylus_buttons = BTreeMap::new();
         for (btn_name, action_cfg) in &dev.stylus_buttons {
@@ -385,6 +502,8 @@ pub fn validate_tablet_config(
         devices.push(ResolvedDeviceRules {
             match_pattern: dev.match_pattern.trim().to_string(),
             pointer_mode: dev.pointer_mode,
+            target,
+            fit: dev.mapping.fit,
             stylus_buttons,
             pad_buttons,
             ring,
@@ -460,6 +579,10 @@ mod tests {
             devices: vec![TabletDeviceConfig {
                 match_pattern: "Wacom*".into(),
                 pointer_mode: PointerMode::Mouse,
+                mapping: MappingConfig {
+                    target: "win/DP-1".into(),
+                    fit: Fit::Stretch,
+                },
                 stylus_buttons: BTreeMap::from([(
                     "BTN_STYLUS".into(),
                     ActionEntryConfig {
@@ -501,6 +624,14 @@ mod tests {
         assert_eq!(resolved.devices.len(), 1);
         assert_eq!(resolved.devices[0].pointer_mode, PointerMode::Mouse);
         assert_eq!(
+            resolved.devices[0].target,
+            MapTarget::Display(DisplayRef {
+                pc: Some("win".into()),
+                name: "DP-1".into(),
+            })
+        );
+        assert_eq!(resolved.devices[0].fit, Fit::Stretch);
+        assert_eq!(
             resolved.devices[0].stylus_buttons.get(&0x14b),
             Some(&TabletAction::Overlay {
                 id: "main".into(),
@@ -513,6 +644,10 @@ mod tests {
             devices: vec![TabletDeviceConfig {
                 match_pattern: "".into(),
                 pointer_mode: PointerMode::Tablet,
+                mapping: MappingConfig {
+                    target: "win/".into(),
+                    fit: Fit::Contain,
+                },
                 stylus_buttons: BTreeMap::from([(
                     "BAD_BTN".into(),
                     ActionEntryConfig {
@@ -531,6 +666,23 @@ mod tests {
             }],
         };
         let errs = validate_tablet_config(&invalid, "config.ctmt").unwrap_err();
-        assert_eq!(errs.len(), 3);
+        assert_eq!(errs.len(), 4);
+    }
+
+    #[test]
+    fn commands_parse_from_their_written_form() {
+        assert_eq!(
+            TabletCommand::parse(" next_display "),
+            Ok(TabletCommand::Display(DisplayCommand::Next))
+        );
+        assert_eq!(
+            TabletCommand::parse("display:focused"),
+            Ok(TabletCommand::Display(DisplayCommand::Set(
+                MapTarget::Focused
+            )))
+        );
+        assert!(TabletCommand::parse("display:").is_err());
+        assert!(TabletCommand::parse("").is_err());
+        assert!(TabletCommand::parse("displays").is_err());
     }
 }

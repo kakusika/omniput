@@ -5,15 +5,16 @@
 //!   `omniput-overlay` control commands.
 //! - Pen devices (`BTN_TOOL_PEN` + `ABS_X`/`ABS_Y`) are passed through to a
 //!   cloned `uinput` virtual tablet (preserving axis ranges/resolutions,
-//!   pressure, tilt, and nib touch) while replacing only configured stylus
-//!   buttons (`BTN_STYLUS*`).
+//!   pressure, tilt, and nib touch) while replacing configured stylus buttons
+//!   (`BTN_STYLUS*`) and rewriting the position to cover the chosen displays
+//!   ([`crate::mapping`]).
 
 use std::fs;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 
 use evdev::uinput::VirtualDevice;
 use evdev::{
@@ -27,9 +28,11 @@ use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 use rustix::io::{Errno, read, write};
 use rustix::pipe::{PipeFlags, pipe_with};
 
-use crate::config::{PointerMode, ResolvedTabletConfig};
+use crate::config::PointerMode;
 use crate::engine::{TabletEngine, TabletOutputEvent};
-use crate::ipc::{self, TabletControlCommand};
+use crate::ipc::{self, Notifier, TabletInput};
+use crate::mapping::{Axis, PenMap};
+use crate::outline;
 
 const DEV_INPUT_DIR: &str = "/dev/input";
 const VIRTUAL_PREFIX: &str = "omniput-tablet";
@@ -44,6 +47,10 @@ pub fn create_wakeup_notifier() -> (OwnedFd, Box<dyn Fn() + Send + Sync>) {
         let _ = write(&*writer, &[1u8]);
     });
     (read_fd, wake)
+}
+
+fn is_position(abs_code: u16) -> bool {
+    abs_code == AbsoluteAxisCode::ABS_X.0 || abs_code == AbsoluteAxisCode::ABS_Y.0
 }
 
 fn is_excluded_device(name: &str) -> bool {
@@ -115,7 +122,10 @@ fn build_virtual_pen(src: &Device, src_name: &str) -> io::Result<VirtualDevice> 
                         info.value,
                         info.minimum,
                         info.maximum,
-                        info.fuzz,
+                        // The kernel already filtered the position of the real
+                        // device; filtering the rewritten one again would
+                        // swallow small movements.
+                        if is_position(axis.0) { 0 } else { info.fuzz },
                         info.flat,
                         info.resolution,
                     ),
@@ -148,7 +158,7 @@ fn build_virtual_mouse(src: &Device, src_name: &str) -> io::Result<VirtualDevice
                         info.value,
                         info.minimum,
                         info.maximum,
-                        info.fuzz,
+                        0,
                         info.flat,
                         info.resolution,
                     ),
@@ -160,14 +170,178 @@ fn build_virtual_mouse(src: &Device, src_name: &str) -> io::Result<VirtualDevice
     builder.build()
 }
 
+/// Position of one pen and the transform applied to it.
+struct PenPosition {
+    x: Axis,
+    y: Axis,
+    raw: (i32, i32),
+    moved: bool,
+    tip_down: bool,
+    map: Option<PenMap>,
+    /// Engine revision `map` was built from; `None` before the first build.
+    map_revision: Option<u64>,
+}
+
+impl PenPosition {
+    fn new(dev: &Device) -> io::Result<Self> {
+        let abs = dev.get_abs_state()?;
+        let x = abs[AbsoluteAxisCode::ABS_X.0 as usize];
+        let y = abs[AbsoluteAxisCode::ABS_Y.0 as usize];
+        Ok(Self {
+            x: Axis {
+                min: x.minimum,
+                max: x.maximum,
+                resolution: x.resolution,
+            },
+            y: Axis {
+                min: y.minimum,
+                max: y.maximum,
+                resolution: y.resolution,
+            },
+            raw: (x.value, y.value),
+            moved: false,
+            tip_down: false,
+            map: None,
+            map_revision: None,
+        })
+    }
+
+    fn on_axis(&mut self, abs_code: u16, value: i32) {
+        if abs_code == AbsoluteAxisCode::ABS_X.0 {
+            self.raw.0 = value;
+        } else {
+            self.raw.1 = value;
+        }
+        self.moved = true;
+    }
+
+    /// Position to report in the frame that just ended, if it changed.
+    ///
+    /// A new target waits until the tip was up for a whole frame, so a stroke
+    /// always starts and ends on the same display.
+    fn finish_frame(
+        &mut self,
+        engine: &TabletEngine,
+        rule_idx: usize,
+        tip_down: bool,
+    ) -> Option<[InputEvent; 2]> {
+        let revision = Some(engine.map_revision());
+        if !self.tip_down && self.map_revision != revision {
+            self.map = engine.pen_map(rule_idx, self.x, self.y);
+            self.map_revision = revision;
+            self.moved = true;
+        }
+        self.tip_down = tip_down;
+        if !std::mem::take(&mut self.moved) {
+            return None;
+        }
+        let (x, y) = match &self.map {
+            Some(map) => map.map(self.raw.0, self.raw.1),
+            None => self.raw,
+        };
+        Some([
+            InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_X.0, x),
+            InputEvent::new(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_Y.0, y),
+        ])
+    }
+}
+
+/// Mouse button standing in for a pen button in [`PointerMode::Mouse`].
+fn mouse_button_for(pen_button: u16) -> Option<u16> {
+    if pen_button == EvKey::BTN_TOUCH.code() {
+        Some(EvKey::BTN_LEFT.code())
+    } else if pen_button == EvKey::BTN_STYLUS.code() {
+        Some(EvKey::BTN_RIGHT.code())
+    } else if pen_button == EvKey::BTN_STYLUS2.code() {
+        Some(EvKey::BTN_MIDDLE.code())
+    } else {
+        None
+    }
+}
+
+/// Virtual devices standing in for one pen.
+struct VirtualPointer {
+    pen: VirtualDevice,
+    mouse: VirtualDevice,
+    position: PenPosition,
+    /// Events of the current input frame, without the position.
+    frame: Vec<InputEvent>,
+    /// Whether the tip touches, including changes in the current frame.
+    tip_down: bool,
+}
+
+impl VirtualPointer {
+    fn new(dev: &Device, name: &str) -> io::Result<Self> {
+        Ok(Self {
+            pen: build_virtual_pen(dev, name)?,
+            mouse: build_virtual_mouse(dev, name)?,
+            position: PenPosition::new(dev)?,
+            frame: Vec::new(),
+            tip_down: false,
+        })
+    }
+
+    fn on_event(&mut self, engine: &TabletEngine, rule_idx: usize, ev: InputEvent) {
+        let mode = engine.pointer_mode(rule_idx);
+        match ev.event_type() {
+            EventType::SYNCHRONIZATION => {
+                let position = self.position.finish_frame(engine, rule_idx, self.tip_down);
+                let mut frame = std::mem::take(&mut self.frame);
+                if let Some(position) = position {
+                    frame.splice(0..0, position);
+                }
+                if !frame.is_empty() {
+                    let (device, kind) = match mode {
+                        PointerMode::Tablet => (&mut self.pen, "pen"),
+                        PointerMode::Mouse => (&mut self.mouse, "mouse"),
+                    };
+                    if let Err(err) = device.emit(&frame) {
+                        eprintln!("omniput-tablet: virtual {kind} emit failed: {err}");
+                    }
+                }
+                // Keep the allocation for the next frame.
+                frame.clear();
+                self.frame = frame;
+            }
+            EventType::ABSOLUTE if is_position(ev.code()) => {
+                self.position.on_axis(ev.code(), ev.value());
+            }
+            kind => {
+                if kind == EventType::KEY && ev.code() == EvKey::BTN_TOUCH.code() {
+                    self.tip_down = ev.value() != 0;
+                }
+                match mode {
+                    PointerMode::Tablet => self.frame.push(ev),
+                    PointerMode::Mouse if kind == EventType::KEY && ev.value() != 2 => {
+                        if let Some(button) = mouse_button_for(ev.code()) {
+                            self.frame
+                                .push(InputEvent::new(EventType::KEY.0, button, ev.value()));
+                        }
+                    }
+                    PointerMode::Mouse => {}
+                }
+            }
+        }
+    }
+
+    fn release_buttons(&mut self) {
+        let up = |button: EvKey| InputEvent::new(EventType::KEY.0, button.code(), 0);
+        let _ = self.pen.emit(&[up(EvKey::BTN_TOUCH)]);
+        let _ = self.mouse.emit(&[
+            up(EvKey::BTN_LEFT),
+            up(EvKey::BTN_RIGHT),
+            up(EvKey::BTN_MIDDLE),
+        ]);
+    }
+}
+
 struct ManagedDevice {
     path: PathBuf,
     rule_idx: usize,
-    is_stylus: bool,
     wheel_max: i32,
     device: Device,
-    virtual_pen: Option<VirtualDevice>,
-    virtual_mouse: Option<VirtualDevice>,
+    /// Present for a pen, absent for a pad.
+    pointer: Option<VirtualPointer>,
 }
 
 impl Drop for ManagedDevice {
@@ -191,50 +365,45 @@ fn emit_uinput_chord(vkbd: &mut VirtualDevice, keys: &[KeyCode], pressed: bool) 
     let _ = vkbd.emit(&batch);
 }
 
-fn release_virtual_pointer_buttons(managed: &mut [ManagedDevice], rule_idx: usize) {
-    for dev in managed
-        .iter_mut()
-        .filter(|d| d.is_stylus && d.rule_idx == rule_idx)
-    {
-        if let Some(vp) = dev.virtual_pen.as_mut() {
-            let _ = vp.emit(&[InputEvent::new(
-                EventType::KEY.0,
-                EvKey::BTN_TOUCH.code(),
-                0,
-            )]);
-        }
-        if let Some(vm) = dev.virtual_mouse.as_mut() {
-            let _ = vm.emit(&[
-                InputEvent::new(EventType::KEY.0, EvKey::BTN_LEFT.code(), 0),
-                InputEvent::new(EventType::KEY.0, EvKey::BTN_RIGHT.code(), 0),
-                InputEvent::new(EventType::KEY.0, EvKey::BTN_MIDDLE.code(), 0),
-            ]);
-        }
-    }
+/// Where [`TabletOutputEvent`]s go.
+struct Outputs {
+    vkbd: VirtualDevice,
+    outline: Sender<Vec<String>>,
+    notifier: Notifier,
+    ipc_override: Option<IpcEndpoint>,
 }
 
-fn dispatch_outputs(
-    outputs: Vec<TabletOutputEvent>,
-    vkbd: &mut VirtualDevice,
-    managed: &mut [ManagedDevice],
-    ipc_override: Option<&IpcEndpoint>,
-) {
-    for ev in outputs {
-        match ev {
-            TabletOutputEvent::KeyChordDown(keys) => emit_uinput_chord(vkbd, &keys, true),
-            TabletOutputEvent::KeyChordUp(keys) => emit_uinput_chord(vkbd, &keys, false),
-            TabletOutputEvent::KeyChordTap(keys) => {
-                if !ipc::try_inject_key_chord(ipc_override, &keys) {
-                    emit_uinput_chord(vkbd, &keys, true);
-                    emit_uinput_chord(vkbd, &keys, false);
+impl Outputs {
+    fn dispatch(&mut self, events: Vec<TabletOutputEvent>, managed: &mut [ManagedDevice]) {
+        for ev in events {
+            match ev {
+                TabletOutputEvent::KeyChordDown(keys) => {
+                    emit_uinput_chord(&mut self.vkbd, &keys, true);
                 }
-            }
-            TabletOutputEvent::OverlayPress(id) => ipc::send_overlay_command("press", &id),
-            TabletOutputEvent::OverlayRelease(id) => ipc::send_overlay_command("release", &id),
-            TabletOutputEvent::OverlayToggle(id) => ipc::send_overlay_command("toggle", &id),
-            TabletOutputEvent::PointerModeChanged(rule_idx, mode) => {
-                release_virtual_pointer_buttons(managed, rule_idx);
-                eprintln!("omniput-tablet: pointer_mode -> {mode:?}");
+                TabletOutputEvent::KeyChordUp(keys) => {
+                    emit_uinput_chord(&mut self.vkbd, &keys, false);
+                }
+                TabletOutputEvent::KeyChordTap(keys) => {
+                    if !ipc::try_inject_key_chord(self.ipc_override.as_ref(), &keys) {
+                        emit_uinput_chord(&mut self.vkbd, &keys, true);
+                        emit_uinput_chord(&mut self.vkbd, &keys, false);
+                    }
+                }
+                TabletOutputEvent::OverlayPress(id) => ipc::send_overlay_command("press", &id),
+                TabletOutputEvent::OverlayRelease(id) => ipc::send_overlay_command("release", &id),
+                TabletOutputEvent::OverlayToggle(id) => ipc::send_overlay_command("toggle", &id),
+                TabletOutputEvent::PointerModeChanged(rule_idx, mode) => {
+                    for dev in managed.iter_mut().filter(|d| d.rule_idx == rule_idx) {
+                        if let Some(pointer) = &mut dev.pointer {
+                            pointer.release_buttons();
+                        }
+                    }
+                    eprintln!("omniput-tablet: pointer_mode -> {mode:?}");
+                }
+                TabletOutputEvent::OutlineDisplays(names) => {
+                    let _ = self.outline.send(names);
+                }
+                TabletOutputEvent::Notice(message) => self.notifier.warn(&message),
             }
         }
     }
@@ -276,24 +445,16 @@ fn scan_devices(engine: &TabletEngine, managed: &mut Vec<ManagedDevice>) {
             .and_then(|s| s.get(AbsoluteAxisCode::ABS_WHEEL.0 as usize).copied())
             .map_or(0, |i| i.maximum);
 
-        let (virtual_pen, virtual_mouse) = if is_pen {
-            let vp = match build_virtual_pen(&dev, &name) {
-                Ok(vp) => vp,
+        let pointer = if is_pen {
+            match VirtualPointer::new(&dev, &name) {
+                Ok(pointer) => Some(pointer),
                 Err(err) => {
                     eprintln!("omniput-tablet: failed to create virtual pen for '{name}': {err}");
                     continue;
                 }
-            };
-            let vm = match build_virtual_mouse(&dev, &name) {
-                Ok(vm) => vm,
-                Err(err) => {
-                    eprintln!("omniput-tablet: failed to create virtual mouse for '{name}': {err}");
-                    continue;
-                }
-            };
-            (Some(vp), Some(vm))
+            }
         } else {
-            (None, None)
+            None
         };
 
         if dev.set_nonblocking(true).is_err() || dev.grab().is_err() {
@@ -308,27 +469,31 @@ fn scan_devices(engine: &TabletEngine, managed: &mut Vec<ManagedDevice>) {
         managed.push(ManagedDevice {
             path,
             rule_idx,
-            is_stylus: is_pen,
             wheel_max,
             device: dev,
-            virtual_pen,
-            virtual_mouse,
+            pointer,
         });
     }
 }
 
 pub fn run(
     wake_rx_fd: OwnedFd,
-    cfg_rx: Receiver<ResolvedTabletConfig>,
-    ctrl_rx: Receiver<TabletControlCommand>,
+    input_rx: Receiver<TabletInput>,
+    notifier: Notifier,
     ipc_override: Option<IpcEndpoint>,
 ) {
-    let mut vkbd = match build_virtual_keyboard() {
+    let vkbd = match build_virtual_keyboard() {
         Ok(k) => k,
         Err(err) => {
             eprintln!("omniput-tablet: failed to create uinput virtual keyboard: {err}");
             return;
         }
+    };
+    let mut outputs = Outputs {
+        vkbd,
+        outline: outline::spawn(),
+        notifier,
+        ipc_override,
     };
 
     let inotify_fd = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).ok();
@@ -368,18 +533,24 @@ pub fn run(
         while read(&wake_rx_fd, &mut buf).is_ok() {}
 
         let mut rescan = false;
-        while let Ok(new_cfg) = cfg_rx.try_recv() {
-            let released = engine.update_config(new_cfg);
-            dispatch_outputs(released, &mut vkbd, &mut managed, ipc_override.as_ref());
-            managed.clear();
-            rescan = true;
-        }
-        while let Ok(cmd) = ctrl_rx.try_recv() {
-            match cmd {
-                TabletControlCommand::TogglePointerMode => {
-                    let out = engine.toggle_all_pointer_modes();
-                    dispatch_outputs(out, &mut vkbd, &mut managed, ipc_override.as_ref());
+        while let Ok(input) = input_rx.try_recv() {
+            let events = match input {
+                TabletInput::Config(config) => {
+                    rescan = true;
+                    engine.update_config(config)
                 }
+                TabletInput::Displays { pc_name, displays } => {
+                    engine.update_displays(pc_name, displays)
+                }
+                TabletInput::FocusedDisplay(name) => {
+                    engine.update_focused_display(name);
+                    Vec::new()
+                }
+                TabletInput::Command(command) => engine.run_command(None, &command),
+            };
+            outputs.dispatch(events, &mut managed);
+            if rescan {
+                managed.clear();
             }
         }
         if let Some(fd) = &inotify_fd {
@@ -396,28 +567,25 @@ pub fn run(
         let mut pending_outputs = Vec::new();
         let mut disconnected = Vec::new();
         for (idx, dev) in managed.iter_mut().enumerate() {
-            let pointer_mode = engine.pointer_mode(dev.rule_idx);
-            let mut forward_pen_batch = Vec::new();
-            let mut forward_mouse_batch = Vec::new();
+            let is_stylus = dev.pointer.is_some();
             match dev.device.fetch_events() {
                 Ok(events) => {
                     for ev in events {
-                        let mut intercepted = false;
+                        let code = ev.code();
                         match ev.event_type() {
-                            EventType::KEY if ev.value() != 2 => {
-                                let code = ev.code();
-                                if engine.handles_button(dev.rule_idx, dev.is_stylus, code) {
-                                    intercepted = true;
-                                    pending_outputs.extend(engine.on_button(
-                                        dev.rule_idx,
-                                        dev.is_stylus,
-                                        code,
-                                        ev.value() == 1,
-                                    ));
-                                }
+                            EventType::KEY
+                                if ev.value() != 2
+                                    && engine.handles_button(dev.rule_idx, is_stylus, code) =>
+                            {
+                                pending_outputs.extend(engine.on_button(
+                                    dev.rule_idx,
+                                    is_stylus,
+                                    code,
+                                    ev.value() == 1,
+                                ));
                             }
                             EventType::ABSOLUTE
-                                if !dev.is_stylus && ev.code() == AbsoluteAxisCode::ABS_WHEEL.0 =>
+                                if !is_stylus && code == AbsoluteAxisCode::ABS_WHEEL.0 =>
                             {
                                 let raw = ev.value();
                                 pending_outputs.extend(engine.on_wheel(
@@ -426,72 +594,34 @@ pub fn run(
                                     raw != 0,
                                     dev.wheel_max,
                                 ));
-                                intercepted = true;
                             }
-                            _ => {}
-                        }
-                        if !intercepted && dev.is_stylus {
-                            match pointer_mode {
-                                PointerMode::Tablet => forward_pen_batch.push(ev),
-                                PointerMode::Mouse => match ev.event_type() {
-                                    EventType::ABSOLUTE
-                                        if ev.code() == AbsoluteAxisCode::ABS_X.0
-                                            || ev.code() == AbsoluteAxisCode::ABS_Y.0 =>
-                                    {
-                                        forward_mouse_batch.push(ev);
-                                    }
-                                    EventType::KEY if ev.value() != 2 => {
-                                        let mapped = if ev.code() == EvKey::BTN_TOUCH.code() {
-                                            Some(EvKey::BTN_LEFT.code())
-                                        } else if ev.code() == EvKey::BTN_STYLUS.code() {
-                                            Some(EvKey::BTN_RIGHT.code())
-                                        } else if ev.code() == EvKey::BTN_STYLUS2.code() {
-                                            Some(EvKey::BTN_MIDDLE.code())
-                                        } else {
-                                            None
-                                        };
-                                        if let Some(btn) = mapped {
-                                            forward_mouse_batch.push(InputEvent::new(
-                                                EventType::KEY.0,
-                                                btn,
-                                                ev.value(),
-                                            ));
-                                        }
-                                    }
-                                    _ => {}
-                                },
+                            _ => {
+                                if let Some(pointer) = &mut dev.pointer {
+                                    pointer.on_event(&engine, dev.rule_idx, ev);
+                                }
                             }
                         }
-                    }
-                    if let Some(vp) = dev.virtual_pen.as_mut()
-                        && !forward_pen_batch.is_empty()
-                        && let Err(err) = vp.emit(&forward_pen_batch)
-                    {
-                        eprintln!("omniput-tablet: virtual pen emit failed: {err}");
-                    }
-                    if let Some(vm) = dev.virtual_mouse.as_mut()
-                        && !forward_mouse_batch.is_empty()
-                        && let Err(err) = vm.emit(&forward_mouse_batch)
-                    {
-                        eprintln!("omniput-tablet: virtual mouse emit failed: {err}");
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
                 Err(_) => {
-                    eprintln!("omniput-tablet: device disconnected: {}", dev.path.display());
+                    eprintln!(
+                        "omniput-tablet: device disconnected: {}",
+                        dev.path.display()
+                    );
                     disconnected.push(idx);
                 }
             }
         }
         if !pending_outputs.is_empty() {
-            dispatch_outputs(pending_outputs, &mut vkbd, &mut managed, ipc_override.as_ref());
+            outputs.dispatch(pending_outputs, &mut managed);
         }
         if !disconnected.is_empty() {
             for idx in disconnected.into_iter().rev() {
                 managed.swap_remove(idx);
             }
             let released = engine.release_all();
-            dispatch_outputs(released, &mut vkbd, &mut managed, ipc_override.as_ref());
+            outputs.dispatch(released, &mut managed);
             scan_devices(&engine, &mut managed);
         }
     }

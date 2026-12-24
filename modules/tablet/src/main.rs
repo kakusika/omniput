@@ -3,9 +3,15 @@
 mod config;
 #[cfg(any(target_os = "linux", test))]
 mod engine;
+#[cfg(target_os = "linux")]
+mod hyprland;
 mod ipc;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(target_os = "linux", test))]
+mod mapping;
+#[cfg(target_os = "linux")]
+mod outline;
 #[cfg(not(target_os = "linux"))]
 mod windows;
 
@@ -24,28 +30,51 @@ struct Cli {
     /// Override the daemon IPC socket/pipe path.
     #[arg(long)]
     ipc: Option<PathBuf>,
+    /// Run an action on the running omniput-tablet instance: next_display,
+    /// prev_display, toggle_all_displays, display:<TARGET> or toggle_pointer_mode.
+    #[cfg(target_os = "linux")]
+    #[arg(long, value_name = "ACTION", value_parser = parse_action)]
+    action: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+fn parse_action(spec: &str) -> Result<String, String> {
+    config::TabletCommand::parse(spec).map(|_| spec.to_string())
 }
 
 fn main() {
     let cli = Cli::parse();
+    #[cfg(target_os = "linux")]
+    if let Some(action) = &cli.action {
+        if let Err(err) = ipc::send_tablet_command(action) {
+            eprintln!("omniput-tablet: failed to reach the running instance: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let ipc_override = cli.ipc.map(IpcEndpoint::from_path);
-    let (cfg_tx, cfg_rx) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    let notifier = ipc::Notifier::default();
 
     #[cfg(target_os = "linux")]
     {
-        let (ctrl_tx, ctrl_rx) = mpsc::channel();
         let (wake_rx, wake_fn) = linux::create_wakeup_notifier();
         let wake_arc: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::from(wake_fn);
         let wake_ctrl = std::sync::Arc::clone(&wake_arc);
-        ipc::spawn_control_listener(ctrl_tx, move || wake_ctrl());
-        ipc::spawn_module_worker(ipc_override.clone(), cfg_tx, move || wake_arc());
-        linux::run(wake_rx, cfg_rx, ctrl_rx, ipc_override);
+        let wake_focus = std::sync::Arc::clone(&wake_arc);
+        ipc::spawn_control_listener(tx.clone(), move || wake_ctrl());
+        hyprland::spawn_focus_listener(tx.clone(), move || wake_focus());
+        ipc::spawn_module_worker(ipc_override.clone(), tx, notifier.clone(), move || {
+            wake_arc();
+        });
+        linux::run(wake_rx, rx, notifier, ipc_override);
     }
 
     #[cfg(not(target_os = "linux"))]
     {
         let wake_fn = windows::create_wakeup_notifier();
-        ipc::spawn_module_worker(ipc_override.clone(), cfg_tx, wake_fn);
-        windows::run(cfg_rx, ipc_override);
+        ipc::spawn_module_worker(ipc_override.clone(), tx, notifier, wake_fn);
+        windows::run(rx, ipc_override);
     }
 }

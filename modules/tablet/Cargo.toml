@@ -19,5 +19,10 @@ omniput-proto      = { workspace = true }
 serde              = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-evdev  = "0.13.2"
-rustix = { version = "1.1.6", features = ["event", "fs", "pipe"] }
+evdev                 = "0.13.2"
+origiri-theme         = { workspace = true }
+rustix                = { version = "1.1.6", features = ["event", "fs", "pipe"] }
+serde_json            = { workspace = true }
+wayland-client        = "0.31.15"
+wayland-protocols     = { version = "0.32.13", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
