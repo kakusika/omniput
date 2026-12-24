@@ -1048,6 +1048,7 @@ fn sync_overlay_editor_to_window(
             window.set_ov_ed_selected_item_subtitle(SharedString::from(&item.subtitle));
             window.set_ov_ed_selected_item_peer(SharedString::from(&parsed.peer));
             window.set_ov_ed_selected_item_overlay_id(SharedString::from(&parsed.overlay_id));
+            window.set_ov_ed_selected_item_display(SharedString::from(&parsed.display));
         }
     } else {
         window.set_ov_ed_has_selected_item(false);
@@ -1611,14 +1612,22 @@ fn wire_overlay_editor_callbacks(
                     3 => ActionKind::ToggleRemap,
                     4 => ActionKind::ToggleOverlay,
                     5 => ActionKind::SendKeys,
-                    _ => ActionKind::TogglePointerMode,
+                    6 => ActionKind::TogglePointerMode,
+                    7 => ActionKind::NextDisplay,
+                    8 => ActionKind::PreviousDisplay,
+                    9 => ActionKind::ToggleAllDisplays,
+                    _ => ActionKind::TabletDisplay,
                 }
             } else {
                 match idx {
                     0 => ActionKind::ToggleRemap,
                     1 => ActionKind::ToggleOverlay,
                     2 => ActionKind::SendKeys,
-                    _ => ActionKind::TogglePointerMode,
+                    3 => ActionKind::TogglePointerMode,
+                    4 => ActionKind::NextDisplay,
+                    5 => ActionKind::PreviousDisplay,
+                    6 => ActionKind::ToggleAllDisplays,
+                    _ => ActionKind::TabletDisplay,
                 }
             };
             let first_peer = peers.lock().ok().and_then(|p| p.first().cloned());
@@ -1727,6 +1736,17 @@ fn wire_overlay_editor_callbacks(
         window.on_ov_ed_set_item_overlay_id(move |val| {
             if let Ok(mut guard) = ed.lock() {
                 guard.set_item_overlay_id(val.to_string());
+            }
+            sync_now(&weak, &ed, &peers, false);
+        });
+    }
+    {
+        let ed = Arc::clone(overlay_editor);
+        let peers = Arc::clone(known_peers_cache);
+        let weak = window.as_weak();
+        window.on_ov_ed_set_item_display(move |val| {
+            if let Ok(mut guard) = ed.lock() {
+                guard.set_item_display(val.to_string());
             }
             sync_now(&weak, &ed, &peers, false);
         });

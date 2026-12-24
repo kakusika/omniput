@@ -171,6 +171,10 @@ pub enum ActionKind {
     ToggleOverlay,
     SendKeys,
     TogglePointerMode,
+    NextDisplay,
+    PreviousDisplay,
+    ToggleAllDisplays,
+    TabletDisplay,
 }
 
 impl ActionKind {
@@ -183,6 +187,10 @@ impl ActionKind {
             Self::ToggleOverlay => "toggle_overlay",
             Self::SendKeys => "keys",
             Self::TogglePointerMode => "toggle_pointer_mode",
+            Self::NextDisplay => "next_display",
+            Self::PreviousDisplay => "prev_display",
+            Self::ToggleAllDisplays => "toggle_all_displays",
+            Self::TabletDisplay => "display",
         }
     }
 
@@ -195,6 +203,10 @@ impl ActionKind {
             Self::ToggleOverlay => "Toggle Overlay",
             Self::SendKeys => "Send Key Chord",
             Self::TogglePointerMode => "Toggle Tablet Mode",
+            Self::NextDisplay => "Tablet: Next Display",
+            Self::PreviousDisplay => "Tablet: Previous Display",
+            Self::ToggleAllDisplays => "Tablet: Toggle All Displays",
+            Self::TabletDisplay => "Tablet: Go to Display",
         }
     }
 }
@@ -205,97 +217,73 @@ pub struct ParsedItemAction {
     pub kind: ActionKind,
     pub peer: String,
     pub overlay_id: String,
+    pub display: String,
     pub keys: Vec<String>,
+}
+
+impl ParsedItemAction {
+    fn of(kind: ActionKind) -> Self {
+        Self {
+            kind,
+            peer: String::new(),
+            overlay_id: String::new(),
+            display: String::new(),
+            keys: Vec::new(),
+        }
+    }
 }
 
 /// Parses an item action string into structured fields for the inspector UI.
 pub fn parse_item_action(action: &str) -> ParsedItemAction {
     let trimmed = action.trim();
-    if trimmed == "home" {
-        return ParsedItemAction {
-            kind: ActionKind::ReturnHome,
-            peer: String::new(),
-            overlay_id: String::new(),
-            keys: Vec::new(),
-        };
-    }
-    if trimmed == "peers" {
-        return ParsedItemAction {
-            kind: ActionKind::OnlinePeers,
-            peer: String::new(),
-            overlay_id: String::new(),
-            keys: Vec::new(),
-        };
-    }
-    if trimmed == "toggle_remap" {
-        return ParsedItemAction {
-            kind: ActionKind::ToggleRemap,
-            peer: String::new(),
-            overlay_id: String::new(),
-            keys: Vec::new(),
-        };
-    }
-    if trimmed == "toggle_pointer_mode" {
-        return ParsedItemAction {
-            kind: ActionKind::TogglePointerMode,
-            peer: String::new(),
-            overlay_id: String::new(),
-            keys: Vec::new(),
-        };
-    }
     if let Some(id) = trimmed.strip_prefix("toggle_overlay:") {
         return ParsedItemAction {
-            kind: ActionKind::ToggleOverlay,
-            peer: String::new(),
             overlay_id: id.trim().to_string(),
-            keys: Vec::new(),
+            ..ParsedItemAction::of(ActionKind::ToggleOverlay)
         };
     }
     if let Some(peer) = trimmed.strip_prefix("go:") {
         return ParsedItemAction {
-            kind: ActionKind::GoToPeer,
             peer: peer.trim().to_string(),
-            overlay_id: String::new(),
-            keys: Vec::new(),
+            ..ParsedItemAction::of(ActionKind::GoToPeer)
+        };
+    }
+    if let Some(display) = trimmed.strip_prefix("display:") {
+        return ParsedItemAction {
+            display: display.trim().to_string(),
+            ..ParsedItemAction::of(ActionKind::TabletDisplay)
         };
     }
     if let Some(chord) = trimmed.strip_prefix("keys:") {
-        let keys = chord
-            .split('+')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
         return ParsedItemAction {
-            kind: ActionKind::SendKeys,
-            peer: String::new(),
-            overlay_id: String::new(),
-            keys,
+            keys: chord
+                .split('+')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect(),
+            ..ParsedItemAction::of(ActionKind::SendKeys)
         };
     }
-    ParsedItemAction {
-        kind: ActionKind::ReturnHome,
-        peer: String::new(),
-        overlay_id: String::new(),
-        keys: Vec::new(),
-    }
+    ParsedItemAction::of(match trimmed {
+        "peers" => ActionKind::OnlinePeers,
+        "toggle_remap" => ActionKind::ToggleRemap,
+        "toggle_pointer_mode" => ActionKind::TogglePointerMode,
+        "next_display" => ActionKind::NextDisplay,
+        "prev_display" => ActionKind::PreviousDisplay,
+        "toggle_all_displays" => ActionKind::ToggleAllDisplays,
+        _ => ActionKind::ReturnHome,
+    })
 }
 
 /// Formats structured action fields back into the canonical wire string.
-pub fn format_item_action(
-    kind: ActionKind,
-    peer: &str,
-    overlay_id: &str,
-    keys: &[String],
-) -> String {
-    match kind {
-        ActionKind::ReturnHome => "home".to_string(),
-        ActionKind::OnlinePeers => "peers".to_string(),
-        ActionKind::ToggleRemap => "toggle_remap".to_string(),
-        ActionKind::TogglePointerMode => "toggle_pointer_mode".to_string(),
-        ActionKind::ToggleOverlay => format!("toggle_overlay:{}", overlay_id.trim()),
-        ActionKind::GoToPeer => format!("go:{}", peer.trim()),
-        ActionKind::SendKeys => format!("keys:{}", keys.join("+")),
+pub fn format_item_action(action: &ParsedItemAction) -> String {
+    match action.kind {
+        ActionKind::ToggleOverlay => format!("toggle_overlay:{}", action.overlay_id.trim()),
+        ActionKind::GoToPeer => format!("go:{}", action.peer.trim()),
+        ActionKind::TabletDisplay => format!("display:{}", action.display.trim()),
+        ActionKind::SendKeys => format!("keys:{}", action.keys.join("+")),
+        kind => kind.as_str().to_string(),
     }
 }
 
@@ -306,7 +294,17 @@ pub fn format_action_badge(action: &str) -> String {
         ActionKind::ReturnHome => "Home".to_string(),
         ActionKind::OnlinePeers => "Dynamic Peers".to_string(),
         ActionKind::ToggleRemap => "Toggle Remap".to_string(),
-        ActionKind::TogglePointerMode => "Toggle Tablet Mode".to_string(),
+        kind @ (ActionKind::TogglePointerMode
+        | ActionKind::NextDisplay
+        | ActionKind::PreviousDisplay
+        | ActionKind::ToggleAllDisplays) => kind.display_label().to_string(),
+        ActionKind::TabletDisplay => {
+            if parsed.display.is_empty() {
+                "Display: (unset)".to_string()
+            } else {
+                format!("Display: {}", parsed.display)
+            }
+        }
         ActionKind::ToggleOverlay => {
             if parsed.overlay_id.is_empty() {
                 "Toggle: (unset)".to_string()
@@ -341,7 +339,11 @@ pub fn default_icon_for_action_kind(kind: ActionKind) -> &'static str {
     match kind {
         ActionKind::ReturnHome => "home",
         ActionKind::OnlinePeers => "users",
-        ActionKind::GoToPeer => "device-desktop",
+        ActionKind::GoToPeer
+        | ActionKind::NextDisplay
+        | ActionKind::PreviousDisplay
+        | ActionKind::ToggleAllDisplays
+        | ActionKind::TabletDisplay => "device-desktop",
         ActionKind::ToggleRemap => "toggle-left",
         ActionKind::TogglePointerMode => "toggle-left",
         ActionKind::ToggleOverlay => "layout-grid",
@@ -1508,37 +1510,22 @@ impl OverlayEditorState {
         default_overlay_id: Option<&str>,
     ) {
         if let Some(item) = self.current_item_mut() {
-            let parsed = parse_item_action(&item.action);
-            let next_action = match kind {
-                ActionKind::ReturnHome => "home".to_string(),
-                ActionKind::OnlinePeers => "peers".to_string(),
-                ActionKind::ToggleRemap => "toggle_remap".to_string(),
-                ActionKind::TogglePointerMode => "toggle_pointer_mode".to_string(),
-                ActionKind::ToggleOverlay => {
-                    let target_id = if !parsed.overlay_id.is_empty() {
-                        parsed.overlay_id
-                    } else {
-                        default_overlay_id.unwrap_or("").to_string()
-                    };
-                    format_item_action(ActionKind::ToggleOverlay, "", &target_id, &[])
-                }
-                ActionKind::GoToPeer => {
-                    let peer = if !parsed.peer.is_empty() {
-                        parsed.peer
-                    } else {
-                        default_peer.unwrap_or("").to_string()
-                    };
-                    format_item_action(ActionKind::GoToPeer, &peer, "", &[])
-                }
-                ActionKind::SendKeys => {
-                    let keys = if !parsed.keys.is_empty() {
-                        parsed.keys
-                    } else {
-                        vec!["LeftCtrl".to_string(), "C".to_string()]
-                    };
-                    format_item_action(ActionKind::SendKeys, "", "", &keys)
-                }
-            };
+            // Fields the new kind does not use are dropped when formatting.
+            let mut next = parse_item_action(&item.action);
+            next.kind = kind;
+            if next.overlay_id.is_empty() {
+                next.overlay_id = default_overlay_id.unwrap_or_default().to_string();
+            }
+            if next.peer.is_empty() {
+                next.peer = default_peer.unwrap_or_default().to_string();
+            }
+            if next.display.is_empty() {
+                next.display = "focused".to_string();
+            }
+            if next.keys.is_empty() {
+                next.keys = vec!["LeftCtrl".to_string(), "C".to_string()];
+            }
+            let next_action = format_item_action(&next);
             if item.action != next_action {
                 item.action = next_action;
                 self.mark_dirty();
@@ -1548,7 +1535,10 @@ impl OverlayEditorState {
 
     pub fn set_item_peer(&mut self, peer: String) {
         if let Some(item) = self.current_item_mut() {
-            let next = format_item_action(ActionKind::GoToPeer, &peer, "", &[]);
+            let next = format_item_action(&ParsedItemAction {
+                peer,
+                ..ParsedItemAction::of(ActionKind::GoToPeer)
+            });
             if item.action != next {
                 item.action = next;
                 self.mark_dirty();
@@ -1558,7 +1548,23 @@ impl OverlayEditorState {
 
     pub fn set_item_overlay_id(&mut self, overlay_id: String) {
         if let Some(item) = self.current_item_mut() {
-            let next = format_item_action(ActionKind::ToggleOverlay, "", &overlay_id, &[]);
+            let next = format_item_action(&ParsedItemAction {
+                overlay_id,
+                ..ParsedItemAction::of(ActionKind::ToggleOverlay)
+            });
+            if item.action != next {
+                item.action = next;
+                self.mark_dirty();
+            }
+        }
+    }
+
+    pub fn set_item_display(&mut self, display: String) {
+        if let Some(item) = self.current_item_mut() {
+            let next = format_item_action(&ParsedItemAction {
+                display,
+                ..ParsedItemAction::of(ActionKind::TabletDisplay)
+            });
             if item.action != next {
                 item.action = next;
                 self.mark_dirty();
@@ -1576,8 +1582,9 @@ impl OverlayEditorState {
             if parsed.keys.len() >= MAX_CHORD_KEYS {
                 return;
             }
+            parsed.kind = ActionKind::SendKeys;
             parsed.keys.push(trimmed.to_string());
-            item.action = format_item_action(ActionKind::SendKeys, "", "", &parsed.keys);
+            item.action = format_item_action(&parsed);
             self.mark_dirty();
         }
     }
@@ -1586,7 +1593,7 @@ impl OverlayEditorState {
         if let Some(item) = self.current_item_mut() {
             let mut parsed = parse_item_action(&item.action);
             if parsed.keys.pop().is_some() {
-                item.action = format_item_action(ActionKind::SendKeys, "", "", &parsed.keys);
+                item.action = format_item_action(&parsed);
                 self.mark_dirty();
             }
         }
@@ -1594,7 +1601,7 @@ impl OverlayEditorState {
 
     pub fn clear_item_chord_keys(&mut self) {
         if let Some(item) = self.current_item_mut() {
-            let next = format_item_action(ActionKind::SendKeys, "", "", &[]);
+            let next = format_item_action(&ParsedItemAction::of(ActionKind::SendKeys));
             if item.action != next {
                 item.action = next;
                 self.mark_dirty();
@@ -2171,7 +2178,13 @@ fn validate_item_action(action: &str) -> Result<(), String> {
     let trimmed = action.trim();
     if matches!(
         trimmed,
-        "home" | "peers" | "toggle_remap" | "toggle_pointer_mode"
+        "home"
+            | "peers"
+            | "toggle_remap"
+            | "toggle_pointer_mode"
+            | "next_display"
+            | "prev_display"
+            | "toggle_all_displays"
     ) {
         return Ok(());
     }
@@ -2180,6 +2193,12 @@ fn validate_item_action(action: &str) -> Result<(), String> {
             return Err(format!(
                 "target overlay ID must be 1..={MAX_OVERLAY_ID_LEN} ASCII alphanumeric, '-', or '_' characters."
             ));
+        }
+        return Ok(());
+    }
+    if let Some(display) = trimmed.strip_prefix("display:") {
+        if display.trim().is_empty() {
+            return Err("tablet display must not be empty.".to_string());
         }
         return Ok(());
     }
@@ -3019,6 +3038,21 @@ overlay: (
         reloaded.overlays[1].grid_tile_width = DEFAULT_GRID_TILE_WIDTH;
         reloaded.overlays[1].grid_resize_mode = "bogus".to_string();
         assert!(reloaded.render_overlay_module_cotomet(None).is_err());
+    }
+
+    #[test]
+    fn tablet_display_actions_round_trip() {
+        for action in [
+            "toggle_pointer_mode",
+            "next_display",
+            "prev_display",
+            "toggle_all_displays",
+            "display:DP-3",
+        ] {
+            assert!(validate_item_action(action).is_ok());
+            assert_eq!(format_item_action(&parse_item_action(action)), action);
+        }
+        assert!(validate_item_action("display:").is_err());
     }
 
     #[test]

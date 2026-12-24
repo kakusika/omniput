@@ -73,6 +73,7 @@ export component OverlaysPage inherits Rectangle {
     in-out property <string> selected-item-subtitle: "";
     in-out property <string> selected-item-peer: "";
     in-out property <string> selected-item-overlay-id: "";
+    in-out property <string> selected-item-display: "";
     in property <string> selected-item-chord-display: "";
     in property <[string]> known-peers: [];
     in property <[string]> overlay-id-options: [];
@@ -134,6 +135,7 @@ export component OverlaysPage inherits Rectangle {
     callback set-item-peer(string);
     callback select-item-overlay-id-index(int);
     callback set-item-overlay-id(string);
+    callback set-item-display(string);
     callback append-item-chord-key-index(int);
     callback remove-last-item-chord-key();
     callback clear-item-chord-keys();
@@ -708,11 +710,19 @@ export component OverlaysPage inherits Rectangle {
                                         "Toggle Overlay",
                                         "Send Key Chord",
                                         "Toggle Tablet Mode",
+                                        "Tablet: Next Display",
+                                        "Tablet: Previous Display",
+                                        "Tablet: Toggle All Displays",
+                                        "Tablet: Go to Display",
                                     ] : [
                                         "Toggle Remap",
                                         "Toggle Overlay",
                                         "Send Key Chord",
                                         "Toggle Tablet Mode",
+                                        "Tablet: Next Display",
+                                        "Tablet: Previous Display",
+                                        "Tablet: Toggle All Displays",
+                                        "Tablet: Go to Display",
                                     ];
                                     picked(idx) => { root.set-item-action-kind-index(idx); }
                                 }
@@ -792,6 +802,17 @@ export component OverlaysPage inherits Rectangle {
                                     text <=> root.selected-item-overlay-id;
                                     placeholder-text: "e.g. default-pinned";
                                     edited(val) => { root.set-item-overlay-id(val); }
+                                }
+                            }
+
+                            if root.selected-item-action-kind == "display": PropertyRow {
+                                label: "Display";
+
+                                TextField {
+                                    width: 155px;
+                                    text <=> root.selected-item-display;
+                                    placeholder-text: "e.g. DP-3, focused, all";
+                                    edited(val) => { root.set-item-display(val); }
                                 }
                             }
 

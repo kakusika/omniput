@@ -105,7 +105,8 @@ pub fn default_icon_for_action(action: &OverlayAction) -> Option<&'static str> {
         OverlayAction::OnlinePeers => Some("users"),
         OverlayAction::GoToPeer(_) => Some("device-desktop"),
         OverlayAction::ToggleRemapPaused => Some("toggle-left"),
-        OverlayAction::ToggleTabletPointerMode => Some("toggle-left"),
+        OverlayAction::Tablet(command) if command == "toggle_pointer_mode" => Some("toggle-left"),
+        OverlayAction::Tablet(_) => Some("device-desktop"),
         OverlayAction::ToggleOverlay(_) => Some("layout-grid"),
         OverlayAction::SendKeys(_) => Some("keyboard"),
         OverlayAction::Demo(_) => Some("star"),
@@ -661,8 +662,9 @@ pub enum OverlayAction {
     GoToPeer(String),
     /// Toggle remap paused/active state on `omniput-daemon`.
     ToggleRemapPaused,
-    /// Toggle tablet pointer mode (`tablet` <-> `mouse`) on `omniput-tablet`.
-    ToggleTabletPointerMode,
+    /// Send this command to `omniput-tablet`: change its pointer mode or the
+    /// display it covers.
+    Tablet(String),
     /// Toggle visibility of another overlay (typically a pinned HUD) by overlay `id`.
     ToggleOverlay(String),
     /// Inject a key chord on the currently focused PC.
@@ -680,6 +682,8 @@ pub enum OverlayAction {
 /// - `"peers"` -> [`OverlayAction::OnlinePeers`]
 /// - `"go:<pc>"` -> [`OverlayAction::GoToPeer`] (non-empty peer name)
 /// - `"toggle_remap"` -> [`OverlayAction::ToggleRemapPaused`]
+/// - `"toggle_pointer_mode"`, `"next_display"`, `"prev_display"`, `"toggle_all_displays"`,
+///   `"display:<target>"` -> [`OverlayAction::Tablet`]
 /// - `"toggle_overlay:<id>"` -> [`OverlayAction::ToggleOverlay`] (valid overlay ID)
 /// - `"keys:<Key1>+<Key2>+..."` -> [`OverlayAction::SendKeys`] (1..=8 valid canonical key names)
 pub fn parse_overlay_action(spec: &str) -> Result<OverlayAction, String> {
@@ -693,8 +697,18 @@ pub fn parse_overlay_action(spec: &str) -> Result<OverlayAction, String> {
     if trimmed == "toggle_remap" {
         return Ok(OverlayAction::ToggleRemapPaused);
     }
-    if trimmed == "toggle_pointer_mode" {
-        return Ok(OverlayAction::ToggleTabletPointerMode);
+    if matches!(
+        trimmed,
+        "toggle_pointer_mode" | "next_display" | "prev_display" | "toggle_all_displays"
+    ) {
+        return Ok(OverlayAction::Tablet(trimmed.to_string()));
+    }
+    if let Some(target) = trimmed.strip_prefix("display:") {
+        let target = target.trim();
+        if target.is_empty() {
+            return Err("overlay action 'display:' requires a display name".to_string());
+        }
+        return Ok(OverlayAction::Tablet(format!("display:{target}")));
     }
     if let Some(peer) = trimmed.strip_prefix("go:") {
         let peer = peer.trim();
@@ -741,7 +755,7 @@ pub fn parse_overlay_action(spec: &str) -> Result<OverlayAction, String> {
         return Ok(OverlayAction::SendKeys(keys));
     }
     Err(
-        "unknown overlay action (expected 'home', 'peers', 'go:<pc>', 'toggle_remap', 'toggle_overlay:<id>', or 'keys:<Key1>+...')"
+        "unknown overlay action (expected 'home', 'peers', 'go:<pc>', 'toggle_remap', 'toggle_pointer_mode', 'next_display', 'prev_display', 'toggle_all_displays', 'display:<target>', 'toggle_overlay:<id>', or 'keys:<Key1>+...')"
             .to_string(),
     )
 }

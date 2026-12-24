@@ -143,6 +143,7 @@ export component MainWindow inherits Window {
     in-out property <string> ov-ed-selected-item-subtitle: "";
     in-out property <string> ov-ed-selected-item-peer: "";
     in-out property <string> ov-ed-selected-item-overlay-id: "";
+    in-out property <string> ov-ed-selected-item-display: "";
     in property <string> ov-ed-selected-item-chord-display: "";
     in property <[string]> ov-ed-known-peers: [];
     in property <[string]> ov-ed-overlay-id-options: [];
@@ -280,6 +281,7 @@ export component MainWindow inherits Window {
     callback ov-ed-set-item-peer(string);
     callback ov-ed-select-item-overlay-id-index(int);
     callback ov-ed-set-item-overlay-id(string);
+    callback ov-ed-set-item-display(string);
     callback ov-ed-append-item-chord-key-index(int);
     callback ov-ed-remove-last-item-chord-key();
     callback ov-ed-clear-item-chord-keys();
@@ -573,6 +575,7 @@ export component MainWindow inherits Window {
                         selected-item-subtitle <=> root.ov-ed-selected-item-subtitle;
                         selected-item-peer <=> root.ov-ed-selected-item-peer;
                         selected-item-overlay-id <=> root.ov-ed-selected-item-overlay-id;
+                        selected-item-display <=> root.ov-ed-selected-item-display;
                         selected-item-chord-display: root.ov-ed-selected-item-chord-display;
                         known-peers: root.ov-ed-known-peers;
                         overlay-id-options: root.ov-ed-overlay-id-options;
@@ -625,6 +628,7 @@ export component MainWindow inherits Window {
                         set-item-peer(val) => { root.ov-ed-set-item-peer(val); }
                         select-item-overlay-id-index(idx) => { root.ov-ed-select-item-overlay-id-index(idx); }
                         set-item-overlay-id(val) => { root.ov-ed-set-item-overlay-id(val); }
+                        set-item-display(val) => { root.ov-ed-set-item-display(val); }
                         append-item-chord-key-index(idx) => { root.ov-ed-append-item-chord-key-index(idx); }
                         remove-last-item-chord-key => { root.ov-ed-remove-last-item-chord-key(); }
                         clear-item-chord-keys => { root.ov-ed-clear-item-chord-keys(); }

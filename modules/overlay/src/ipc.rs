@@ -229,13 +229,13 @@ pub fn build_overlay_sections(
                         action: OverlayAction::ToggleOverlay(target_id),
                     });
                 }
-                OverlayAction::ToggleTabletPointerMode => {
+                OverlayAction::Tablet(command) => {
                     items.push(OverlayItem {
                         label: cfg_item.label.clone(),
                         subtitle: cfg_item.subtitle.clone().unwrap_or_default(),
                         icon,
                         active: false,
-                        action: OverlayAction::ToggleTabletPointerMode,
+                        action: OverlayAction::Tablet(command),
                     });
                 }
                 OverlayAction::GoToPeer(peer_name) => {
@@ -380,13 +380,15 @@ fn run_action_blocking(override_ep: Option<&IpcEndpoint>, action: OverlayAction)
                 eprintln!("omniput-overlay: inject_key_chord failed: {err}");
             }
         }
-        OverlayAction::ToggleTabletPointerMode => {
+        OverlayAction::Tablet(command) => {
+            #[cfg(not(target_os = "linux"))]
+            let _ = command;
             #[cfg(target_os = "linux")]
             {
                 let sock = omniput_module_sdk::control::runtime_socket_path("omniput-tablet.sock");
                 let _ = omniput_module_sdk::control::send_unix_command(
                     &sock,
-                    "toggle_pointer_mode",
+                    &command,
                     std::time::Duration::from_millis(50),
                 );
             }
