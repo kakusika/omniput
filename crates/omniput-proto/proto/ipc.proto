@@ -117,6 +117,14 @@ message ScreenOutputInfo {
   bool primary = 8;
 }
 
+// The displays of one PC, in that PC's own logical desktop coordinates.
+message PcOutputs {
+  string pc_name = 1;
+  string pc_fingerprint = 2;
+  bool is_local = 3;
+  repeated ScreenOutputInfo outputs = 4;
+}
+
 message HyprlandDevicePointerInfo {
   string name = 1;
   double default_speed = 2;
@@ -588,6 +596,8 @@ message RegisterModuleResponse {
   repeated ModulePeerInfo peers = 4;
   uint64 config_generation = 5;
   ModuleConfigSection config = 6;
+  // Every PC whose displays are known when the module registers.
+  repeated PcOutputs outputs = 7;
 }
 
 message CheckModuleConfigsResponse {
@@ -695,6 +705,12 @@ message PeerChangedEvent {
 
 message LayoutChangedEvent {
   repeated LayoutAdjacency adjacencies = 1;
+}
+
+// The displays of one PC became known or changed: plugged in, removed, moved,
+// resized or rescaled. Carries the complete new list.
+message OutputsChangedEvent {
+  PcOutputs pc = 1;
 }
 
 message DaemonStoppingEvent {}
@@ -869,6 +885,7 @@ message IpcEvent {
     ModuleBlobFinishedEvent module_blob_finished = 20;
     ModuleNoticeEvent module_notice = 21;
     RemapRulesChangedEvent remap_rules_changed = 22;
+    OutputsChangedEvent outputs_changed = 23;
   }
 }
 

@@ -178,7 +178,7 @@ fn screen_output_to_net(o: &omniput_backend::ScreenOutput) -> NetScreenOutput {
 }
 
 #[cfg(feature = "network")]
-fn net_output_to_ipc(o: &NetScreenOutput) -> ScreenOutputInfo {
+pub(crate) fn net_output_to_ipc(o: &NetScreenOutput) -> ScreenOutputInfo {
     ScreenOutputInfo {
         name: o.name.clone(),
         x: o.x,
@@ -258,20 +258,26 @@ pub(crate) fn os_settings_to_ipc(
                     })
                     .collect(),
             }),
-        outputs: outputs
-            .iter()
-            .map(|o| ScreenOutputInfo {
-                name: o.name.clone(),
-                x: o.x,
-                y: o.y,
-                width: o.width,
-                height: o.height,
-                scale: o.scale,
-                dpi: o.dpi,
-                primary: o.primary,
-            })
-            .collect(),
+        outputs: screen_outputs_to_ipc(outputs),
     }
+}
+
+pub(crate) fn screen_outputs_to_ipc(
+    outputs: &[omniput_backend::ScreenOutput],
+) -> Vec<ScreenOutputInfo> {
+    outputs
+        .iter()
+        .map(|o| ScreenOutputInfo {
+            name: o.name.clone(),
+            x: o.x,
+            y: o.y,
+            width: o.width,
+            height: o.height,
+            scale: o.scale,
+            dpi: o.dpi,
+            primary: o.primary,
+        })
+        .collect()
 }
 
 pub(crate) fn pointer_env_to_ipc(env: &PointerEnvironment) -> PointerSettingsInfo {

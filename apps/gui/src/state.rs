@@ -1040,6 +1040,21 @@ impl GuiState {
                 self.adjacencies = edges_from_proto(ev.adjacencies.clone());
                 None
             }
+            ipc_event::Kind::OutputsChanged(ev) => {
+                if let Some(pc) = ev.pc.clone() {
+                    let outputs = outputs_from_proto(pc.outputs);
+                    if pc.is_local {
+                        self.local_outputs = outputs;
+                    } else if let Some(peer) = self
+                        .peers
+                        .iter_mut()
+                        .find(|p| p.fingerprint == pc.pc_fingerprint)
+                    {
+                        peer.outputs = outputs;
+                    }
+                }
+                None
+            }
             ipc_event::Kind::PairingRequested(ev) => {
                 let replaces = ev
                     .replaces
@@ -1340,8 +1355,46 @@ mod tests {
     use super::*;
     use omniput_proto::ipc_wire::ipc::{
         ConfigReloadFailedEvent, FocusReturnedEvent, FocusState, GroupMemberJoinedEvent,
-        ModuleNoticeEvent, PairingRequestedEvent, PairingSucceededEvent, PeerStatus,
+        ModuleNoticeEvent, OutputsChangedEvent, PairingRequestedEvent, PairingSucceededEvent,
+        PcOutputs, PeerStatus,
     };
+
+    #[test]
+    fn outputs_changed_updates_only_the_reporting_pc() {
+        let mut state = GuiState::default();
+        state.apply_status(StatusResponse {
+            local_fingerprint: "aaaa".into(),
+            peers: vec![PeerStatus {
+                fingerprint: "bbbb".into(),
+                trusted: true,
+                connected: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let event = |fingerprint: &str, is_local, width| IpcEvent {
+            kind: Some(ipc_event::Kind::OutputsChanged(OutputsChangedEvent {
+                pc: Some(PcOutputs {
+                    pc_fingerprint: fingerprint.into(),
+                    is_local,
+                    outputs: vec![ScreenOutputInfo {
+                        width,
+                        height: 1080,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            })),
+        };
+
+        state.apply_event(&event("bbbb", false, 2560));
+        assert!(state.local_outputs.is_empty());
+        assert_eq!(state.peers[0].outputs[0].width, 2560);
+
+        state.apply_event(&event("aaaa", true, 1920));
+        assert_eq!(state.local_outputs[0].width, 1920);
+        assert_eq!(state.peers[0].outputs[0].width, 2560);
+    }
 
     #[test]
     fn apply_status_populates_local_focus_and_peers() {

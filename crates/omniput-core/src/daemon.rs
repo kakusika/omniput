@@ -39,8 +39,8 @@ use omniput_proto::ipc_wire::ipc::{
     DuplicateNameWarning, EffectiveConfigEntry, ErrorCode, ErrorResponse, FocusChangeReason,
     FocusChangedEvent, FocusEndpoint, FocusKind, FocusReturnReason, FocusReturnedEvent, FocusState,
     GetRemapRulesResponse, GroupMemberJoinedEvent, GroupMemberRemovedEvent, GroupNotice, IpcEvent,
-    LayoutChangedEvent, ListPeersResponse, ModuleInfo, ModulePeerInfo,
-    PairingFailedEvent, PairingRequestedEvent, PairingSucceededEvent, PeerChangedEvent, PeerStatus,
+    LayoutChangedEvent, ListPeersResponse, ModuleInfo, ModulePeerInfo, OutputsChangedEvent,
+    PairingFailedEvent, PairingRequestedEvent, PairingSucceededEvent, PcOutputs, PeerChangedEvent, PeerStatus,
     RemapRulesChangedEvent, SetLayoutResponse, SetModuleConfigResponse, SetPointerSpeedResponse,
     SetRemapPausedResponse, SetRemapRulesResponse, StartPairingResponse, StatusResponse,
     SubscribeResponse, TargetCandidate, client_message, daemon_response, ipc_event,
@@ -63,8 +63,9 @@ use crate::pipeline::{
     ruleset_to_proto,
 };
 use crate::pointer::{
-    MeasureWorkerParams, net_result_to_ipc_response, net_settings_to_ipc, pointer_env_to_ipc,
-    pointer_env_to_net, report_to_net_result, spawn_measure_worker,
+    MeasureWorkerParams, net_output_to_ipc, net_result_to_ipc_response, net_settings_to_ipc,
+    pointer_env_to_ipc, pointer_env_to_net, report_to_net_result, screen_outputs_to_ipc,
+    spawn_measure_worker,
 };
 use crate::sync::{
     decode_hex_32, encode_hex_32, managed_state_to_proto, proto_to_managed_state, states_equivalent,
@@ -1678,8 +1679,12 @@ impl ControlLoop {
                 }
                 CoreMsg::LocalPointerEnv(env) => {
                     let changed = !self.has_local_env || env != self.local_env;
+                    let outputs_changed = env.outputs != self.local_env.outputs;
                     self.has_local_env = true;
                     self.local_env = env;
+                    if outputs_changed {
+                        self.broadcast_outputs_changed(self.local_pc_outputs());
+                    }
                     if changed {
                         let net_settings = pointer_env_to_net(&self.local_env);
                         for (fp, _) in self.net_node.connected_peers() {
@@ -2073,7 +2078,14 @@ impl ControlLoop {
                 }
             }
             NetEvent::PointerSettingsReceived { peer, settings } => {
+                let outputs_changed = self
+                    .peer_pointer_settings
+                    .get(&peer)
+                    .is_none_or(|old| old.outputs != settings.outputs);
                 self.peer_pointer_settings.insert(peer, settings);
+                if outputs_changed && let Some(pc) = self.peer_pc_outputs(peer) {
+                    self.broadcast_outputs_changed(pc);
+                }
             }
             NetEvent::PointerMeasureStartReceived {
                 peer,
@@ -2840,6 +2852,7 @@ impl ControlLoop {
             }
             client_message::Kind::RegisterModule(msg) => {
                 let peers = self.collect_module_peers(&msg.name);
+                let outputs = self.collect_pc_outputs();
                 let focus = focus_to_proto(&self.current_focus);
                 let local_fp_hex = self.local_fingerprint.to_hex();
                 match self.module_registry.register(
@@ -2851,6 +2864,7 @@ impl ControlLoop {
                     &local_fp_hex,
                     focus,
                     peers,
+                    outputs,
                     &self.active_user_config,
                     &self.active_provenance,
                 ) {
@@ -5363,6 +5377,44 @@ impl ControlLoop {
                 ));
             }
         }
+    }
+
+    fn broadcast_outputs_changed(&mut self, pc: PcOutputs) {
+        self.broadcast_event(&IpcEvent {
+            kind: Some(ipc_event::Kind::OutputsChanged(OutputsChangedEvent {
+                pc: Some(pc),
+            })),
+        });
+    }
+
+    fn local_pc_outputs(&self) -> PcOutputs {
+        PcOutputs {
+            pc_name: self.local_name.clone(),
+            pc_fingerprint: self.local_fingerprint.to_hex(),
+            is_local: true,
+            outputs: screen_outputs_to_ipc(&self.local_env.outputs),
+        }
+    }
+
+    fn peer_pc_outputs(&self, fp: Fingerprint) -> Option<PcOutputs> {
+        let settings = self.peer_pointer_settings.get(&fp)?;
+        Some(PcOutputs {
+            pc_name: self.peer_name_for_fp(&fp),
+            pc_fingerprint: fp.to_hex(),
+            is_local: false,
+            outputs: settings.outputs.iter().map(net_output_to_ipc).collect(),
+        })
+    }
+
+    /// The displays of every PC that has reported them, this PC first.
+    fn collect_pc_outputs(&self) -> Vec<PcOutputs> {
+        std::iter::once(self.local_pc_outputs())
+            .chain(
+                self.peer_pointer_settings
+                    .keys()
+                    .filter_map(|&fp| self.peer_pc_outputs(fp)),
+            )
+            .collect()
     }
 
     fn local_endpoint(&self) -> FocusEndpoint {

@@ -27,6 +27,8 @@
 //! - **Presence & focus events:** Tracks connected peers and which modules each
 //!   peer runs, and delivers typed [`ModuleEvent::FocusChanged`] transitions
 //!   (`from`, `to`, `reason`).
+//! - **Displays:** Delivers the displays of every known PC on registration and
+//!   again whenever they change ([`ModuleEvent::OutputsChanged`]).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -44,6 +46,7 @@ use omniput_proto::ipc_wire::ipc::{
     ModuleConfigError as ProtoConfigError, ModuleConfigSection as ProtoConfigSection,
     ModuleNoticeSeverity as ProtoNoticeSeverity, RegisterModuleResponse, ipc_event,
 };
+pub use omniput_proto::ipc_wire::ipc::{PcOutputs, ScreenOutputInfo};
 pub use omniput_proto::{
     IPC_BLOB_CHUNK_BYTES, MAX_BLOB_BYTES, MAX_MODULE_MESSAGE_BYTES, ModuleNameError,
     validate_module_name,
@@ -359,6 +362,10 @@ pub enum ModuleEvent {
         reason: FocusChangeReason,
         detail: String,
     },
+    /// The displays of one PC became known or changed. Sent for every known PC
+    /// right after registration, then on each change, always with the complete
+    /// list. A PC going offline is reported by [`ModuleEvent::PeerPresence`].
+    OutputsChanged(PcOutputs),
     MessageReceived {
         peer_name: String,
         peer_fingerprint: String,
@@ -427,6 +434,7 @@ impl fmt::Debug for ModuleEvent {
                 .field("reason", reason)
                 .field("detail", detail)
                 .finish(),
+            Self::OutputsChanged(pc) => f.debug_tuple("OutputsChanged").field(pc).finish(),
             Self::MessageReceived {
                 peer_name,
                 peer_fingerprint,
@@ -1097,6 +1105,10 @@ fn emit_initial_registration(
             same_module_present,
         });
     }
+
+    for pc in &reg.outputs {
+        let _ = ev_tx.send(ModuleEvent::OutputsChanged(pc.clone()));
+    }
 }
 
 fn supervisor_loop(
@@ -1388,6 +1400,11 @@ fn handle_ipc_event(
                 outcome,
                 reason: fin.reason,
             });
+        }
+        ipc_event::Kind::OutputsChanged(ev) => {
+            if let Some(pc) = ev.pc {
+                let _ = ev_tx.send(ModuleEvent::OutputsChanged(pc));
+            }
         }
         ipc_event::Kind::DaemonStopping(_) => {
             let _ = ev_tx.send(ModuleEvent::DaemonStopping);

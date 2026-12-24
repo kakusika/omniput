@@ -197,6 +197,7 @@ impl<B: ClipboardBackend> ClipboardEngine<B> {
             }
             ModuleEvent::BlobIncoming { .. }
             | ModuleEvent::BlobProgress { .. }
+            | ModuleEvent::OutputsChanged(_)
             | ModuleEvent::DaemonStopping => {}
         }
     }

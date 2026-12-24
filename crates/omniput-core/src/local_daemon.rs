@@ -31,7 +31,7 @@ use omniput_proto::ipc_wire::ipc::{
     self, ConfigErrorInfo, ConfigLayerInfo, ConfigLoadState, ConfigReloadFailedEvent,
     ConfigReloadedEvent, ConfigStatusInfo, ConfigValueSource, DaemonResponse, DaemonStoppingEvent,
     EffectiveConfigEntry, ErrorCode, ErrorResponse, FocusKind, FocusState, GetRemapRulesResponse,
-    IpcEvent, RemapRulesChangedEvent, SetModuleConfigResponse, SetRemapPausedResponse,
+    IpcEvent, OutputsChangedEvent, PcOutputs, RemapRulesChangedEvent, SetModuleConfigResponse, SetRemapPausedResponse,
     SetRemapRulesResponse, StatusResponse, SubscribeResponse, client_message, daemon_response,
     ipc_event,
 };
@@ -49,7 +49,7 @@ use crate::module::{ModuleRegistry, module_err_resp, unclaimed_module_names};
 use crate::pipeline::{
     load_all_stage_chains_with_logger, proto_to_ruleset, ruleset_to_proto,
 };
-use crate::pointer::pointer_env_to_ipc;
+use crate::pointer::{pointer_env_to_ipc, screen_outputs_to_ipc};
 
 const LAN_SHARING_NOT_INSTALLED_MSG: &str =
     "LAN sharing is not installed in this build of omniput";
@@ -752,7 +752,16 @@ impl LocalControlLoop {
                     self.module_registry.unregister_by_client_id_local(cid);
                 }
                 LocalCoreMsg::LocalPointerEnv(env) => {
+                    let outputs_changed = env.outputs != self.local_env.outputs;
                     self.local_env = env;
+                    if outputs_changed {
+                        let pc = self.local_pc_outputs();
+                        self.broadcast_event(&IpcEvent {
+                            kind: Some(ipc_event::Kind::OutputsChanged(OutputsChangedEvent {
+                                pc: Some(pc),
+                            })),
+                        });
+                    }
                 }
                 LocalCoreMsg::ConfigWatched {
                     changed_path,
@@ -794,6 +803,15 @@ impl LocalControlLoop {
         }
         self.rules_watcher = None;
         let _ = self.emit_tx.send(LocalEmitCmd::Shutdown);
+    }
+
+    fn local_pc_outputs(&self) -> PcOutputs {
+        PcOutputs {
+            pc_name: self.local_name.clone(),
+            pc_fingerprint: String::new(),
+            is_local: true,
+            outputs: screen_outputs_to_ipc(&self.local_env.outputs),
+        }
     }
 
     fn broadcast_event(&mut self, event: &IpcEvent) {
@@ -1125,6 +1143,7 @@ impl LocalControlLoop {
                     "",
                     Self::local_focus_proto(),
                     Vec::new(),
+                    vec![self.local_pc_outputs()],
                     &self.active_user_config,
                     &self.active_provenance,
                 ) {

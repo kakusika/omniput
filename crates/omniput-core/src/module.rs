@@ -231,6 +231,7 @@ impl ModuleRegistry {
         local_fingerprint_hex: &str,
         focus: ipc::FocusState,
         peers: Vec<ModulePeerInfo>,
+        outputs: Vec<ipc::PcOutputs>,
         cfg: &UserConfig,
         provenance: &UserConfigProvenance,
     ) -> Result<RegisterModuleResponse, ModuleOpError> {
@@ -280,6 +281,7 @@ impl ModuleRegistry {
             peers,
             config_generation: 1,
             config: Some(section),
+            outputs,
         })
     }
 

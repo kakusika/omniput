@@ -23,7 +23,7 @@ use omniput_ipc::{IpcClient, IpcEndpoint, IpcSubscription};
 use omniput_net::{ManualClock, NetConfig, NetEdge, NetEvent, NetNode, TimingConfig, TrustStore};
 use omniput_proto::ipc_wire::ipc::{
     AccelVerdict, AcceptPairingRequest, ConfigLoadState, ConfigValueSource, FocusChangeReason,
-    FocusKind, FocusReturnReason, GetStatusRequest, GoPeerRequest, LayoutRelation,
+    FocusKind, FocusReturnReason, GetStatusRequest, GoPeerRequest, LayoutRelation, RegisterModuleRequest,
     RemovePeerRequest, RespondPairingRequest, SetLayoutRequest, StartPairingRequest,
     client_message, daemon_response, ipc_event,
 };
@@ -2184,6 +2184,100 @@ fn spawn_test_daemon_with_fake_env_reader(
     )
     .unwrap();
     (daemon, cap, emit, screen)
+}
+
+#[test]
+fn output_changes_reach_subscribers_on_both_pcs() {
+    let dir = TempDir::new("outputs-changed");
+    let env_with = |widths: &[i32]| PointerEnvironment {
+        outputs: widths
+            .iter()
+            .enumerate()
+            .map(|(i, &width)| ScreenOutput {
+                name: format!("DP-{}", i + 1),
+                x: widths[..i].iter().sum(),
+                y: 0,
+                width,
+                height: 1080,
+                scale: 1.0,
+                dpi: 96,
+                primary: i == 0,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let env_state = FakeEnvState::new(env_with(&[1920]), false);
+    let (mut daemon_a, _, _, _) = spawn_test_daemon_with_fake_env_reader(
+        test_daemon_config(&dir, "pc-a"),
+        1920,
+        1080,
+        Arc::clone(&env_state),
+    );
+    let (mut daemon_b, _, _, _) = spawn_test_daemon_with_env(
+        test_daemon_config(&dir, "pc-b"),
+        1920,
+        1080,
+        PointerEnvironment::default(),
+        None,
+    );
+    pair_daemons_via_ipc(
+        daemon_a.ipc_endpoint(),
+        daemon_b.ipc_endpoint(),
+        daemon_b.local_addr(),
+        None,
+        true,
+    );
+
+    let sub_a = IpcClient::connect(daemon_a.ipc_endpoint())
+        .unwrap()
+        .subscribe()
+        .unwrap();
+    let sub_b = IpcClient::connect(daemon_b.ipc_endpoint())
+        .unwrap()
+        .subscribe()
+        .unwrap();
+    env_state.push_env(env_with(&[1920, 2560]));
+
+    for (sub, is_local) in [(&sub_a, true), (&sub_b, false)] {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let pc = loop {
+            assert!(Instant::now() < deadline, "no OutputsChanged event");
+            let ev = sub.recv_event_timeout(Duration::from_millis(100)).unwrap();
+            if let Some(ipc_event::Kind::OutputsChanged(ev)) = ev.and_then(|e| e.kind) {
+                let pc = ev.pc.unwrap();
+                if pc.outputs.len() == 2 {
+                    break pc;
+                }
+            }
+        };
+        assert_eq!(pc.pc_name, "pc-a");
+        assert_eq!(pc.is_local, is_local);
+        assert_eq!((pc.outputs[1].x, pc.outputs[1].width), (1920, 2560));
+    }
+
+    // A module that registers later starts from the same picture.
+    let mut module = IpcClient::connect(daemon_b.ipc_endpoint()).unwrap();
+    let resp = module
+        .request(client_message::Kind::RegisterModule(
+            RegisterModuleRequest {
+                name: "tablet".to_string(),
+                protocol_version: 1,
+                max_blob_bytes: 0,
+            },
+        ))
+        .unwrap();
+    let daemon_response::Result::RegisterModule(reg) = resp else {
+        panic!("unexpected response: {resp:?}");
+    };
+    assert!(reg.outputs[0].is_local);
+    assert!(
+        reg.outputs
+            .iter()
+            .any(|pc| pc.pc_name == "pc-a" && pc.outputs.len() == 2)
+    );
+
+    daemon_a.shutdown();
+    daemon_b.shutdown();
 }
 
 #[test]
