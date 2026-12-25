@@ -403,12 +403,17 @@ message ModuleMessage {
   string module = 1;
   uint64 seq = 2;
   bytes payload = 3;
+  // Numbers the sequences of one sender. A sequence ends with the messages that
+  // are given up when the receiving module goes away; the next one starts at
+  // `seq` 1 again and has a higher number.
+  uint64 stream = 4;
 }
 
 // Acknowledges receipt of a `ModuleMessage`.
 message ModuleMessageAck {
   string module = 1;
   uint64 seq = 2;
+  uint64 stream = 3;
 }
 
 // Reason a blob transfer was rejected or cancelled.

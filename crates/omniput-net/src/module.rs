@@ -121,13 +121,16 @@ struct OutboundSmallMsg {
 }
 
 struct OutboundMsgQueue {
+    /// See `ModuleMessage.stream`.
+    stream: u64,
     next_seq: u64,
     queue: VecDeque<OutboundSmallMsg>,
 }
 
 impl OutboundMsgQueue {
-    fn new() -> Self {
+    fn new(stream: u64) -> Self {
         Self {
+            stream,
             next_seq: 1,
             queue: VecDeque::new(),
         }
@@ -135,13 +138,16 @@ impl OutboundMsgQueue {
 }
 
 struct InboundMsgReorder {
+    /// See `ModuleMessage.stream`.
+    stream: u64,
     next_expected_seq: u64,
     buffered: BTreeMap<u64, Vec<u8>>,
 }
 
 impl InboundMsgReorder {
-    fn new() -> Self {
+    fn new(stream: u64) -> Self {
         Self {
+            stream,
             next_expected_seq: 1,
             buffered: BTreeMap::new(),
         }
@@ -319,6 +325,7 @@ pub(crate) struct ModuleNetState {
     peer_modules: HashMap<Fingerprint, Vec<NetModuleInfo>>,
     tx_endpoints: HashMap<Fingerprint, PeerEndpoint>,
     outbound_msgs: HashMap<(Fingerprint, String), OutboundMsgQueue>,
+    last_msg_stream: u64,
     inbound_msgs: HashMap<(Fingerprint, String), InboundMsgReorder>,
     next_transfer_id: u64,
     outbound_blobs: HashMap<u64, OutboundBlob>,
@@ -336,6 +343,7 @@ impl ModuleNetState {
             peer_modules: HashMap::new(),
             tx_endpoints: HashMap::new(),
             outbound_msgs: HashMap::new(),
+            last_msg_stream: 0,
             inbound_msgs: HashMap::new(),
             next_transfer_id: 1,
             outbound_blobs: HashMap::new(),
@@ -617,7 +625,10 @@ impl ModuleNetState {
         let q = self
             .outbound_msgs
             .entry((*peer_fp, module.to_string()))
-            .or_insert_with(OutboundMsgQueue::new);
+            .or_insert_with(|| {
+                self.last_msg_stream += 1;
+                OutboundMsgQueue::new(self.last_msg_stream)
+            });
         if q.queue.len() >= MAX_MODULE_MSG_QUEUE {
             return Err(NetError::ModuleQueueFull {
                 peer: peer_fp.to_hex(),
@@ -810,12 +821,14 @@ pub(crate) fn handle_inbound_packets(
                 control_packet::Kind::ModuleMessage(msg) => {
                     let module = msg.module;
                     let seq = msg.seq;
+                    let stream = msg.stream;
                     if let Some(ep) = ep_opt.as_ref()
                         && let Some(frame) = encode_module_frame(
                             ep,
                             control_packet::Kind::ModuleMessageAck(ModuleMessageAck {
                                 module: module.clone(),
                                 seq,
+                                stream,
                             }),
                             now_ms,
                             &mut plain_buf,
@@ -833,7 +846,13 @@ pub(crate) fn handle_inbound_packets(
                     let reorder = st
                         .inbound_msgs
                         .entry((peer_fp, module.clone()))
-                        .or_insert_with(InboundMsgReorder::new);
+                        .or_insert_with(|| InboundMsgReorder::new(stream));
+                    if stream > reorder.stream {
+                        *reorder = InboundMsgReorder::new(stream);
+                    } else if stream < reorder.stream {
+                        // A late resend of a sequence that has ended.
+                        continue;
+                    }
                     if seq == reorder.next_expected_seq {
                         events.push(NetEvent::ModuleMessageReceived {
                             peer: peer_fp,
@@ -859,6 +878,7 @@ pub(crate) fn handle_inbound_packets(
                 }
                 control_packet::Kind::ModuleMessageAck(ack) => {
                     if let Some(q) = st.outbound_msgs.get_mut(&(peer_fp, ack.module))
+                        && q.stream == ack.stream
                         && let Some(pos) = q.queue.iter().position(|m| m.seq == ack.seq)
                     {
                         q.queue.remove(pos);
@@ -1508,6 +1528,7 @@ pub(crate) fn drive_module_timer(
                             module: module.clone(),
                             seq: msg.seq,
                             payload: msg.payload.clone(),
+                            stream: q.stream,
                         }),
                         now_ms,
                         &mut plain_buf,
@@ -1871,6 +1892,45 @@ mod tests {
             Err(NetError::ModulePeerAbsent { .. })
         ));
 
+        na.shutdown();
+        nb.shutdown();
+    }
+
+    #[test]
+    fn no_message_is_lost_when_the_receiving_module_restarts() {
+        let (mut na, rx_a, mut nb, rx_b) = connected_pair(0, 0);
+        let fp_b = nb.local_fingerprint();
+        let fp_a = na.local_fingerprint();
+        let announce = |modules: Vec<NetModuleInfo>| {
+            let count = modules.len();
+            nb.set_local_modules(modules.clone());
+            nb.send_module_presence(&fp_a, modules).unwrap();
+            wait_event(
+                &rx_a,
+                Duration::from_secs(2),
+                |e| matches!(e, NetEvent::ModulePresenceReceived { modules, .. } if modules.len() == count),
+            );
+        };
+        for round in 0..3 {
+            announce(vec![NetModuleInfo {
+                name: "echo".to_string(),
+                protocol_version: 1,
+            }]);
+            for i in 0..3 {
+                na.send_module_message(&fp_b, "echo", format!("{round}-{i}").into_bytes())
+                    .unwrap();
+            }
+            for i in 0..3 {
+                let ev = wait_event(&rx_b, Duration::from_secs(2), |e| {
+                    matches!(e, NetEvent::ModuleMessageReceived { .. })
+                });
+                let NetEvent::ModuleMessageReceived { payload, .. } = ev else {
+                    unreachable!();
+                };
+                assert_eq!(payload, format!("{round}-{i}").into_bytes());
+            }
+            announce(Vec::new());
+        }
         na.shutdown();
         nb.shutdown();
     }
