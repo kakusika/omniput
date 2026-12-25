@@ -100,6 +100,7 @@ impl Card {
         ui.set_still(!self.ready);
         ui.set_open(self.ready && self.leaving.is_none());
         ui.set_card_height(placement.size.1 as f32);
+        ui.set_error(SharedString::from(snap.inbox_error.as_str()));
         if changed {
             ui.set_heading(SharedString::from(title(&self.shown)));
             ui.set_total(self.shown.len() as i32);
@@ -154,13 +155,18 @@ fn load_thumbnail(path: &Path) -> Option<Image> {
     Some(Image::from_rgba8(buffer))
 }
 
-/// The files a drag or a discard of `id` means: that one, or all for an empty
+/// The files a drag or a button with `id` means: that one, or all for an empty
 /// `id`.
 pub fn meant<'a>(files: &'a [InboxFile], id: &str) -> Vec<&'a InboxFile> {
     files
         .iter()
         .filter(|f| id.is_empty() || f.id == id)
         .collect()
+}
+
+/// The IDs of what [`meant`] returns.
+pub fn meant_ids(files: &[InboxFile], id: &str) -> Vec<String> {
+    meant(files, id).iter().map(|f| f.id.clone()).collect()
 }
 
 #[cfg(test)]

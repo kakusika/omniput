@@ -4,11 +4,11 @@
 //! discarded. Until then it survives a restart.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use directories::BaseDirs;
+use directories::{BaseDirs, UserDirs};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::new_file_id;
@@ -103,9 +103,52 @@ impl Inbox {
         let _ = fs::write(self.dir.join(id).join(TAKEN), b"");
     }
 
+    /// Moves a waiting file to the download folder the user has set up. Without
+    /// one, the home folder takes it, as the XDG user directories prescribe.
+    pub fn save(&self, file: &InboxFile) -> io::Result<()> {
+        let dirs = UserDirs::new().ok_or_else(|| io::Error::other("no home folder"))?;
+        let folder = dirs.download_dir().unwrap_or_else(|| dirs.home_dir());
+        self.save_to(file, folder)
+    }
+
+    fn save_to(&self, file: &InboxFile, folder: &Path) -> io::Result<()> {
+        fs::create_dir_all(folder)?;
+        let data = fs::read(&file.path)?;
+        let (path, mut target) = create_unique(folder, &file.file_name)?;
+        let written = target.write_all(&data).and_then(|()| target.sync_all());
+        if written.is_err() {
+            let _ = fs::remove_file(path);
+        }
+        written?;
+        self.discard(&file.id);
+        Ok(())
+    }
+
     pub fn discard(&self, id: &str) {
         let _ = fs::remove_dir_all(self.dir.join(id));
     }
+}
+
+/// Creates `name` in `folder`, or `name (1)` and so on: never replaces a file.
+fn create_unique(folder: &Path, name: &str) -> io::Result<(PathBuf, fs::File)> {
+    let path = Path::new(name);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let extension = path.extension().and_then(|e| e.to_str());
+    let mut candidate = name.to_string();
+    for n in 1.. {
+        let path = folder.join(&candidate);
+        match fs::File::create_new(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                candidate = match extension {
+                    Some(extension) => format!("{stem} ({n}).{extension}"),
+                    None => format!("{stem} ({n})"),
+                };
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("the loop has no end")
 }
 
 fn create_private_dir(dir: &Path) -> io::Result<()> {
@@ -174,6 +217,20 @@ mod tests {
         assert!(a.path.exists());
         assert_eq!(inbox.load(now + KEEP_TAKEN * 2), std::slice::from_ref(&b));
         assert!(!a.path.exists());
+
+        // Saved: it leaves, and replaces nothing.
+        let folder = dir.join("downloads");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("ref.png"), b"mine").unwrap();
+        let c = inbox.store("win", "fp", "ref.png", b"four").unwrap();
+        inbox.save_to(&c, &folder).unwrap();
+        assert_eq!(fs::read(folder.join("ref.png")).unwrap(), b"mine");
+        assert_eq!(fs::read(folder.join("ref (1).png")).unwrap(), b"four");
+        assert!(!c.path.exists());
+        // If that fails, it stays.
+        assert!(inbox.save_to(&b, &folder.join("ref.png")).is_err());
+        assert!(b.path.exists());
+        fs::remove_dir_all(&folder).unwrap();
 
         // Half a file is no file.
         fs::create_dir_all(dir.join("5").join(CONTENT)).unwrap();

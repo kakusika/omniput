@@ -1,5 +1,6 @@
 import { Tokens, Ground } from "@origiri/tokens.slint";
 import { Icon, TablerIcons } from "@origiri-icons/icons.slint";
+import { Grip } from "@origiri/paint/grip.slint";
 import { Raised } from "@origiri/paint/raised.slint";
 import { Track } from "@origiri/paint/track.slint";
 import { IconButton } from "@origiri/widgets/icon_button.slint";
@@ -475,13 +476,46 @@ component DragHandle inherits TouchArea {
     }
 }
 
+// What can be done with files besides dragging them. It lies beside their
+// handle, never on it.
+component FileActions inherits HorizontalLayout {
+    in property <string> what;
+    callback save();
+    callback discard();
+
+    VerticalLayout {
+        alignment: center;
+        IconButton {
+            size: Tokens.control-height;
+            icon: TablerIcons.download;
+            ground: Ground.raised;
+            accessible-label: "Save " + root.what + " to the download folder";
+            clicked => { root.save(); }
+        }
+    }
+
+    VerticalLayout {
+        alignment: center;
+        IconButton {
+            size: Tokens.control-height;
+            icon: TablerIcons.trash;
+            icon-hover-color: Tokens.destructive;
+            ground: Ground.raised;
+            accessible-label: "Discard " + root.what;
+            clicked => { root.discard(); }
+        }
+    }
+}
+
 // Files that have arrived. They are saved nowhere until they are dragged out,
-// one by one or all at once by the header.
+// one by one or all at once by the header, or saved with a button.
 export component DropInboxCard inherits Window {
     in property <ZoneSide> side: right;
     in property <bool> open: false;
     in property <bool> still: false;
     in property <string> heading: "";
+    // Why saving failed, if it did.
+    in property <string> error: "";
     in property <[InboxRow]> rows: [];
     in property <int> total: 0;
     // Files beyond the rows.
@@ -490,6 +524,7 @@ export component DropInboxCard inherits Window {
 
     // The file with this ID, or all files for "".
     callback drag-requested(string);
+    callback save-requested(string);
     callback discard-requested(string);
 
     property <float> reach: root.open ? 1 : 0;
@@ -527,119 +562,124 @@ export component DropInboxCard inherits Window {
             padding-top: 6px;
             alignment: start;
 
-            header := Rectangle {
+            HorizontalLayout {
                 height: 52px;
-                border-radius: Tokens.corner-radius;
-                background: all.has-hover ? Tokens.on(Ground.raised).hover : transparent;
 
-                all := DragHandle {
-                    drag-started => { root.drag-requested(""); }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    border-radius: Tokens.corner-radius;
+                    background: all.has-hover ? Tokens.on(Ground.raised).hover : transparent;
+
+                    all := DragHandle {
+                        drag-started => { root.drag-requested(""); }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: Tokens.spacing-medium;
+                        padding-right: Tokens.spacing-small;
+                        spacing: Tokens.spacing-medium;
+
+                        VerticalLayout {
+                            alignment: center;
+                            Grip { color: Tokens.on(Ground.raised).text-secondary; }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+
+                            Text {
+                                text: root.heading;
+                                color: Tokens.text-primary;
+                                font-size: Tokens.font-size-normal;
+                                font-weight: 600;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                text: root.error != "" ? root.error
+                                    : root.total == 1 ? "Not saved yet. Drag it out."
+                                    : "Not saved yet. Drag out all.";
+                                color: root.error != "" ? Tokens.destructive
+                                    : Tokens.on(Ground.raised).text-secondary;
+                                font-size: Tokens.font-size-small;
+                                overflow: elide;
+                            }
+                        }
+                    }
                 }
 
-                HorizontalLayout {
-                    padding-left: Tokens.spacing-medium;
-                    spacing: Tokens.spacing-medium;
-
-                    VerticalLayout {
-                        alignment: center;
-                        horizontal-stretch: 1;
-                        spacing: 2px;
-
-                        Text {
-                            text: root.heading;
-                            color: Tokens.text-primary;
-                            font-size: Tokens.font-size-normal;
-                            font-weight: 600;
-                            overflow: elide;
-                        }
-
-                        Text {
-                            text: root.total == 1 ? "Not saved yet. Drag it where it belongs."
-                                : "Not saved yet. Drag here to take all.";
-                            color: Tokens.on(Ground.raised).text-secondary;
-                            font-size: Tokens.font-size-small;
-                            overflow: elide;
-                        }
-                    }
-
-                    VerticalLayout {
-                        alignment: center;
-                        IconButton {
-                            size: Tokens.target-min;
-                            icon-size: Tokens.mark-size;
-                            icon: TablerIcons.x;
-                            ground: Ground.raised;
-                            accessible-label: "Discard all files";
-                            clicked => { root.discard-requested(""); }
-                        }
-                    }
+                FileActions {
+                    what: root.total == 1 ? "the file" : "all files";
+                    save => { root.save-requested(""); }
+                    discard => { root.discard-requested(""); }
                 }
             }
 
-            for row in root.rows: Rectangle {
+            for row in root.rows: HorizontalLayout {
                 height: 48px;
-                border-radius: Tokens.corner-radius;
-                background: one.has-hover ? Tokens.on(Ground.raised).hover : transparent;
 
-                one := DragHandle {
-                    drag-started => { root.drag-requested(row.id); }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    border-radius: Tokens.corner-radius;
+                    background: one.has-hover ? Tokens.on(Ground.raised).hover : transparent;
+
+                    one := DragHandle {
+                        drag-started => { root.drag-requested(row.id); }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: Tokens.spacing-medium;
+                        padding-right: Tokens.spacing-small;
+                        spacing: Tokens.spacing-medium;
+
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 36px;
+                                height: 36px;
+                                if row.has-thumbnail: Image {
+                                    width: 100%;
+                                    height: 100%;
+                                    source: row.thumbnail;
+                                    image-fit: contain;
+                                }
+                                if !row.has-thumbnail: Icon {
+                                    width: 24px;
+                                    height: 24px;
+                                    source: TablerIcons.file;
+                                    colorize: Tokens.accent;
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+
+                            Text {
+                                text: row.name;
+                                color: Tokens.text-primary;
+                                font-size: Tokens.font-size-normal;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                text: row.detail;
+                                color: Tokens.on(Ground.raised).text-secondary;
+                                font-size: Tokens.font-size-small;
+                                overflow: elide;
+                            }
+                        }
+                    }
                 }
 
-                HorizontalLayout {
-                    padding-left: Tokens.spacing-medium;
-                    spacing: Tokens.spacing-medium;
-
-                    VerticalLayout {
-                        alignment: center;
-                        Rectangle {
-                            width: 36px;
-                            height: 36px;
-                            if row.has-thumbnail: Image {
-                                width: 100%;
-                                height: 100%;
-                                source: row.thumbnail;
-                                image-fit: contain;
-                            }
-                            if !row.has-thumbnail: Icon {
-                                width: 24px;
-                                height: 24px;
-                                source: TablerIcons.file;
-                                colorize: Tokens.accent;
-                            }
-                        }
-                    }
-
-                    VerticalLayout {
-                        alignment: center;
-                        horizontal-stretch: 1;
-
-                        Text {
-                            text: row.name;
-                            color: Tokens.text-primary;
-                            font-size: Tokens.font-size-normal;
-                            overflow: elide;
-                        }
-
-                        Text {
-                            text: row.detail;
-                            color: Tokens.on(Ground.raised).text-secondary;
-                            font-size: Tokens.font-size-small;
-                            overflow: elide;
-                        }
-                    }
-
-                    // The header's button does the same for a single file.
-                    if root.total > 1: VerticalLayout {
-                        alignment: center;
-                        IconButton {
-                            size: Tokens.target-min;
-                            icon-size: Tokens.mark-size;
-                            icon: TablerIcons.x;
-                            ground: Ground.raised;
-                            accessible-label: "Discard this file";
-                            clicked => { root.discard-requested(row.id); }
-                        }
-                    }
+                // The header's buttons do the same for a single file.
+                if root.total > 1: FileActions {
+                    what: row.name;
+                    save => { root.save-requested(row.id); }
+                    discard => { root.discard-requested(row.id); }
                 }
             }
 

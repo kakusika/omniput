@@ -50,7 +50,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
     Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1,
 };
 
-use crate::card::{Card, Placement, meant};
+use crate::card::{Card, Placement, meant, meant_ids};
 use crate::control::{DropCommand, parse_command};
 use crate::engine::{DropEdge, DropUiSnapshot, EdgeSpot, EngineAction, EngineHandle, spawn_engine};
 use crate::inbox::InboxFile;
@@ -1250,9 +1250,15 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
     }
     {
         let eng = engine.clone();
+        card_ui.on_save_requested(move |id| {
+            let ids = meant_ids(&eng.snapshot().inbox, &id);
+            eng.send(EngineAction::SaveFiles(ids));
+        });
+    }
+    {
+        let eng = engine.clone();
         card_ui.on_discard_requested(move |id| {
-            let files = eng.snapshot().inbox;
-            let ids = meant(&files, &id).iter().map(|f| f.id.clone()).collect();
+            let ids = meant_ids(&eng.snapshot().inbox, &id);
             eng.send(EngineAction::DiscardFiles(ids));
         });
     }

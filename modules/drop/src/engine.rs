@@ -188,6 +188,8 @@ pub struct DropUiSnapshot {
     /// Files that have arrived and wait to be dragged out, newest first.
     pub inbox: Vec<InboxFile>,
     pub inbox_spot: Option<EdgeSpot>,
+    /// Why the last attempt to save failed.
+    pub inbox_error: String,
 }
 
 #[derive(Debug, Clone)]
@@ -204,6 +206,8 @@ pub enum EngineAction {
     /// The arrived files with these IDs were dragged out.
     TakeFiles(Vec<String>),
     DiscardFiles(Vec<String>),
+    /// Moves them to the download folder.
+    SaveFiles(Vec<String>),
 }
 
 #[derive(Clone)]
@@ -411,6 +415,21 @@ where
                         EngineAction::TakeFiles(ids) => {
                             ids.iter().for_each(|id| inbox.take(id));
                             reload_inbox(&inbox, &snap_worker);
+                        }
+                        EngineAction::SaveFiles(ids) => {
+                            let mut error = None;
+                            for file in inbox.load(SystemTime::now()) {
+                                if ids.contains(&file.id)
+                                    && let Err(err) = inbox.save(&file)
+                                {
+                                    error = Some(err);
+                                }
+                            }
+                            reload_inbox(&inbox, &snap_worker);
+                            if let Ok(mut g) = snap_worker.lock() {
+                                g.inbox_error =
+                                    error.map(|e| format!("Not saved: {e}")).unwrap_or_default();
+                            }
                         }
                         EngineAction::DiscardFiles(ids) => {
                             ids.iter().for_each(|id| inbox.discard(id));
@@ -729,6 +748,7 @@ fn reload_inbox(inbox: &Inbox, snap: &Mutex<DropUiSnapshot>) {
     let files = inbox.load(SystemTime::now());
     if let Ok(mut g) = snap.lock() {
         g.inbox = files;
+        g.inbox_error.clear();
     }
 }
 
