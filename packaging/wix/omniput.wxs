@@ -11,6 +11,7 @@
       -d BinDir=<dir with networked .exe files>
       -d LocalDaemonExe=<path to local-only omniput-daemon.exe>
       -d LicenseFile=LICENSE
+      -d PenDriverDir=<dir with the output of drivers/windows-vpen/package.ps1>
       -o omniput.msi
 
   The MSI owns the files, the Start Menu entry, the optional LAN-sharing
@@ -44,7 +45,9 @@
          where only administrators can write, and `omniput service install`
          refuses binaries anywhere else. -->
     <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="INSTALLFOLDER" Name="omniput" />
+      <Directory Id="INSTALLFOLDER" Name="omniput">
+        <Directory Id="PENDRIVERFOLDER" Name="pen-driver" />
+      </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
 
@@ -98,6 +101,23 @@
       <Component Directory="INSTALLFOLDER">
         <File Id="TabletExe" Source="$(BinDir)\omniput-tablet.exe" KeyPath="yes" />
       </Component>
+
+      <!-- Nested because omniput-tablet.exe installs, feeds and removes the driver. -->
+      <Feature Id="PenDriver" Title="Pens of other PCs" Level="2"
+               Description="Virtual pen driver that lets the tablet of another PC draw here. Adds its self-signed certificate to the trusted ones of this PC (requires LAN sharing).">
+        <Component Directory="PENDRIVERFOLDER">
+          <File Id="PenDriverInf" Source="$(PenDriverDir)\vpen.inf" KeyPath="yes" />
+        </Component>
+        <Component Directory="PENDRIVERFOLDER">
+          <File Id="PenDriverDll" Source="$(PenDriverDir)\vpen.dll" KeyPath="yes" />
+        </Component>
+        <Component Directory="PENDRIVERFOLDER">
+          <File Id="PenDriverCat" Source="$(PenDriverDir)\vpen.cat" KeyPath="yes" />
+        </Component>
+        <Component Directory="PENDRIVERFOLDER">
+          <File Id="PenDriverCer" Source="$(PenDriverDir)\vpen.cer" KeyPath="yes" />
+        </Component>
+      </Feature>
     </Feature>
 
     <!-- Optional LAN sharing (default OFF): installs the network-capable daemon
@@ -196,12 +216,40 @@
     <CustomAction Id="UnregisterTasks" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec"
                   Execute="deferred" Impersonate="no" Return="ignore" />
 
+    <!--
+      The virtual pen driver. Every build carries its own certificate, so an
+      upgrade removes the old driver with the old version and installs the new
+      one. Each step has a rollback that undoes it.
+    -->
+    <SetProperty Id="RollbackInstallPenDriver" Value="&quot;[INSTALLFOLDER]omniput-tablet.exe&quot; --remove-pen-driver"
+                 Sequence="execute" Before="RollbackInstallPenDriver" Condition="&amp;PenDriver=3" />
+    <CustomAction Id="RollbackInstallPenDriver" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+    <SetProperty Id="InstallPenDriver"
+                 Value="&quot;[INSTALLFOLDER]omniput-tablet.exe&quot; --install-pen-driver &quot;[INSTALLFOLDER]pen-driver&quot;"
+                 Sequence="execute" Before="InstallPenDriver" Condition="&amp;PenDriver=3" />
+    <CustomAction Id="InstallPenDriver" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <SetProperty Id="RollbackRemovePenDriver"
+                 Value="&quot;[INSTALLFOLDER]omniput-tablet.exe&quot; --install-pen-driver &quot;[INSTALLFOLDER]pen-driver&quot;"
+                 Sequence="execute" Before="RollbackRemovePenDriver" Condition="!PenDriver=3 AND &amp;PenDriver=2" />
+    <CustomAction Id="RollbackRemovePenDriver" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+    <SetProperty Id="RemovePenDriver" Value="&quot;[INSTALLFOLDER]omniput-tablet.exe&quot; --remove-pen-driver"
+                 Sequence="execute" Before="RemovePenDriver" Condition="!PenDriver=3 AND &amp;PenDriver=2" />
+    <CustomAction Id="RemovePenDriver" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+
     <InstallExecuteSequence>
       <Custom Action="StopTasks" Before="RemoveFiles" Condition="Installed" />
       <Custom Action="UnregisterTasks" After="StopTasks"
               Condition="(REMOVE~=&quot;ALL&quot;) AND NOT UPGRADINGPRODUCTCODE" />
-      <Custom Action="RollbackRegisterTasks" After="InstallFiles"
+      <Custom Action="RollbackRegisterTasks" After="InstallPenDriver"
               Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+      <Custom Action="RollbackRemovePenDriver" After="StopTasks" Condition="!PenDriver=3 AND &amp;PenDriver=2" />
+      <Custom Action="RemovePenDriver" After="RollbackRemovePenDriver" Condition="!PenDriver=3 AND &amp;PenDriver=2" />
+      <Custom Action="RollbackInstallPenDriver" After="InstallFiles" Condition="&amp;PenDriver=3" />
+      <Custom Action="InstallPenDriver" After="RollbackInstallPenDriver" Condition="&amp;PenDriver=3" />
       <Custom Action="RegisterTasks" After="RollbackRegisterTasks" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
     </InstallExecuteSequence>
   </Package>

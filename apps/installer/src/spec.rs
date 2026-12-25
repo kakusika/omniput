@@ -139,6 +139,22 @@ pub fn omniput_spec() -> InstallerSpec {
         ))
         .requiring("lan_sharing")
         .in_group("lan"),
+        Component::optional(
+            "pen_driver",
+            Text::en_ja("Pens of Other PCs", "別 PC のペンを受け取る"),
+            false,
+        )
+        .described(Text::en_ja(
+            "Virtual pen driver that lets the tablet of another PC draw here. Needs Windows 11.",
+            "別 PC のペンタブレットでこの PC に描けるようにする仮想ペンドライバー。Windows 11 が必要です。",
+        ))
+        .requiring("tablet")
+        .requiring("lan_sharing")
+        .in_group("lan")
+        .noting(Text::en_ja(
+            "The pen driver is self-signed: its certificate will be added to the trusted certificates of this PC, and removed again with the driver.",
+            "ペンドライバーは自己署名です：証明書がこの PC の信頼された証明書に追加され、ドライバーの削除時に取り除かれます。",
+        )),
     ];
     spec.components.groups = vec![
         Group::new("lan", Text::en_ja("LAN Sharing", "LAN 共有"))
@@ -186,6 +202,8 @@ pub fn omniput_spec() -> InstallerSpec {
         ("StopTasks".into(), Stage::Stop),
         ("UnregisterTasks".into(), Stage::Remove),
         ("RegisterTasks".into(), Stage::Register),
+        ("InstallPenDriver".into(), Stage::Configure),
+        ("RemovePenDriver".into(), Stage::Remove),
         (
             "Wix4ExecFirewallExceptionsInstall_X64".into(),
             Stage::Configure,
@@ -213,6 +231,7 @@ pub fn omniput_msi_config(
         .feature("lan_sharing", "LanSharing")
         .feature("clipboard", "Clipboard")
         .feature("drop", "Drop")
+        .feature("pen_driver", "PenDriver")
         .install_user_property("OMNIPUT_INSTALL_USER")
         .pipe_prefix("omniput-installer")
 }
@@ -258,10 +277,13 @@ mod tests {
         assert!(sel.contains("lan_sharing") && sel.contains("clipboard"));
 
         sel.select(&spec.components, "drop");
+        sel.select(&spec.components, "pen_driver");
+        assert!(sel.contains("tablet"));
         sel.deselect(&spec.components, "lan_sharing");
         assert!(
             !sel.contains("lan_sharing") && !sel.contains("clipboard") && !sel.contains("drop")
         );
+        assert!(!sel.contains("pen_driver") && sel.contains("tablet"));
     }
 
     #[test]

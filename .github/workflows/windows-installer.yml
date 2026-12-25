@@ -15,7 +15,22 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  pen-driver:
+    # This image carries the Windows Driver Kit.
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and sign the virtual pen driver
+        shell: pwsh
+        run: drivers/windows-vpen/package.ps1 -OutDir pen-driver
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pen-driver
+          path: pen-driver
+          if-no-files-found: error
+
   installer:
+    needs: pen-driver
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -43,6 +58,29 @@ jobs:
           cargo build --release --locked
           -p omniput-daemon --no-default-features
           --target-dir target-local
+      - uses: actions/download-artifact@v7
+        with:
+          name: pen-driver
+          path: pen-driver
+      - name: Check that the pen driver installs and goes away again
+        shell: pwsh
+        run: |
+          function Invoke-Tablet {
+            $process = Start-Process target/release/omniput-tablet.exe -ArgumentList $args `
+              -Wait -PassThru -NoNewWindow
+            if ($process.ExitCode) { throw "omniput-tablet $args failed: $($process.ExitCode)" }
+          }
+          function Get-Pen { Get-PnpDevice -PresentOnly | Where-Object HardwareID -Contains 'root\OmniputVirtualPen' }
+          function Get-PenCertificate {
+            Get-ChildItem Cert:\LocalMachine\Root, Cert:\LocalMachine\TrustedPublisher |
+              Where-Object Subject -EQ 'CN=omniput virtual pen'
+          }
+          Invoke-Tablet --install-pen-driver pen-driver
+          $pen = Get-Pen
+          if ($pen.Status -ne 'OK') { throw "the pen driver did not start: $($pen | Out-String)" }
+          Invoke-Tablet --remove-pen-driver
+          if (Get-Pen) { throw 'the pen device is still there' }
+          if (Get-PenCertificate) { throw 'the certificate is still trusted' }
       - name: Install WiX
         run: |
           dotnet tool install --global wix --version 7.0.0
@@ -73,6 +111,7 @@ jobs:
             -d BinDir=target/release `
             -d LocalDaemonExe=target-local/release/omniput-daemon.exe `
             -d LicenseFile=LICENSE `
+            -d PenDriverDir=pen-driver `
             -o $msiPath
           $env:OMNIPUT_EMBEDDED_MSI = $msiPath
           $env:OMNIPUT_EMBEDDED_PRODUCT_CODE = $productCode
