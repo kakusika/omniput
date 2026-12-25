@@ -1,20 +1,21 @@
 //! Linux Wayland (Hyprland / wlroots) backend for `omniput-drop`.
 //!
-//! Renders `DropSenderOverlay` (centered layer-shell drop zone with `wl_data_device`
-//! file drop support) and `DropReceiveToast` (bottom-right non-focus-stealing
-//! notification card) via Slint's `MinimalSoftwareWindow` over safe `wl_shm` buffers.
+//! Draws the overlay, the zone at the screen edge and the card with arrived files
+//! on layer surfaces, with Slint's `MinimalSoftwareWindow` over `wl_shm` buffers.
+//! `wl_data_device` brings files in and takes them out.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use omniput_ipc::IpcEndpoint;
+use omniput_module_sdk::LayoutDirection;
 use omniput_module_sdk::control::{
     DEFAULT_CONTROL_TIMEOUT, UnixControlServer, runtime_socket_path, send_unix_command,
 };
@@ -24,10 +25,7 @@ use omniput_surface::wayland_shm::ShmBuffer;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor};
 use slint::platform::{PointerEventButton, WindowEvent};
-use slint::{
-    ComponentHandle, LogicalPosition, ModelRc, PhysicalSize, Rgba8Pixel, SharedPixelBuffer,
-    SharedString, VecModel,
-};
+use slint::{ComponentHandle, LogicalPosition, ModelRc, PhysicalSize, SharedString, VecModel};
 use wayland_client::backend::ObjectId;
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_callback::{self, WlCallback};
@@ -35,6 +33,7 @@ use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
 use wayland_client::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
 use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
+use wayland_client::protocol::wl_data_source::{self, WlDataSource};
 use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_pointer::{self, ButtonState, WlPointer};
 use wayland_client::protocol::wl_region::WlRegion;
@@ -51,17 +50,19 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
     Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1,
 };
 
+use crate::card::{Card, Placement, meant};
 use crate::control::{DropCommand, parse_command};
 use crate::engine::{DropEdge, DropUiSnapshot, EdgeSpot, EngineAction, EngineHandle, spawn_engine};
-use crate::storage::{open_file, parse_uri_list, pin_in_ref, reveal_in_folder};
+use crate::inbox::InboxFile;
+use crate::storage::{parse_uri_list, to_uri_list};
 use crate::zone::{self, Zone};
-use crate::{DropEdgeZone, DropPeerItem, DropReceiveToast, DropSenderOverlay, theme};
+use crate::{DropDragIcon, DropEdgeZone, DropInboxCard, DropPeerItem, DropSenderOverlay, theme};
 
 const SENDER_W: u32 = 360;
 const SENDER_H: u32 = 264;
-const TOAST_W: u32 = 362;
-const TOAST_CARD_W: i32 = 344;
-const TOAST_H: u32 = 112;
+/// Size of the label that hangs on the pointer during a drag.
+const ICON_W: u32 = 200;
+const ICON_H: u32 = 36;
 /// The daemon's crossing strip owns the same outermost pixel. It lies above and
 /// steps aside only for drags, so this one takes nothing else from the user.
 const EDGE_STRIP_THICKNESS: i32 = 1;
@@ -161,7 +162,8 @@ impl Drop for LayerWindow {
 enum SurfaceKind {
     /// The overlay in the middle of the screen.
     Sender,
-    Toast,
+    /// The card with the arrived files.
+    Card,
 }
 
 /// Watches one [`DropEdge`] for file drags.
@@ -179,6 +181,31 @@ struct FileDrag {
     /// When and where it entered, until its first movement. Hyprland reports the
     /// middle of the surface as that place, so movements are more precise.
     entered: Option<(Instant, f64, f64)>,
+}
+
+/// Files being dragged out of the card.
+struct OutgoingDrag {
+    source: WlDataSource,
+    ids: Vec<String>,
+    uris: String,
+    /// The files were handed over and the button released on the target. Only
+    /// both together mean that they were taken: a target may look at them and
+    /// refuse, and Hyprland reports a cancelled drag as finished, too.
+    read: bool,
+    dropped: bool,
+    /// Keeps what hangs on the pointer.
+    _icon: Option<DragIcon>,
+}
+
+struct DragIcon {
+    surface: WlSurface,
+    _buffer: ShmBuffer,
+}
+
+impl Drop for DragIcon {
+    fn drop(&mut self) {
+        self.surface.destroy();
+    }
 }
 
 struct Output {
@@ -208,10 +235,11 @@ struct WaylandDrop {
     sensors: Vec<EdgeSensor>,
     outputs: Vec<Output>,
     pending_edge_open: Option<EdgeSpot>,
-    toast_win: Option<LayerWindow>,
+    card_win: Option<(LayerWindow, Placement)>,
     sender_sw: Rc<MinimalSoftwareWindow>,
     zone_sw: Rc<MinimalSoftwareWindow>,
-    toast_sw: Rc<MinimalSoftwareWindow>,
+    card_sw: Rc<MinimalSoftwareWindow>,
+    icon_sw: Rc<MinimalSoftwareWindow>,
 
     hovered: Option<SurfaceKind>,
     pointer_x: f32,
@@ -224,6 +252,11 @@ struct WaylandDrop {
     drag_gone_since: Option<Instant>,
     /// Dropped files and, if they were dropped at an edge, the PC behind it.
     dropped: Option<(Vec<PathBuf>, Option<String>)>,
+    /// The last press of the left button, which a drag has to refer to.
+    press: Option<(u32, WlSurface)>,
+    outgoing: Option<OutgoingDrag>,
+    /// IDs of files that were dragged out.
+    taken: Vec<String>,
 }
 
 impl WaylandDrop {
@@ -236,11 +269,11 @@ impl WaylandDrop {
             return Some(SurfaceKind::Sender);
         }
         if self
-            .toast_win
+            .card_win
             .as_ref()
-            .is_some_and(|w| w.surface.id() == *id)
+            .is_some_and(|(w, _)| w.surface.id() == *id)
         {
-            return Some(SurfaceKind::Toast);
+            return Some(SurfaceKind::Card);
         }
         None
     }
@@ -448,50 +481,143 @@ impl WaylandDrop {
         self.zone_win = Some((win, spot.clone()));
     }
 
-    fn ensure_toast(&mut self, qh: &QueueHandle<Self>, show: bool) {
-        if !show {
-            if self.toast_win.take().is_some() && self.hovered == Some(SurfaceKind::Toast) {
+    fn ensure_card(&mut self, qh: &QueueHandle<Self>, wanted: Option<&Placement>) {
+        if self.card_win.as_ref().map(|(_, at)| at) == wanted {
+            return;
+        }
+        let Some(wanted) = wanted else {
+            self.card_win = None;
+            if self.hovered == Some(SurfaceKind::Card) {
                 self.hovered = None;
             }
             return;
-        }
-        if self.toast_win.is_some() {
+        };
+        let (width, height) = wanted.size;
+        let (x, y) = wanted.spot.overlay_origin(width, height);
+        let Some(comp) = self.compositor.as_ref() else {
+            return;
+        };
+        // The outermost pixels stay free: they lead to the other PC.
+        let set_input = |surface: &WlSurface| {
+            let (left, top, right, bottom) = match wanted.spot.edge.side {
+                LayoutDirection::Left => (1, 0, 0, 0),
+                LayoutDirection::Up => (0, 1, 0, 0),
+                LayoutDirection::Right => (0, 0, 1, 0),
+                LayoutDirection::Down => (0, 0, 0, 1),
+            };
+            let region = comp.create_region(qh, ());
+            region.add(left, top, width - left - right, height - top - bottom);
+            surface.set_input_region(Some(&region));
+            region.destroy();
+        };
+        let size = (width as u32, height as u32);
+
+        if let Some((win, at)) = self.card_win.as_mut()
+            && at.spot == wanted.spot
+        {
+            // More or fewer files: the same window in another size.
+            win.layer_surface.set_size(size.0, size.1);
+            win.layer_surface.set_margin(y, 0, 0, x);
+            set_input(&win.surface);
+            win.surface.commit();
+            win.configured = false;
+            at.size = wanted.size;
             return;
         }
-        let (Some(comp), Some(ls)) = (self.compositor.as_ref(), self.layer_shell.as_ref()) else {
+
+        self.card_win = None;
+        let Some(ls) = self.layer_shell.as_ref() else {
             return;
         };
         let surface = comp.create_surface(qh, ());
         let layer_surface = ls.get_layer_surface(
             &surface,
-            None,
+            self.output(&wanted.spot.edge.display.name),
             Layer::Overlay,
-            "omniput-drop-toast".to_string(),
+            "omniput-drop-inbox".to_string(),
             qh,
             (),
         );
-        layer_surface.set_size(TOAST_W, TOAST_H);
-        layer_surface.set_anchor(Anchor::Bottom | Anchor::Right);
-        layer_surface.set_margin(0, 0, 18, 0);
-        // The gap to the edge belongs to the window only so that the card can
-        // slide through it.
-        let card = comp.create_region(qh, ());
-        card.add(0, 0, TOAST_CARD_W, TOAST_H as i32);
-        surface.set_input_region(Some(&card));
-        card.destroy();
+        layer_surface.set_size(size.0, size.1);
+        layer_surface.set_anchor(Anchor::Top | Anchor::Left);
+        layer_surface.set_margin(y, 0, 0, x);
         layer_surface.set_exclusive_zone(-1);
         layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
+        set_input(&surface);
         surface.commit();
-        self.toast_sw.set_size(PhysicalSize::new(TOAST_W, TOAST_H));
-        self.toast_win = Some(LayerWindow {
+        let win = LayerWindow {
             surface,
             layer_surface,
-            width: TOAST_W,
-            height: TOAST_H,
+            width: size.0,
+            height: size.1,
             configured: false,
             buffer: None,
             frame_asked: None,
+        };
+        self.card_win = Some((win, wanted.clone()));
+    }
+
+    /// Lets the user drag `files` out of the card.
+    fn start_drag(&mut self, qh: &QueueHandle<Self>, files: &[&InboxFile]) {
+        let (Some(mgr), Some(device), Some((serial, origin))) =
+            (&self.data_device_mgr, &self.data_device, &self.press)
+        else {
+            return;
+        };
+        if files.is_empty() || self.outgoing.is_some() {
+            return;
+        }
+        let source = mgr.create_data_source(qh, ());
+        source.offer("text/uri-list".to_string());
+        // Never a move: the files are not the target's to delete.
+        source.set_actions(DndAction::Copy);
+        let icon = self.drag_icon(qh);
+        device.start_drag(
+            Some(&source),
+            origin,
+            icon.as_ref().map(|i| &i.surface),
+            *serial,
+        );
+        // Its content counts only once it has its role.
+        if let Some(icon) = &icon {
+            icon.surface.attach(Some(icon._buffer.wl_buffer()), 0, 0);
+            icon.surface
+                .damage_buffer(0, 0, ICON_W as i32, ICON_H as i32);
+            icon.surface.commit();
+        }
+        self.outgoing = Some(OutgoingDrag {
+            source,
+            ids: files.iter().map(|f| f.id.clone()).collect(),
+            uris: to_uri_list(files.iter().map(|f| f.path.as_path())),
+            read: false,
+            dropped: false,
+            _icon: icon,
         });
+        // The compositor has the button now; the card will not see its release.
+        self.card_sw.dispatch_event(WindowEvent::PointerReleased {
+            position: LogicalPosition::new(-1.0, -1.0),
+            button: PointerEventButton::Left,
+        });
+        self.card_sw.dispatch_event(WindowEvent::PointerExited);
+        self.hovered = None;
+        self.press = None;
+    }
+
+    fn drag_icon(&self, qh: &QueueHandle<Self>) -> Option<DragIcon> {
+        let (comp, shm) = (self.compositor.as_ref()?, self.shm.as_ref()?);
+        self.icon_sw.set_size(PhysicalSize::new(ICON_W, ICON_H));
+        self.icon_sw.request_redraw();
+        let mut pixels = vec![PremultipliedRgbaColor::default(); (ICON_W * ICON_H) as usize];
+        self.icon_sw.draw_if_needed(|renderer| {
+            renderer.render(&mut pixels, ICON_W as usize);
+        });
+        let label = "omniput-drop-shm";
+        let buffer =
+            ShmBuffer::from_premultiplied_rgba(shm, qh, ICON_W, ICON_H, &pixels, label).ok()?;
+        Some(DragIcon {
+            surface: comp.create_surface(qh, ()),
+            _buffer: buffer,
+        })
     }
 
     fn render_windows(&mut self, qh: &QueueHandle<Self>) {
@@ -504,8 +630,8 @@ impl WaylandDrop {
         if let Some((win, _)) = self.zone_win.as_mut() {
             win.draw(shm, qh, &self.zone_sw);
         }
-        if let Some(win) = self.toast_win.as_mut() {
-            win.draw(shm, qh, &self.toast_sw);
+        if let Some((win, _)) = self.card_win.as_mut() {
+            win.draw(shm, qh, &self.card_sw);
         }
         for win in self.sensors.iter_mut().map(|s| &mut s.win) {
             if win.configured && win.buffer.is_none() {
@@ -521,7 +647,7 @@ impl WaylandDrop {
         self.sender_win
             .iter_mut()
             .chain(self.zone_win.iter_mut().map(|(win, _)| win))
-            .chain(self.toast_win.iter_mut())
+            .chain(self.card_win.iter_mut().map(|(win, _)| win))
     }
 
     /// Whether an animation can be drawn right now, without waiting.
@@ -531,7 +657,7 @@ impl WaylandDrop {
         };
         due(self.sender_win.as_ref(), &self.sender_sw)
             || due(self.zone_win.as_ref().map(|(win, _)| win), &self.zone_sw)
-            || due(self.toast_win.as_ref(), &self.toast_sw)
+            || due(self.card_win.as_ref().map(|(win, _)| win), &self.card_sw)
     }
 }
 
@@ -701,19 +827,18 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for WaylandDrop {
                     .filter(|(w, _)| w.layer_surface.id() == layer_surface.id())
                 {
                     zone.configured = true;
-                } else if let Some(w) = state.toast_win.as_mut()
-                    && w.layer_surface.id() == layer_surface.id()
+                } else if let Some((card, at)) = state
+                    .card_win
+                    .as_mut()
+                    .filter(|(w, _)| w.layer_surface.id() == layer_surface.id())
                 {
-                    if width > 0 {
-                        w.width = width;
+                    // An answer to an earlier size may still be on its way.
+                    if (width as i32, height as i32) == at.size {
+                        (card.width, card.height) = (width, height);
+                        card.configured = true;
+                        card.buffer = None;
+                        state.card_sw.set_size(PhysicalSize::new(width, height));
                     }
-                    if height > 0 {
-                        w.height = height;
-                    }
-                    w.configured = true;
-                    state
-                        .toast_sw
-                        .set_size(PhysicalSize::new(w.width, w.height));
                 }
             }
             Event::Closed => {
@@ -730,13 +855,9 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for WaylandDrop {
                 state
                     .sensors
                     .retain(|s| s.win.layer_surface.id() != layer_surface.id());
-                if state
-                    .toast_win
-                    .as_ref()
-                    .is_some_and(|w| w.layer_surface.id() == layer_surface.id())
-                {
-                    state.toast_win = None;
-                }
+                state
+                    .card_win
+                    .take_if(|(w, _)| w.layer_surface.id() == layer_surface.id());
             }
             _ => {}
         }
@@ -769,9 +890,9 @@ impl Dispatch<WlPointer, ()> for WaylandDrop {
                             .sender_sw
                             .dispatch_event(WindowEvent::PointerMoved { position: pos });
                     }
-                    Some(SurfaceKind::Toast) => {
+                    Some(SurfaceKind::Card) => {
                         state
-                            .toast_sw
+                            .card_sw
                             .dispatch_event(WindowEvent::PointerMoved { position: pos });
                     }
                     _ => {}
@@ -781,8 +902,8 @@ impl Dispatch<WlPointer, ()> for WaylandDrop {
                 Some(SurfaceKind::Sender) => {
                     state.sender_sw.dispatch_event(WindowEvent::PointerExited);
                 }
-                Some(SurfaceKind::Toast) => {
-                    state.toast_sw.dispatch_event(WindowEvent::PointerExited);
+                Some(SurfaceKind::Card) => {
+                    state.card_sw.dispatch_event(WindowEvent::PointerExited);
                 }
                 _ => {}
             },
@@ -800,19 +921,27 @@ impl Dispatch<WlPointer, ()> for WaylandDrop {
                             .sender_sw
                             .dispatch_event(WindowEvent::PointerMoved { position: pos });
                     }
-                    Some(SurfaceKind::Toast) => {
+                    Some(SurfaceKind::Card) => {
                         state
-                            .toast_sw
+                            .card_sw
                             .dispatch_event(WindowEvent::PointerMoved { position: pos });
                     }
                     _ => {}
                 }
             }
             wl_pointer::Event::Button {
+                serial,
                 button: BTN_LEFT,
                 state: btn_state,
                 ..
             } => {
+                let pressed = matches!(btn_state.into_result(), Ok(ButtonState::Pressed));
+                state.press = match &state.card_win {
+                    Some((win, _)) if pressed && state.hovered == Some(SurfaceKind::Card) => {
+                        Some((serial, win.surface.clone()))
+                    }
+                    _ => None,
+                };
                 let pos = LogicalPosition::new(state.pointer_x, state.pointer_y);
                 let ev = match btn_state.into_result() {
                     Ok(ButtonState::Pressed) => Some(WindowEvent::PointerPressed {
@@ -828,7 +957,7 @@ impl Dispatch<WlPointer, ()> for WaylandDrop {
                 if let Some(ev) = ev {
                     match state.hovered {
                         Some(SurfaceKind::Sender) => state.sender_sw.dispatch_event(ev),
-                        Some(SurfaceKind::Toast) => state.toast_sw.dispatch_event(ev),
+                        Some(SurfaceKind::Card) => state.card_sw.dispatch_event(ev),
                         _ => {}
                     }
                 }
@@ -851,6 +980,41 @@ impl Dispatch<WlDataOffer, ()> for WaylandDrop {
             && let Some(entry) = state.dnd_offers.get_mut(&offer.id())
         {
             entry.mimes.push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<WlDataSource, ()> for WaylandDrop {
+    fn event(
+        state: &mut Self,
+        source: &WlDataSource,
+        event: wl_data_source::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(drag) = state.outgoing.as_mut().filter(|d| d.source == *source) else {
+            return;
+        };
+        match event {
+            wl_data_source::Event::Send { fd, .. } => {
+                drag.read = true;
+                let uris = drag.uris.clone();
+                // The reader sets the pace, so not on this thread.
+                std::thread::spawn(move || {
+                    let _ = fs::File::from(fd).write_all(uris.as_bytes());
+                });
+            }
+            wl_data_source::Event::DndDropPerformed => drag.dropped = true,
+            wl_data_source::Event::DndFinished | wl_data_source::Event::Cancelled => {
+                let finished = matches!(event, wl_data_source::Event::DndFinished);
+                if finished && drag.read && drag.dropped {
+                    state.taken.append(&mut drag.ids);
+                }
+                source.destroy();
+                state.outgoing = None;
+            }
+            _ => {}
         }
     }
 }
@@ -882,10 +1046,13 @@ impl Dispatch<WlDataDevice, ()> for WaylandDrop {
                 y,
             } => {
                 let oid = offer.id();
-                let has_uri = state
-                    .dnd_offers
-                    .get(&oid)
-                    .is_some_and(|o| o.mimes.iter().any(|m| m == "text/uri-list"));
+                // Files on their way out are not for this module.
+                let own = state.outgoing.is_some();
+                let has_uri = !own
+                    && state
+                        .dnd_offers
+                        .get(&oid)
+                        .is_some_and(|o| o.mimes.iter().any(|m| m == "text/uri-list"));
                 if has_uri {
                     offer.accept(serial, Some("text/uri-list".to_string()));
                     offer.set_actions(DndAction::Copy, DndAction::Copy);
@@ -957,23 +1124,7 @@ impl Dispatch<WlDataDevice, ()> for WaylandDrop {
     );
 }
 
-fn load_thumbnail_image(path: &Path) -> Option<slint::Image> {
-    let bytes = fs::read(path).ok()?;
-    let img = image::load_from_memory(&bytes).ok()?;
-    let thumb = img.thumbnail(96, 96).to_rgba8();
-    let (w, h) = thumb.dimensions();
-    let mut pb = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
-    pb.make_mut_bytes().copy_from_slice(thumb.as_raw());
-    Some(slint::Image::from_rgba8(pb))
-}
-
-fn sync_ui_from_snapshot(
-    sender_ui: &DropSenderOverlay,
-    toast_ui: &DropReceiveToast,
-    snap: &DropUiSnapshot,
-    dnd_hover: bool,
-    last_thumb_id: &mut Option<u64>,
-) {
+fn sync_ui_from_snapshot(sender_ui: &DropSenderOverlay, snap: &DropUiSnapshot, dnd_hover: bool) {
     let peer_items: Vec<DropPeerItem> = snap
         .online_peers
         .iter()
@@ -1007,28 +1158,6 @@ fn sync_ui_from_snapshot(
     sender_ui.set_sending_progress(snap.sending_progress);
     sender_ui.set_status_error(SharedString::from(snap.status_error.as_str()));
     sender_ui.set_dnd_hover(dnd_hover);
-
-    if let Some(card) = snap.received_cards.first() {
-        toast_ui.set_peer_name(SharedString::from(card.peer_name.as_str()));
-        toast_ui.set_file_name(SharedString::from(card.file_name.as_str()));
-        toast_ui.set_size_label(SharedString::from(card.size_label.as_str()));
-        toast_ui.set_is_image(card.is_image);
-        toast_ui.set_extra_count((snap.received_cards.len().saturating_sub(1)) as i32);
-        if *last_thumb_id != Some(card.id) {
-            *last_thumb_id = Some(card.id);
-            if card.is_image
-                && let Some(img) = load_thumbnail_image(&card.saved_path)
-            {
-                toast_ui.set_thumbnail(img);
-                toast_ui.set_has_thumbnail(true);
-            } else {
-                toast_ui.set_has_thumbnail(false);
-            }
-        }
-    } else {
-        // What the card shows stays while it slides out.
-        *last_thumb_id = None;
-    }
 }
 
 pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
@@ -1068,13 +1197,22 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
     let motion = theme::motion(&resolved_theme);
     let mut zone = Zone::new(motion);
 
-    let toast_ui = DropReceiveToast::new().expect("create DropReceiveToast");
-    let toast_sw = windows_queue
+    let card_ui = DropInboxCard::new().expect("create DropInboxCard");
+    let card_sw = windows_queue
         .borrow_mut()
         .pop_front()
-        .expect("toast software window");
-    theme::apply_to_window(&toast_ui, &resolved_theme);
-    let _ = toast_ui.show();
+        .expect("card software window");
+    theme::apply_to_window(&card_ui, &resolved_theme);
+    let _ = card_ui.show();
+    let mut card = Card::new(motion.exit);
+
+    let icon_ui = DropDragIcon::new().expect("create DropDragIcon");
+    let icon_sw = windows_queue
+        .borrow_mut()
+        .pop_front()
+        .expect("drag icon software window");
+    theme::apply_to_window(&icon_ui, &resolved_theme);
+    let _ = icon_ui.show();
 
     let engine: EngineHandle = spawn_engine(ipc_override, || {
         let _ = send_control_command("refresh");
@@ -1103,36 +1241,19 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
         let eng = engine.clone();
         sender_ui.on_cancel_pending_requested(move || eng.send(EngineAction::ClearPending));
     }
+    // Which files a drag that has just begun is about; it can only start where
+    // the Wayland state is at hand.
+    let drag_wanted: Rc<RefCell<Option<String>>> = Rc::default();
     {
-        let eng = engine.clone();
-        toast_ui.on_open_requested(move || {
-            if let Some(card) = eng.snapshot().received_cards.first() {
-                open_file(&card.saved_path);
-            }
-        });
+        let wanted = Rc::clone(&drag_wanted);
+        card_ui.on_drag_requested(move |id| *wanted.borrow_mut() = Some(id.to_string()));
     }
     {
         let eng = engine.clone();
-        toast_ui.on_reveal_requested(move || {
-            if let Some(card) = eng.snapshot().received_cards.first() {
-                reveal_in_folder(&card.saved_path);
-            }
-        });
-    }
-    {
-        let eng = engine.clone();
-        toast_ui.on_pin_ref_requested(move || {
-            if let Some(card) = eng.snapshot().received_cards.first() {
-                pin_in_ref(&card.saved_path);
-            }
-        });
-    }
-    {
-        let eng = engine.clone();
-        toast_ui.on_dismiss_requested(move || {
-            if let Some(card) = eng.snapshot().received_cards.first() {
-                eng.send(EngineAction::DismissCard(card.id));
-            }
+        card_ui.on_discard_requested(move |id| {
+            let files = eng.snapshot().inbox;
+            let ids = meant(&files, &id).iter().map(|f| f.id.clone()).collect();
+            eng.send(EngineAction::DiscardFiles(ids));
         });
     }
 
@@ -1157,10 +1278,11 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
         sensors: Vec::new(),
         outputs: Vec::new(),
         pending_edge_open: None,
-        toast_win: None,
+        card_win: None,
         sender_sw,
         zone_sw,
-        toast_sw,
+        card_sw,
+        icon_sw,
         hovered: None,
         pointer_x: 0.0,
         pointer_y: 0.0,
@@ -1169,13 +1291,14 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
         drag: None,
         drag_gone_since: None,
         dropped: None,
+        press: None,
+        outgoing: None,
+        taken: Vec::new(),
     };
 
     let _ = event_queue.roundtrip(&mut state);
     let _ = event_queue.roundtrip(&mut state);
 
-    let mut last_thumb_id: Option<u64> = None;
-    let mut card_gone_since = Some(Instant::now() - motion.exit);
     let mut should_quit = false;
 
     while !should_quit {
@@ -1229,13 +1352,7 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
 
         let snap = engine.snapshot();
         let dragged_over = state.drag.as_ref().is_some_and(|d| d.inside);
-        sync_ui_from_snapshot(
-            &sender_ui,
-            &toast_ui,
-            &snap,
-            dragged_over,
-            &mut last_thumb_id,
-        );
+        sync_ui_from_snapshot(&sender_ui, &snap, dragged_over);
         let drag_is_gone = state
             .drag_gone_since
             .is_some_and(|since| since.elapsed() >= DRAG_GONE_AFTER);
@@ -1253,18 +1370,25 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
         state.ensure_zone(&qh, zone.spot());
         state.ensure_sender(&qh, snap.sender_open && snap.sender_spot.is_none());
         state.sync_sensors(&qh, &snap.edges);
-        // The card slides in once its window is there, and the window stays
-        // until it has slid out.
-        let has_card = !snap.received_cards.is_empty();
-        if has_card {
-            card_gone_since = None;
-        } else if card_gone_since.is_none() {
-            card_gone_since = Some(Instant::now());
+        let card_drawn = state.card_win.as_ref().is_some_and(|(win, at)| {
+            win.buffer.is_some() && card.placement().map(|p| &p.spot) == Some(&at.spot)
+        });
+        if card_drawn {
+            card.window_ready();
         }
-        let card_left = card_gone_since.is_some_and(|at| at.elapsed() >= motion.exit);
-        state.ensure_toast(&qh, !card_left);
-        let toast_drawn = state.toast_win.as_ref().is_some_and(|w| w.buffer.is_some());
-        toast_ui.set_shown(has_card && toast_drawn);
+        card.show(&card_ui, &snap, Instant::now());
+        state.ensure_card(&qh, card.placement());
+        if let Some(id) = drag_wanted.borrow_mut().take() {
+            let files = meant(&snap.inbox, &id);
+            icon_ui.set_label(SharedString::from(match files.as_slice() {
+                [one] => one.file_name.clone(),
+                many => format!("{} files", many.len()),
+            }));
+            state.start_drag(&qh, &files);
+        }
+        if !state.taken.is_empty() {
+            engine.send(EngineAction::TakeFiles(std::mem::take(&mut state.taken)));
+        }
         state.render_windows(&qh);
         let _ = conn.flush();
 

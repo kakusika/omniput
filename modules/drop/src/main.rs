@@ -1,15 +1,16 @@
-//! `omniput-drop`: overlay-based peer file drop module for omniput.
+//! `omniput-drop`: moves files between PCs by dragging.
 //!
-//! Connects to `omniput-daemon` via `omniput-module-sdk` as module `"drop"`
-//! (protocol v1), displays a temporary drop-zone overlay on demand, auto-sends
-//! when a single peer is online (or opens a peer picker when multiple are), and
-//! shows a non-focus-stealing receive card on the destination desktop.
+//! Connects to `omniput-daemon` as module `"drop"`. A file dragged to the edge
+//! facing another PC goes there. On arrival it is not saved anywhere: a card at
+//! the edge it came from holds it until it is dragged on to where it belongs.
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod card;
 mod config;
 mod control;
 mod engine;
+mod inbox;
 mod protocol;
 mod storage;
 mod theme;

@@ -13,6 +13,9 @@ use crate::{DropEdgeZone, ZonePhase, ZoneSide};
 const DONE_FOR: Duration = Duration::from_millis(900);
 /// How long an error stays.
 const FAILED_FOR: Duration = Duration::from_secs(5);
+/// A drag leaves the zone for a moment whenever the crossing strip of the daemon
+/// comes back below it. The zone does not react to that.
+const HOVER_GAP: Duration = Duration::from_millis(150);
 /// How long a drop may take to show up in the engine's state.
 const DROP_ACCEPTED_WITHIN: Duration = Duration::from_secs(1);
 
@@ -26,6 +29,15 @@ pub fn window_size(spot: &EdgeSpot) -> (i32, i32) {
     match spot.edge.side {
         LayoutDirection::Left | LayoutDirection::Right => (DEPTH, BREADTH),
         LayoutDirection::Up | LayoutDirection::Down => (BREADTH, DEPTH),
+    }
+}
+
+pub fn zone_side(side: LayoutDirection) -> ZoneSide {
+    match side {
+        LayoutDirection::Left => ZoneSide::Left,
+        LayoutDirection::Right => ZoneSide::Right,
+        LayoutDirection::Up => ZoneSide::Up,
+        LayoutDirection::Down => ZoneSide::Down,
     }
 }
 
@@ -47,6 +59,7 @@ pub struct Zone {
     phase: Option<ZonePhase>,
     since: Instant,
     dropped: Option<Instant>,
+    last_hover: Option<Instant>,
     /// The window has shown its first, empty frame, from which it can move.
     ready: bool,
 }
@@ -59,6 +72,7 @@ impl Zone {
             phase: None,
             since: Instant::now(),
             dropped: None,
+            last_hover: None,
             ready: false,
         }
     }
@@ -89,6 +103,7 @@ impl Zone {
                 self.phase = None;
                 self.since = now;
                 self.ready = false;
+                self.last_hover = None;
             }
         } else if self.phase.is_none() && now >= self.since + self.motion.exit {
             self.spot = None;
@@ -102,6 +117,10 @@ impl Zone {
         if self.dropped.is_some_and(|at| settled || late(at)) {
             self.dropped = None;
         }
+        if hover {
+            self.last_hover = Some(now);
+        }
+        let hover = self.last_hover.is_some_and(|at| now < at + HOVER_GAP);
         let next = if wanted.is_none() || !self.ready {
             None
         } else if !snap.status_error.is_empty() {
@@ -141,12 +160,7 @@ impl Zone {
         let Some(spot) = &self.spot else {
             return;
         };
-        ui.set_side(match spot.edge.side {
-            LayoutDirection::Left => ZoneSide::Left,
-            LayoutDirection::Right => ZoneSide::Right,
-            LayoutDirection::Up => ZoneSide::Up,
-            LayoutDirection::Down => ZoneSide::Down,
-        });
+        ui.set_side(zone_side(spot.edge.side));
         ui.set_still(!self.ready);
         ui.set_peer_name(SharedString::from(spot.edge.peer.name.as_str()));
         ui.set_progress(if snap.sent {
@@ -257,6 +271,18 @@ mod tests {
         assert_eq!(stage.at(20, &open_at(900), true).0, None);
         assert_eq!(stage.at(30, &open_at(900), true).0, None);
         stage.0.window_ready();
-        assert_eq!(stage.at(40, &open_at(900), false).0, Some(ZonePhase::Ready));
+        assert_eq!(stage.at(200, &open_at(900), false).0, Some(ZonePhase::Ready));
+    }
+
+    #[test]
+    fn a_blink_of_the_drag_does_not_move_the_zone() {
+        let mut stage = Stage::new();
+        let snap = open_at(500);
+        let _ = stage.at(0, &snap, true);
+        stage.0.window_ready();
+        assert_eq!(stage.at(500, &snap, true).0, Some(ZonePhase::Hover));
+        assert_eq!(stage.at(560, &snap, false).0, Some(ZonePhase::Hover));
+        assert_eq!(stage.at(580, &snap, true).0, Some(ZonePhase::Hover));
+        assert_eq!(stage.at(730, &snap, false).0, Some(ZonePhase::Ready));
     }
 }

@@ -4,9 +4,8 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use omniput_ipc::IpcEndpoint;
 use omniput_module_sdk::{
@@ -17,10 +16,9 @@ use omniput_module_sdk::{
 use crate::config::{
     DROP_MODULE_NAME, DROP_PROTOCOL_VERSION, DropConfig, parse_and_validate_config,
 };
+use crate::inbox::{Inbox, InboxFile};
 use crate::protocol::{FileHeader, FileReply, decode_file, encode_file, new_file_id};
-use crate::storage::{format_bytes, is_image_path, save_received_file};
-
-static CARD_SEQ: AtomicU64 = AtomicU64::new(1);
+use crate::storage::{format_bytes, is_image_path};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DropPeer {
@@ -135,14 +133,37 @@ fn drop_edges(
         .collect()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReceivedCard {
-    pub id: u64,
-    pub peer_name: String,
-    pub file_name: String,
-    pub size_label: String,
-    pub saved_path: PathBuf,
-    pub is_image: bool,
+/// Where the card with the arrived files comes out: the edge facing the PC that
+/// sent the newest one, or the right edge if no edge leads there any more.
+fn inbox_spot(
+    layout: &[LayoutPc],
+    outputs: &[ScreenOutputInfo],
+    inbox: &[InboxFile],
+) -> Option<EdgeSpot> {
+    let newest = inbox.first()?;
+    let sender = DropPeer {
+        name: newest.peer_name.clone(),
+        fingerprint: newest.peer_fingerprint.clone(),
+    };
+    let facing = drop_edges(layout, outputs, std::slice::from_ref(&sender));
+    let edge = facing.into_iter().max_by_key(|e| e.length).or_else(|| {
+        let output = outputs.iter().find(|o| o.primary).or(outputs.first())?;
+        Some(DropEdge {
+            peer: sender,
+            side: LayoutDirection::Right,
+            display: DisplayArea {
+                name: output.name.clone(),
+                x: output.x,
+                y: output.y,
+                width: output.width,
+                height: output.height,
+            },
+            start: 0,
+            length: output.height,
+        })
+    })?;
+    let at = edge.start + edge.length / 2;
+    Some(EdgeSpot { edge, at })
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -164,7 +185,9 @@ pub struct DropUiSnapshot {
     /// Everything dropped at the edge has arrived; the overlay may show that and
     /// close.
     pub sent: bool,
-    pub received_cards: Vec<ReceivedCard>,
+    /// Files that have arrived and wait to be dragged out, newest first.
+    pub inbox: Vec<InboxFile>,
+    pub inbox_spot: Option<EdgeSpot>,
 }
 
 #[derive(Debug, Clone)]
@@ -178,7 +201,9 @@ pub enum EngineAction {
     SendFiles(Vec<PathBuf>, String),
     SendPendingToPeer(String),
     ClearPending,
-    DismissCard(u64),
+    /// The arrived files with these IDs were dragged out.
+    TakeFiles(Vec<String>),
+    DiscardFiles(Vec<String>),
 }
 
 #[derive(Clone)]
@@ -197,6 +222,8 @@ impl EngineHandle {
     }
 }
 
+/// How often files that were dragged out long ago are looked for.
+const CLEAN_INBOX_EVERY: Duration = Duration::from_secs(60 * 60);
 /// How long the other PC may take to save a file that has arrived.
 const REPLY_WITHIN: Duration = Duration::from_secs(30);
 
@@ -294,6 +321,10 @@ where
                 options = options.with_endpoint(ep);
             }
 
+            let inbox = Inbox::open();
+            reload_inbox(&inbox, &snap_worker);
+            let mut inbox_cleaned = Instant::now();
+
             let client = ModuleClient::connect(options).ok();
             let mut cfg = DropConfig::default();
             let mut outbound = Outbound::default();
@@ -377,10 +408,13 @@ where
                                 g.status_error.clear();
                             }
                         }
-                        EngineAction::DismissCard(card_id) => {
-                            if let Ok(mut g) = snap_worker.lock() {
-                                g.received_cards.retain(|c| c.id != card_id);
-                            }
+                        EngineAction::TakeFiles(ids) => {
+                            ids.iter().for_each(|id| inbox.take(id));
+                            reload_inbox(&inbox, &snap_worker);
+                        }
+                        EngineAction::DiscardFiles(ids) => {
+                            ids.iter().for_each(|id| inbox.discard(id));
+                            reload_inbox(&inbox, &snap_worker);
                         }
                         EngineAction::SendFiles(paths, fingerprint) => {
                             refresh_peers(client.as_ref(), &snap_worker);
@@ -531,7 +565,7 @@ where
                                 } => {
                                     receive_file(
                                         c,
-                                        &cfg,
+                                        &inbox,
                                         &peer_name,
                                         &peer_fingerprint,
                                         &data,
@@ -576,6 +610,10 @@ where
                     .lock()
                     .map(|g| g.online_peers.clone())
                     .unwrap_or_default();
+                if inbox_cleaned.elapsed() >= CLEAN_INBOX_EVERY {
+                    inbox_cleaned = Instant::now();
+                    reload_inbox(&inbox, &snap_worker);
+                }
                 changed |= outbound.give_up(&online, Instant::now(), &snap_worker);
 
                 if changed {
@@ -585,6 +623,7 @@ where
                         } else {
                             Vec::new()
                         };
+                        g.inbox_spot = inbox_spot(&layout, &outputs, &g.inbox);
                     }
                     notify();
                 }
@@ -686,10 +725,17 @@ fn send_files_to_peer(
     }
 }
 
-/// Saves a file that arrived from another PC and tells that PC how it went.
+fn reload_inbox(inbox: &Inbox, snap: &Mutex<DropUiSnapshot>) {
+    let files = inbox.load(SystemTime::now());
+    if let Ok(mut g) = snap.lock() {
+        g.inbox = files;
+    }
+}
+
+/// Takes in a file from another PC and tells that PC how it went.
 fn receive_file(
     client: &ModuleClient,
-    cfg: &DropConfig,
+    inbox: &Inbox,
     peer_name: &str,
     peer_fingerprint: &str,
     blob: &[u8],
@@ -699,20 +745,10 @@ fn receive_file(
         return;
     };
     let file_id = header.file_id;
-    let reply = match save_received_file(&cfg.resolved_save_dir(), &header.file_name, data) {
-        Ok(saved_path) => {
-            let saved_name = saved_path.file_name().and_then(|n| n.to_str());
-            let card = ReceivedCard {
-                id: CARD_SEQ.fetch_add(1, Ordering::Relaxed),
-                peer_name: peer_name.to_string(),
-                file_name: saved_name.unwrap_or(&header.file_name).to_string(),
-                size_label: format_bytes(data.len() as u64),
-                saved_path,
-                is_image: header.is_image,
-            };
+    let reply = match inbox.store(peer_name, peer_fingerprint, &header.file_name, data) {
+        Ok(file) => {
             if let Ok(mut g) = snap.lock() {
-                g.received_cards.insert(0, card);
-                g.received_cards.truncate(5);
+                g.inbox.insert(0, file);
             }
             FileReply::Saved { file_id }
         }
@@ -727,10 +763,10 @@ fn receive_file(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
-    fn edge(side: LayoutDirection) -> DropEdge {
+    pub fn edge(side: LayoutDirection) -> DropEdge {
         DropEdge {
             peer: DropPeer {
                 name: "win".into(),

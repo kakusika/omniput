@@ -418,7 +418,6 @@ pub struct DropConfigSummary {
     pub registered: bool,
     pub enabled: bool,
     pub auto_send_single_peer: bool,
-    pub save_dir: String,
     pub max_bytes: Option<u64>,
     pub error_text: String,
 }
@@ -429,7 +428,6 @@ impl Default for DropConfigSummary {
             registered: false,
             enabled: true,
             auto_send_single_peer: true,
-            save_dir: String::new(),
             max_bytes: None,
             error_text: String::new(),
         }
@@ -438,16 +436,12 @@ impl Default for DropConfigSummary {
 
 impl DropConfigSummary {
     /// Renders the `(...)` body of `drop: (...)` for `SetModuleConfig`, keeping
-    /// fields the GUI does not edit (`save_dir`, `max_bytes`).
+    /// fields the GUI does not edit (`max_bytes`).
     pub fn render_body(&self, enabled: bool, auto_send_single_peer: bool) -> String {
         let mut parts = vec![
             format!("enabled: {enabled}"),
             format!("auto_send_single_peer: {auto_send_single_peer}"),
         ];
-        if !self.save_dir.trim().is_empty() {
-            let escaped = self.save_dir.replace('\\', "\\\\").replace('"', "\\\"");
-            parts.push(format!("save_dir: \"{escaped}\""));
-        }
         if let Some(max) = self.max_bytes {
             parts.push(format!("max_bytes: {max}"));
         }
@@ -461,8 +455,6 @@ struct DropSectionRaw {
     enabled: bool,
     #[serde(default = "default_overlay_enabled")]
     auto_send_single_peer: bool,
-    #[serde(default)]
-    save_dir: Option<String>,
     #[serde(default)]
     max_bytes: Option<u64>,
 }
@@ -742,7 +734,6 @@ impl GuiState {
                     {
                         drop_summary.enabled = dr.enabled;
                         drop_summary.auto_send_single_peer = dr.auto_send_single_peer;
-                        drop_summary.save_dir = dr.save_dir.unwrap_or_default();
                         drop_summary.max_bytes = dr.max_bytes;
                     }
                     if !m.config_errors.is_empty() {
