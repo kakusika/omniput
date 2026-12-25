@@ -34,6 +34,8 @@
 //!     [`omniput_backend::EdgeGate`]: only border parts that lead to another PC
 //!     react. Output geometry from `zxdg_output_v1` (with `wl_output` fallback)
 //!     locates them, and `wl_registry` hotplug events rebuild strips dynamically.
+//!     A strip that something is dragged onto (`wl_data_device::enter`) lets the
+//!     pointer through for a moment, so that surfaces below it can take the drag.
 //!   - *Exclusive grab:* creates a fullscreen `Layer::Overlay` surface with
 //!     `KeyboardInteractivity::Exclusive`, attaches
 //!     `zwp_keyboard_shortcuts_inhibit_manager_v1::inhibit_shortcuts`, locks the

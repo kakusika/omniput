@@ -12,7 +12,7 @@ use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use omniput_ipc::IpcEndpoint;
 use omniput_module_sdk::control::{
@@ -33,6 +33,7 @@ use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
 use wayland_client::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
 use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
+use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_pointer::{self, ButtonState, WlPointer};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
@@ -47,9 +48,8 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
     Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1,
 };
 
-use crate::config::DropEdge;
 use crate::control::{DropCommand, parse_command};
-use crate::engine::{DropUiSnapshot, EngineAction, EngineHandle, spawn_engine};
+use crate::engine::{DropEdge, DropUiSnapshot, EdgeSpot, EngineAction, EngineHandle, spawn_engine};
 use crate::storage::{open_file, parse_uri_list, pin_in_ref, reveal_in_folder};
 use crate::{DropPeerItem, DropReceiveToast, DropSenderOverlay, theme};
 
@@ -57,9 +57,14 @@ const SENDER_W: u32 = 360;
 const SENDER_H: u32 = 264;
 const TOAST_W: u32 = 344;
 const TOAST_H: u32 = 112;
-const EDGE_STRIP_THICKNESS: u32 = 4;
-const EDGE_STRIP_HORIZONTAL_LEN: u32 = 420;
-const EDGE_STRIP_VERTICAL_LEN: u32 = 360;
+/// The daemon's crossing strip owns the same outermost pixel. It lies above and
+/// steps aside only for drags, so this one takes nothing else from the user.
+const EDGE_STRIP_THICKNESS: i32 = 1;
+/// A drag leaves for a moment whenever the surface below it changes; only after
+/// this long has it really gone elsewhere.
+const DRAG_GONE_AFTER: Duration = Duration::from_millis(300);
+/// How long the first movement of a drag on a sensor is waited for.
+const FIRST_MOVEMENT: Duration = Duration::from_millis(150);
 const BTN_LEFT: u32 = 0x110;
 const PICK_TITLE: &str = "Send Files via omniput-drop";
 
@@ -91,26 +96,31 @@ impl Drop for LayerWindow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SurfaceKind {
     Sender,
-    Edge,
     Toast,
 }
 
-fn edge_anchor(edge: DropEdge) -> Anchor {
-    match edge {
-        DropEdge::Top => Anchor::Top,
-        DropEdge::Bottom => Anchor::Bottom,
-        DropEdge::Left => Anchor::Left,
-        DropEdge::Right => Anchor::Right,
-        DropEdge::Off => Anchor::empty(),
-    }
+/// Watches one [`DropEdge`] for file drags.
+struct EdgeSensor {
+    edge: DropEdge,
+    win: LayerWindow,
 }
 
-fn edge_collapsed_size(edge: DropEdge) -> (u32, u32) {
-    match edge {
-        DropEdge::Top | DropEdge::Bottom => (EDGE_STRIP_HORIZONTAL_LEN, EDGE_STRIP_THICKNESS),
-        DropEdge::Left | DropEdge::Right => (EDGE_STRIP_THICKNESS, EDGE_STRIP_VERTICAL_LEN),
-        DropEdge::Off => (1, 1),
-    }
+/// A file drag above one of our surfaces.
+struct FileDrag {
+    surface: wayland_client::backend::ObjectId,
+    /// Over an empty desktop Hyprland keeps the drag on the last surface, so
+    /// being on it does not mean that the pointer is.
+    inside: bool,
+    /// When and where it entered, until its first movement. Hyprland reports the
+    /// middle of the surface as that place, so movements are more precise.
+    entered: Option<(Instant, f64, f64)>,
+}
+
+struct Output {
+    global: u32,
+    /// Empty until the compositor has told it.
+    name: String,
+    output: WlOutput,
 }
 
 struct PendingDndOffer {
@@ -128,13 +138,11 @@ struct WaylandDrop {
     data_device: Option<WlDataDevice>,
 
     sender_win: Option<LayerWindow>,
-    edge_win: Option<LayerWindow>,
-    edge_sensor_edge: DropEdge,
-    edge_expanded: bool,
-    edge_dnd_active: bool,
-    edge_buffer_dirty: bool,
-    pending_edge_open: Option<DropEdge>,
-    pending_edge_close_if_idle: bool,
+    /// Edge the sender overlay lies against; `None` while it is centered.
+    sender_spot: Option<EdgeSpot>,
+    sensors: Vec<EdgeSensor>,
+    outputs: Vec<Output>,
+    pending_edge_open: Option<EdgeSpot>,
     toast_win: Option<LayerWindow>,
     sender_sw: Rc<MinimalSoftwareWindow>,
     toast_sw: Rc<MinimalSoftwareWindow>,
@@ -145,10 +153,11 @@ struct WaylandDrop {
 
     dnd_offers: HashMap<wayland_client::backend::ObjectId, PendingDndOffer>,
     active_dnd_offer: Option<wayland_client::backend::ObjectId>,
-    dnd_hover: bool,
-    /// Surface a file drag is on, and whether the pointer is really over it.
-    dnd_target: Option<(wayland_client::backend::ObjectId, bool)>,
-    dropped_paths: Vec<PathBuf>,
+    drag: Option<FileDrag>,
+    /// Since when no file drag has been over our surfaces.
+    drag_gone_since: Option<Instant>,
+    /// Dropped files and, if they were dropped at an edge, the PC behind it.
+    dropped: Option<(Vec<PathBuf>, Option<String>)>,
     needs_redraw: bool,
 }
 
@@ -162,13 +171,6 @@ impl WaylandDrop {
             return Some(SurfaceKind::Sender);
         }
         if self
-            .edge_win
-            .as_ref()
-            .is_some_and(|w| w.surface.id() == *id)
-        {
-            return Some(SurfaceKind::Edge);
-        }
-        if self
             .toast_win
             .as_ref()
             .is_some_and(|w| w.surface.id() == *id)
@@ -178,123 +180,125 @@ impl WaylandDrop {
         None
     }
 
+    /// The sender overlay or edge sensor with this surface.
+    fn drop_window(&self, id: &wayland_client::backend::ObjectId) -> Option<&LayerWindow> {
+        self.sender_win
+            .iter()
+            .chain(self.sensors.iter().map(|s| &s.win))
+            .find(|w| w.surface.id() == *id)
+    }
+
     /// Follows a file drag at `(x, y)` on the surface it entered.
-    fn track_dnd(&mut self, x: f64, y: f64) {
-        let Some((id, inside)) = self.dnd_target.as_mut() else {
+    fn track_drag(&mut self, x: f64, y: f64) {
+        let Some(drag) = self.drag.as_ref() else {
             return;
         };
-        let on = [self.sender_win.as_ref(), self.edge_win.as_ref()]
-            .into_iter()
-            .flatten()
-            .find(|w| w.surface.id() == *id);
-        *inside = on.is_some_and(|w| {
+        let inside = self.drop_window(&drag.surface).is_some_and(|w| {
             (0.0..f64::from(w.width)).contains(&x) && (0.0..f64::from(w.height)).contains(&y)
         });
-        self.dnd_hover = *inside;
+        if inside {
+            self.drag_gone_since = None;
+        } else if self.drag_gone_since.is_none() {
+            self.drag_gone_since = Some(Instant::now());
+        }
+        if let Some(drag) = self.drag.as_mut() {
+            drag.inside = inside;
+        }
     }
 
-    fn set_edge_expanded(&mut self, expanded: bool) {
-        if self.edge_expanded == expanded {
+    /// Asks for the overlay if the drag is on an edge sensor at `(x, y)`.
+    fn open_at_edge(&mut self, x: f64, y: f64) {
+        let Some(drag) = &self.drag else {
             return;
-        }
-        self.edge_expanded = expanded;
-        let (target_w, target_h) = if expanded {
-            (SENDER_W, SENDER_H)
-        } else {
-            edge_collapsed_size(self.edge_sensor_edge)
         };
-        if let Some(win) = self.edge_win.as_mut() {
-            win.layer_surface.set_size(target_w, target_h);
-            win.layer_surface.set_keyboard_interactivity(if expanded {
-                KeyboardInteractivity::OnDemand
-            } else {
-                KeyboardInteractivity::None
-            });
-            win.surface.commit();
-            win.buffer = None;
-            // `width` and `height` are still the old ones. Drawing waits for the
-            // compositor to confirm the new size: a buffer of the old size is too
-            // small for the overlay.
-            win.configured = false;
-        }
-        if expanded {
-            self.sender_sw
-                .set_size(PhysicalSize::new(SENDER_W, SENDER_H));
-            self.needs_redraw = true;
-        } else {
-            self.edge_buffer_dirty = true;
-            if self.hovered == Some(SurfaceKind::Edge) {
-                self.hovered = None;
+        let sensor = self
+            .sensors
+            .iter()
+            .find(|s| s.win.surface.id() == drag.surface);
+        if let Some(EdgeSensor { edge, .. }) = sensor {
+            let at = edge.along(x as i32, y as i32);
+            let (width, height) = (SENDER_W as i32, SENDER_H as i32);
+            let open = self
+                .sender_spot
+                .as_ref()
+                .filter(|_| self.sender_win.is_some());
+            if !open.is_some_and(|spot| spot.covers(edge, at, width, height)) {
+                let edge = edge.clone();
+                self.pending_edge_open = Some(EdgeSpot { edge, at });
             }
         }
     }
 
-    fn ensure_edge(&mut self, qh: &QueueHandle<Self>, edge: DropEdge, expanded: bool) {
-        if edge == DropEdge::Off {
-            if self.edge_win.take().is_some() && self.hovered == Some(SurfaceKind::Edge) {
-                self.hovered = None;
-            }
-            self.edge_sensor_edge = DropEdge::Off;
-            self.edge_expanded = false;
-            self.edge_dnd_active = false;
+    /// PC that files dropped on `surface` go to, if that is already decided.
+    fn target_of(&self, surface: &wayland_client::backend::ObjectId) -> Option<String> {
+        let sensor = self.sensors.iter().find(|s| s.win.surface.id() == *surface);
+        let edge = match sensor {
+            Some(sensor) => &sensor.edge,
+            None => &self.sender_spot.as_ref()?.edge,
+        };
+        Some(edge.peer.fingerprint.clone())
+    }
+
+    fn output(&self, name: &str) -> Option<&WlOutput> {
+        self.outputs
+            .iter()
+            .find(|o| o.name == name)
+            .map(|o| &o.output)
+    }
+
+    /// Keeps one sensor per edge on every connected output.
+    fn sync_sensors(&mut self, qh: &QueueHandle<Self>, edges: &[DropEdge]) {
+        let present: Vec<&DropEdge> = edges
+            .iter()
+            .filter(|e| self.output(&e.display.name).is_some())
+            .collect();
+        if self
+            .sensors
+            .iter()
+            .map(|s| &s.edge)
+            .eq(present.iter().copied())
+        {
             return;
         }
-        if self.edge_win.is_some() && self.edge_sensor_edge != edge {
-            self.edge_win = None;
-            self.edge_expanded = false;
-            self.edge_dnd_active = false;
-        }
-        if self.edge_win.is_none() {
-            let (Some(comp), Some(ls)) = (self.compositor.as_ref(), self.layer_shell.as_ref())
-            else {
-                return;
-            };
-            let (w, h) = if expanded {
-                (SENDER_W, SENDER_H)
-            } else {
-                edge_collapsed_size(edge)
-            };
-            let surface = comp.create_surface(qh, ());
-            let layer_surface = ls.get_layer_surface(
-                &surface,
-                None,
-                Layer::Overlay,
-                "omniput-drop-edge".to_string(),
-                qh,
-                (),
-            );
-            layer_surface.set_size(w, h);
-            layer_surface.set_anchor(edge_anchor(edge));
-            layer_surface.set_margin(0, 0, 0, 0);
-            layer_surface.set_exclusive_zone(-1);
-            layer_surface.set_keyboard_interactivity(if expanded {
-                KeyboardInteractivity::OnDemand
-            } else {
-                KeyboardInteractivity::None
-            });
-            surface.commit();
-            self.edge_sensor_edge = edge;
-            self.edge_expanded = expanded;
-            self.edge_buffer_dirty = true;
-            if expanded {
-                self.sender_sw
-                    .set_size(PhysicalSize::new(SENDER_W, SENDER_H));
-                self.needs_redraw = true;
-            }
-            self.edge_win = Some(LayerWindow {
-                surface,
-                layer_surface,
-                width: w,
-                height: h,
-                configured: false,
-                buffer: None,
-            });
-        } else {
-            self.set_edge_expanded(expanded);
-        }
+        let (Some(comp), Some(ls)) = (self.compositor.clone(), self.layer_shell.clone()) else {
+            return;
+        };
+        self.sensors = present
+            .into_iter()
+            .map(|edge| {
+                let (x, y, w, h) = edge.strip(EDGE_STRIP_THICKNESS);
+                let surface = comp.create_surface(qh, ());
+                let layer_surface = ls.get_layer_surface(
+                    &surface,
+                    self.output(&edge.display.name),
+                    Layer::Top,
+                    "omniput-drop-edge".to_string(),
+                    qh,
+                    (),
+                );
+                let size = (w.max(1) as u32, h.max(1) as u32);
+                layer_surface.set_size(size.0, size.1);
+                layer_surface.set_anchor(Anchor::Top | Anchor::Left);
+                layer_surface.set_margin(y, 0, 0, x);
+                layer_surface.set_exclusive_zone(-1);
+                layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
+                surface.commit();
+                EdgeSensor {
+                    edge: edge.clone(),
+                    win: LayerWindow {
+                        surface,
+                        layer_surface,
+                        width: size.0,
+                        height: size.1,
+                        configured: false,
+                        buffer: None,
+                    },
+                }
+            })
+            .collect();
     }
 
-    fn ensure_sender(&mut self, qh: &QueueHandle<Self>, show: bool) {
+    fn ensure_sender(&mut self, qh: &QueueHandle<Self>, show: bool, spot: Option<&EdgeSpot>) {
         if !show {
             if self.sender_win.take().is_some() && self.hovered == Some(SurfaceKind::Sender) {
                 self.hovered = None;
@@ -302,7 +306,10 @@ impl WaylandDrop {
             return;
         }
         if self.sender_win.is_some() {
-            return;
+            if self.sender_spot.as_ref() == spot {
+                return;
+            }
+            self.sender_win = None;
         }
         let (Some(comp), Some(ls)) = (self.compositor.as_ref(), self.layer_shell.as_ref()) else {
             return;
@@ -310,19 +317,26 @@ impl WaylandDrop {
         let surface = comp.create_surface(qh, ());
         let layer_surface = ls.get_layer_surface(
             &surface,
-            None,
+            spot.and_then(|s| self.output(&s.edge.display.name)),
             Layer::Overlay,
             "omniput-drop-sender".to_string(),
             qh,
             (),
         );
         layer_surface.set_size(SENDER_W, SENDER_H);
-        layer_surface.set_anchor(Anchor::empty());
+        if let Some(spot) = spot {
+            let (x, y) = spot.overlay_origin(SENDER_W as i32, SENDER_H as i32);
+            layer_surface.set_anchor(Anchor::Top | Anchor::Left);
+            layer_surface.set_margin(y, 0, 0, x);
+        } else {
+            layer_surface.set_anchor(Anchor::empty());
+        }
         layer_surface.set_exclusive_zone(-1);
         layer_surface.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
         surface.commit();
         self.sender_sw
             .set_size(PhysicalSize::new(SENDER_W, SENDER_H));
+        self.sender_spot = spot.cloned();
         self.sender_win = Some(LayerWindow {
             surface,
             layer_surface,
@@ -400,45 +414,19 @@ impl WaylandDrop {
                 win.buffer = Some(buf);
             }
         }
-        if let Some(win) = self.edge_win.as_mut()
-            && win.configured
-        {
-            let w = win.width;
-            let h = win.height;
-            if self.edge_expanded {
-                let sw = Rc::clone(&self.sender_sw);
-                let mut rendered = false;
-                let mut pixels = vec![PremultipliedRgbaColor::default(); (w * h) as usize];
-                sw.draw_if_needed(|renderer| {
-                    renderer.render(&mut pixels, w as usize);
-                    rendered = true;
-                });
-                if (rendered || self.needs_redraw || win.buffer.is_none())
-                    && let Ok(buf) = ShmBuffer::from_premultiplied_rgba(
-                        shm,
-                        qh,
-                        w,
-                        h,
-                        &pixels,
-                        "omniput-drop-shm",
-                    )
-                {
-                    win.surface.attach(Some(buf.wl_buffer()), 0, 0);
-                    win.surface.damage_buffer(0, 0, w as i32, h as i32);
-                    win.surface.commit();
-                    win.buffer = Some(buf);
-                }
-            } else if win.buffer.is_none() || self.edge_buffer_dirty {
-                let pixels = vec![PremultipliedRgbaColor::default(); (w * h) as usize];
-                if let Ok(buf) =
-                    ShmBuffer::from_premultiplied_rgba(shm, qh, w, h, &pixels, "omniput-drop-shm")
-                {
-                    win.surface.attach(Some(buf.wl_buffer()), 0, 0);
-                    win.surface.damage_buffer(0, 0, w as i32, h as i32);
-                    win.surface.commit();
-                    win.buffer = Some(buf);
-                    self.edge_buffer_dirty = false;
-                }
+        for win in self.sensors.iter_mut().map(|s| &mut s.win) {
+            if !win.configured || win.buffer.is_some() {
+                continue;
+            }
+            let (w, h) = (win.width, win.height);
+            let pixels = vec![PremultipliedRgbaColor::default(); (w * h) as usize];
+            if let Ok(buf) =
+                ShmBuffer::from_premultiplied_rgba(shm, qh, w, h, &pixels, "omniput-drop-shm")
+            {
+                win.surface.attach(Some(buf.wl_buffer()), 0, 0);
+                win.surface.damage_buffer(0, 0, w as i32, h as i32);
+                win.surface.commit();
+                win.buffer = Some(buf);
             }
         }
         if let Some(win) = self.toast_win.as_mut()
@@ -484,6 +472,9 @@ impl Dispatch<WlRegistry, ()> for WaylandDrop {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        if let wl_registry::Event::GlobalRemove { name } = &event {
+            state.outputs.retain(|o| o.global != *name);
+        }
         if let wl_registry::Event::Global {
             name,
             interface,
@@ -502,6 +493,13 @@ impl Dispatch<WlRegistry, ()> for WaylandDrop {
                     state.layer_shell =
                         Some(registry.bind::<ZwlrLayerShellV1, _, _>(name, version.min(4), qh, ()));
                 }
+                "wl_output" => {
+                    state.outputs.push(Output {
+                        global: name,
+                        name: String::new(),
+                        output: registry.bind::<WlOutput, _, _>(name, version.min(4), qh, name),
+                    });
+                }
                 "wl_data_device_manager" => {
                     state.data_device_mgr = Some(registry.bind::<WlDataDeviceManager, _, _>(
                         name,
@@ -515,6 +513,23 @@ impl Dispatch<WlRegistry, ()> for WaylandDrop {
                 }
                 _ => {}
             }
+        }
+    }
+}
+
+impl Dispatch<WlOutput, u32> for WaylandDrop {
+    fn event(
+        state: &mut Self,
+        _: &WlOutput,
+        event: wl_output::Event,
+        global: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Name { name } = event
+            && let Some(output) = state.outputs.iter_mut().find(|o| o.global == *global)
+        {
+            output.name = name;
         }
     }
 }
@@ -576,25 +591,13 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for WaylandDrop {
                         .sender_sw
                         .set_size(PhysicalSize::new(w.width, w.height));
                     state.needs_redraw = true;
-                } else if let Some(w) = state.edge_win.as_mut()
-                    && w.layer_surface.id() == layer_surface.id()
+                } else if let Some(sensor) = state
+                    .sensors
+                    .iter_mut()
+                    .find(|s| s.win.layer_surface.id() == layer_surface.id())
                 {
-                    if width > 0 {
-                        w.width = width;
-                    }
-                    if height > 0 {
-                        w.height = height;
-                    }
-                    w.configured = true;
-                    w.buffer = None;
-                    if state.edge_expanded {
-                        state
-                            .sender_sw
-                            .set_size(PhysicalSize::new(w.width, w.height));
-                        state.needs_redraw = true;
-                    } else {
-                        state.edge_buffer_dirty = true;
-                    }
+                    // Its size never changes, so neither does its buffer.
+                    sensor.win.configured = true;
                 } else if let Some(w) = state.toast_win.as_mut()
                     && w.layer_surface.id() == layer_surface.id()
                 {
@@ -619,15 +622,9 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for WaylandDrop {
                 {
                     state.sender_win = None;
                 }
-                if state
-                    .edge_win
-                    .as_ref()
-                    .is_some_and(|w| w.layer_surface.id() == layer_surface.id())
-                {
-                    state.edge_win = None;
-                    state.edge_expanded = false;
-                    state.edge_dnd_active = false;
-                }
+                state
+                    .sensors
+                    .retain(|s| s.win.layer_surface.id() != layer_surface.id());
                 if state
                     .toast_win
                     .as_ref()
@@ -667,11 +664,6 @@ impl Dispatch<WlPointer, ()> for WaylandDrop {
                             .sender_sw
                             .dispatch_event(WindowEvent::PointerMoved { position: pos });
                     }
-                    Some(SurfaceKind::Edge) if state.edge_expanded => {
-                        state
-                            .sender_sw
-                            .dispatch_event(WindowEvent::PointerMoved { position: pos });
-                    }
                     Some(SurfaceKind::Toast) => {
                         state
                             .toast_sw
@@ -682,9 +674,6 @@ impl Dispatch<WlPointer, ()> for WaylandDrop {
             }
             wl_pointer::Event::Leave { .. } => match state.hovered.take() {
                 Some(SurfaceKind::Sender) => {
-                    state.sender_sw.dispatch_event(WindowEvent::PointerExited);
-                }
-                Some(SurfaceKind::Edge) if state.edge_expanded => {
                     state.sender_sw.dispatch_event(WindowEvent::PointerExited);
                 }
                 Some(SurfaceKind::Toast) => {
@@ -702,11 +691,6 @@ impl Dispatch<WlPointer, ()> for WaylandDrop {
                 let pos = LogicalPosition::new(state.pointer_x, state.pointer_y);
                 match state.hovered {
                     Some(SurfaceKind::Sender) => {
-                        state
-                            .sender_sw
-                            .dispatch_event(WindowEvent::PointerMoved { position: pos });
-                    }
-                    Some(SurfaceKind::Edge) if state.edge_expanded => {
                         state
                             .sender_sw
                             .dispatch_event(WindowEvent::PointerMoved { position: pos });
@@ -739,9 +723,6 @@ impl Dispatch<WlPointer, ()> for WaylandDrop {
                 if let Some(ev) = ev {
                     match state.hovered {
                         Some(SurfaceKind::Sender) => state.sender_sw.dispatch_event(ev),
-                        Some(SurfaceKind::Edge) if state.edge_expanded => {
-                            state.sender_sw.dispatch_event(ev)
-                        }
                         Some(SurfaceKind::Toast) => state.toast_sw.dispatch_event(ev),
                         _ => {}
                     }
@@ -796,10 +777,6 @@ impl Dispatch<WlDataDevice, ()> for WaylandDrop {
                 y,
             } => {
                 let oid = offer.id();
-                let entered_edge = state
-                    .edge_win
-                    .as_ref()
-                    .is_some_and(|w| w.surface.id() == surface.id());
                 let has_uri = state
                     .dnd_offers
                     .get(&oid)
@@ -808,47 +785,44 @@ impl Dispatch<WlDataDevice, ()> for WaylandDrop {
                     offer.accept(serial, Some("text/uri-list".to_string()));
                     offer.set_actions(DndAction::Copy, DndAction::Copy);
                     state.active_dnd_offer = Some(oid);
-                    state.dnd_target = Some((surface.id(), true));
-                    state.track_dnd(x, y);
-                    if entered_edge {
-                        state.edge_dnd_active = true;
-                        state.pending_edge_open = Some(state.edge_sensor_edge);
-                        state.set_edge_expanded(true);
-                    }
+                    state.drag = Some(FileDrag {
+                        surface: surface.id(),
+                        inside: true,
+                        entered: Some((Instant::now(), x, y)),
+                    });
+                    state.track_drag(x, y);
                 } else {
                     offer.accept(serial, None);
                     state.active_dnd_offer = None;
-                    state.dnd_hover = false;
                 }
             }
-            // Over an empty desktop Hyprland keeps the drag on the last surface.
-            // Files dropped there were not meant for it.
-            wl_data_device::Event::Motion { x, y, .. } => state.track_dnd(x, y),
+            wl_data_device::Event::Motion { x, y, .. } => {
+                if let Some(drag) = state.drag.as_mut() {
+                    drag.entered = None;
+                }
+                state.track_drag(x, y);
+                state.open_at_edge(x, y);
+            }
             wl_data_device::Event::Leave => {
                 state.active_dnd_offer = None;
-                state.dnd_target = None;
-                state.dnd_hover = false;
-                if state.edge_dnd_active {
-                    state.edge_dnd_active = false;
-                    state.pending_edge_close_if_idle = true;
+                if state.drag.take().is_some() && state.drag_gone_since.is_none() {
+                    state.drag_gone_since = Some(Instant::now());
                 }
             }
             wl_data_device::Event::Drop => {
-                state.dnd_hover = false;
-                let was_on_edge = std::mem::take(&mut state.edge_dnd_active);
-                let inside = state.dnd_target.take().is_some_and(|(_, inside)| inside);
+                let drag = state.drag.take();
                 let Some(oid) = state.active_dnd_offer.take() else {
                     return;
                 };
                 let Some(entry) = state.dnd_offers.remove(&oid) else {
                     return;
                 };
-                if !inside {
+                let Some(drag) = drag.filter(|d| d.inside) else {
                     // Destroying an offer that was not received cancels the drag.
                     entry.offer.destroy();
-                    state.pending_edge_close_if_idle = was_on_edge;
                     return;
-                }
+                };
+                let target = state.target_of(&drag.surface);
                 if let Ok((mut reader, writer)) = UnixStream::pair() {
                     let _ = reader.set_read_timeout(Some(Duration::from_millis(1000)));
                     entry
@@ -859,7 +833,7 @@ impl Dispatch<WlDataDevice, ()> for WaylandDrop {
                     let mut buf = Vec::new();
                     let _ = reader.read_to_end(&mut buf);
                     if let Ok(text) = std::str::from_utf8(&buf) {
-                        state.dropped_paths.extend(parse_uri_list(text));
+                        state.dropped = Some((parse_uri_list(text), target));
                     }
                 }
                 entry.offer.finish();
@@ -927,6 +901,8 @@ fn sync_ui_from_snapshot(
     sender_ui.set_sending_label(SharedString::from(snap.sending_label.as_str()));
     sender_ui.set_sending_progress(snap.sending_progress);
     sender_ui.set_status_error(SharedString::from(snap.status_error.as_str()));
+    let target = snap.sender_spot.as_ref().map(|s| s.edge.peer.name.as_str());
+    sender_ui.set_target_name(SharedString::from(target.unwrap_or_default()));
     sender_ui.set_dnd_hover(dnd_hover);
 
     if let Some(card) = snap.received_cards.first() {
@@ -1064,13 +1040,10 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
         data_device_mgr: None,
         data_device: None,
         sender_win: None,
-        edge_win: None,
-        edge_sensor_edge: DropEdge::Off,
-        edge_expanded: false,
-        edge_dnd_active: false,
-        edge_buffer_dirty: false,
+        sender_spot: None,
+        sensors: Vec::new(),
+        outputs: Vec::new(),
         pending_edge_open: None,
-        pending_edge_close_if_idle: false,
         toast_win: None,
         sender_sw,
         toast_sw,
@@ -1079,9 +1052,9 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
         pointer_y: 0.0,
         dnd_offers: HashMap::new(),
         active_dnd_offer: None,
-        dnd_hover: false,
-        dnd_target: None,
-        dropped_paths: Vec::new(),
+        drag: None,
+        drag_gone_since: None,
+        dropped: None,
         needs_redraw: true,
     };
 
@@ -1119,16 +1092,22 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
             }
         }
 
-        if let Some(edge) = state.pending_edge_open.take() {
-            engine.send(EngineAction::OpenSenderAtEdge(edge));
+        // A drag that entered and rests has only the place it entered at.
+        let resting = state.drag.as_ref().and_then(|d| d.entered);
+        if let Some((_, x, y)) = resting.filter(|(at, ..)| at.elapsed() >= FIRST_MOVEMENT)
+            && let Some(drag) = state.drag.as_mut()
+        {
+            drag.entered = None;
+            state.open_at_edge(x, y);
         }
-        if state.pending_edge_close_if_idle {
-            state.pending_edge_close_if_idle = false;
-            engine.send(EngineAction::CloseSenderIfIdle);
+        if let Some(spot) = state.pending_edge_open.take() {
+            engine.send(EngineAction::OpenSenderAtEdge(spot));
         }
-        if !state.dropped_paths.is_empty() {
-            let paths = std::mem::take(&mut state.dropped_paths);
-            engine.send(EngineAction::QueueFiles(paths));
+        if let Some((paths, target)) = state.dropped.take() {
+            engine.send(match target {
+                Some(peer) => EngineAction::SendFiles(paths, peer),
+                None => EngineAction::QueueFiles(paths),
+            });
         }
 
         let snap = engine.snapshot();
@@ -1136,19 +1115,17 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
             &sender_ui,
             &toast_ui,
             &snap,
-            state.dnd_hover,
+            state.drag.as_ref().is_some_and(|d| d.inside),
             &mut last_thumb_id,
         );
-        let centered_sender_open = snap.sender_open && snap.sender_anchor_edge.is_none();
-        let active_edge = if snap.enabled && !centered_sender_open {
-            snap.edge_trigger
-        } else {
-            DropEdge::Off
-        };
-        let edge_expanded =
-            active_edge != DropEdge::Off && (snap.sender_open || state.edge_dnd_active);
-        state.ensure_sender(&qh, centered_sender_open);
-        state.ensure_edge(&qh, active_edge, edge_expanded);
+        let drag_is_gone = state
+            .drag_gone_since
+            .is_some_and(|since| since.elapsed() >= DRAG_GONE_AFTER);
+        if drag_is_gone && snap.sender_open && snap.sender_spot.is_some() {
+            engine.send(EngineAction::CloseSenderIfIdle);
+        }
+        state.ensure_sender(&qh, snap.sender_open, snap.sender_spot.as_ref());
+        state.sync_sensors(&qh, &snap.edges);
         state.ensure_toast(&qh, !snap.received_cards.is_empty());
         state.render_windows(&qh);
         let _ = conn.flush();

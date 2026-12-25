@@ -861,6 +861,14 @@ impl WindowsCaptureBackend {
 
         self.edge_tracker.reset_for_release(nudge);
     }
+    fn discard_hit_while_dragging(&mut self) -> bool {
+        let dragging = sys::mouse_button_down();
+        if dragging {
+            self.edge_tracker.clear_last_hit();
+        }
+        dragging
+    }
+
     fn dispatch_ring_idle(
         &mut self,
         timeout: Option<Duration>,
@@ -938,6 +946,9 @@ impl WindowsCaptureBackend {
                         if !desktop_unavailable
                             && let Some(hit) =
                                 self.edge_tracker.on_pointer_move(&self.monitors, x, y)
+                            // Something is being dragged. It stays on this PC, as on
+                            // Wayland; crossing takes another visit to the border.
+                            && !self.discard_hit_while_dragging()
                             && on_event(IdleEvent::EdgeHit(hit)).is_break()
                         {
                             return Ok(ControlFlow::Break(()));

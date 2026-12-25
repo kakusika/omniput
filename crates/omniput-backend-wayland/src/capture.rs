@@ -12,10 +12,13 @@ use omniput_backend::{
 };
 use omniput_proto::{ButtonCode, Event, KeyCode, KeyState};
 use wayland_client::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region,
-    wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+    wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_surface,
 };
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child,
+};
 use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
     zwp_keyboard_shortcuts_inhibit_manager_v1, zwp_keyboard_shortcuts_inhibitor_v1,
 };
@@ -36,6 +39,62 @@ use crate::wayland_util::{
 };
 
 const GRAB_CONFIGURE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Edge strips that step aside because something was dragged onto them.
+///
+/// The end of a drag is announced only to its target, so a strip comes back
+/// after a while and steps aside again, for longer, if the drag is still there.
+#[derive(Debug, Default)]
+struct YieldingStrips(Vec<StripYield>);
+
+#[derive(Debug)]
+struct StripYield {
+    key: StripKey,
+    length: Duration,
+    until: Instant,
+}
+
+impl YieldingStrips {
+    const FIRST: Duration = Duration::from_millis(500);
+    const LONGEST: Duration = Duration::from_secs(4);
+    /// What reaches a strip this soon after its return was there before it.
+    const RETURN: Duration = Duration::from_millis(200);
+
+    fn start(&mut self, key: StripKey, now: Instant) {
+        let length = match self.0.iter().position(|y| y.key == key) {
+            Some(idx) => (self.0.swap_remove(idx).length * 2).min(Self::LONGEST),
+            None => Self::FIRST,
+        };
+        self.0.push(StripYield {
+            key,
+            length,
+            until: now + length,
+        });
+    }
+
+    fn is_away(&self, key: &StripKey, now: Instant) -> bool {
+        self.0.iter().any(|y| y.key == *key && now < y.until)
+    }
+
+    /// Whether the strip has only just come back.
+    fn is_returning(&self, key: &StripKey) -> bool {
+        self.0.iter().any(|y| y.key == *key)
+    }
+
+    /// Forgets strips that have long come back. Returns when the next change is
+    /// due.
+    fn advance(&mut self, now: Instant) -> Option<Instant> {
+        self.0.retain(|y| now < y.until + Self::RETURN);
+        let next = |y: &StripYield| {
+            if now < y.until {
+                y.until
+            } else {
+                y.until + Self::RETURN
+            }
+        };
+        self.0.iter().map(next).min()
+    }
+}
 
 /// Visual appearance of the 1-pixel edge-detection strips.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -168,6 +227,10 @@ struct CaptureState {
     shortcuts_inhibit_manager:
         Option<zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1>,
     xdg_output_manager: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
+    data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
+    /// Only tells when something is dragged onto an edge strip.
+    data_device: Option<wl_data_device::WlDataDevice>,
+    drag_offer: Option<wl_data_offer::WlDataOffer>,
 
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -184,6 +247,7 @@ struct CaptureState {
     strips: Vec<EdgeStrip>,
     strips_dirty: bool,
     strips_suppressed: bool,
+    yielding: YieldingStrips,
 
     grab: Option<ActiveGrab>,
     controlled: bool,
@@ -211,6 +275,9 @@ impl CaptureState {
             pointer_constraints: None,
             shortcuts_inhibit_manager: None,
             xdg_output_manager: None,
+            data_device_manager: None,
+            data_device: None,
+            drag_offer: None,
             pointer: None,
             keyboard: None,
             pointer_focus: GrabFocus::Elsewhere,
@@ -222,6 +289,7 @@ impl CaptureState {
             strips: Vec::new(),
             strips_dirty: false,
             strips_suppressed: false,
+            yielding: YieldingStrips::default(),
             grab: None,
             controlled: false,
             motion_acc: MotionAccumulator::new(),
@@ -270,7 +338,7 @@ impl CaptureState {
     }
 
     fn handle_strip_enter(&mut self, strip_key: StripKey, surface_x: f64, surface_y: f64) {
-        if self.post_release_barrier.is_active() {
+        if self.post_release_barrier.is_active() || self.yielding.is_returning(&strip_key) {
             return;
         }
         let gate = strip_key.gate;
@@ -335,6 +403,7 @@ impl CaptureState {
             return Ok(());
         };
 
+        let now = Instant::now();
         // A gate whose display is not (yet) there gets no strip.
         let desired: Vec<StripKey> = self
             .gates
@@ -351,6 +420,7 @@ impl CaptureState {
                     top: gate.y - output.geometry.y,
                 })
             })
+            .filter(|key| !self.yielding.is_away(key, now))
             .collect();
 
         // Remove strips no longer desired or closed by the compositor.
@@ -434,6 +504,25 @@ impl CaptureState {
                 strip.surface.set_input_region(None);
                 strip.surface.commit();
             }
+        }
+    }
+
+    fn ensure_data_device(&mut self, qh: &QueueHandle<Self>) {
+        if self.data_device.is_none()
+            && let (Some(manager), Some(seat)) = (&self.data_device_manager, &self.seat)
+        {
+            self.data_device = Some(manager.get_data_device(seat, qh, ()));
+        }
+    }
+
+    /// Takes the strip a drag reached away for a moment.
+    ///
+    /// Emptying its input region instead would not do: Hyprland then ignores
+    /// the layer surfaces below it too.
+    fn yield_strip(&mut self, surface: &wl_surface::WlSurface) {
+        if let Some(strip) = self.strips.iter().find(|s| s.surface.id() == surface.id()) {
+            self.yielding.start(strip.key, Instant::now());
+            self.strips_dirty = true;
         }
     }
 
@@ -730,11 +819,15 @@ impl EdgeMonitor for WaylandCaptureBackend {
         timeout: Option<Duration>,
         on_hit: &mut dyn FnMut(EdgeHit) -> ControlFlow<()>,
     ) -> Result<ControlFlow<()>, Self::Error> {
-        if self.state.strips_dirty {
+        let next_return = self.state.yielding.advance(Instant::now());
+        if self.state.strips_dirty || next_return.is_some() {
             self.state.sync_strips(&self.qh)?;
             self.queue.flush()?;
         }
 
+        // Returning early is fine for the caller: it dispatches again.
+        let until_return = next_return.map(|due| due.saturating_duration_since(Instant::now()));
+        let timeout = timeout.into_iter().chain(until_return).min();
         let got_hits = dispatch_until(&mut self.queue, &mut self.state, timeout, |s| {
             !s.pending_hits.is_empty() || s.strips_dirty
         })?;
@@ -1047,6 +1140,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for CaptureState {
                 }
                 "wl_seat" if state.seat.is_none() => {
                     state.seat = Some(registry.bind(name, version.clamp(5, 9), qh, ()));
+                    state.ensure_data_device(qh);
+                }
+                "wl_data_device_manager" if state.data_device_manager.is_none() => {
+                    state.data_device_manager = Some(registry.bind(name, version.min(3), qh, ()));
+                    state.ensure_data_device(qh);
                 }
                 "zwlr_layer_shell_v1" if state.layer_shell.is_none() => {
                     state.layer_shell = Some(registry.bind(name, version.min(4), qh, ()));
@@ -1173,6 +1271,36 @@ impl Dispatch<wl_seat::WlSeat, ()> for CaptureState {
             }
         }
     }
+}
+
+impl Dispatch<wl_data_device::WlDataDevice, ()> for CaptureState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_device::Event::Enter { surface, id, .. } => {
+                state.drag_offer = id;
+                state.yield_strip(&surface);
+            }
+            wl_data_device::Event::Leave => {
+                if let Some(offer) = state.drag_offer.take() {
+                    offer.destroy();
+                }
+            }
+            // The clipboard, offered along with keyboard focus. Not read here.
+            wl_data_device::Event::Selection { id: Some(offer) } => offer.destroy(),
+            _ => {}
+        }
+    }
+
+    event_created_child!(CaptureState, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+    ]);
 }
 
 impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, LayerSurfaceKind> for CaptureState {
@@ -1497,6 +1625,8 @@ impl Dispatch<wl_surface::WlSurface, ()> for CaptureState {
     }
 }
 
+delegate_noop!(CaptureState: ignore wl_data_device_manager::WlDataDeviceManager);
+delegate_noop!(CaptureState: ignore wl_data_offer::WlDataOffer);
 delegate_noop!(CaptureState: ignore wl_compositor::WlCompositor);
 delegate_noop!(CaptureState: ignore wl_region::WlRegion);
 delegate_noop!(CaptureState: ignore wl_shm::WlShm);
@@ -1532,6 +1662,42 @@ mod tests {
             left: 1919,
             top: 100,
         }
+    }
+
+    #[test]
+    fn a_strip_stays_away_longer_while_the_drag_does_not_end() {
+        let mut yielding = YieldingStrips::default();
+        let strip = test_strip();
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+
+        yielding.start(strip, start);
+        assert!(yielding.is_away(&strip, after(499)));
+        assert_eq!(yielding.advance(after(100)), Some(after(500)));
+        // It is back, but what is on it now was there before.
+        assert!(!yielding.is_away(&strip, after(500)));
+        assert_eq!(yielding.advance(after(500)), Some(after(700)));
+        assert!(yielding.is_returning(&strip));
+        // The drag is still there: twice as long this time.
+        yielding.start(strip, after(510));
+        assert!(yielding.is_away(&strip, after(1509)));
+        // Once nothing was there, it starts over.
+        assert_eq!(yielding.advance(after(1710)), None);
+        assert!(!yielding.is_returning(&strip));
+        yielding.start(strip, after(2000));
+        assert!(!yielding.is_away(&strip, after(2500)));
+    }
+
+    #[test]
+    fn an_enter_on_a_returning_strip_is_not_a_crossing() {
+        let mut state = CaptureState::new(WaylandCaptureConfig::default());
+        let strip = test_strip();
+        state.yielding.start(strip, Instant::now());
+        state.handle_strip_enter(strip, 0.0, 10.0);
+        assert!(state.pending_hits.is_empty());
+        state.yielding = YieldingStrips::default();
+        state.handle_strip_enter(strip, 0.0, 10.0);
+        assert_eq!(state.pending_hits.len(), 1);
     }
 
     #[test]

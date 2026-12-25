@@ -546,7 +546,6 @@ fn apply_state_to_window(window: &MainWindow, state: &GuiState) {
     window.set_drop_registered(state.drop_config.registered);
     window.set_drop_enabled_input(state.drop_config.enabled);
     window.set_drop_auto_send_input(state.drop_config.auto_send_single_peer);
-    window.set_drop_edge_trigger_input(SharedString::from(&state.drop_config.edge_trigger));
     window.set_drop_error_text(SharedString::from(&state.drop_config.error_text));
     window.set_tablet_registered(state.tablet_config.registered);
     window.set_tablet_enabled_input(state.tablet_config.enabled);
@@ -2067,14 +2066,14 @@ fn run_gui() -> Result<(), slint::PlatformError> {
     {
         let tx = router_tx.clone();
         let latest = Arc::clone(&keymap_ui);
-        window.on_save_drop_config(move |enabled, auto_send, edge_trigger| {
+        window.on_save_drop_config(move |enabled, auto_send| {
             let summary = latest
                 .lock()
                 .map(|s| s.last_state.drop_config.clone())
                 .unwrap_or_default();
             let _ = tx.send(GuiCommand::SetModuleConfig {
                 module_name: "drop".to_string(),
-                raw_cotomet: summary.render_body(enabled, auto_send, edge_trigger.as_str()),
+                raw_cotomet: summary.render_body(enabled, auto_send),
             });
         });
     }

@@ -38,7 +38,11 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+mod borders;
+
+pub use borders::{SharedBorder, shared_borders};
 pub use cotomet;
+pub use omniput_config::LayoutDirection;
 use omniput_config::{is_core_config_key, parse_module_section_value};
 use omniput_ipc::{IpcClient, IpcClientWriter, IpcEventReceiver};
 pub use omniput_ipc::{IpcEndpoint, IpcError, control, default_ipc_endpoint};

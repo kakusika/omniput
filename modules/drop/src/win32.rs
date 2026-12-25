@@ -15,8 +15,8 @@ mod platform {
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
     use std::rc::Rc;
-    use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
 
     use omniput_ipc::IpcEndpoint;
@@ -26,9 +26,7 @@ mod platform {
     use omniput_surface::picker;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use slint::{ComponentHandle, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
-    use windows_sys::Win32::Foundation::{
-        E_NOINTERFACE, HWND, LPARAM, LRESULT, POINT, POINTL, RECT, S_OK, WPARAM,
-    };
+    use windows_sys::Win32::Foundation::{E_NOINTERFACE, HMODULE, HWND, POINT, POINTL, RECT, S_OK};
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
     };
@@ -38,20 +36,24 @@ mod platform {
         CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_NONE, OleInitialize, OleUninitialize,
         RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
     };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
+    };
     use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_EXSTYLE, GetCursorPos, GetMessageW,
-        GetWindowLongPtrW, HWND_TOPMOST, LWA_ALPHA, MSG, RegisterClassW, SW_HIDE,
-        SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-        SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, TranslateMessage, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
+        GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, LWA_ALPHA, MSG,
+        RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE,
+        SWP_NOZORDER, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, TranslateMessage, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
     use windows_sys::core::{GUID, HRESULT};
 
-    use crate::config::DropEdge;
     use crate::control::{DropCommand, parse_command};
-    use crate::engine::{DropUiSnapshot, EngineAction, EngineHandle, spawn_engine};
+    use crate::engine::{
+        DropEdge, DropUiSnapshot, EdgeSpot, EngineAction, EngineHandle, spawn_engine,
+    };
     use crate::storage::{open_file, pin_in_ref, reveal_in_folder};
     use crate::{DropPeerItem, DropReceiveToast, DropSenderOverlay, theme};
 
@@ -63,33 +65,16 @@ mod platform {
     const SENDER_H: i32 = 264;
     const TOAST_W: i32 = 344;
     const TOAST_H: i32 = 112;
-    const EDGE_STRIP_THICKNESS: i32 = 4;
-    const EDGE_STRIP_HORIZONTAL_LEN: i32 = 420;
-    const EDGE_STRIP_VERTICAL_LEN: i32 = 360;
-    const EDGE_TIMER_ID: usize = 1;
+    /// Border strips exist only while something is dragged, so they may be
+    /// thicker than on Linux without getting in the way of clicks.
+    const EDGE_STRIP_THICKNESS: i32 = 6;
+    /// Movement, in pixels, that turns a held button into a drag.
+    const DRAG_DISTANCE: i32 = 24;
+    const DRAG_CHECK_INTERVAL_MS: u32 = 50;
 
     static DROP_ENGINE: OnceLock<EngineHandle> = OnceLock::new();
-    static DESIRED_EDGE: AtomicU8 = AtomicU8::new(0);
-
-    fn encode_edge(edge: DropEdge) -> u8 {
-        match edge {
-            DropEdge::Off => 0,
-            DropEdge::Top => 1,
-            DropEdge::Bottom => 2,
-            DropEdge::Left => 3,
-            DropEdge::Right => 4,
-        }
-    }
-
-    fn decode_edge(code: u8) -> DropEdge {
-        match code {
-            1 => DropEdge::Top,
-            2 => DropEdge::Bottom,
-            3 => DropEdge::Left,
-            4 => DropEdge::Right,
-            _ => DropEdge::Off,
-        }
-    }
+    /// Edges that currently take files. Empty while the overlay is open.
+    static SENSOR_EDGES: Mutex<Vec<DropEdge>> = Mutex::new(Vec::new());
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -254,6 +239,8 @@ mod platform {
         vtbl: *const IDropTargetVtbl,
         ref_count: AtomicU32,
         active_file_drag: bool,
+        /// Border strip it belongs to; `None` for the overlay itself.
+        edge: Option<DropEdge>,
     }
 
     static FILE_DROP_TARGET_VTBL: IDropTargetVtbl = IDropTargetVtbl {
@@ -310,7 +297,7 @@ mod platform {
         this: *mut c_void,
         data_obj: *mut c_void,
         _grf_key_state: u32,
-        _pt: POINTL,
+        pt: POINTL,
         pdw_effect: *mut u32,
     ) -> HRESULT {
         let obj = unsafe { &mut *(this as *mut FileDropTarget) };
@@ -325,13 +312,15 @@ mod platform {
                 };
             }
         }
-        if has_files {
-            let edge = decode_edge(DESIRED_EDGE.load(Ordering::Relaxed));
-            if edge != DropEdge::Off
-                && let Some(eng) = DROP_ENGINE.get()
-            {
-                eng.send(EngineAction::OpenSenderAtEdge(edge));
-            }
+        if has_files
+            && let Some(edge) = &obj.edge
+            && let Some(eng) = DROP_ENGINE.get()
+        {
+            let (x, y, ..) = strip_rect(edge);
+            eng.send(EngineAction::OpenSenderAtEdge(EdgeSpot {
+                at: edge.along(pt.x - x, pt.y - y),
+                edge: edge.clone(),
+            }));
         }
         S_OK
     }
@@ -383,18 +372,26 @@ mod platform {
         if !files.is_empty()
             && let Some(eng) = DROP_ENGINE.get()
         {
-            eng.send(EngineAction::QueueFiles(files));
+            let edge = match &obj.edge {
+                Some(edge) => Some(edge.clone()),
+                None => eng.snapshot().sender_spot.map(|spot| spot.edge),
+            };
+            eng.send(match edge {
+                Some(edge) => EngineAction::SendFiles(files, edge.peer.fingerprint),
+                None => EngineAction::QueueFiles(files),
+            });
         }
         S_OK
     }
 
     /// Makes `hwnd` accept dragged files. The thread that owns the window must
     /// have initialised OLE.
-    unsafe fn register_file_target(hwnd: HWND) -> bool {
+    unsafe fn register_file_target(hwnd: HWND, edge: Option<DropEdge>) -> bool {
         let target = Box::into_raw(Box::new(FileDropTarget {
             vtbl: &raw const FILE_DROP_TARGET_VTBL,
             ref_count: AtomicU32::new(1),
             active_file_drag: false,
+            edge,
         }));
         unsafe {
             let result = RegisterDragDrop(hwnd, target as *mut c_void);
@@ -407,141 +404,185 @@ mod platform {
         }
     }
 
-    fn edge_strip_rect(edge: DropEdge) -> (i32, i32, i32, i32) {
-        let (l, t, r, b) = primary_work_area();
-        let w = (r - l).max(1);
-        let h = (b - t).max(1);
-        match edge {
-            DropEdge::Top => {
-                let sw = EDGE_STRIP_HORIZONTAL_LEN.min(w);
-                (l + (w - sw) / 2, t, sw, EDGE_STRIP_THICKNESS)
+    /// The strip along `edge` in desktop coordinates.
+    fn strip_rect(edge: &DropEdge) -> (i32, i32, i32, i32) {
+        let (x, y, w, h) = edge.strip(EDGE_STRIP_THICKNESS);
+        (edge.display.x + x, edge.display.y + y, w, h)
+    }
+
+    /// Notices when a mouse button is held and moved.
+    #[derive(Default)]
+    struct DragWatch {
+        pressed_at: Option<(i32, i32)>,
+        dragging: bool,
+    }
+
+    impl DragWatch {
+        fn is_dragging(&mut self) -> bool {
+            // SAFETY: no preconditions. The top bit tells the current state.
+            let held = [VK_LBUTTON, VK_RBUTTON]
+                .iter()
+                .any(|&b| unsafe { GetAsyncKeyState(i32::from(b)) } < 0);
+            let mut pt = POINT { x: 0, y: 0 };
+            // SAFETY: valid output pointer.
+            if !held || unsafe { GetCursorPos(&raw mut pt) } == 0 {
+                *self = Self::default();
+                return false;
             }
-            DropEdge::Bottom => {
-                let sw = EDGE_STRIP_HORIZONTAL_LEN.min(w);
-                (
-                    l + (w - sw) / 2,
-                    b - EDGE_STRIP_THICKNESS,
-                    sw,
-                    EDGE_STRIP_THICKNESS,
-                )
-            }
-            DropEdge::Left => {
-                let sh = EDGE_STRIP_VERTICAL_LEN.min(h);
-                (l, t + (h - sh) / 2, EDGE_STRIP_THICKNESS, sh)
-            }
-            DropEdge::Right => {
-                let sh = EDGE_STRIP_VERTICAL_LEN.min(h);
-                (
-                    r - EDGE_STRIP_THICKNESS,
-                    t + (h - sh) / 2,
-                    EDGE_STRIP_THICKNESS,
-                    sh,
-                )
-            }
-            DropEdge::Off => (0, 0, 1, 1),
+            let (x, y) = *self.pressed_at.get_or_insert((pt.x, pt.y));
+            self.dragging |= (pt.x - x).abs().max((pt.y - y).abs()) >= DRAG_DISTANCE;
+            self.dragging
         }
     }
 
-    unsafe extern "system" fn edge_wnd_proc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        if msg == WM_TIMER && wparam == EDGE_TIMER_ID {
-            let edge = decode_edge(DESIRED_EDGE.load(Ordering::Relaxed));
-            if edge == DropEdge::Off {
-                unsafe { ShowWindow(hwnd, SW_HIDE) };
-            } else {
-                let (x, y, w, h) = edge_strip_rect(edge);
+    /// Keeps a window on every edge that takes files, visible only during drags.
+    #[derive(Default)]
+    struct EdgeSensors {
+        windows: Vec<(HWND, DropEdge)>,
+        drag: DragWatch,
+        visible: bool,
+    }
+
+    impl EdgeSensors {
+        fn update(&mut self, class: &[u16], instance: HMODULE) {
+            let edges = SENSOR_EDGES.lock().map(|e| e.clone()).unwrap_or_default();
+            let show = self.drag.is_dragging() && !edges.is_empty();
+            if !show {
+                if self.visible {
+                    for (hwnd, _) in &self.windows {
+                        // SAFETY: the window belongs to this thread.
+                        unsafe { ShowWindow(*hwnd, SW_HIDE) };
+                    }
+                    self.visible = false;
+                }
+                return;
+            }
+            if !self.windows.iter().map(|(_, e)| e).eq(edges.iter()) {
+                self.clear();
+                self.windows = edges
+                    .into_iter()
+                    // SAFETY: this thread has initialised OLE and pumps messages.
+                    .filter_map(|edge| unsafe { create_strip(class, instance, edge) })
+                    .collect();
+                self.visible = false;
+            }
+            if !self.visible {
+                for (hwnd, _) in &self.windows {
+                    // SAFETY: the window belongs to this thread.
+                    unsafe { ShowWindow(*hwnd, SW_SHOWNOACTIVATE) };
+                }
+                self.visible = true;
+            }
+        }
+
+        fn clear(&mut self) {
+            for (hwnd, _) in self.windows.drain(..) {
+                // SAFETY: the window belongs to this thread and is destroyed once.
                 unsafe {
-                    SetWindowPos(
-                        hwnd,
-                        HWND_TOPMOST,
-                        x,
-                        y,
-                        w,
-                        h,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
-                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    RevokeDragDrop(hwnd);
+                    DestroyWindow(hwnd);
                 }
             }
-            return 0;
         }
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
-    fn spawn_edge_sensor() {
+    /// Creates the hidden strip window of `edge`.
+    unsafe fn create_strip(
+        class: &[u16],
+        instance: HMODULE,
+        edge: DropEdge,
+    ) -> Option<(HWND, DropEdge)> {
+        let (x, y, w, h) = strip_rect(&edge);
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                class.as_ptr(),
+                class.as_ptr(),
+                WS_POPUP,
+                x,
+                y,
+                w,
+                h,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            if hwnd.is_null() {
+                return None;
+            }
+            // Alpha = 1/255: visually invisible while still hit-testable for OLE D&D.
+            SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+            register_file_target(hwnd, Some(edge.clone()));
+            Some((hwnd, edge))
+        }
+    }
+
+    fn spawn_edge_sensors() {
         let _ = std::thread::Builder::new()
             .name("drop-win-edge".into())
             .spawn(|| unsafe {
                 let _ = OleInitialize(null());
-                let hinstance = GetModuleHandleW(null());
-                let class_w = to_wide_null(EDGE_WINDOW_CLASS_NAME);
+                let instance = GetModuleHandleW(null());
+                let class = to_wide_null(EDGE_WINDOW_CLASS_NAME);
                 let wc = WNDCLASSW {
-                    lpfnWndProc: Some(edge_wnd_proc),
-                    hInstance: hinstance,
-                    lpszClassName: class_w.as_ptr(),
+                    lpfnWndProc: Some(DefWindowProcW),
+                    hInstance: instance,
+                    lpszClassName: class.as_ptr(),
                     ..std::mem::zeroed()
                 };
                 RegisterClassW(&raw const wc);
-                let hwnd = CreateWindowExW(
-                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
-                    class_w.as_ptr(),
-                    class_w.as_ptr(),
-                    WS_POPUP,
-                    0,
-                    0,
-                    1,
-                    1,
-                    null_mut(),
-                    null_mut(),
-                    hinstance,
-                    null(),
-                );
-                if hwnd.is_null() {
-                    OleUninitialize();
-                    return;
-                }
-                // Alpha = 1/255: visually invisible while still hit-testable for OLE D&D.
-                SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
-                register_file_target(hwnd);
-                SetTimer(hwnd, EDGE_TIMER_ID, 200, None);
+                let mut sensors = EdgeSensors::default();
+                SetTimer(null_mut(), 0, DRAG_CHECK_INTERVAL_MS, None);
 
                 let mut msg: MSG = std::mem::zeroed();
                 while GetMessageW(&raw mut msg, null_mut(), 0, 0) > 0 {
+                    if msg.message == WM_TIMER && msg.hwnd.is_null() {
+                        sensors.update(&class, instance);
+                        continue;
+                    }
                     TranslateMessage(&raw const msg);
                     DispatchMessageW(&raw const msg);
                 }
-                let _ = RevokeDragDrop(hwnd);
+                sensors.clear();
                 OleUninitialize();
             });
     }
 
-    fn sender_window_origin(anchor_edge: Option<DropEdge>) -> (i32, i32) {
-        let (l, t, r, b) = primary_work_area();
-        match anchor_edge {
-            Some(DropEdge::Top) => (l + ((r - l) - SENDER_W) / 2, t),
-            Some(DropEdge::Bottom) => (l + ((r - l) - SENDER_W) / 2, b - SENDER_H),
-            Some(DropEdge::Left) => (l, t + ((b - t) - SENDER_H) / 2),
-            Some(DropEdge::Right) => (r - SENDER_W, t + ((b - t) - SENDER_H) / 2),
-            Some(DropEdge::Off) | None => {
-                (l + ((r - l) - SENDER_W) / 2, t + ((b - t) - SENDER_H) / 2)
-            }
+    /// Size of the overlay on screen, which depends on the display's scaling.
+    fn window_size(hwnd: HWND) -> (i32, i32) {
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: valid output pointer.
+        if unsafe { GetWindowRect(hwnd, &raw mut rect) } == 0 {
+            return (SENDER_W, SENDER_H);
         }
+        (rect.right - rect.left, rect.bottom - rect.top)
+    }
+
+    fn sender_window_origin(spot: Option<&EdgeSpot>, (width, height): (i32, i32)) -> (i32, i32) {
+        if let Some(spot) = spot {
+            let (x, y) = spot.overlay_origin(width, height);
+            return (spot.edge.display.x + x, spot.edge.display.y + y);
+        }
+        let (l, t, r, b) = primary_work_area();
+        (l + ((r - l) - width) / 2, t + ((b - t) - height) / 2)
     }
 
     fn configure_sender_window(
         window: &slint::Window,
-        anchor_edge: Option<DropEdge>,
+        spot: Option<&EdgeSpot>,
         accepts_files: &mut bool,
     ) {
         let Some(hwnd) = hwnd_from_slint(window) else {
             return;
         };
-        let (x, y) = sender_window_origin(anchor_edge);
-        let no_activate = anchor_edge.is_some();
+        let (x, y) = sender_window_origin(spot, window_size(hwnd));
+        let no_activate = spot.is_some();
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let mut next = (ex | (WS_EX_TOOLWINDOW as isize) | (WS_EX_TOPMOST as isize))
@@ -556,7 +597,7 @@ mod platform {
                 // winit registers a drop target of its own on every window and
                 // Slint ignores what it reports, so the files would vanish.
                 RevokeDragDrop(hwnd);
-                *accepts_files = register_file_target(hwnd);
+                *accepts_files = register_file_target(hwnd, None);
             }
             let mut flags = SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW;
             if no_activate {
@@ -608,7 +649,7 @@ mod platform {
         toast_visible: bool,
         sender_accepts_files: bool,
         last_thumb_id: Option<u64>,
-        last_anchor_edge: Option<DropEdge>,
+        last_spot: Option<EdgeSpot>,
         edge_opened_at: Option<Instant>,
     }
 
@@ -619,12 +660,15 @@ mod platform {
         eng: &EngineHandle,
         st: &mut UiSyncState,
     ) {
-        let desired_sensor = if snap.enabled && !snap.sender_open {
-            snap.edge_trigger
-        } else {
-            DropEdge::Off
-        };
-        DESIRED_EDGE.store(encode_edge(desired_sensor), Ordering::Relaxed);
+        if let Ok(mut edges) = SENSOR_EDGES.lock() {
+            *edges = if snap.sender_open {
+                Vec::new()
+            } else {
+                snap.edges.clone()
+            };
+        }
+        let target = snap.sender_spot.as_ref().map(|s| s.edge.peer.name.as_str());
+        sender_ui.set_target_name(SharedString::from(target.unwrap_or_default()));
 
         let peer_items: Vec<DropPeerItem> = snap
             .online_peers
@@ -658,43 +702,43 @@ mod platform {
         sender_ui.set_sending_progress(snap.sending_progress);
         sender_ui.set_status_error(SharedString::from(snap.status_error.as_str()));
 
-        if snap.sender_open
-            && (!st.sender_visible || st.last_anchor_edge != snap.sender_anchor_edge)
-        {
+        if snap.sender_open && (!st.sender_visible || st.last_spot != snap.sender_spot) {
             let _ = sender_ui.show();
             configure_sender_window(
                 sender_ui.window(),
-                snap.sender_anchor_edge,
+                snap.sender_spot.as_ref(),
                 &mut st.sender_accepts_files,
             );
             st.sender_visible = true;
-            st.last_anchor_edge = snap.sender_anchor_edge;
-            st.edge_opened_at = snap.sender_anchor_edge.map(|_| Instant::now());
+            st.last_spot = snap.sender_spot.clone();
+            st.edge_opened_at = snap.sender_spot.as_ref().map(|_| Instant::now());
         } else if !snap.sender_open && st.sender_visible {
             let _ = sender_ui.hide();
             st.sender_visible = false;
-            st.last_anchor_edge = None;
+            st.last_spot = None;
             st.edge_opened_at = None;
         }
 
         // Auto-collapse edge-opened sender overlay if the user drags away without dropping.
         if st.sender_visible
-            && let Some(edge) = snap.sender_anchor_edge
+            && let Some(spot) = &snap.sender_spot
+            && let Some(hwnd) = hwnd_from_slint(sender_ui.window())
             && snap.pending_files.is_empty()
             && !snap.is_sending
             && st
                 .edge_opened_at
                 .is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(300))
         {
-            let (ox, oy) = sender_window_origin(Some(edge));
+            let (width, height) = window_size(hwnd);
+            let (ox, oy) = sender_window_origin(Some(spot), (width, height));
             let mut pt = POINT { x: 0, y: 0 };
             let got_pt = unsafe { GetCursorPos(&raw mut pt) != 0 };
             if got_pt {
                 let pad = 28;
                 let inside = pt.x >= ox - pad
-                    && pt.x <= ox + SENDER_W + pad
+                    && pt.x <= ox + width + pad
                     && pt.y >= oy - pad
-                    && pt.y <= oy + SENDER_H + pad;
+                    && pt.y <= oy + height + pad;
                 if !inside {
                     eng.send(EngineAction::CloseSenderIfIdle);
                 }
@@ -744,7 +788,7 @@ mod platform {
             toast_visible: false,
             sender_accepts_files: false,
             last_thumb_id: None,
-            last_anchor_edge: None,
+            last_spot: None,
             edge_opened_at: None,
         }));
         let ui_flags_sync = Rc::clone(&ui_flags);
@@ -770,8 +814,7 @@ mod platform {
         let _ = DROP_ENGINE.set(engine.clone());
         *eng_for_notify.borrow_mut() = Some(engine.clone());
 
-        DESIRED_EDGE.store(encode_edge(DropEdge::default()), Ordering::Relaxed);
-        spawn_edge_sensor();
+        spawn_edge_sensors();
 
         // Periodic UI sync timer (50ms) so all engine updates apply cleanly on the UI thread.
         let sync_timer = slint::Timer::default();

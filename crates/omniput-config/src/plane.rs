@@ -56,7 +56,8 @@ impl PlaneRect {
 
     /// The part of this rectangle's `side` that `other` touches, as a range of
     /// y for the left and right sides and of x for the others.
-    fn contact(&self, side: LayoutDirection, other: &Self) -> Option<(i32, i32)> {
+    #[must_use]
+    pub fn contact(&self, side: LayoutDirection, other: &Self) -> Option<(i32, i32)> {
         let touches = match side {
             LayoutDirection::Left => other.right() == self.x,
             LayoutDirection::Right => other.x == self.right(),
@@ -75,7 +76,7 @@ impl PlaneRect {
     }
 }
 
-const SIDES: [LayoutDirection; 4] = [
+pub const SIDES: [LayoutDirection; 4] = [
     LayoutDirection::Left,
     LayoutDirection::Right,
     LayoutDirection::Up,

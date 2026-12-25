@@ -10,18 +10,6 @@ use serde::Deserialize;
 pub const DROP_MODULE_NAME: &str = "drop";
 pub const DROP_PROTOCOL_VERSION: u32 = 1;
 
-/// Which screen edge hosts the invisible file-drag sensor strip.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DropEdge {
-    Off,
-    #[default]
-    Top,
-    Bottom,
-    Left,
-    Right,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DropConfig {
@@ -33,8 +21,6 @@ pub struct DropConfig {
     pub auto_send_single_peer: bool,
     #[serde(default = "default_max_bytes")]
     pub max_bytes: u64,
-    #[serde(default)]
-    pub edge_trigger: DropEdge,
 }
 
 const fn default_true() -> bool {
@@ -52,7 +38,6 @@ impl Default for DropConfig {
             save_dir: None,
             auto_send_single_peer: true,
             max_bytes: default_max_bytes(),
-            edge_trigger: DropEdge::default(),
         }
     }
 }

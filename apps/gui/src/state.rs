@@ -418,7 +418,6 @@ pub struct DropConfigSummary {
     pub registered: bool,
     pub enabled: bool,
     pub auto_send_single_peer: bool,
-    pub edge_trigger: String,
     pub save_dir: String,
     pub max_bytes: Option<u64>,
     pub error_text: String,
@@ -430,7 +429,6 @@ impl Default for DropConfigSummary {
             registered: false,
             enabled: true,
             auto_send_single_peer: true,
-            edge_trigger: "top".to_string(),
             save_dir: String::new(),
             max_bytes: None,
             error_text: String::new(),
@@ -441,20 +439,10 @@ impl Default for DropConfigSummary {
 impl DropConfigSummary {
     /// Renders the `(...)` body of `drop: (...)` for `SetModuleConfig`, keeping
     /// fields the GUI does not edit (`save_dir`, `max_bytes`).
-    pub fn render_body(
-        &self,
-        enabled: bool,
-        auto_send_single_peer: bool,
-        edge_trigger: &str,
-    ) -> String {
-        let edge = match edge_trigger.trim() {
-            "off" | "top" | "bottom" | "left" | "right" => edge_trigger.trim(),
-            _ => "top",
-        };
+    pub fn render_body(&self, enabled: bool, auto_send_single_peer: bool) -> String {
         let mut parts = vec![
             format!("enabled: {enabled}"),
             format!("auto_send_single_peer: {auto_send_single_peer}"),
-            format!("edge_trigger: \"{edge}\""),
         ];
         if !self.save_dir.trim().is_empty() {
             let escaped = self.save_dir.replace('\\', "\\\\").replace('"', "\\\"");
@@ -467,18 +455,12 @@ impl DropConfigSummary {
     }
 }
 
-fn default_drop_edge() -> String {
-    "top".to_string()
-}
-
 #[derive(serde::Deserialize)]
 struct DropSectionRaw {
     #[serde(default = "default_overlay_enabled")]
     enabled: bool,
     #[serde(default = "default_overlay_enabled")]
     auto_send_single_peer: bool,
-    #[serde(default = "default_drop_edge")]
-    edge_trigger: String,
     #[serde(default)]
     save_dir: Option<String>,
     #[serde(default)]
@@ -760,7 +742,6 @@ impl GuiState {
                     {
                         drop_summary.enabled = dr.enabled;
                         drop_summary.auto_send_single_peer = dr.auto_send_single_peer;
-                        drop_summary.edge_trigger = dr.edge_trigger;
                         drop_summary.save_dir = dr.save_dir.unwrap_or_default();
                         drop_summary.max_bytes = dr.max_bytes;
                     }

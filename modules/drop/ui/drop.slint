@@ -10,6 +10,8 @@ export struct DropPeerItem {
 
 export component DropSenderOverlay inherits Window {
     in property <[DropPeerItem]> peers: [];
+    // PC behind the screen edge a drag arrived at; empty when opened by hand.
+    in property <string> target-name: "";
     in property <string> peer-hint: "No online peers running omniput-drop";
     in property <int> pending-count: 0;
     in property <string> pending-summary: "";
@@ -210,7 +212,9 @@ export component DropSenderOverlay inherits Window {
                         }
 
                         Text {
-                            text: root.dnd-hover ? "Release to send" : "Drop files here";
+                            text: root.target-name != ""
+                                ? "Send to " + root.target-name
+                                : root.dnd-hover ? "Release to send" : "Drop files here";
                             color: Tokens.text-primary;
                             font-size: Tokens.font-size-normal;
                             font-weight: 600;
@@ -218,14 +222,14 @@ export component DropSenderOverlay inherits Window {
                         }
 
                         Text {
-                            text: root.peer-hint;
+                            text: root.target-name != "" ? "Release to send" : root.peer-hint;
                             color: Tokens.on(Ground.background).text-secondary;
                             font-size: Tokens.font-size-small;
                             horizontal-alignment: center;
                             overflow: elide;
                         }
 
-                        HorizontalLayout {
+                        if root.target-name == "": HorizontalLayout {
                             alignment: center;
                             pick-btn := PressableFace {
                                 width: 132px;
