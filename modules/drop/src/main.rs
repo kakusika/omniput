@@ -17,6 +17,7 @@ mod theme;
 mod wayland;
 #[cfg(target_os = "windows")]
 mod win32;
+mod zone;
 
 use std::path::PathBuf;
 

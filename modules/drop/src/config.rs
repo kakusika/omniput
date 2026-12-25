@@ -4,11 +4,15 @@ use std::env;
 use std::path::PathBuf;
 
 use directories::UserDirs;
-use omniput_module_sdk::{MAX_BLOB_BYTES, ModuleConfigSection, ModuleValidationError};
+use omniput_module_sdk::{ModuleConfigSection, ModuleValidationError};
 use serde::Deserialize;
 
+use crate::protocol::MAX_FILE_BYTES;
+
 pub const DROP_MODULE_NAME: &str = "drop";
-pub const DROP_PROTOCOL_VERSION: u32 = 1;
+/// Version of [`crate::protocol`]. PCs exchange files only when it is the same
+/// on both.
+pub const DROP_PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,7 +32,7 @@ const fn default_true() -> bool {
 }
 
 const fn default_max_bytes() -> u64 {
-    MAX_BLOB_BYTES as u64
+    MAX_FILE_BYTES as u64
 }
 
 impl Default for DropConfig {
@@ -108,11 +112,11 @@ pub fn parse_and_validate_config(
     };
 
     let mut errors = Vec::new();
-    if cfg.max_bytes == 0 || cfg.max_bytes > MAX_BLOB_BYTES as u64 {
+    if cfg.max_bytes == 0 || cfg.max_bytes > MAX_FILE_BYTES as u64 {
         errors.push(ModuleValidationError::new(
             file,
             "drop.max_bytes",
-            format!("must be between 1 and {} bytes", MAX_BLOB_BYTES),
+            format!("must be between 1 and {} bytes", MAX_FILE_BYTES),
         ));
     }
     if errors.is_empty() {
@@ -131,7 +135,7 @@ mod tests {
         let cfg = DropConfig::default();
         assert!(cfg.enabled);
         assert!(cfg.auto_send_single_peer);
-        assert_eq!(cfg.max_bytes, MAX_BLOB_BYTES as u64);
+        assert_eq!(cfg.max_bytes, MAX_FILE_BYTES as u64);
         assert!(cfg.resolved_save_dir().ends_with("omniput-drop"));
     }
 }

@@ -392,6 +392,9 @@ pub enum ModuleEvent {
         bytes_transferred: u64,
         total_bytes: u64,
     },
+    /// A blob has arrived. `transfer_id` is this PC's own number for it, not
+    /// the one [`ModuleHandle::send_blob`] returned on the other PC: put into
+    /// the blob whatever is needed to recognise it.
     BlobReceived {
         transfer_id: u64,
         peer_name: String,

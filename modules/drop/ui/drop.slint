@@ -1,5 +1,7 @@
 import { Tokens, Ground } from "@origiri/tokens.slint";
 import { Icon, TablerIcons } from "@origiri-icons/icons.slint";
+import { Raised } from "@origiri/paint/raised.slint";
+import { Track } from "@origiri/paint/track.slint";
 import { PressableFace } from "@origiri/assembly/pressable_face.slint";
 
 export { Tokens }
@@ -10,8 +12,6 @@ export struct DropPeerItem {
 
 export component DropSenderOverlay inherits Window {
     in property <[DropPeerItem]> peers: [];
-    // PC behind the screen edge a drag arrived at; empty when opened by hand.
-    in property <string> target-name: "";
     in property <string> peer-hint: "No online peers running omniput-drop";
     in property <int> pending-count: 0;
     in property <string> pending-summary: "";
@@ -212,9 +212,7 @@ export component DropSenderOverlay inherits Window {
                         }
 
                         Text {
-                            text: root.target-name != ""
-                                ? "Send to " + root.target-name
-                                : root.dnd-hover ? "Release to send" : "Drop files here";
+                            text: root.dnd-hover ? "Release to send" : "Drop files here";
                             color: Tokens.text-primary;
                             font-size: Tokens.font-size-normal;
                             font-weight: 600;
@@ -222,14 +220,14 @@ export component DropSenderOverlay inherits Window {
                         }
 
                         Text {
-                            text: root.target-name != "" ? "Release to send" : root.peer-hint;
+                            text: root.peer-hint;
                             color: Tokens.on(Ground.background).text-secondary;
                             font-size: Tokens.font-size-small;
                             horizontal-alignment: center;
                             overflow: elide;
                         }
 
-                        if root.target-name == "": HorizontalLayout {
+                        HorizontalLayout {
                             alignment: center;
                             pick-btn := PressableFace {
                                 width: 132px;
@@ -258,6 +256,196 @@ export component DropSenderOverlay inherits Window {
     }
 }
 
+export enum ZoneSide { left, right, up, down }
+
+export enum ZonePhase { ready, hover, sending, done, failed }
+
+// The place that grows out of a screen edge while a file is dragged there. It
+// belongs to the PC behind the edge, and files leave through the edge.
+export component DropEdgeZone inherits Window {
+    in property <ZoneSide> side: right;
+    // Whether it is out of the edge. On its way back it keeps showing `phase`.
+    in property <bool> open: false;
+    in property <ZonePhase> phase: ready;
+    // Changes apply without animation, to start from a known state.
+    in property <bool> still: false;
+    in property <string> peer-name: "";
+    in property <float> progress: 0.0;
+    in property <string> error: "";
+
+    property <bool> vertical: root.side == ZoneSide.left || root.side == ZoneSide.right;
+    property <bool> filled: root.phase == ZonePhase.hover || root.phase == ZonePhase.sending
+        || root.phase == ZonePhase.done;
+    property <bool> gone: root.phase == ZonePhase.sending || root.phase == ZonePhase.done;
+    // The color of the state: marks the frame, the icon and the progress.
+    property <color> mark-color: root.phase == ZonePhase.failed ? Tokens.destructive
+        : root.phase == ZonePhase.done ? Tokens.success
+        : root.filled ? Tokens.accent : Tokens.on(Ground.raised).text-secondary;
+
+    // How far the panel is out of the edge: 0 is gone, 1 is settled.
+    property <float> reach: root.open ? 1 : 0;
+    // Extent of the panel away from the edge and along it.
+    property <length> depth: root.filled || root.phase == ZonePhase.failed ? 172px : 124px;
+    property <length> breadth: root.filled || root.phase == ZonePhase.failed ? 196px : 148px;
+    // The panel continues behind the edge, so it never comes off it when it
+    // swings past its place.
+    property <length> hidden-part: 40px;
+    // The file on its way out, 0 to 1.
+    property <float> flight: root.gone ? 1 : 0;
+
+    animate reach {
+        duration: root.still ? 0ms : (root.open ? Tokens.anim-long : Tokens.anim-short) * 1ms;
+        easing: cubic-bezier(0.2, 0.9, 0.3, 1.12);
+    }
+    animate depth, breadth {
+        duration: root.still ? 0ms : Tokens.anim-short * 1ms;
+        easing: cubic-bezier(0.2, 0.9, 0.3, 1.2);
+    }
+    animate flight {
+        duration: root.still || !root.gone ? 0ms : Tokens.anim-long * 1ms;
+        easing: cubic-bezier(0.5, -0.3, 0.8, 0.6);
+    }
+    animate mark-color {
+        duration: root.still ? 0ms : Tokens.anim-short * 1ms;
+        easing: ease-out;
+    }
+
+    width: root.vertical ? 212px : 232px;
+    height: root.vertical ? 232px : 212px;
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    title: "omniput-drop-edge";
+
+    // Floats above the screen like a menu or a toast, so it is a raised surface
+    // whose frame marks the state. The side on the edge has no frame.
+    panel := Raised {
+        width: root.vertical ? root.depth + root.hidden-part : root.breadth;
+        height: root.vertical ? root.breadth : root.depth + root.hidden-part;
+        x: root.side == ZoneSide.right ? root.width - root.depth * root.reach
+            : root.side == ZoneSide.left ? root.depth * root.reach - self.width
+            : (root.width - self.width) / 2;
+        y: root.side == ZoneSide.down ? root.height - root.depth * root.reach
+            : root.side == ZoneSide.up ? root.depth * root.reach - self.height
+            : (root.height - self.height) / 2;
+        border-width: max(1px, Tokens.border-width);
+        border-color: root.filled || root.phase == ZonePhase.failed
+            ? root.mark-color : Tokens.on(Ground.raised).border;
+        background: root.phase == ZonePhase.hover
+            ? Tokens.on(Ground.raised).selected : Tokens.surface-raised;
+        animate background {
+            duration: root.still ? 0ms : Tokens.anim-short * 1ms;
+            easing: ease-out;
+        }
+
+        // The part in front of the edge.
+        Rectangle {
+            x: root.side == ZoneSide.left ? root.hidden-part : 0px;
+            y: root.side == ZoneSide.up ? root.hidden-part : 0px;
+            width: root.vertical ? root.depth : root.breadth;
+            height: root.vertical ? root.breadth : root.depth;
+
+            mark := Rectangle {
+                width: 44px;
+                height: 44px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2 - 24px;
+
+                // The PC the files go to, seen once they have left.
+                Icon {
+                    width: 100%;
+                    height: 100%;
+                    source: TablerIcons.device-desktop;
+                    colorize: root.mark-color;
+                    opacity: root.phase == ZonePhase.sending ? 1 : 0;
+                    animate opacity {
+                        // The file passes first.
+                        delay: root.phase == ZonePhase.sending && !root.still ? Tokens.anim-short * 1ms : 0ms;
+                        duration: root.still ? 0ms : Tokens.anim-short * 1ms;
+                    }
+                }
+
+                Icon {
+                    width: 100%;
+                    height: 100%;
+                    source: root.phase == ZonePhase.failed ? TablerIcons.x : TablerIcons.check;
+                    colorize: root.mark-color;
+                    opacity: root.phase == ZonePhase.done || root.phase == ZonePhase.failed ? 1 : 0;
+                    animate opacity { duration: root.still ? 0ms : Tokens.anim-short * 1ms; }
+                }
+
+                file := Icon {
+                    property <length> way: root.flight * 150px + (root.phase == ZonePhase.hover ? 6px : 0px);
+                    width: 100%;
+                    height: 100%;
+                    x: root.side == ZoneSide.right ? self.way : root.side == ZoneSide.left ? -self.way : 0px;
+                    y: root.side == ZoneSide.down ? self.way : root.side == ZoneSide.up ? -self.way : 0px;
+                    source: TablerIcons.file;
+                    colorize: root.mark-color;
+                    opacity: root.phase == ZonePhase.failed ? 0 : 1 - max(0, root.flight);
+                }
+            }
+
+            Text {
+                x: Tokens.spacing-large;
+                y: mark.y + mark.height + Tokens.spacing-medium;
+                width: parent.width - Tokens.spacing-large * 2;
+                text: root.peer-name;
+                color: Tokens.text-primary;
+                font-size: Tokens.font-size-large;
+                font-weight: 600;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+
+            Text {
+                x: Tokens.spacing-large;
+                y: mark.y + mark.height + 34px;
+                width: parent.width - Tokens.spacing-large * 2;
+                height: parent.height - self.y - 6px;
+                text: root.phase == ZonePhase.failed ? root.error
+                    : root.phase == ZonePhase.sending ? "Sending"
+                    : root.phase == ZonePhase.done ? "Sent" : "Release to send";
+                color: root.phase == ZonePhase.failed ? Tokens.destructive
+                    : Tokens.on(Ground.raised).text-secondary;
+                font-size: Tokens.font-size-small;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+                overflow: elide;
+                // It would not fit while the panel is still small.
+                opacity: root.filled || root.phase == ZonePhase.failed ? 1 : 0;
+                animate opacity { duration: root.still ? 0ms : Tokens.anim-short * 1ms; }
+            }
+
+            // Progress along the screen edge, from its middle outwards.
+            Track {
+                property <float> share: root.phase == ZonePhase.done ? 1
+                    : root.phase == ZonePhase.sending ? clamp(root.progress, 0.0, 1.0) : 0;
+                property <length> extent: root.breadth - Tokens.spacing-large * 2;
+                animate share { duration: root.still ? 0ms : Tokens.anim-short * 1ms; easing: ease-out; }
+                visible: root.gone;
+                ground: Ground.raised;
+                border-radius: 3px;
+                width: root.vertical ? 6px : self.extent;
+                height: root.vertical ? self.extent : 6px;
+                x: root.side == ZoneSide.right ? parent.width - self.width - Tokens.spacing-medium
+                    : root.side == ZoneSide.left ? Tokens.spacing-medium : (parent.width - self.width) / 2;
+                y: root.side == ZoneSide.down ? parent.height - self.height - Tokens.spacing-medium
+                    : root.side == ZoneSide.up ? Tokens.spacing-medium : (parent.height - self.height) / 2;
+
+                Rectangle {
+                    width: root.vertical ? parent.width : parent.width * parent.share;
+                    height: root.vertical ? parent.height * parent.share : parent.height;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 3px;
+                    background: root.mark-color;
+                }
+            }
+        }
+    }
+}
+
 export component DropReceiveToast inherits Window {
     in property <string> peer-name: "";
     in property <string> file-name: "";
@@ -266,13 +454,21 @@ export component DropReceiveToast inherits Window {
     in property <bool> has-thumbnail: false;
     in property <image> thumbnail;
     in property <int> extra-count: 0;
+    in property <bool> shown: false;
+
+    property <float> reach: root.shown ? 1 : 0;
+    animate reach {
+        duration: (root.shown ? Tokens.anim-long : Tokens.anim-short) * 1ms;
+        easing: cubic-bezier(0.2, 0.9, 0.3, 1.0);
+    }
 
     callback open-requested();
     callback reveal-requested();
     callback pin-ref-requested();
     callback dismiss-requested();
 
-    width: 344px;
+    // The card and its distance from the screen edge, out of which it slides.
+    width: 362px;
     height: 112px;
     no-frame: true;
     always-on-top: true;
@@ -280,7 +476,8 @@ export component DropReceiveToast inherits Window {
     title: "omniput-drop-received";
 
     Rectangle {
-        width: 100%;
+        x: root.width * (1 - root.reach);
+        width: 344px;
         height: 100%;
         border-radius: Tokens.corner-radius + 4px;
         background: Tokens.background;

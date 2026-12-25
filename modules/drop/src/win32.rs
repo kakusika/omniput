@@ -15,9 +15,9 @@ mod platform {
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
     use std::rc::Rc;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Mutex, OnceLock};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use omniput_ipc::IpcEndpoint;
     use omniput_module_sdk::control::{
@@ -42,11 +42,11 @@ mod platform {
     use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
-        GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, LWA_ALPHA, MSG,
-        RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE,
-        SWP_NOZORDER, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, TranslateMessage, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, LWA_ALPHA, MSG, RegisterClassW,
+        SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+        SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, TranslateMessage, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
     use windows_sys::core::{GUID, HRESULT};
 
@@ -55,7 +55,8 @@ mod platform {
         DropEdge, DropUiSnapshot, EdgeSpot, EngineAction, EngineHandle, spawn_engine,
     };
     use crate::storage::{open_file, pin_in_ref, reveal_in_folder};
-    use crate::{DropPeerItem, DropReceiveToast, DropSenderOverlay, theme};
+    use crate::zone::{self, Zone};
+    use crate::{DropEdgeZone, DropPeerItem, DropReceiveToast, DropSenderOverlay, theme};
 
     pub const CONTROL_WINDOW_CLASS_NAME: &str = "OmniputDropControlWindow";
     const EDGE_WINDOW_CLASS_NAME: &str = "OmniputDropEdgeSensorWindow";
@@ -63,7 +64,8 @@ mod platform {
     const PICK_TITLE: &str = "Send Files via omniput-drop";
     const SENDER_W: i32 = 360;
     const SENDER_H: i32 = 264;
-    const TOAST_W: i32 = 344;
+    /// Width of the card and of its distance from the screen edge.
+    const TOAST_W: i32 = 362;
     const TOAST_H: i32 = 112;
     /// Border strips exist only while something is dragged, so they may be
     /// thicker than on Linux without getting in the way of clicks.
@@ -73,6 +75,10 @@ mod platform {
     const DRAG_CHECK_INTERVAL_MS: u32 = 50;
 
     static DROP_ENGINE: OnceLock<EngineHandle> = OnceLock::new();
+    /// Whether files are being dragged over one of the overlays.
+    static FILES_ABOVE: AtomicBool = AtomicBool::new(false);
+    /// Set when files were dropped at an edge, until the UI thread has seen it.
+    static FILES_DROPPED: AtomicBool = AtomicBool::new(false);
     /// Edges that currently take files. Empty while the overlay is open.
     static SENSOR_EDGES: Mutex<Vec<DropEdge>> = Mutex::new(Vec::new());
 
@@ -303,6 +309,9 @@ mod platform {
         let obj = unsafe { &mut *(this as *mut FileDropTarget) };
         let has_files = unsafe { data_object_has_files(data_obj) };
         obj.active_file_drag = has_files;
+        if obj.edge.is_none() {
+            FILES_ABOVE.store(has_files, Ordering::Relaxed);
+        }
         if !pdw_effect.is_null() {
             unsafe {
                 *pdw_effect = if has_files {
@@ -347,6 +356,7 @@ mod platform {
     unsafe extern "system" fn file_dt_drag_leave(this: *mut c_void) -> HRESULT {
         let obj = unsafe { &mut *(this as *mut FileDropTarget) };
         obj.active_file_drag = false;
+        FILES_ABOVE.store(false, Ordering::Relaxed);
         S_OK
     }
 
@@ -359,6 +369,7 @@ mod platform {
     ) -> HRESULT {
         let obj = unsafe { &mut *(this as *mut FileDropTarget) };
         obj.active_file_drag = false;
+        FILES_ABOVE.store(false, Ordering::Relaxed);
         let files = unsafe { data_object_extract_files(data_obj) };
         if !pdw_effect.is_null() {
             unsafe {
@@ -377,7 +388,10 @@ mod platform {
                 None => eng.snapshot().sender_spot.map(|spot| spot.edge),
             };
             eng.send(match edge {
-                Some(edge) => EngineAction::SendFiles(files, edge.peer.fingerprint),
+                Some(edge) => {
+                    FILES_DROPPED.store(true, Ordering::Relaxed);
+                    EngineAction::SendFiles(files, edge.peer.fingerprint)
+                }
                 None => EngineAction::QueueFiles(files),
             });
         }
@@ -386,7 +400,7 @@ mod platform {
 
     /// Makes `hwnd` accept dragged files. The thread that owns the window must
     /// have initialised OLE.
-    unsafe fn register_file_target(hwnd: HWND, edge: Option<DropEdge>) -> bool {
+    unsafe fn register_file_target(hwnd: HWND, edge: Option<DropEdge>) {
         let target = Box::into_raw(Box::new(FileDropTarget {
             vtbl: &raw const FILE_DROP_TARGET_VTBL,
             ref_count: AtomicU32::new(1),
@@ -400,7 +414,6 @@ mod platform {
             if result != S_OK {
                 eprintln!("omniput-drop: a window cannot accept files (0x{result:08X})");
             }
-            result == S_OK
         }
     }
 
@@ -549,22 +562,17 @@ mod platform {
             });
     }
 
-    /// Size of the overlay on screen, which depends on the display's scaling.
-    fn window_size(hwnd: HWND) -> (i32, i32) {
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        // SAFETY: valid output pointer.
-        if unsafe { GetWindowRect(hwnd, &raw mut rect) } == 0 {
-            return (SENDER_W, SENDER_H);
-        }
-        (rect.right - rect.left, rect.bottom - rect.top)
+    /// Size of an overlay on screen, which depends on the display's scaling.
+    fn overlay_size(window: &slint::Window, spot: Option<&EdgeSpot>) -> (i32, i32) {
+        let (width, height) = spot.map_or((SENDER_W, SENDER_H), zone::window_size);
+        (scaled(window, width), scaled(window, height))
     }
 
-    fn sender_window_origin(spot: Option<&EdgeSpot>, (width, height): (i32, i32)) -> (i32, i32) {
+    fn scaled(window: &slint::Window, length: i32) -> i32 {
+        (length as f32 * window.scale_factor()).round() as i32
+    }
+
+    fn overlay_window_origin(spot: Option<&EdgeSpot>, (width, height): (i32, i32)) -> (i32, i32) {
         if let Some(spot) = spot {
             let (x, y) = spot.overlay_origin(width, height);
             return (spot.edge.display.x + x, spot.edge.display.y + y);
@@ -573,15 +581,12 @@ mod platform {
         (l + ((r - l) - width) / 2, t + ((b - t) - height) / 2)
     }
 
-    fn configure_sender_window(
-        window: &slint::Window,
-        spot: Option<&EdgeSpot>,
-        accepts_files: &mut bool,
-    ) {
+    /// Places the window that has just been shown and makes it take files.
+    fn configure_overlay_window(window: &slint::Window, spot: Option<&EdgeSpot>) {
         let Some(hwnd) = hwnd_from_slint(window) else {
             return;
         };
-        let (x, y) = sender_window_origin(spot, window_size(hwnd));
+        let (x, y) = overlay_window_origin(spot, overlay_size(window, spot));
         let no_activate = spot.is_some();
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -593,12 +598,10 @@ mod platform {
                 next &= !(WS_EX_NOACTIVATE as isize);
             }
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
-            if !*accepts_files {
-                // winit registers a drop target of its own on every window and
-                // Slint ignores what it reports, so the files would vanish.
-                RevokeDragDrop(hwnd);
-                *accepts_files = register_file_target(hwnd, None);
-            }
+            // winit registers a drop target of its own on every window and
+            // Slint ignores what it reports, so the files would vanish.
+            RevokeDragDrop(hwnd);
+            register_file_target(hwnd, None);
             let mut flags = SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW;
             if no_activate {
                 flags |= SWP_NOACTIVATE;
@@ -612,8 +615,8 @@ mod platform {
             return;
         };
         let (_l, _t, r, b) = primary_work_area();
-        let x = r - TOAST_W - 18;
-        let y = b - TOAST_H - 18;
+        let x = r - scaled(window, TOAST_W);
+        let y = b - scaled(window, TOAST_H + 18);
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let next = (ex
@@ -646,15 +649,19 @@ mod platform {
 
     struct UiSyncState {
         sender_visible: bool,
+        zone: Zone,
+        /// Where the zone's window was put.
+        zone_shown_at: Option<EdgeSpot>,
+        zone_opened_at: Instant,
         toast_visible: bool,
-        sender_accepts_files: bool,
+        toast_exit: Duration,
+        card_gone_since: Option<Instant>,
         last_thumb_id: Option<u64>,
-        last_spot: Option<EdgeSpot>,
-        edge_opened_at: Option<Instant>,
     }
 
     fn sync_ui(
         sender_ui: &DropSenderOverlay,
+        zone_ui: &DropEdgeZone,
         toast_ui: &DropReceiveToast,
         snap: &DropUiSnapshot,
         eng: &EngineHandle,
@@ -667,9 +674,6 @@ mod platform {
                 snap.edges.clone()
             };
         }
-        let target = snap.sender_spot.as_ref().map(|s| s.edge.peer.name.as_str());
-        sender_ui.set_target_name(SharedString::from(target.unwrap_or_default()));
-
         let peer_items: Vec<DropPeerItem> = snap
             .online_peers
             .iter()
@@ -702,48 +706,18 @@ mod platform {
         sender_ui.set_sending_progress(snap.sending_progress);
         sender_ui.set_status_error(SharedString::from(snap.status_error.as_str()));
 
-        if snap.sender_open && (!st.sender_visible || st.last_spot != snap.sender_spot) {
+        let files_above = FILES_ABOVE.load(Ordering::Relaxed);
+        let centered = snap.sender_open && snap.sender_spot.is_none();
+        sender_ui.set_dnd_hover(files_above && centered);
+        if centered && !st.sender_visible {
             let _ = sender_ui.show();
-            configure_sender_window(
-                sender_ui.window(),
-                snap.sender_spot.as_ref(),
-                &mut st.sender_accepts_files,
-            );
-            st.sender_visible = true;
-            st.last_spot = snap.sender_spot.clone();
-            st.edge_opened_at = snap.sender_spot.as_ref().map(|_| Instant::now());
-        } else if !snap.sender_open && st.sender_visible {
+            configure_overlay_window(sender_ui.window(), None);
+        } else if !centered && st.sender_visible {
             let _ = sender_ui.hide();
-            st.sender_visible = false;
-            st.last_spot = None;
-            st.edge_opened_at = None;
         }
+        st.sender_visible = centered;
 
-        // Auto-collapse edge-opened sender overlay if the user drags away without dropping.
-        if st.sender_visible
-            && let Some(spot) = &snap.sender_spot
-            && let Some(hwnd) = hwnd_from_slint(sender_ui.window())
-            && snap.pending_files.is_empty()
-            && !snap.is_sending
-            && st
-                .edge_opened_at
-                .is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(300))
-        {
-            let (width, height) = window_size(hwnd);
-            let (ox, oy) = sender_window_origin(Some(spot), (width, height));
-            let mut pt = POINT { x: 0, y: 0 };
-            let got_pt = unsafe { GetCursorPos(&raw mut pt) != 0 };
-            if got_pt {
-                let pad = 28;
-                let inside = pt.x >= ox - pad
-                    && pt.x <= ox + width + pad
-                    && pt.y >= oy - pad
-                    && pt.y <= oy + height + pad;
-                if !inside {
-                    eng.send(EngineAction::CloseSenderIfIdle);
-                }
-            }
-        }
+        sync_zone(zone_ui, snap, eng, files_above, st);
 
         if let Some(card) = snap.received_cards.first() {
             toast_ui.set_peer_name(SharedString::from(card.peer_name.as_str()));
@@ -762,34 +736,97 @@ mod platform {
                     toast_ui.set_has_thumbnail(false);
                 }
             }
+            // The card slides in once its window is there.
+            toast_ui.set_shown(st.toast_visible);
             if !st.toast_visible {
                 let _ = toast_ui.show();
                 configure_toast_window(toast_ui.window());
                 st.toast_visible = true;
             }
+            st.card_gone_since = None;
         } else if st.toast_visible {
-            let _ = toast_ui.hide();
-            st.toast_visible = false;
-            st.last_thumb_id = None;
+            toast_ui.set_shown(false);
+            let gone_since = *st.card_gone_since.get_or_insert_with(Instant::now);
+            if gone_since.elapsed() >= st.toast_exit {
+                let _ = toast_ui.hide();
+                st.toast_visible = false;
+                st.last_thumb_id = None;
+            }
+        }
+    }
+
+    fn sync_zone(
+        ui: &DropEdgeZone,
+        snap: &DropUiSnapshot,
+        eng: &EngineHandle,
+        files_above: bool,
+        st: &mut UiSyncState,
+    ) {
+        let now = Instant::now();
+        if FILES_DROPPED.swap(false, Ordering::Relaxed) {
+            st.zone.files_dropped(now);
+        }
+        if st.zone_shown_at.is_some() && st.zone_shown_at.as_ref() == st.zone.spot() {
+            st.zone.window_ready();
+        }
+        if st.zone.update(snap, files_above, now) {
+            eng.send(EngineAction::CloseSender);
+        }
+        st.zone.show(ui, snap);
+        if st.zone_shown_at.as_ref() != st.zone.spot() {
+            st.zone_shown_at = st.zone.spot().cloned();
+            if let Some(spot) = &st.zone_shown_at {
+                let _ = ui.show();
+                configure_overlay_window(ui.window(), Some(spot));
+                st.zone_opened_at = now;
+            } else {
+                let _ = ui.hide();
+            }
+        }
+
+        // Close it when the pointer has gone elsewhere without dropping anything.
+        if let Some(spot) = &snap.sender_spot
+            && !snap.is_sending
+            && st.zone_shown_at.is_some()
+            && st.zone_opened_at.elapsed() >= Duration::from_millis(300)
+        {
+            let (width, height) = overlay_size(ui.window(), Some(spot));
+            let (left, top) = overlay_window_origin(Some(spot), (width, height));
+            let mut pt = POINT { x: 0, y: 0 };
+            // SAFETY: valid output pointer.
+            if unsafe { GetCursorPos(&raw mut pt) } != 0 {
+                const PAD: i32 = 28;
+                let inside = (left - PAD..=left + width + PAD).contains(&pt.x)
+                    && (top - PAD..=top + height + PAD).contains(&pt.y);
+                if !inside {
+                    eng.send(EngineAction::CloseSenderIfIdle);
+                }
+            }
         }
     }
 
     pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
         let sender_ui = DropSenderOverlay::new().expect("create DropSenderOverlay");
+        let zone_ui = DropEdgeZone::new().expect("create DropEdgeZone");
         let toast_ui = DropReceiveToast::new().expect("create DropReceiveToast");
         let resolved_theme = theme::resolve_system();
         theme::apply_to_window(&sender_ui, &resolved_theme);
+        theme::apply_to_window(&zone_ui, &resolved_theme);
         theme::apply_to_window(&toast_ui, &resolved_theme);
+        let motion = theme::motion(&resolved_theme);
 
         let sender_weak = sender_ui.as_weak();
+        let zone_weak = zone_ui.as_weak();
         let toast_weak = toast_ui.as_weak();
         let ui_flags = Rc::new(RefCell::new(UiSyncState {
             sender_visible: false,
+            zone: Zone::new(motion),
+            zone_shown_at: None,
+            zone_opened_at: Instant::now(),
             toast_visible: false,
-            sender_accepts_files: false,
+            toast_exit: motion.exit,
+            card_gone_since: None,
             last_thumb_id: None,
-            last_spot: None,
-            edge_opened_at: None,
         }));
         let ui_flags_sync = Rc::clone(&ui_flags);
 
@@ -816,22 +853,26 @@ mod platform {
 
         spawn_edge_sensors();
 
-        // Periodic UI sync timer (50ms) so all engine updates apply cleanly on the UI thread.
+        // Applies engine updates on the UI thread. Often enough that a drag sees
+        // the zone come out at once.
         let sync_timer = slint::Timer::default();
         {
             let sw = sender_weak.clone();
+            let zw = zone_weak.clone();
             let tw = toast_weak.clone();
             let eng = engine.clone();
             sync_timer.start(
                 slint::TimerMode::Repeated,
-                std::time::Duration::from_millis(50),
+                Duration::from_millis(30),
                 move || {
-                    let (Some(s_ui), Some(t_ui)) = (sw.upgrade(), tw.upgrade()) else {
+                    let (Some(s_ui), Some(z_ui), Some(t_ui)) =
+                        (sw.upgrade(), zw.upgrade(), tw.upgrade())
+                    else {
                         return;
                     };
                     let snap = eng.snapshot();
                     let mut st = ui_flags_sync.borrow_mut();
-                    sync_ui(&s_ui, &t_ui, &snap, &eng, &mut st);
+                    sync_ui(&s_ui, &z_ui, &t_ui, &snap, &eng, &mut st);
                 },
             );
         }

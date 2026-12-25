@@ -6,7 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use omniput_ipc::IpcEndpoint;
 use omniput_module_sdk::{
@@ -17,7 +17,7 @@ use omniput_module_sdk::{
 use crate::config::{
     DROP_MODULE_NAME, DROP_PROTOCOL_VERSION, DropConfig, parse_and_validate_config,
 };
-use crate::protocol::DropWireMessage;
+use crate::protocol::{FileHeader, FileReply, decode_file, encode_file, new_file_id};
 use crate::storage::{format_bytes, is_image_path, save_received_file};
 
 static CARD_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -83,7 +83,7 @@ pub struct EdgeSpot {
 impl EdgeSpot {
     /// Whether the overlay opened here also lies at `at` of the same edge.
     #[cfg(any(target_os = "linux", test))]
-    pub fn covers(&self, edge: &DropEdge, at: i32, width: i32, height: i32) -> bool {
+    pub fn covers(&self, edge: &DropEdge, at: i32, (width, height): (i32, i32)) -> bool {
         let (x, y) = self.overlay_origin(width, height);
         let (from, size) = if edge.is_vertical() {
             (y, height)
@@ -161,6 +161,9 @@ pub struct DropUiSnapshot {
     pub sending_label: String,
     pub sending_progress: f32,
     pub status_error: String,
+    /// Everything dropped at the edge has arrived; the overlay may show that and
+    /// close.
+    pub sent: bool,
     pub received_cards: Vec<ReceivedCard>,
 }
 
@@ -194,15 +197,79 @@ impl EngineHandle {
     }
 }
 
-struct PendingHeader {
-    peer_name: String,
+/// How long the other PC may take to save a file that has arrived.
+const REPLY_WITHIN: Duration = Duration::from_secs(30);
+
+struct OutboundFile {
+    transfer_id: u64,
     file_name: String,
-    is_image: bool,
+    peer: DropPeer,
+    /// When all of it had arrived; now the reply is awaited.
+    delivered: Option<Instant>,
 }
 
-struct OutboundTransfer {
-    file_name: String,
-    peer_name: String,
+/// Files on their way, by file ID. Every one of them ends: saved, failed, its
+/// PC gone, or without an answer.
+#[derive(Default)]
+struct Outbound(HashMap<u64, OutboundFile>);
+
+impl Outbound {
+    fn by_transfer(&mut self, transfer_id: u64) -> Option<(&u64, &mut OutboundFile)> {
+        self.0
+            .iter_mut()
+            .find(|(_, f)| f.transfer_id == transfer_id)
+    }
+
+    fn saved(&mut self, file_id: u64, snap: &Mutex<DropUiSnapshot>) {
+        if self.0.remove(&file_id).is_none() || !self.0.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = snap.lock() {
+            g.is_sending = false;
+            g.sending_label.clear();
+            g.sending_progress = 0.0;
+            if g.sender_spot.is_some() {
+                g.sent = true;
+            } else {
+                g.sender_open = false;
+            }
+        }
+    }
+
+    fn failed(&mut self, file_id: u64, reason: String, snap: &Mutex<DropUiSnapshot>) {
+        if self.0.remove(&file_id).is_none() {
+            return;
+        }
+        if let Ok(mut g) = snap.lock() {
+            g.is_sending = !self.0.is_empty();
+            g.status_error = reason;
+        }
+    }
+
+    /// Gives up on files whose PC is gone or does not answer. Returns whether
+    /// there were any.
+    fn give_up(&mut self, online: &[DropPeer], now: Instant, snap: &Mutex<DropUiSnapshot>) -> bool {
+        let lost: Vec<(u64, String)> = self
+            .0
+            .iter()
+            .filter_map(|(&id, file)| {
+                let name = &file.peer.name;
+                if !online.contains(&file.peer) {
+                    Some((id, format!("{name} has gone offline.")))
+                } else if file.delivered.is_some_and(|at| now >= at + REPLY_WITHIN) {
+                    let file = &file.file_name;
+                    Some((id, format!("{name} did not confirm {file}.")))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let any = !lost.is_empty();
+        for (id, reason) in lost {
+            self.failed(id, reason, snap);
+        }
+        any
+    }
 }
 
 pub fn spawn_engine<F>(ipc_override: Option<IpcEndpoint>, on_update: F) -> EngineHandle
@@ -229,9 +296,7 @@ where
 
             let client = ModuleClient::connect(options).ok();
             let mut cfg = DropConfig::default();
-            let mut pending_headers: HashMap<(String, u64), PendingHeader> = HashMap::new();
-            let mut pending_blobs: HashMap<(String, u64), (String, Vec<u8>)> = HashMap::new();
-            let mut outbound: HashMap<u64, OutboundTransfer> = HashMap::new();
+            let mut outbound = Outbound::default();
             let mut layout: Vec<LayoutPc> = Vec::new();
             let mut outputs: Vec<ScreenOutputInfo> = Vec::new();
 
@@ -241,7 +306,11 @@ where
                         .map(|c| {
                             c.peers_with_module()
                                 .into_iter()
-                                .filter(|p| p.connected)
+                                .filter(|p| {
+                                    p.connected
+                                        && p.has_module(DROP_MODULE_NAME)
+                                            == Some(DROP_PROTOCOL_VERSION)
+                                })
                                 .map(|p| DropPeer {
                                     name: p.name,
                                     fingerprint: p.fingerprint,
@@ -269,6 +338,7 @@ where
                             if let Ok(mut g) = snap_worker.lock() {
                                 g.sender_open = true;
                                 g.sender_spot = None;
+                                g.sent = false;
                                 g.status_error.clear();
                             }
                         }
@@ -277,6 +347,7 @@ where
                             if let Ok(mut g) = snap_worker.lock() {
                                 g.sender_open = true;
                                 g.sender_spot = Some(spot);
+                                g.sent = false;
                                 g.status_error.clear();
                             }
                         }
@@ -292,6 +363,8 @@ where
                             if let Ok(mut g) = snap_worker.lock()
                                 && g.pending_files.is_empty()
                                 && !g.is_sending
+                                && !g.sent
+                                && g.status_error.is_empty()
                             {
                                 g.sender_open = false;
                                 g.sender_spot = None;
@@ -416,117 +489,54 @@ where
                                 | ModuleEvent::ConnectionState(_) => {
                                     refresh_peers(Some(c), &snap_worker);
                                 }
-                                ModuleEvent::MessageReceived {
-                                    peer_name,
-                                    peer_fingerprint,
-                                    payload,
-                                } => {
-                                    if let Ok(msg) = DropWireMessage::decode(&payload) {
-                                        match msg {
-                                            DropWireMessage::Header {
-                                                transfer_id,
-                                                file_name,
-                                                is_image,
-                                                ..
-                                            } => {
-                                                let key = (peer_fingerprint.clone(), transfer_id);
-                                                if let Some((bn, data)) = pending_blobs.remove(&key)
-                                                {
-                                                    finish_inbound_file(
-                                                        Some(c),
-                                                        &cfg,
-                                                        &peer_fingerprint,
-                                                        &bn,
-                                                        transfer_id,
-                                                        &file_name,
-                                                        is_image,
-                                                        &data,
-                                                        &snap_worker,
-                                                    );
-                                                } else {
-                                                    pending_headers.insert(
-                                                        key,
-                                                        PendingHeader {
-                                                            peer_name,
-                                                            file_name,
-                                                            is_image,
-                                                        },
-                                                    );
-                                                }
-                                            }
-                                            DropWireMessage::Saved { transfer_id, .. } => {
-                                                outbound.remove(&transfer_id);
-                                                if outbound.is_empty()
-                                                    && let Ok(mut g) = snap_worker.lock()
-                                                {
-                                                    g.is_sending = false;
-                                                    g.sending_label.clear();
-                                                    g.sending_progress = 0.0;
-                                                    g.sender_open = false;
-                                                    g.sender_spot = None;
-                                                }
-                                            }
-                                            DropWireMessage::Failed {
-                                                transfer_id,
-                                                reason,
-                                            } => {
-                                                outbound.remove(&transfer_id);
-                                                if let Ok(mut g) = snap_worker.lock() {
-                                                    g.is_sending = false;
-                                                    g.status_error = format!(
-                                                        "Receiver failed to save file: {reason}"
-                                                    );
-                                                }
-                                            }
+                                ModuleEvent::MessageReceived { payload, .. } => {
+                                    match FileReply::decode(&payload) {
+                                        Ok(FileReply::Saved { file_id }) => {
+                                            outbound.saved(file_id, &snap_worker);
                                         }
+                                        Ok(FileReply::Failed { file_id, reason }) => {
+                                            let reason = format!("Could not be saved: {reason}");
+                                            outbound.failed(file_id, reason, &snap_worker);
+                                        }
+                                        Err(_) => {}
                                     }
                                 }
                                 ModuleEvent::BlobProgress {
                                     transfer_id,
-                                    is_outbound,
+                                    is_outbound: true,
                                     bytes_transferred,
                                     total_bytes,
                                     ..
                                 } => {
-                                    if is_outbound && let Some(out) = outbound.get(&transfer_id) {
-                                        let frac = if total_bytes > 0 {
+                                    if let Some((_, file)) = outbound.by_transfer(transfer_id)
+                                        && let Ok(mut g) = snap_worker.lock()
+                                    {
+                                        g.sending_label = format!(
+                                            "Sending {} to {}...",
+                                            file.file_name, file.peer.name
+                                        );
+                                        g.sending_progress = if total_bytes > 0 {
                                             (bytes_transferred as f32 / total_bytes as f32)
                                                 .clamp(0.0, 1.0)
                                         } else {
                                             0.0
                                         };
-                                        if let Ok(mut g) = snap_worker.lock() {
-                                            g.is_sending = true;
-                                            g.sending_label = format!(
-                                                "Sending {} to {}...",
-                                                out.file_name, out.peer_name
-                                            );
-                                            g.sending_progress = frac;
-                                        }
                                     }
                                 }
                                 ModuleEvent::BlobReceived {
-                                    transfer_id,
                                     peer_name,
                                     peer_fingerprint,
                                     data,
+                                    ..
                                 } => {
-                                    let key = (peer_fingerprint.clone(), transfer_id);
-                                    if let Some(hdr) = pending_headers.remove(&key) {
-                                        finish_inbound_file(
-                                            Some(c),
-                                            &cfg,
-                                            &peer_fingerprint,
-                                            &hdr.peer_name,
-                                            transfer_id,
-                                            &hdr.file_name,
-                                            hdr.is_image,
-                                            &data,
-                                            &snap_worker,
-                                        );
-                                    } else {
-                                        pending_blobs.insert(key, (peer_name, data));
-                                    }
+                                    receive_file(
+                                        c,
+                                        &cfg,
+                                        &peer_name,
+                                        &peer_fingerprint,
+                                        &data,
+                                        &snap_worker,
+                                    );
                                 }
                                 ModuleEvent::BlobFinished {
                                     transfer_id,
@@ -535,20 +545,19 @@ where
                                     reason,
                                     ..
                                 } => {
-                                    if outcome != BlobOutcome::Completed {
-                                        outbound.remove(&transfer_id);
-                                        if let Ok(mut g) = snap_worker.lock() {
-                                            g.is_sending = false;
-                                            g.status_error = if reason.is_empty() {
+                                    if let Some((&file_id, file)) =
+                                        outbound.by_transfer(transfer_id)
+                                    {
+                                        if outcome == BlobOutcome::Completed {
+                                            file.delivered = Some(Instant::now());
+                                        } else {
+                                            let reason = if reason.is_empty() {
                                                 format!("Transfer failed ({outcome:?})")
                                             } else {
                                                 reason
                                             };
+                                            outbound.failed(file_id, reason, &snap_worker);
                                         }
-                                    } else if outbound.len() <= 1
-                                        && let Ok(mut g) = snap_worker.lock()
-                                    {
-                                        g.sending_progress = 1.0;
                                     }
                                 }
                                 _ => {}
@@ -562,6 +571,12 @@ where
                 } else {
                     std::thread::sleep(Duration::from_millis(50));
                 }
+
+                let online = snap_worker
+                    .lock()
+                    .map(|g| g.online_peers.clone())
+                    .unwrap_or_default();
+                changed |= outbound.give_up(&online, Instant::now(), &snap_worker);
 
                 if changed {
                     if let Ok(mut g) = snap_worker.lock() {
@@ -597,7 +612,7 @@ fn send_files_to_peer(
     cfg: &DropConfig,
     peer: &DropPeer,
     files: &[PathBuf],
-    outbound: &mut HashMap<u64, OutboundTransfer>,
+    outbound: &mut Outbound,
     snap: &Arc<Mutex<DropUiSnapshot>>,
 ) {
     let Some(c) = client else {
@@ -631,26 +646,31 @@ fn send_files_to_peer(
             }
             continue;
         }
-        match c.send_blob(&peer.fingerprint, &data) {
+        let header = FileHeader {
+            file_id: new_file_id(),
+            file_name: file_name.clone(),
+            is_image: is_image_path(path),
+        };
+        let Some(blob) = encode_file(&header, &data) else {
+            if let Ok(mut g) = snap.lock() {
+                g.status_error = "The file name is too long.".to_string();
+            }
+            continue;
+        };
+        match c.send_blob(&peer.fingerprint, &blob) {
             Ok(transfer_id) => {
-                let header = DropWireMessage::Header {
-                    transfer_id,
-                    file_name: file_name.clone(),
-                    size_bytes: data.len() as u64,
-                    is_image: is_image_path(path),
-                };
-                if let Ok(encoded) = header.encode() {
-                    let _ = c.send_message(&peer.fingerprint, &encoded);
-                }
-                outbound.insert(
-                    transfer_id,
-                    OutboundTransfer {
+                outbound.0.insert(
+                    header.file_id,
+                    OutboundFile {
+                        transfer_id,
                         file_name: file_name.clone(),
-                        peer_name: peer.name.clone(),
+                        peer: peer.clone(),
+                        delivered: None,
                     },
                 );
                 if let Ok(mut g) = snap.lock() {
                     g.sender_open = true;
+                    g.sent = false;
                     g.is_sending = true;
                     g.sending_label = format!("Sending {file_name} to {}...", peer.name);
                     g.sending_progress = 0.0;
@@ -666,59 +686,43 @@ fn send_files_to_peer(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finish_inbound_file(
-    client: Option<&ModuleClient>,
+/// Saves a file that arrived from another PC and tells that PC how it went.
+fn receive_file(
+    client: &ModuleClient,
     cfg: &DropConfig,
-    peer_fingerprint: &str,
     peer_name: &str,
-    transfer_id: u64,
-    file_name: &str,
-    is_image: bool,
-    data: &[u8],
-    snap: &Arc<Mutex<DropUiSnapshot>>,
+    peer_fingerprint: &str,
+    blob: &[u8],
+    snap: &Mutex<DropUiSnapshot>,
 ) {
-    let save_dir = cfg.resolved_save_dir();
-    match save_received_file(&save_dir, file_name, data) {
+    let Some((header, data)) = decode_file(blob) else {
+        return;
+    };
+    let file_id = header.file_id;
+    let reply = match save_received_file(&cfg.resolved_save_dir(), &header.file_name, data) {
         Ok(saved_path) => {
-            let saved_name = saved_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(file_name)
-                .to_string();
-            if let Some(c) = client
-                && let Ok(encoded) = (DropWireMessage::Saved {
-                    transfer_id,
-                    saved_name: saved_name.clone(),
-                })
-                .encode()
-            {
-                let _ = c.send_message(peer_fingerprint, &encoded);
-            }
+            let saved_name = saved_path.file_name().and_then(|n| n.to_str());
             let card = ReceivedCard {
                 id: CARD_SEQ.fetch_add(1, Ordering::Relaxed),
                 peer_name: peer_name.to_string(),
-                file_name: saved_name,
+                file_name: saved_name.unwrap_or(&header.file_name).to_string(),
                 size_label: format_bytes(data.len() as u64),
                 saved_path,
-                is_image,
+                is_image: header.is_image,
             };
             if let Ok(mut g) = snap.lock() {
                 g.received_cards.insert(0, card);
                 g.received_cards.truncate(5);
             }
+            FileReply::Saved { file_id }
         }
-        Err(err) => {
-            if let Some(c) = client
-                && let Ok(encoded) = (DropWireMessage::Failed {
-                    transfer_id,
-                    reason: err.to_string(),
-                })
-                .encode()
-            {
-                let _ = c.send_message(peer_fingerprint, &encoded);
-            }
-        }
+        Err(err) => FileReply::Failed {
+            file_id,
+            reason: err.to_string(),
+        },
+    };
+    if let Ok(encoded) = reply.encode() {
+        let _ = client.send_message(peer_fingerprint, &encoded);
     }
 }
 
@@ -759,10 +763,64 @@ mod tests {
         let up = LayoutDirection::Up;
         assert_eq!(spot(up, 960).overlay_origin(360, 264), (780, 0));
         let open = spot(right, 540);
-        assert!(open.covers(&edge(right), 410, 360, 264));
-        assert!(!open.covers(&edge(right), 400, 360, 264));
-        assert!(!open.covers(&edge(up), 540, 360, 264));
+        assert!(open.covers(&edge(right), 410, (360, 264)));
+        assert!(!open.covers(&edge(right), 400, (360, 264)));
+        assert!(!open.covers(&edge(up), 540, (360, 264)));
         assert_eq!(edge(right).strip(1), (1919, 100, 1, 500));
         assert_eq!(edge(right).along(0, 40), 140);
+    }
+
+    #[test]
+    fn every_sent_file_comes_to_an_end() {
+        let peer = edge(LayoutDirection::Right).peer;
+        let online = [peer.clone()];
+        let start = Instant::now();
+        let snap = Mutex::new(DropUiSnapshot::default());
+        let sending = |ids: &[u64], delivered| {
+            let mut g = snap.lock().unwrap();
+            *g = DropUiSnapshot {
+                sender_open: true,
+                sender_spot: Some(EdgeSpot {
+                    edge: edge(LayoutDirection::Right),
+                    at: 0,
+                }),
+                is_sending: true,
+                ..DropUiSnapshot::default()
+            };
+            let file = |&id: &u64| {
+                let file = OutboundFile {
+                    transfer_id: id + 100,
+                    file_name: "a".into(),
+                    peer: peer.clone(),
+                    delivered,
+                };
+                (id, file)
+            };
+            Outbound(ids.iter().map(file).collect())
+        };
+        let state = || {
+            let g = snap.lock().unwrap();
+            (g.is_sending, g.sent, !g.status_error.is_empty())
+        };
+
+        // Sent only when the last one is saved; unknown replies change nothing.
+        let mut out = sending(&[1, 2], None);
+        out.saved(1, &snap);
+        out.saved(7, &snap);
+        assert_eq!(state(), (true, false, false));
+        out.saved(2, &snap);
+        assert_eq!(state(), (false, true, false));
+
+        // No answer.
+        let mut out = sending(&[1], Some(start));
+        assert!(!out.give_up(&online, start + REPLY_WITHIN / 2, &snap));
+        assert!(out.give_up(&online, start + REPLY_WITHIN, &snap));
+        assert_eq!(state(), (false, false, true));
+
+        // The PC goes away in the middle of it.
+        let mut out = sending(&[1], None);
+        assert!(!out.give_up(&online, start, &snap));
+        assert!(out.give_up(&[], start, &snap));
+        assert_eq!(state(), (false, false, true));
     }
 }
