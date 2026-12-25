@@ -3,7 +3,6 @@ import { Icon, TablerIcons } from "@origiri-icons/icons.slint";
 import { PressableFace } from "@origiri/assembly/pressable_face.slint";
 
 export { Tokens }
-
 export struct DropPeerItem {
     name: string,
     fingerprint: string,
@@ -403,6 +402,7 @@ export component DropReceiveToast inherits Window {
                                 colorize: pin-btn.foreground();
                             }
                         }
+
                         Text {
                             text: "Pin Ref";
                             color: pin-btn.foreground();

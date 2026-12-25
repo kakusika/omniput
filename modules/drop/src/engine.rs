@@ -75,10 +75,7 @@ impl EngineHandle {
     }
 
     pub fn snapshot(&self) -> DropUiSnapshot {
-        self.snapshot
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.snapshot.lock().map(|g| g.clone()).unwrap_or_default()
     }
 }
 
@@ -122,23 +119,24 @@ where
             let mut pending_blobs: HashMap<(String, u64), (String, Vec<u8>)> = HashMap::new();
             let mut outbound: HashMap<u64, OutboundTransfer> = HashMap::new();
 
-            let refresh_peers = |client: Option<&ModuleClient>, snap: &Arc<Mutex<DropUiSnapshot>>| {
-                let peers = client
-                    .map(|c| {
-                        c.peers_with_module()
-                            .into_iter()
-                            .filter(|p| p.connected)
-                            .map(|p| DropPeer {
-                                name: p.name,
-                                fingerprint: p.fingerprint,
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                if let Ok(mut g) = snap.lock() {
-                    g.online_peers = peers;
-                }
-            };
+            let refresh_peers =
+                |client: Option<&ModuleClient>, snap: &Arc<Mutex<DropUiSnapshot>>| {
+                    let peers = client
+                        .map(|c| {
+                            c.peers_with_module()
+                                .into_iter()
+                                .filter(|p| p.connected)
+                                .map(|p| DropPeer {
+                                    name: p.name,
+                                    fingerprint: p.fingerprint,
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    if let Ok(mut g) = snap.lock() {
+                        g.online_peers = peers;
+                    }
+                };
 
             refresh_peers(client.as_ref(), &snap_worker);
             notify();
@@ -201,8 +199,7 @@ where
                                 paths.into_iter().filter(|p| p.is_file()).collect();
                             if valid.is_empty() {
                                 if let Ok(mut g) = snap_worker.lock() {
-                                    g.status_error =
-                                        "Only regular files can be sent.".to_string();
+                                    g.status_error = "Only regular files can be sent.".to_string();
                                 }
                                 continue;
                             }

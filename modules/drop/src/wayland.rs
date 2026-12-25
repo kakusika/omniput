@@ -146,6 +146,8 @@ struct WaylandDrop {
     dnd_offers: HashMap<wayland_client::backend::ObjectId, PendingDndOffer>,
     active_dnd_offer: Option<wayland_client::backend::ObjectId>,
     dnd_hover: bool,
+    /// Surface a file drag is on, and whether the pointer is really over it.
+    dnd_target: Option<(wayland_client::backend::ObjectId, bool)>,
     dropped_paths: Vec<PathBuf>,
     needs_redraw: bool,
 }
@@ -176,6 +178,21 @@ impl WaylandDrop {
         None
     }
 
+    /// Follows a file drag at `(x, y)` on the surface it entered.
+    fn track_dnd(&mut self, x: f64, y: f64) {
+        let Some((id, inside)) = self.dnd_target.as_mut() else {
+            return;
+        };
+        let on = [self.sender_win.as_ref(), self.edge_win.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|w| w.surface.id() == *id);
+        *inside = on.is_some_and(|w| {
+            (0.0..f64::from(w.width)).contains(&x) && (0.0..f64::from(w.height)).contains(&y)
+        });
+        self.dnd_hover = *inside;
+    }
+
     fn set_edge_expanded(&mut self, expanded: bool) {
         if self.edge_expanded == expanded {
             return;
@@ -195,6 +212,10 @@ impl WaylandDrop {
             });
             win.surface.commit();
             win.buffer = None;
+            // `width` and `height` are still the old ones. Drawing waits for the
+            // compositor to confirm the new size: a buffer of the old size is too
+            // small for the overlay.
+            win.configured = false;
         }
         if expanded {
             self.sender_sw
@@ -478,12 +499,8 @@ impl Dispatch<WlRegistry, ()> for WaylandDrop {
                     state.shm = Some(registry.bind::<WlShm, _, _>(name, version.min(1), qh, ()));
                 }
                 "zwlr_layer_shell_v1" => {
-                    state.layer_shell = Some(registry.bind::<ZwlrLayerShellV1, _, _>(
-                        name,
-                        version.min(4),
-                        qh,
-                        (),
-                    ));
+                    state.layer_shell =
+                        Some(registry.bind::<ZwlrLayerShellV1, _, _>(name, version.min(4), qh, ()));
                 }
                 "wl_data_device_manager" => {
                     state.data_device_mgr = Some(registry.bind::<WlDataDeviceManager, _, _>(
@@ -494,8 +511,7 @@ impl Dispatch<WlRegistry, ()> for WaylandDrop {
                     ));
                 }
                 "wl_seat" => {
-                    state.seat =
-                        Some(registry.bind::<WlSeat, _, _>(name, version.min(7), qh, ()));
+                    state.seat = Some(registry.bind::<WlSeat, _, _>(name, version.min(7), qh, ()));
                 }
                 _ => {}
             }
@@ -556,7 +572,9 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for WaylandDrop {
                         w.height = height;
                     }
                     w.configured = true;
-                    state.sender_sw.set_size(PhysicalSize::new(w.width, w.height));
+                    state
+                        .sender_sw
+                        .set_size(PhysicalSize::new(w.width, w.height));
                     state.needs_redraw = true;
                 } else if let Some(w) = state.edge_win.as_mut()
                     && w.layer_surface.id() == layer_surface.id()
@@ -570,7 +588,9 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for WaylandDrop {
                     w.configured = true;
                     w.buffer = None;
                     if state.edge_expanded {
-                        state.sender_sw.set_size(PhysicalSize::new(w.width, w.height));
+                        state
+                            .sender_sw
+                            .set_size(PhysicalSize::new(w.width, w.height));
                         state.needs_redraw = true;
                     } else {
                         state.edge_buffer_dirty = true;
@@ -585,7 +605,9 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for WaylandDrop {
                         w.height = height;
                     }
                     w.configured = true;
-                    state.toast_sw.set_size(PhysicalSize::new(w.width, w.height));
+                    state
+                        .toast_sw
+                        .set_size(PhysicalSize::new(w.width, w.height));
                     state.needs_redraw = true;
                 }
             }
@@ -641,37 +663,35 @@ impl Dispatch<WlPointer, ()> for WaylandDrop {
                 let pos = LogicalPosition::new(state.pointer_x, state.pointer_y);
                 match state.hovered {
                     Some(SurfaceKind::Sender) => {
-                        state.sender_sw.dispatch_event(WindowEvent::PointerMoved {
-                            position: pos,
-                        });
+                        state
+                            .sender_sw
+                            .dispatch_event(WindowEvent::PointerMoved { position: pos });
                     }
                     Some(SurfaceKind::Edge) if state.edge_expanded => {
-                        state.sender_sw.dispatch_event(WindowEvent::PointerMoved {
-                            position: pos,
-                        });
+                        state
+                            .sender_sw
+                            .dispatch_event(WindowEvent::PointerMoved { position: pos });
                     }
                     Some(SurfaceKind::Toast) => {
-                        state.toast_sw.dispatch_event(WindowEvent::PointerMoved {
-                            position: pos,
-                        });
+                        state
+                            .toast_sw
+                            .dispatch_event(WindowEvent::PointerMoved { position: pos });
                     }
                     _ => {}
                 }
             }
-            wl_pointer::Event::Leave { .. } => {
-                match state.hovered.take() {
-                    Some(SurfaceKind::Sender) => {
-                        state.sender_sw.dispatch_event(WindowEvent::PointerExited);
-                    }
-                    Some(SurfaceKind::Edge) if state.edge_expanded => {
-                        state.sender_sw.dispatch_event(WindowEvent::PointerExited);
-                    }
-                    Some(SurfaceKind::Toast) => {
-                        state.toast_sw.dispatch_event(WindowEvent::PointerExited);
-                    }
-                    _ => {}
+            wl_pointer::Event::Leave { .. } => match state.hovered.take() {
+                Some(SurfaceKind::Sender) => {
+                    state.sender_sw.dispatch_event(WindowEvent::PointerExited);
                 }
-            }
+                Some(SurfaceKind::Edge) if state.edge_expanded => {
+                    state.sender_sw.dispatch_event(WindowEvent::PointerExited);
+                }
+                Some(SurfaceKind::Toast) => {
+                    state.toast_sw.dispatch_event(WindowEvent::PointerExited);
+                }
+                _ => {}
+            },
             wl_pointer::Event::Motion {
                 surface_x,
                 surface_y,
@@ -682,19 +702,19 @@ impl Dispatch<WlPointer, ()> for WaylandDrop {
                 let pos = LogicalPosition::new(state.pointer_x, state.pointer_y);
                 match state.hovered {
                     Some(SurfaceKind::Sender) => {
-                        state.sender_sw.dispatch_event(WindowEvent::PointerMoved {
-                            position: pos,
-                        });
+                        state
+                            .sender_sw
+                            .dispatch_event(WindowEvent::PointerMoved { position: pos });
                     }
                     Some(SurfaceKind::Edge) if state.edge_expanded => {
-                        state.sender_sw.dispatch_event(WindowEvent::PointerMoved {
-                            position: pos,
-                        });
+                        state
+                            .sender_sw
+                            .dispatch_event(WindowEvent::PointerMoved { position: pos });
                     }
                     Some(SurfaceKind::Toast) => {
-                        state.toast_sw.dispatch_event(WindowEvent::PointerMoved {
-                            position: pos,
-                        });
+                        state
+                            .toast_sw
+                            .dispatch_event(WindowEvent::PointerMoved { position: pos });
                     }
                     _ => {}
                 }
@@ -772,7 +792,8 @@ impl Dispatch<WlDataDevice, ()> for WaylandDrop {
                 serial,
                 surface,
                 id: Some(offer),
-                ..
+                x,
+                y,
             } => {
                 let oid = offer.id();
                 let entered_edge = state
@@ -787,7 +808,8 @@ impl Dispatch<WlDataDevice, ()> for WaylandDrop {
                     offer.accept(serial, Some("text/uri-list".to_string()));
                     offer.set_actions(DndAction::Copy, DndAction::Copy);
                     state.active_dnd_offer = Some(oid);
-                    state.dnd_hover = true;
+                    state.dnd_target = Some((surface.id(), true));
+                    state.track_dnd(x, y);
                     if entered_edge {
                         state.edge_dnd_active = true;
                         state.pending_edge_open = Some(state.edge_sensor_edge);
@@ -799,8 +821,12 @@ impl Dispatch<WlDataDevice, ()> for WaylandDrop {
                     state.dnd_hover = false;
                 }
             }
+            // Over an empty desktop Hyprland keeps the drag on the last surface.
+            // Files dropped there were not meant for it.
+            wl_data_device::Event::Motion { x, y, .. } => state.track_dnd(x, y),
             wl_data_device::Event::Leave => {
                 state.active_dnd_offer = None;
+                state.dnd_target = None;
                 state.dnd_hover = false;
                 if state.edge_dnd_active {
                     state.edge_dnd_active = false;
@@ -809,13 +835,20 @@ impl Dispatch<WlDataDevice, ()> for WaylandDrop {
             }
             wl_data_device::Event::Drop => {
                 state.dnd_hover = false;
-                state.edge_dnd_active = false;
+                let was_on_edge = std::mem::take(&mut state.edge_dnd_active);
+                let inside = state.dnd_target.take().is_some_and(|(_, inside)| inside);
                 let Some(oid) = state.active_dnd_offer.take() else {
                     return;
                 };
                 let Some(entry) = state.dnd_offers.remove(&oid) else {
                     return;
                 };
+                if !inside {
+                    // Destroying an offer that was not received cancels the drag.
+                    entry.offer.destroy();
+                    state.pending_edge_close_if_idle = was_on_edge;
+                    return;
+                }
                 if let Ok((mut reader, writer)) = UnixStream::pair() {
                     let _ = reader.set_read_timeout(Some(Duration::from_millis(1000)));
                     entry
@@ -1047,6 +1080,7 @@ pub fn run(ipc_override: Option<IpcEndpoint>, open_now: bool) {
         dnd_offers: HashMap::new(),
         active_dnd_offer: None,
         dnd_hover: false,
+        dnd_target: None,
         dropped_paths: Vec::new(),
         needs_redraw: true,
     };

@@ -1,8 +1,8 @@
 //! Windows Win32 + Slint backend for `omniput-drop`.
 //!
 //! Hosts a hidden `WM_COPYDATA` control window (`OmniputDropControlWindow`),
-//! subclasses the `DropSenderOverlay` HWND to accept native `WM_DROPFILES`
-//! drag-and-drop, and configures `DropReceiveToast` with `WS_EX_NOACTIVATE`
+//! registers an OLE drop target on the `DropSenderOverlay` HWND and the screen
+//! edge sensor, and configures `DropReceiveToast` with `WS_EX_NOACTIVATE`
 //! at the bottom-right of the primary monitor work area.
 
 #[cfg(target_os = "windows")]
@@ -16,7 +16,7 @@ mod platform {
     use std::ptr::{null, null_mut};
     use std::rc::Rc;
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicIsize, AtomicU8, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
     use std::time::Instant;
 
     use omniput_ipc::IpcEndpoint;
@@ -25,9 +25,7 @@ mod platform {
     };
     use omniput_surface::picker;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use slint::{
-        ComponentHandle, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel,
-    };
+    use slint::{ComponentHandle, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
     use windows_sys::Win32::Foundation::{
         E_NOINTERFACE, HWND, LPARAM, LRESULT, POINT, POINTL, RECT, S_OK, WPARAM,
     };
@@ -40,15 +38,14 @@ mod platform {
         CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_NONE, OleInitialize, OleUninitialize,
         RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
     };
-    use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+    use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_EXSTYLE,
-        GWLP_WNDPROC, GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, LWA_ALPHA, MSG,
-        RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE,
-        SWP_NOZORDER, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, TranslateMessage, WM_DROPFILES, WM_TIMER, WNDCLASSW,
-        WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_EXSTYLE, GetCursorPos, GetMessageW,
+        GetWindowLongPtrW, HWND_TOPMOST, LWA_ALPHA, MSG, RegisterClassW, SW_HIDE,
+        SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+        SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, TranslateMessage, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
     use windows_sys::core::{GUID, HRESULT};
 
@@ -72,7 +69,6 @@ mod platform {
     const EDGE_TIMER_ID: usize = 1;
 
     static DROP_ENGINE: OnceLock<EngineHandle> = OnceLock::new();
-    static ORIG_SENDER_WNDPROC: AtomicIsize = AtomicIsize::new(0);
     static DESIRED_EDGE: AtomicU8 = AtomicU8::new(0);
 
     fn encode_edge(edge: DropEdge) -> u8 {
@@ -106,44 +102,6 @@ mod platform {
             command,
             DEFAULT_CONTROL_TIMEOUT_MS,
         )
-    }
-
-    unsafe extern "system" fn sender_subclass_proc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        if msg == WM_DROPFILES {
-            let hdrop = wparam as HDROP;
-            let mut dropped = Vec::new();
-            unsafe {
-                let count = DragQueryFileW(hdrop, u32::MAX, null_mut(), 0);
-                for i in 0..count {
-                    let len = DragQueryFileW(hdrop, i, null_mut(), 0);
-                    if len > 0 {
-                        let mut buf = vec![0u16; (len + 1) as usize];
-                        DragQueryFileW(hdrop, i, buf.as_mut_ptr(), len + 1);
-                        dropped.push(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])));
-                    }
-                }
-                DragFinish(hdrop);
-            }
-            if !dropped.is_empty()
-                && let Some(eng) = DROP_ENGINE.get()
-            {
-                eng.send(EngineAction::QueueFiles(dropped));
-            }
-            return 0;
-        }
-        let orig = ORIG_SENDER_WNDPROC.load(Ordering::Acquire);
-        if orig != 0 {
-            let proc_fn: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
-                unsafe { std::mem::transmute(orig) };
-            unsafe { CallWindowProcW(Some(proc_fn), hwnd, msg, wparam, lparam) }
-        } else {
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
     }
 
     fn spawn_control_listener<F>(on_cmd: F)
@@ -223,11 +181,14 @@ mod platform {
 
     #[repr(C)]
     struct IDataObjectVtbl {
-        query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
         add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
         release: unsafe extern "system" fn(*mut c_void) -> u32,
-        get_data: unsafe extern "system" fn(*mut c_void, *const FORMATETC, *mut STGMEDIUM) -> HRESULT,
-        get_data_here: unsafe extern "system" fn(*mut c_void, *const FORMATETC, *mut STGMEDIUM) -> HRESULT,
+        get_data:
+            unsafe extern "system" fn(*mut c_void, *const FORMATETC, *mut STGMEDIUM) -> HRESULT,
+        get_data_here:
+            unsafe extern "system" fn(*mut c_void, *const FORMATETC, *mut STGMEDIUM) -> HRESULT,
         query_get_data: unsafe extern "system" fn(*mut c_void, *const FORMATETC) -> HRESULT,
     }
 
@@ -265,7 +226,9 @@ mod platform {
                 if len > 0 {
                     let mut buf = vec![0u16; (len + 1) as usize];
                     unsafe { DragQueryFileW(hdrop, i, buf.as_mut_ptr(), len + 1) };
-                    files.push(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])));
+                    files.push(PathBuf::from(String::from_utf16_lossy(
+                        &buf[..len as usize],
+                    )));
                 }
             }
         }
@@ -275,33 +238,35 @@ mod platform {
 
     #[repr(C)]
     struct IDropTargetVtbl {
-        query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
         add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
         release: unsafe extern "system" fn(*mut c_void) -> u32,
-        drag_enter: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, POINTL, *mut u32) -> HRESULT,
+        drag_enter:
+            unsafe extern "system" fn(*mut c_void, *mut c_void, u32, POINTL, *mut u32) -> HRESULT,
         drag_over: unsafe extern "system" fn(*mut c_void, u32, POINTL, *mut u32) -> HRESULT,
         drag_leave: unsafe extern "system" fn(*mut c_void) -> HRESULT,
         drop: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, POINTL, *mut u32) -> HRESULT,
     }
 
     #[repr(C)]
-    struct EdgeDropTarget {
+    struct FileDropTarget {
         vtbl: *const IDropTargetVtbl,
         ref_count: AtomicU32,
         active_file_drag: bool,
     }
 
-    static EDGE_DROP_TARGET_VTBL: IDropTargetVtbl = IDropTargetVtbl {
-        query_interface: edge_dt_query_interface,
-        add_ref: edge_dt_add_ref,
-        release: edge_dt_release,
-        drag_enter: edge_dt_drag_enter,
-        drag_over: edge_dt_drag_over,
-        drag_leave: edge_dt_drag_leave,
-        drop: edge_dt_drop,
+    static FILE_DROP_TARGET_VTBL: IDropTargetVtbl = IDropTargetVtbl {
+        query_interface: file_dt_query_interface,
+        add_ref: file_dt_add_ref,
+        release: file_dt_release,
+        drag_enter: file_dt_drag_enter,
+        drag_over: file_dt_drag_over,
+        drag_leave: file_dt_drag_leave,
+        drop: file_dt_drop,
     };
 
-    unsafe extern "system" fn edge_dt_query_interface(
+    unsafe extern "system" fn file_dt_query_interface(
         this: *mut c_void,
         riid: *const GUID,
         ppv: *mut *mut c_void,
@@ -314,7 +279,7 @@ mod platform {
             if guid_eq(iid, &IID_IUNKNOWN) || guid_eq(iid, &IID_IDROPTARGET) {
                 unsafe {
                     *ppv = this;
-                    edge_dt_add_ref(this);
+                    file_dt_add_ref(this);
                 }
                 return S_OK;
             }
@@ -323,17 +288,17 @@ mod platform {
         E_NOINTERFACE
     }
 
-    unsafe extern "system" fn edge_dt_add_ref(this: *mut c_void) -> u32 {
-        let obj = unsafe { &*(this as *const EdgeDropTarget) };
+    unsafe extern "system" fn file_dt_add_ref(this: *mut c_void) -> u32 {
+        let obj = unsafe { &*(this as *const FileDropTarget) };
         obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    unsafe extern "system" fn edge_dt_release(this: *mut c_void) -> u32 {
-        let obj = unsafe { &*(this as *const EdgeDropTarget) };
+    unsafe extern "system" fn file_dt_release(this: *mut c_void) -> u32 {
+        let obj = unsafe { &*(this as *const FileDropTarget) };
         let prev = obj.ref_count.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 {
             unsafe {
-                drop(Box::from_raw(this as *mut EdgeDropTarget));
+                drop(Box::from_raw(this as *mut FileDropTarget));
             }
             0
         } else {
@@ -341,14 +306,14 @@ mod platform {
         }
     }
 
-    unsafe extern "system" fn edge_dt_drag_enter(
+    unsafe extern "system" fn file_dt_drag_enter(
         this: *mut c_void,
         data_obj: *mut c_void,
         _grf_key_state: u32,
         _pt: POINTL,
         pdw_effect: *mut u32,
     ) -> HRESULT {
-        let obj = unsafe { &mut *(this as *mut EdgeDropTarget) };
+        let obj = unsafe { &mut *(this as *mut FileDropTarget) };
         let has_files = unsafe { data_object_has_files(data_obj) };
         obj.active_file_drag = has_files;
         if !pdw_effect.is_null() {
@@ -371,13 +336,13 @@ mod platform {
         S_OK
     }
 
-    unsafe extern "system" fn edge_dt_drag_over(
+    unsafe extern "system" fn file_dt_drag_over(
         this: *mut c_void,
         _grf_key_state: u32,
         _pt: POINTL,
         pdw_effect: *mut u32,
     ) -> HRESULT {
-        let obj = unsafe { &*(this as *const EdgeDropTarget) };
+        let obj = unsafe { &*(this as *const FileDropTarget) };
         if !pdw_effect.is_null() {
             unsafe {
                 *pdw_effect = if obj.active_file_drag {
@@ -390,20 +355,20 @@ mod platform {
         S_OK
     }
 
-    unsafe extern "system" fn edge_dt_drag_leave(this: *mut c_void) -> HRESULT {
-        let obj = unsafe { &mut *(this as *mut EdgeDropTarget) };
+    unsafe extern "system" fn file_dt_drag_leave(this: *mut c_void) -> HRESULT {
+        let obj = unsafe { &mut *(this as *mut FileDropTarget) };
         obj.active_file_drag = false;
         S_OK
     }
 
-    unsafe extern "system" fn edge_dt_drop(
+    unsafe extern "system" fn file_dt_drop(
         this: *mut c_void,
         data_obj: *mut c_void,
         _grf_key_state: u32,
         _pt: POINTL,
         pdw_effect: *mut u32,
     ) -> HRESULT {
-        let obj = unsafe { &mut *(this as *mut EdgeDropTarget) };
+        let obj = unsafe { &mut *(this as *mut FileDropTarget) };
         obj.active_file_drag = false;
         let files = unsafe { data_object_extract_files(data_obj) };
         if !pdw_effect.is_null() {
@@ -421,6 +386,25 @@ mod platform {
             eng.send(EngineAction::QueueFiles(files));
         }
         S_OK
+    }
+
+    /// Makes `hwnd` accept dragged files. The thread that owns the window must
+    /// have initialised OLE.
+    unsafe fn register_file_target(hwnd: HWND) -> bool {
+        let target = Box::into_raw(Box::new(FileDropTarget {
+            vtbl: &raw const FILE_DROP_TARGET_VTBL,
+            ref_count: AtomicU32::new(1),
+            active_file_drag: false,
+        }));
+        unsafe {
+            let result = RegisterDragDrop(hwnd, target as *mut c_void);
+            // Windows holds its own reference for as long as it is registered.
+            file_dt_release(target as *mut c_void);
+            if result != S_OK {
+                eprintln!("omniput-drop: a window cannot accept files (0x{result:08X})");
+            }
+            result == S_OK
+        }
     }
 
     fn edge_strip_rect(edge: DropEdge) -> (i32, i32, i32, i32) {
@@ -522,12 +506,7 @@ mod platform {
                 }
                 // Alpha = 1/255: visually invisible while still hit-testable for OLE D&D.
                 SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
-                let target = Box::into_raw(Box::new(EdgeDropTarget {
-                    vtbl: &raw const EDGE_DROP_TARGET_VTBL,
-                    ref_count: AtomicU32::new(1),
-                    active_file_drag: false,
-                }));
-                let _ = RegisterDragDrop(hwnd, target as *mut c_void);
+                register_file_target(hwnd);
                 SetTimer(hwnd, EDGE_TIMER_ID, 200, None);
 
                 let mut msg: MSG = std::mem::zeroed();
@@ -536,7 +515,6 @@ mod platform {
                     DispatchMessageW(&raw const msg);
                 }
                 let _ = RevokeDragDrop(hwnd);
-                edge_dt_release(target as *mut c_void);
                 OleUninitialize();
             });
     }
@@ -548,17 +526,16 @@ mod platform {
             Some(DropEdge::Bottom) => (l + ((r - l) - SENDER_W) / 2, b - SENDER_H),
             Some(DropEdge::Left) => (l, t + ((b - t) - SENDER_H) / 2),
             Some(DropEdge::Right) => (r - SENDER_W, t + ((b - t) - SENDER_H) / 2),
-            Some(DropEdge::Off) | None => (
-                l + ((r - l) - SENDER_W) / 2,
-                t + ((b - t) - SENDER_H) / 2,
-            ),
+            Some(DropEdge::Off) | None => {
+                (l + ((r - l) - SENDER_W) / 2, t + ((b - t) - SENDER_H) / 2)
+            }
         }
     }
 
     fn configure_sender_window(
         window: &slint::Window,
         anchor_edge: Option<DropEdge>,
-        subclassed: &mut bool,
+        accepts_files: &mut bool,
     ) {
         let Some(hwnd) = hwnd_from_slint(window) else {
             return;
@@ -575,15 +552,11 @@ mod platform {
                 next &= !(WS_EX_NOACTIVATE as isize);
             }
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
-            DragAcceptFiles(hwnd, 1);
-            if !*subclassed {
-                let prev = SetWindowLongPtrW(
-                    hwnd,
-                    GWLP_WNDPROC,
-                    sender_subclass_proc as *const () as usize as isize,
-                );
-                ORIG_SENDER_WNDPROC.store(prev, Ordering::Release);
-                *subclassed = true;
+            if !*accepts_files {
+                // winit registers a drop target of its own on every window and
+                // Slint ignores what it reports, so the files would vanish.
+                RevokeDragDrop(hwnd);
+                *accepts_files = register_file_target(hwnd);
             }
             let mut flags = SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW;
             if no_activate {
@@ -633,7 +606,7 @@ mod platform {
     struct UiSyncState {
         sender_visible: bool,
         toast_visible: bool,
-        sender_subclassed: bool,
+        sender_accepts_files: bool,
         last_thumb_id: Option<u64>,
         last_anchor_edge: Option<DropEdge>,
         edge_opened_at: Option<Instant>,
@@ -685,13 +658,14 @@ mod platform {
         sender_ui.set_sending_progress(snap.sending_progress);
         sender_ui.set_status_error(SharedString::from(snap.status_error.as_str()));
 
-        if snap.sender_open && (!st.sender_visible || st.last_anchor_edge != snap.sender_anchor_edge)
+        if snap.sender_open
+            && (!st.sender_visible || st.last_anchor_edge != snap.sender_anchor_edge)
         {
             let _ = sender_ui.show();
             configure_sender_window(
                 sender_ui.window(),
                 snap.sender_anchor_edge,
-                &mut st.sender_subclassed,
+                &mut st.sender_accepts_files,
             );
             st.sender_visible = true;
             st.last_anchor_edge = snap.sender_anchor_edge;
@@ -768,7 +742,7 @@ mod platform {
         let ui_flags = Rc::new(RefCell::new(UiSyncState {
             sender_visible: false,
             toast_visible: false,
-            sender_subclassed: false,
+            sender_accepts_files: false,
             last_thumb_id: None,
             last_anchor_edge: None,
             edge_opened_at: None,
@@ -921,8 +895,8 @@ mod platform {
 
 #[cfg(not(target_os = "windows"))]
 mod platform {
-    use std::io;
     use omniput_ipc::IpcEndpoint;
+    use std::io;
 
     #[allow(dead_code)]
     pub fn send_control_command(_command: &str) -> io::Result<()> {

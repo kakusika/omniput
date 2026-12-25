@@ -20,10 +20,7 @@ pub enum DropWireMessage {
         saved_name: String,
     },
     /// Error report sent back to the sender if saving failed on the receiver.
-    Failed {
-        transfer_id: u64,
-        reason: String,
-    },
+    Failed { transfer_id: u64, reason: String },
 }
 
 impl DropWireMessage {

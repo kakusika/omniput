@@ -15,6 +15,7 @@ unsafe_op_in_unsafe_fn = "deny"
 [dependencies]
 clap               = { workspace = true }
 cotomet            = { workspace = true }
+directories        = "6.0"
 image              = { workspace = true }
 omniput-ipc        = { workspace = true }
 omniput-module-sdk = { workspace = true }

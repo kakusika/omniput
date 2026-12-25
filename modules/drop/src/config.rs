@@ -3,6 +3,7 @@
 use std::env;
 use std::path::PathBuf;
 
+use directories::UserDirs;
 use omniput_module_sdk::{MAX_BLOB_BYTES, ModuleConfigSection, ModuleValidationError};
 use serde::Deserialize;
 
@@ -85,21 +86,20 @@ fn expand_tilde(raw: &str) -> PathBuf {
 }
 
 fn home_dir() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        env::var_os("USERPROFILE").map(PathBuf::from)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        env::var_os("HOME").map(PathBuf::from)
-    }
+    UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
 }
 
+/// `omniput-drop` in the download folder the user has set up: `user-dirs.dirs`
+/// on Linux, the known folder on Windows. A PC without one uses the home folder,
+/// as the XDG user directories prescribe, so no folder name is ever invented.
 fn default_downloads_drop_dir() -> PathBuf {
-    if let Some(home) = home_dir() {
-        return home.join("Downloads").join("omniput-drop");
-    }
-    env::temp_dir().join("omniput-drop")
+    UserDirs::new()
+        .map_or_else(env::temp_dir, |dirs| {
+            dirs.download_dir()
+                .unwrap_or_else(|| dirs.home_dir())
+                .to_path_buf()
+        })
+        .join("omniput-drop")
 }
 
 /// Parses and validates the `drop:` config section from core.

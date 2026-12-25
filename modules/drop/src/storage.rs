@@ -38,14 +38,12 @@ pub fn format_bytes(bytes: u64) -> String {
 /// Strips directory components, traversal segments, and unsafe control characters
 /// from an untrusted peer filename.
 pub fn sanitize_file_name(raw: &str) -> String {
-    let base = raw
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("")
-        .trim();
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
     let cleaned: String = base
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
         .collect();
     let trimmed = cleaned.trim().trim_start_matches('.');
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
@@ -78,7 +76,10 @@ pub fn unique_destination_path(dir: &Path, safe_name: &str) -> PathBuf {
             return next;
         }
     }
-    dir.join(format!("{stem}-{}", PART_SEQ.fetch_add(1, Ordering::Relaxed)))
+    dir.join(format!(
+        "{stem}-{}",
+        PART_SEQ.fetch_add(1, Ordering::Relaxed)
+    ))
 }
 
 /// Atomically writes `bytes` to a unique safe path inside `save_dir` using a
@@ -224,6 +225,9 @@ mod tests {
     #[test]
     fn parse_uri_list_handles_spaces() {
         let raw = "file:///tmp/hello%20world.png\r\n";
-        assert_eq!(parse_uri_list(raw), vec![PathBuf::from("/tmp/hello world.png")]);
+        assert_eq!(
+            parse_uri_list(raw),
+            vec![PathBuf::from("/tmp/hello world.png")]
+        );
     }
 }
