@@ -10,12 +10,21 @@ mod hyprland;
 mod ipc;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod mapping;
 #[cfg(target_os = "linux")]
 mod outline;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "linux")]
+mod remote_pen;
+#[cfg(target_os = "linux")]
+mod sender;
+#[cfg(target_os = "windows")]
+mod vpen;
+#[cfg(any(target_os = "windows", test))]
+mod vpen_report;
+#[cfg(target_os = "windows")]
 mod windows;
+mod wire;
 
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -37,6 +46,16 @@ struct Cli {
     #[cfg(target_os = "linux")]
     #[arg(long, value_name = "ACTION", value_parser = parse_action)]
     action: Option<String>,
+    /// Install the virtual pen driver from this folder and exit. Needs
+    /// administrator rights.
+    #[cfg(target_os = "windows")]
+    #[arg(long, value_name = "DIR", conflicts_with = "remove_pen_driver")]
+    install_pen_driver: Option<PathBuf>,
+    /// Remove the virtual pen driver and its certificate and exit. Needs
+    /// administrator rights.
+    #[cfg(target_os = "windows")]
+    #[arg(long)]
+    remove_pen_driver: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -52,6 +71,18 @@ fn main() {
             eprintln!("omniput-tablet: failed to reach the running instance: {err}");
             std::process::exit(1);
         }
+        return;
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Some(dir) = &cli.install_pen_driver {
+        if let Err(err) = vpen::install(dir) {
+            eprintln!("omniput-tablet: {err}");
+            std::process::exit(1);
+        }
+        return;
+    } else if cli.remove_pen_driver {
+        vpen::remove();
         return;
     }
 
@@ -73,10 +104,9 @@ fn main() {
         linux::run(wake_rx, rx, notifier, ipc_override);
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
     {
-        let wake_fn = windows::create_wakeup_notifier();
-        ipc::spawn_module_worker(ipc_override.clone(), tx, notifier, wake_fn);
-        windows::run(rx, ipc_override);
+        ipc::spawn_module_worker(ipc_override, tx, notifier.clone(), || {});
+        windows::run(rx, notifier);
     }
 }

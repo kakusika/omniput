@@ -2,15 +2,20 @@
 
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
-#[cfg(target_os = "linux")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use omniput_ipc::{IpcClient, IpcEndpoint, default_ipc_endpoint};
+use omniput_ipc::IpcEndpoint;
+#[cfg(target_os = "linux")]
+use omniput_ipc::{IpcClient, default_ipc_endpoint};
 #[cfg(target_os = "linux")]
 use omniput_module_sdk::control::{UnixControlServer, runtime_socket_path, send_unix_command};
-use omniput_module_sdk::{ModuleClient, ModuleEvent, ModuleHandle, ModuleOptions};
+use omniput_module_sdk::{
+    ConnectionState, ModuleClient, ModuleError, ModuleEvent, ModuleHandle, ModuleOptions,
+    ScreenOutputInfo,
+};
 #[cfg(target_os = "linux")]
-use omniput_module_sdk::{ModuleNoticeSeverity, ScreenOutputInfo};
+use omniput_module_sdk::{LayoutPc, ModuleNoticeSeverity};
+#[cfg(target_os = "linux")]
 use omniput_proto::KeyCode;
 
 #[cfg(target_os = "linux")]
@@ -19,7 +24,14 @@ use crate::config::{
     ResolvedTabletConfig, TABLET_MODULE_NAME, TABLET_PROTOCOL_VERSION, parse_and_validate_config,
 };
 #[cfg(target_os = "linux")]
+use crate::mapping::PlacedDisplay;
 use crate::mapping::{Display, Rect};
+use crate::wire::Message;
+
+/// How long a full queue is waited out before a message is given up. By then
+/// the connection is as good as lost, and the other PC lifts the pen itself.
+const GIVE_UP_AFTER: Duration = Duration::from_secs(1);
+const RETRY_PAUSE: Duration = Duration::from_millis(2);
 
 #[cfg(target_os = "linux")]
 const CONTROL_TIMEOUT: Duration = Duration::from_millis(50);
@@ -31,10 +43,22 @@ const TABLET_SOCKET: &str = "omniput-tablet.sock";
 #[derive(Debug, Clone, PartialEq)]
 pub enum TabletInput {
     Config(ResolvedTabletConfig),
-    #[cfg(target_os = "linux")]
     Displays {
         pc_name: String,
         displays: Vec<Display>,
+    },
+    #[cfg(target_os = "linux")]
+    Layout(Vec<PlacedDisplay>),
+    /// Whether another PC, given by fingerprint, exchanges pens with this one.
+    Peer {
+        pc: String,
+        reachable: bool,
+    },
+    /// The connection to the daemon, and so to every PC, is lost.
+    Disconnected,
+    Message {
+        from: String,
+        message: Message,
     },
     #[cfg(target_os = "linux")]
     FocusedDisplay(String),
@@ -47,6 +71,20 @@ pub enum TabletInput {
 pub struct Notifier(Arc<OnceLock<ModuleHandle>>);
 
 impl Notifier {
+    /// Sends `message` to `omniput-tablet` on another PC, waiting for room.
+    pub fn send(&self, pc: &str, message: &Message) {
+        let (Some(handle), Some(bytes)) = (self.0.get(), message.encode()) else {
+            return;
+        };
+        let give_up = Instant::now() + GIVE_UP_AFTER;
+        while let Err(ModuleError::QueueFull(_)) = handle.send_message(pc, &bytes) {
+            if Instant::now() > give_up {
+                return;
+            }
+            std::thread::sleep(RETRY_PAUSE);
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub fn warn(&self, message: &str) {
         eprintln!("omniput-tablet: {message}");
@@ -102,8 +140,8 @@ pub fn spawn_control_listener(tx: Sender<TabletInput>, wake: impl Fn() + Send + 
 }
 
 /// Spawns a background `omniput-module-sdk` worker that registers `"tablet"`
-/// with `omniput-daemon` and forwards validated configs and the displays of
-/// this PC over `tx`.
+/// with `omniput-daemon` and forwards validated configs, the displays of all
+/// PCs and pens of other PCs over `tx`.
 pub fn spawn_module_worker(
     override_ep: Option<IpcEndpoint>,
     tx: Sender<TabletInput>,
@@ -134,10 +172,32 @@ pub fn spawn_module_worker(
                         };
                         TabletInput::Config(resolved)
                     }
-                    #[cfg(target_os = "linux")]
                     ModuleEvent::OutputsChanged(pc) if pc.is_local => TabletInput::Displays {
                         pc_name: pc.pc_name,
                         displays: pc.outputs.into_iter().map(display_from_output).collect(),
+                    },
+                    #[cfg(target_os = "linux")]
+                    ModuleEvent::LayoutChanged(pcs) => {
+                        TabletInput::Layout(pcs.into_iter().flat_map(placed_displays).collect())
+                    }
+                    ModuleEvent::PeerPresence { peer, .. } => TabletInput::Peer {
+                        reachable: peer.connected
+                            && peer.has_module(TABLET_MODULE_NAME) == Some(TABLET_PROTOCOL_VERSION),
+                        pc: peer.fingerprint,
+                    },
+                    ModuleEvent::ConnectionState(ConnectionState::Disconnected { .. }) => {
+                        TabletInput::Disconnected
+                    }
+                    ModuleEvent::MessageReceived {
+                        peer_fingerprint,
+                        payload,
+                        ..
+                    } => match Message::decode(&payload) {
+                        Some(message) => TabletInput::Message {
+                            from: peer_fingerprint,
+                            message,
+                        },
+                        None => continue,
                     },
                     _ => continue,
                 };
@@ -149,6 +209,56 @@ pub fn spawn_module_worker(
 }
 
 #[cfg(target_os = "linux")]
+fn placed_displays(pc: LayoutPc) -> impl Iterator<Item = PlacedDisplay> {
+    pc.displays.into_iter().map(move |d| PlacedDisplay {
+        pc_name: pc.name.clone(),
+        fingerprint: pc.fingerprint.clone(),
+        is_local: pc.is_local,
+        display: Display {
+            name: d.name,
+            rect: Rect {
+                x: f64::from(d.x),
+                y: f64::from(d.y),
+                w: f64::from(d.width),
+                h: f64::from(d.height),
+            },
+        },
+    })
+}
+
+/// Starts the thread that moves keyboard and mouse to another PC, given by
+/// fingerprint, or home. The device loop must not wait for that.
+#[cfg(target_os = "linux")]
+pub fn spawn_focus_mover(override_ep: Option<IpcEndpoint>) -> Sender<Option<String>> {
+    let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+    std::thread::Builder::new()
+        .name("tablet-focus-mover".into())
+        .spawn(move || {
+            while let Ok(target) = rx.recv() {
+                let Some(mut client) = connect(override_ep.as_ref()) else {
+                    continue;
+                };
+                let moved = match target {
+                    Some(pc) => client.go_peer(pc),
+                    None => client.go_home(),
+                };
+                if let Err(err) = moved {
+                    eprintln!("omniput-tablet: cannot move the focus: {err}");
+                }
+            }
+        })
+        .expect("failed to spawn tablet focus mover");
+    tx
+}
+
+#[cfg(target_os = "linux")]
+fn connect(override_ep: Option<&IpcEndpoint>) -> Option<IpcClient> {
+    match override_ep {
+        Some(ep) => IpcClient::connect(ep).ok(),
+        None => IpcClient::connect(&default_ipc_endpoint().ok()?).ok(),
+    }
+}
+
 fn display_from_output(output: ScreenOutputInfo) -> Display {
     Display {
         name: output.name,
@@ -171,7 +281,7 @@ pub fn send_overlay_command(verb: &str, overlay_id: &str) {
 
 /// Sends a key chord via `omniput-daemon`'s `InjectKeyChord` IPC.
 /// Returns `true` if the daemon accepted the chord.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(target_os = "linux")]
 pub fn try_inject_key_chord(override_ep: Option<&IpcEndpoint>, keys: &[KeyCode]) -> bool {
     let names: Vec<String> = keys
         .iter()
@@ -180,13 +290,7 @@ pub fn try_inject_key_chord(override_ep: Option<&IpcEndpoint>, keys: &[KeyCode])
     if names.len() != keys.len() || names.is_empty() {
         return false;
     }
-    let client = match override_ep {
-        Some(ep) => IpcClient::connect(ep).ok(),
-        None => default_ipc_endpoint()
-            .ok()
-            .and_then(|ep| IpcClient::connect(&ep).ok()),
-    };
-    let Some(mut client) = client else {
+    let Some(mut client) = connect(override_ep) else {
         return false;
     };
     client.inject_key_chord(names).is_ok()

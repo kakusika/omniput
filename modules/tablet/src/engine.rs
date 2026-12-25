@@ -8,7 +8,7 @@ use crate::config::{
     DisplayCommand, DisplayRef, Fit, MapTarget, OverlayTriggerMode, PointerMode,
     ResolvedTabletConfig, TabletAction, TabletCommand, glob_matches,
 };
-use crate::mapping::{Axis, Desktop, Display, PenMap};
+use crate::mapping::{Axis, Desktop, Display, PenMap, PlacedDisplay};
 
 /// High-level output action emitted by [`TabletEngine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +22,13 @@ pub enum TabletOutputEvent {
     PointerModeChanged(usize, PointerMode),
     /// The tablet now covers these displays: point them out to the user.
     OutlineDisplays(Vec<String>),
+    /// The tablet now covers this display of another PC: let that PC point it out.
+    AnnounceRemote {
+        pc: String,
+        display: String,
+    },
+    /// Keyboard and mouse follow the pen to this PC, or home.
+    FocusPc(Option<String>),
     /// Something the user asked for cannot be done.
     Notice(String),
 }
@@ -91,6 +98,19 @@ pub struct TabletEngine {
     desktop: Desktop,
     targets: Vec<TargetState>,
     map_revision: u64,
+}
+
+/// Where the samples of a pen go.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Route {
+    /// To this PC, unchanged while its displays are unknown.
+    Local(Option<PenMap>),
+    Remote {
+        /// Fingerprint of the PC.
+        pc: String,
+        display: String,
+        map: PenMap,
+    },
 }
 
 /// What one device rule currently covers.
@@ -171,9 +191,71 @@ impl TabletEngine {
         self.map_revision
     }
 
-    /// Transform for a pen of rule `rule_idx`, or `None` while the displays
-    /// are unknown.
-    pub fn pen_map(&self, rule_idx: usize, x: Axis, y: Axis) -> Option<PenMap> {
+    /// Replaces the placement of all displays of the group.
+    pub fn update_layout(&mut self, placed: Vec<PlacedDisplay>) {
+        self.desktop.set_layout(placed);
+        self.map_revision += 1;
+    }
+
+    /// Records whether another PC accepts the pen. A pen that is on it comes
+    /// back to this PC when it no longer does.
+    pub fn update_reachable(&mut self, pc: &str, reachable: bool) -> Vec<TabletOutputEvent> {
+        if !self.desktop.set_reachable(pc, reachable) {
+            return Vec::new();
+        }
+        self.map_revision += 1;
+        let mut out = Vec::new();
+        for state in &self.targets {
+            if !reachable
+                && let MapTarget::Display(display) = &state.current
+                && let Some(remote) = self.desktop.remote(display)
+                && remote.fingerprint == pc
+            {
+                let reason = format!("{} no longer accepts the pen", remote.pc_name);
+                push_unique(&mut out, TabletOutputEvent::Notice(reason));
+            }
+        }
+        out
+    }
+
+    /// The displays of this PC.
+    #[cfg(target_os = "linux")]
+    pub fn desktop(&self) -> &Desktop {
+        &self.desktop
+    }
+
+    /// Where a pen of rule `rule_idx` goes.
+    pub fn route(&self, rule_idx: usize, x: Axis, y: Axis) -> Route {
+        if let Some(state) = self.targets.get(rule_idx)
+            && let Some(remote) = self.reached_remote(&state.current)
+        {
+            let fit = self.config.devices[rule_idx].fit;
+            return Route::Remote {
+                pc: remote.fingerprint.clone(),
+                display: remote.display.name.clone(),
+                map: PenMap::onto_display(x, y, remote.display.rect, fit),
+            };
+        }
+        Route::Local(self.pen_map(rule_idx, x, y))
+    }
+
+    /// The display of another PC that `target` stands for, if the pen can go
+    /// there now.
+    fn reached_remote(&self, target: &MapTarget) -> Option<&PlacedDisplay> {
+        let MapTarget::Display(display) = target else {
+            return None;
+        };
+        if self.desktop.is_local(display) {
+            return None;
+        }
+        self.desktop
+            .remote(display)
+            .filter(|r| self.desktop.is_reachable(&r.fingerprint))
+    }
+
+    /// Transform onto this PC for a pen of rule `rule_idx`, or `None` while the
+    /// displays are unknown.
+    fn pen_map(&self, rule_idx: usize, x: Axis, y: Axis) -> Option<PenMap> {
         let target = &self.targets.get(rule_idx)?.current;
         let fit = self
             .config
@@ -188,10 +270,11 @@ impl TabletEngine {
         if let Some(pc) = &display.pc
             && !self.desktop.is_local(display)
         {
-            return Some(format!(
-                "The tablet cannot be mapped to a display of another PC yet ({pc}/{})",
-                display.name
-            ));
+            return match self.desktop.remote(display) {
+                None => Some(format!("There is no display {pc}/{}", display.name)),
+                Some(remote) if self.desktop.is_reachable(&remote.fingerprint) => None,
+                Some(remote) => Some(format!("{} does not accept the pen now", remote.pc_name)),
+            };
         }
         self.desktop
             .displays()
@@ -207,7 +290,9 @@ impl TabletEngine {
         }
         let mut out = Vec::new();
         for state in &self.targets {
+            // Other PCs come and go; see `update_reachable`.
             if let MapTarget::Display(display) = &state.current
+                && self.desktop.is_local(display)
                 && let Some(reason) = self.unavailable(display)
             {
                 push_unique(&mut out, TabletOutputEvent::Notice(reason));
@@ -241,7 +326,7 @@ impl TabletEngine {
                     out.push(TabletOutputEvent::PointerModeChanged(idx, next));
                 }
                 TabletCommand::Display(command) => {
-                    if let Some(ev) = self.switch_display(idx, command) {
+                    for ev in self.switch_display(idx, command) {
                         push_unique(&mut out, ev);
                     }
                 }
@@ -254,52 +339,85 @@ impl TabletEngine {
         &mut self,
         rule_idx: usize,
         command: &DisplayCommand,
-    ) -> Option<TabletOutputEvent> {
-        let state = self.targets.get(rule_idx)?.clone();
-        let displays = self.desktop.displays();
-        let named = |idx: usize| {
-            displays.get(idx).map(|d| {
-                MapTarget::Display(DisplayRef {
-                    pc: None,
-                    name: d.name.clone(),
-                })
-            })
+    ) -> Vec<TabletOutputEvent> {
+        let Some(state) = self.targets.get(rule_idx).cloned() else {
+            return Vec::new();
         };
-        let position = self
-            .desktop
-            .display_for(&state.current)
-            .and_then(|cur| displays.iter().position(|d| d.name == cur.name));
-        let count = displays.len();
-        let next = match command {
-            DisplayCommand::Next => named(position.map_or(0, |i| (i + 1) % count))?,
-            DisplayCommand::Previous => named(match position {
-                Some(i) => (i + count - 1) % count,
-                None => count.checked_sub(1)?,
-            })?,
-            DisplayCommand::ToggleAll if state.current != MapTarget::All => MapTarget::All,
-            DisplayCommand::ToggleAll => match state.before_all.clone() {
-                Some(target) => target,
-                None => named(0)?,
-            },
-            DisplayCommand::Set(target) => target.clone(),
+        let was_on = self.reached_remote(&state.current).cloned();
+        let Some(next) = self.next_target(&state, was_on.as_ref(), command) else {
+            return Vec::new();
         };
         if let MapTarget::Display(display) = &next
             && let Some(reason) = self.unavailable(display)
         {
-            return Some(TabletOutputEvent::Notice(reason));
+            return vec![TabletOutputEvent::Notice(reason)];
         }
 
-        let outline = match (&next, self.desktop.display_for(&next)) {
-            (_, Some(display)) => vec![display.name.clone()],
-            _ => displays.iter().map(|d| d.name.clone()).collect(),
-        };
+        let mut out = Vec::new();
+        let now_on = self.reached_remote(&next).map(|r| r.fingerprint.clone());
+        match self.reached_remote(&next) {
+            Some(remote) => out.push(TabletOutputEvent::AnnounceRemote {
+                pc: remote.fingerprint.clone(),
+                display: remote.display.name.clone(),
+            }),
+            None => out.push(TabletOutputEvent::OutlineDisplays(
+                match self.desktop.display_for(&next) {
+                    Some(display) => vec![display.name.clone()],
+                    None => self
+                        .desktop
+                        .displays()
+                        .iter()
+                        .map(|d| d.name.clone())
+                        .collect(),
+                },
+            )),
+        }
+        if now_on != was_on.map(|r| r.fingerprint) {
+            out.push(TabletOutputEvent::FocusPc(now_on));
+        }
+
         let slot = &mut self.targets[rule_idx];
         if next == MapTarget::All && state.current != MapTarget::All {
             slot.before_all = Some(state.current);
         }
         slot.current = next;
         self.map_revision += 1;
-        Some(TabletOutputEvent::OutlineDisplays(outline))
+        out
+    }
+
+    /// The target `command` leads to, or `None` while no display is known.
+    fn next_target(
+        &self,
+        state: &TargetState,
+        on_remote: Option<&PlacedDisplay>,
+        command: &DisplayCommand,
+    ) -> Option<MapTarget> {
+        let walk = self.desktop.walk();
+        let current = match on_remote {
+            Some(remote) => Some(DisplayRef {
+                pc: Some(remote.fingerprint.clone()),
+                name: remote.display.name.clone(),
+            }),
+            None => self
+                .desktop
+                .display_for(&state.current)
+                .map(|d| DisplayRef {
+                    pc: None,
+                    name: d.name.clone(),
+                }),
+        };
+        let position = current.and_then(|cur| walk.iter().position(|d| *d == cur));
+        let at = |idx: usize| walk.get(idx).cloned().map(MapTarget::Display);
+        match command {
+            DisplayCommand::Next => at(position.map_or(0, |i| (i + 1) % walk.len())),
+            DisplayCommand::Previous => at(match position {
+                Some(i) => (i + walk.len() - 1) % walk.len(),
+                None => walk.len().checked_sub(1)?,
+            }),
+            DisplayCommand::ToggleAll if state.current != MapTarget::All => Some(MapTarget::All),
+            DisplayCommand::ToggleAll => state.before_all.clone().or_else(|| at(0)),
+            DisplayCommand::Set(target) => Some(target.clone()),
+        }
     }
 
     /// Returns the active [`PointerMode`] for `rule_idx`.
@@ -673,5 +791,117 @@ mod tests {
         config.devices[0].fit = Fit::Stretch;
         assert!(engine.update_config(config).is_empty());
         assert_ne!(engine.map_revision(), revision);
+    }
+
+    /// This PC with A and B; "win" with one display to the right, above it "old".
+    fn group() -> Vec<PlacedDisplay> {
+        let placed = |pc: &str, name: &str, x: f64, y: f64| {
+            let mut display = display(name, x);
+            display.rect.y = y;
+            PlacedDisplay {
+                pc_name: pc.into(),
+                fingerprint: format!("fp-{pc}"),
+                is_local: pc == "pc",
+                display,
+            }
+        };
+        vec![
+            placed("win", "D1", 3840.0, 0.0),
+            placed("old", "D1", 3840.0, -1080.0),
+            placed("pc", "A", 0.0, 0.0),
+            placed("pc", "B", 1920.0, 0.0),
+        ]
+    }
+
+    fn engine_in_group() -> TabletEngine {
+        let mut engine = TabletEngine::new(sample_config());
+        engine.update_displays("pc".into(), vec![display("A", 0.0), display("B", 1920.0)]);
+        engine.update_layout(group());
+        assert!(engine.update_reachable("fp-win", true).is_empty());
+        engine
+    }
+
+    fn remote_events(pc: &str, focus: bool) -> Vec<TabletOutputEvent> {
+        let mut events = vec![TabletOutputEvent::AnnounceRemote {
+            pc: pc.into(),
+            display: "D1".into(),
+        }];
+        if focus {
+            events.push(TabletOutputEvent::FocusPc(Some(pc.into())));
+        }
+        events
+    }
+
+    const AXIS: Axis = Axis {
+        min: 0,
+        max: 1000,
+        resolution: 0,
+    };
+
+    #[test]
+    fn walking_crosses_to_other_pcs_and_takes_focus_along() {
+        let mut engine = engine_in_group();
+        run(&mut engine, "display:B");
+        assert_eq!(
+            run(&mut engine, "next_display"),
+            remote_events("fp-win", true)
+        );
+        assert!(matches!(engine.route(0, AXIS, AXIS), Route::Remote { pc, .. } if pc == "fp-win"));
+        // "old" does not run a tablet module, so the walk wraps around to A.
+        let mut home = outline(&["A"]);
+        home.push(TabletOutputEvent::FocusPc(None));
+        assert_eq!(run(&mut engine, "next_display"), home);
+        assert!(matches!(engine.route(0, AXIS, AXIS), Route::Local(Some(_))));
+        // By name, and again without moving focus twice.
+        assert_eq!(
+            run(&mut engine, "display:win/D1"),
+            remote_events("fp-win", true)
+        );
+        assert_eq!(
+            run(&mut engine, "display:win/D1"),
+            remote_events("fp-win", false)
+        );
+        // The whole desktop means this PC.
+        let mut all = outline(&["A", "B"]);
+        all.push(TabletOutputEvent::FocusPc(None));
+        assert_eq!(run(&mut engine, "toggle_all_displays"), all);
+        assert_eq!(
+            run(&mut engine, "toggle_all_displays"),
+            remote_events("fp-win", true)
+        );
+    }
+
+    #[test]
+    fn a_pen_comes_home_when_the_other_pc_goes_away() {
+        let mut engine = engine_in_group();
+        run(&mut engine, "display:win/D1");
+        assert!(matches!(
+            engine.update_reachable("fp-win", false)[..],
+            [TabletOutputEvent::Notice(_)]
+        ));
+        assert!(matches!(engine.route(0, AXIS, AXIS), Route::Local(Some(_))));
+        // It goes back by itself, without grabbing focus.
+        assert!(engine.update_reachable("fp-win", true).is_empty());
+        assert!(matches!(engine.route(0, AXIS, AXIS), Route::Remote { .. }));
+
+        for action in ["display:old/D1", "display:win/D2", "display:nobody/D1"] {
+            assert!(matches!(
+                run(&mut engine, action)[..],
+                [TabletOutputEvent::Notice(_)]
+            ));
+        }
+    }
+
+    #[test]
+    fn a_remote_pen_covers_its_display_but_not_the_border() {
+        let mut engine = engine_in_group();
+        run(&mut engine, "display:win/D1");
+        let Route::Remote { map, .. } = engine.route(0, AXIS, AXIS) else {
+            panic!("expected a remote route");
+        };
+        let (x0, _) = map.fraction(0, 500);
+        let (x1, y1) = map.fraction(1000, 500);
+        assert!((x0 * 1920.0 - 2.0).abs() < 1e-6 && (x1 * 1920.0 - 1918.0).abs() < 1e-6);
+        assert!((y1 - 0.5).abs() < 1e-6);
     }
 }

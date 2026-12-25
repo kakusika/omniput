@@ -5,6 +5,9 @@
 //! the pen covers exactly the chosen target. It works the same for the virtual
 //! pen and the virtual mouse, and needs no compositor setting.
 
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+
 use crate::config::{DisplayRef, Fit, MapTarget};
 
 /// Distance kept from the outer border of the desktop, in logical pixels. The
@@ -26,6 +29,11 @@ pub struct Rect {
 }
 
 impl Rect {
+    /// Left to right, then top to bottom.
+    fn reading_order(&self, other: &Self) -> Ordering {
+        self.x.total_cmp(&other.x).then(self.y.total_cmp(&other.y))
+    }
+
     fn right(&self) -> f64 {
         self.x + self.w
     }
@@ -59,12 +67,25 @@ pub struct Display {
     pub rect: Rect,
 }
 
-/// The displays of this PC and which one has focus.
+/// A display of any PC of the group, in the plane all PCs share.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacedDisplay {
+    pub pc_name: String,
+    pub fingerprint: String,
+    pub is_local: bool,
+    pub display: Display,
+}
+
+/// The displays the pen can go to, and which local one has focus.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Desktop {
     pub pc_name: String,
     displays: Vec<Display>,
     pub focused: Option<String>,
+    /// All placed displays of the group, or none without a group.
+    placed: Vec<PlacedDisplay>,
+    /// PCs that currently accept the pen, by fingerprint.
+    reachable: BTreeSet<String>,
 }
 
 impl Desktop {
@@ -72,9 +93,67 @@ impl Desktop {
     /// order in which the next/previous actions walk them.
     pub fn set_displays(&mut self, mut displays: Vec<Display>) {
         displays.retain(|d| d.rect.w > 0.0 && d.rect.h > 0.0);
-        displays
-            .sort_by(|a, b| (a.rect.x.total_cmp(&b.rect.x)).then(a.rect.y.total_cmp(&b.rect.y)));
+        displays.sort_by(|a, b| a.rect.reading_order(&b.rect));
         self.displays = displays;
+    }
+
+    pub fn set_layout(&mut self, mut placed: Vec<PlacedDisplay>) {
+        placed.retain(|p| p.display.rect.w > 0.0 && p.display.rect.h > 0.0);
+        placed.sort_by(|a, b| a.display.rect.reading_order(&b.display.rect));
+        self.placed = placed;
+    }
+
+    /// Records whether a PC accepts the pen. Returns `true` if that changed.
+    pub fn set_reachable(&mut self, fingerprint: &str, reachable: bool) -> bool {
+        if reachable {
+            self.reachable.insert(fingerprint.to_string())
+        } else {
+            self.reachable.remove(fingerprint)
+        }
+    }
+
+    /// The displays of other PCs that `display` may mean.
+    pub fn remote(&self, display: &DisplayRef) -> Option<&PlacedDisplay> {
+        let pc = display.pc.as_ref()?;
+        self.placed.iter().find(|p| {
+            !p.is_local
+                && (p.fingerprint == *pc || p.pc_name == *pc)
+                && p.display.name == display.name
+        })
+    }
+
+    pub fn is_reachable(&self, fingerprint: &str) -> bool {
+        self.reachable.contains(fingerprint)
+    }
+
+    /// Every display the pen can go to right now, in the order the
+    /// next/previous actions walk them.
+    pub fn walk(&self) -> Vec<DisplayRef> {
+        let local = |name: &str| DisplayRef {
+            pc: None,
+            name: name.to_string(),
+        };
+        let connected = |name: &str| self.displays.iter().any(|d| d.name == name);
+        let placed: Vec<DisplayRef> = self
+            .placed
+            .iter()
+            .filter_map(|p| {
+                if p.is_local {
+                    connected(&p.display.name).then(|| local(&p.display.name))
+                } else {
+                    self.is_reachable(&p.fingerprint).then(|| DisplayRef {
+                        pc: Some(p.fingerprint.clone()),
+                        name: p.display.name.clone(),
+                    })
+                }
+            })
+            .collect();
+        // Without a group, or before it knows this PC, only local displays count.
+        if placed.iter().any(|d| d.pc.is_none()) {
+            placed
+        } else {
+            self.displays.iter().map(|d| local(&d.name)).collect()
+        }
     }
 
     pub fn displays(&self) -> &[Display] {
@@ -96,6 +175,20 @@ impl Desktop {
     /// Whether `display` names a display of this PC rather than of another one.
     pub fn is_local(&self, display: &DisplayRef) -> bool {
         display.pc.as_ref().is_none_or(|pc| *pc == self.pc_name)
+    }
+
+    /// Desktop position of a share of a local display. `None` if there is no
+    /// such display.
+    pub fn pixel(&self, display: &str, x: f64, y: f64) -> Option<(f64, f64)> {
+        let d = self.displays.iter().find(|d| d.name == display)?.rect;
+        Some((d.x + x * d.w, d.y + y * d.h))
+    }
+
+    /// The same as a share of the bounding box of all local displays.
+    pub fn locate(&self, display: &str, x: f64, y: f64) -> Option<(f64, f64)> {
+        let (x, y) = self.pixel(display, x, y)?;
+        let all = self.bounds()?;
+        Some(((x - all.x) / all.w, (y - all.y) / all.h))
     }
 
     fn bounds(&self) -> Option<Rect> {
@@ -168,6 +261,17 @@ impl PenMap {
     pub fn new(x: Axis, y: Axis, desktop: &Desktop, target: &MapTarget, fit: Fit) -> Option<Self> {
         let bounds = desktop.bounds()?;
         let area = desktop.display_for(target).map_or(bounds, |d| d.rect);
+        let displays = desktop.displays.iter().map(|d| d.rect).collect();
+        Some(Self::over(x, y, area, bounds, displays, fit))
+    }
+
+    /// Transform onto a single display of another PC, away from its borders:
+    /// the pointer would leave that PC there.
+    pub fn onto_display(x: Axis, y: Axis, display: Rect, fit: Fit) -> Self {
+        Self::over(x, y, display, display, vec![display], fit)
+    }
+
+    fn over(x: Axis, y: Axis, area: Rect, bounds: Rect, displays: Vec<Rect>, fit: Fit) -> Self {
         let active = match fit {
             Fit::Stretch => (1.0, 1.0),
             Fit::Contain => {
@@ -179,7 +283,7 @@ impl PenMap {
                 }
             }
         };
-        Some(Self {
+        Self {
             x,
             y,
             active: Rect {
@@ -190,11 +294,18 @@ impl PenMap {
             },
             area,
             bounds,
-            displays: desktop.displays.iter().map(|d| d.rect).collect(),
-        })
+            displays,
+        }
     }
 
     pub fn map(&self, raw_x: i32, raw_y: i32) -> (i32, i32) {
+        let (x, y) = self.fraction(raw_x, raw_y);
+        (self.x.value_at(x), self.y.value_at(y))
+    }
+
+    /// The mapped position as fractions of the bounding box of all displays
+    /// this map knows.
+    pub fn fraction(&self, raw_x: i32, raw_y: i32) -> (f64, f64) {
         let tx = ((self.x.fraction(raw_x) - self.active.x) / self.active.w).clamp(0.0, 1.0);
         let ty = ((self.y.fraction(raw_y) - self.active.y) / self.active.h).clamp(0.0, 1.0);
         let (px, py) = self.keep_on_display(
@@ -202,8 +313,8 @@ impl PenMap {
             self.area.y + HALF_PIXEL + ty * (self.area.h - 1.0),
         );
         (
-            self.x.value_at((px - self.bounds.x) / self.bounds.w),
-            self.y.value_at((py - self.bounds.y) / self.bounds.h),
+            (px - self.bounds.x) / self.bounds.w,
+            (py - self.bounds.y) / self.bounds.h,
         )
     }
 

@@ -7,7 +7,9 @@ use omniput_proto::KeyCode;
 use serde::{Deserialize, Serialize};
 
 pub const TABLET_MODULE_NAME: &str = "tablet";
-pub const TABLET_PROTOCOL_VERSION: u32 = 1;
+/// Version of the messages in [`crate::wire`]. PCs exchange pens only when it
+/// is the same on both.
+pub const TABLET_PROTOCOL_VERSION: u32 = 2;
 pub const DEFAULT_RING_STEP: i32 = 15;
 
 const fn default_true() -> bool {
